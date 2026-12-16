@@ -34,6 +34,10 @@ dirs = "7"
 thiserror = "2"
 toml = "1"
 url = { version = "2", features = ["serde"] }
-# Database (Task 4 onward) and test fixtures
+# Database and store
+async-trait = "0.1"
+sha2 = "0.10"
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "postgres", "migrate", "uuid", "time"] }
+# Test fixtures and async test runtime
 tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt"] }

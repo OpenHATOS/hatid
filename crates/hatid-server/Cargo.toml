@@ -9,17 +9,23 @@ repository.workspace = true
 authors.workspace = true
 
 [dependencies]
+async-trait.workspace = true
 clap.workspace = true
 dirs.workspace = true
+hatid = { path = "../hatid" }
 serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sqlx = { workspace = true, features = ["macros"] }
 thiserror.workspace = true
+time = { workspace = true, features = ["macros"] }
 toml.workspace = true
 url.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
-# sqlx is test-only until Task 4 adds the store; that task moves it to [dependencies].
-sqlx.workspace = true
 tempfile.workspace = true
+tokio.workspace = true
 
 [lints]
 workspace = true
