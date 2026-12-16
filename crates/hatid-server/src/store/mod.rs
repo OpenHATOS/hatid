@@ -24,6 +24,49 @@ use uuid::Uuid;
 /// Shared handle to whichever backend the database URL selected.
 pub type DynStore = Arc<dyn Store>;
 
+/// A SHA-256 digest, as 64 lowercase hex characters. Codes, tokens, session IDs and setup
+/// tokens are stored only in this form. The field is private, so the only ways to make one
+/// are hashing a raw secret with [`SecretHash::of`] or checking a digest with
+/// [`SecretHash::from_hex`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecretHash(String);
+
+impl SecretHash {
+    /// Hashes a raw secret.
+    #[must_use]
+    pub fn of(raw: &str) -> Self {
+        let digest = Sha256::digest(raw.as_bytes());
+        let mut hex = String::with_capacity(digest.len() * 2);
+        for byte in digest {
+            write!(hex, "{byte:02x}").expect("writing to a String cannot fail");
+        }
+        Self(hex)
+    }
+
+    /// Accepts an existing digest only if it is 64 lowercase hex characters.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::InvalidHash`] for any other input. The input is not echoed.
+    pub fn from_hex(hex: &str) -> Result<Self, StoreError> {
+        let canonical = hex.len() == 64
+            && hex
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+        if canonical {
+            Ok(Self(hex.to_owned()))
+        } else {
+            Err(StoreError::InvalidHash)
+        }
+    }
+
+    /// The digest as lowercase hex.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 /// Connects to the database named by `database_url` and runs that backend's migrations.
 ///
 /// `sqlite:` URLs select SQLite. `postgres:` and `postgresql:` URLs select PostgreSQL.
@@ -45,16 +88,10 @@ pub async fn connect(database_url: &str) -> Result<DynStore, StoreError> {
     Ok(store)
 }
 
-/// Returns the SHA-256 of `raw` as lowercase hex. Codes, tokens and session IDs are stored
-/// in this form only.
+/// Hashes a raw secret. Same as [`SecretHash::of`]; later code calls this name.
 #[must_use]
-pub fn hash_secret(raw: &str) -> String {
-    let digest = Sha256::digest(raw.as_bytes());
-    let mut hex = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        write!(hex, "{byte:02x}").expect("writing to a String cannot fail");
-    }
-    hex
+pub fn hash_secret(raw: &str) -> SecretHash {
+    SecretHash::of(raw)
 }
 
 /// Why a store operation failed. No variant carries a database URL.
@@ -70,6 +107,12 @@ pub enum StoreError {
     /// A database operation failed.
     #[error("database error: {0}")]
     Db(#[from] sqlx::Error),
+    /// The row to change does not exist in this tenant.
+    #[error("not found")]
+    NotFound,
+    /// A digest is not 64 lowercase hex characters.
+    #[error("invalid secret hash: expected 64 lowercase hex characters")]
+    InvalidHash,
     /// A migration could not be applied.
     #[error("migration failed: {0}")]
     Migrate(#[from] sqlx::migrate::MigrateError),
@@ -147,7 +190,7 @@ pub struct ClientRow {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthCodeRow {
     /// SHA-256 of the code.
-    pub code_hash: String,
+    pub code_hash: SecretHash,
     /// Tenant the code was issued in.
     pub tenant_id: TenantId,
     /// Client the code was issued to.
@@ -174,7 +217,7 @@ pub struct AuthCodeRow {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RefreshTokenRow {
     /// SHA-256 of the token.
-    pub token_hash: String,
+    pub token_hash: SecretHash,
     /// Tenant the token was issued in.
     pub tenant_id: TenantId,
     /// Client the token was issued to.
@@ -195,7 +238,7 @@ pub struct RefreshTokenRow {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionRow {
     /// SHA-256 of the session ID.
-    pub id_hash: String,
+    pub id_hash: SecretHash,
     /// Tenant the session belongs to.
     pub tenant_id: TenantId,
     /// User the session signs in.
@@ -339,7 +382,7 @@ pub trait Store: Send + Sync {
     /// Lists every passkey in the tenant, ordered by registration time.
     async fn all_passkeys(&self, tenant: &TenantId) -> Result<Vec<PasskeyRow>, StoreError>;
     /// Replaces the serialized state of the passkey with this credential ID and records
-    /// `used_at` as its last use.
+    /// `used_at` as its last use. Returns `NotFound` if no passkey in the tenant matches.
     async fn update_passkey(
         &self,
         tenant: &TenantId,
@@ -365,27 +408,27 @@ pub trait Store: Send + Sync {
     async fn get_session(
         &self,
         tenant: &TenantId,
-        id_hash: &str,
+        id_hash: &SecretHash,
     ) -> Result<Option<SessionRow>, StoreError>;
 
     /// Stores a setup token by its hash.
     async fn create_setup_token(
         &self,
         tenant: &TenantId,
-        token_hash: &str,
+        token_hash: &SecretHash,
         expires_at: OffsetDateTime,
     ) -> Result<(), StoreError>;
     /// Marks the setup token used. Returns `true` only for the first valid use.
     async fn consume_setup_token(
         &self,
         tenant: &TenantId,
-        token_hash: &str,
+        token_hash: &SecretHash,
     ) -> Result<bool, StoreError>;
     /// Reports whether the setup token exists, is unused and is unexpired. Changes nothing.
     async fn peek_setup_token(
         &self,
         tenant: &TenantId,
-        token_hash: &str,
+        token_hash: &SecretHash,
     ) -> Result<bool, StoreError>;
 
     /// Stores a new authorization code.
@@ -394,7 +437,7 @@ pub trait Store: Send + Sync {
     async fn consume_auth_code(
         &self,
         tenant: &TenantId,
-        code_hash: &str,
+        code_hash: &SecretHash,
     ) -> Result<Option<AuthCodeRow>, StoreError>;
 
     /// Stores a new refresh token.
@@ -404,7 +447,7 @@ pub trait Store: Send + Sync {
     async fn consume_refresh_token(
         &self,
         tenant: &TenantId,
-        token_hash: &str,
+        token_hash: &SecretHash,
     ) -> Result<Option<RefreshTokenRow>, StoreError>;
 
     /// Stores a signing key.
@@ -453,7 +496,7 @@ mod tests {
     #[test]
     fn hash_secret_is_sha256_lowercase_hex() {
         assert_eq!(
-            hash_secret("abc"),
+            hash_secret("abc").as_str(),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
     }

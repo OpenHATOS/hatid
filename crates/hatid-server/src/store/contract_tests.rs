@@ -11,8 +11,8 @@ use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use super::{
-    AuthCodeRow, CeremonyRow, DynStore, NewUser, PasskeyRow, RefreshTokenRow, SessionRow,
-    StoreError, TenantRow, UserRow, hash_secret, now,
+    AuthCodeRow, CeremonyRow, DynStore, NewUser, PasskeyRow, RefreshTokenRow, SecretHash,
+    SessionRow, StoreError, TenantRow, UserRow, hash_secret, now,
 };
 
 fn past() -> OffsetDateTime {
@@ -101,6 +101,56 @@ async fn duplicate_username_is_conflict(store: DynStore) {
 
     // Usernames are unique per tenant, so tenant B may use the same name.
     new_user_in(&store, &b.id, "alice").await;
+}
+
+async fn membership_rejects_cross_tenant_principal(store: DynStore) {
+    let a = new_tenant(&store, "tenant-a").await;
+    let b = new_tenant(&store, "tenant-b").await;
+    let group = store
+        .ensure_group(&a.id, "hatid-admins")
+        .await
+        .expect("ensure group in tenant a");
+    let outsider = new_user_in(&store, &b.id, "mallory").await;
+
+    let added = store.add_member(&group, &outsider.id).await;
+    assert!(
+        added.is_err(),
+        "a tenant-B principal must not join a tenant-A group"
+    );
+    assert!(
+        !store
+            .is_member(&a.id, "hatid-admins", &outsider.id)
+            .await
+            .expect("is_member after rejected add")
+    );
+}
+
+async fn session_rejects_cross_tenant_user(store: DynStore) {
+    let a = new_tenant(&store, "tenant-a").await;
+    let b = new_tenant(&store, "tenant-b").await;
+    let outsider = new_user_in(&store, &b.id, "mallory").await;
+    let hash = hash_secret("session-cross");
+
+    let created = store
+        .create_session(SessionRow {
+            id_hash: hash.clone(),
+            tenant_id: a.id.clone(),
+            user_id: outsider.id.clone(),
+            created_at: now(),
+            expires_at: future(),
+        })
+        .await;
+    assert!(
+        created.is_err(),
+        "a session for a tenant-B user must not be written under tenant A"
+    );
+    assert!(
+        store
+            .get_session(&a.id, &hash)
+            .await
+            .expect("get rejected session")
+            .is_none()
+    );
 }
 
 async fn auth_code_single_use(store: DynStore) {
@@ -338,6 +388,78 @@ async fn passkey_update_sets_last_used(store: DynStore) {
     assert_eq!(passkeys[0].last_used_at, Some(used_at));
 }
 
+async fn passkey_update_unknown_is_not_found(store: DynStore) {
+    let a = new_tenant(&store, "tenant-a").await;
+    let b = new_tenant(&store, "tenant-b").await;
+    let user = new_user_in(&store, &a.id, "alice").await;
+    store
+        .add_passkey(
+            &a.id,
+            PasskeyRow {
+                id: Uuid::new_v4(),
+                user_id: user.id.clone(),
+                credential_id: "cred-a".to_owned(),
+                passkey_json: "{\"counter\":1}".to_owned(),
+                name: "laptop".to_owned(),
+                created_at: now(),
+                last_used_at: None,
+            },
+        )
+        .await
+        .expect("add passkey");
+
+    let used_at = now();
+    let unknown = store
+        .update_passkey(&a.id, "no-such-credential", "{\"counter\":9}", used_at)
+        .await;
+    assert!(
+        matches!(unknown, Err(StoreError::NotFound)),
+        "an unknown credential must be NotFound, got {unknown:?}"
+    );
+    let wrong_tenant = store
+        .update_passkey(&b.id, "cred-a", "{\"counter\":9}", used_at)
+        .await;
+    assert!(
+        matches!(wrong_tenant, Err(StoreError::NotFound)),
+        "another tenant's credential must be NotFound, got {wrong_tenant:?}"
+    );
+
+    let passkeys = store
+        .passkeys_for_user(&a.id, &user.id)
+        .await
+        .expect("list passkeys");
+    assert_eq!(passkeys[0].passkey_json, "{\"counter\":1}");
+    assert_eq!(passkeys[0].last_used_at, None);
+}
+
+async fn secret_hash_rejects_malformed_digest(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let canonical = hash_secret("setup-canonical");
+    let parsed = SecretHash::from_hex(canonical.as_str()).expect("a canonical digest parses");
+    assert_eq!(parsed, canonical);
+    store
+        .create_setup_token(&tenant.id, &parsed, future())
+        .await
+        .expect("store a canonical digest");
+
+    let uppercase = canonical.as_str().to_uppercase();
+    let malformed = [
+        String::new(),
+        "not-hex".to_owned(),
+        "a".repeat(63),
+        "a".repeat(65),
+        "g".repeat(64),
+        uppercase,
+        "setup-raw-bearer-value".to_owned(),
+    ];
+    for raw in &malformed {
+        assert!(
+            matches!(SecretHash::from_hex(raw), Err(StoreError::InvalidHash)),
+            "malformed digest {raw:?} must be rejected"
+        );
+    }
+}
+
 async fn refresh_token_rotates(store: DynStore) {
     let tenant = new_tenant(&store, "default").await;
     let user = new_user_in(&store, &tenant.id, "alice").await;
@@ -403,56 +525,48 @@ async fn postgres_store() -> Option<DynStore> {
     Some(Arc::new(store))
 }
 
-/// Instantiates every contract case for one backend. A case is skipped (passes with a notice)
-/// when its `fresh` constructor returns `None`.
-macro_rules! contract_suite {
-    ($suite:ident, $fresh:ident, [$($case:ident),+ $(,)?]) => {
-        mod $suite {
-            use super::*;
-
-            $(
-                #[tokio::test]
-                async fn $case() {
-                    let Some(store) = $fresh().await else { return };
-                    super::$case(store).await;
-                }
-            )+
-        }
+/// Expands the contract case list as `#[tokio::test]` functions in the calling module. The list
+/// is written here once; each backend module invokes this macro with its own constructor.
+/// A case is skipped (passes with a notice) when the constructor returns `None`.
+macro_rules! contract_cases {
+    ($fresh:ident) => {
+        contract_cases!(@each $fresh;
+            users_are_tenant_scoped,
+            duplicate_username_is_conflict,
+            membership_rejects_cross_tenant_principal,
+            session_rejects_cross_tenant_user,
+            auth_code_single_use,
+            auth_code_expired_is_none,
+            setup_token_single_use,
+            setup_token_expired,
+            session_expired_is_none,
+            ceremony_take_removes_it,
+            membership_roundtrip,
+            passkey_update_sets_last_used,
+            passkey_update_unknown_is_not_found,
+            secret_hash_rejects_malformed_digest,
+            refresh_token_rotates,
+        );
+    };
+    (@each $fresh:ident; $($case:ident),+ $(,)?) => {
+        $(
+            #[tokio::test]
+            async fn $case() {
+                let Some(store) = $fresh().await else { return };
+                super::$case(store).await;
+            }
+        )+
     };
 }
 
-contract_suite!(
-    sqlite,
-    sqlite_store,
-    [
-        users_are_tenant_scoped,
-        duplicate_username_is_conflict,
-        auth_code_single_use,
-        auth_code_expired_is_none,
-        setup_token_single_use,
-        setup_token_expired,
-        session_expired_is_none,
-        ceremony_take_removes_it,
-        membership_roundtrip,
-        passkey_update_sets_last_used,
-        refresh_token_rotates,
-    ]
-);
+mod sqlite {
+    use super::*;
 
-contract_suite!(
-    postgres,
-    postgres_store,
-    [
-        users_are_tenant_scoped,
-        duplicate_username_is_conflict,
-        auth_code_single_use,
-        auth_code_expired_is_none,
-        setup_token_single_use,
-        setup_token_expired,
-        session_expired_is_none,
-        ceremony_take_removes_it,
-        membership_roundtrip,
-        passkey_update_sets_last_used,
-        refresh_token_rotates,
-    ]
-);
+    contract_cases!(sqlite_store);
+}
+
+mod postgres {
+    use super::*;
+
+    contract_cases!(postgres_store);
+}

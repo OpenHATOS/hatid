@@ -1,5 +1,8 @@
 -- PostgreSQL schema. Same tables as the SQLite schema, with native UUID, TIMESTAMPTZ,
 -- BOOLEAN and BYTEA types.
+--
+-- Every reference to a tenant-owned row is a composite foreign key on (tenant_id, id), so a row
+-- cannot point at another tenant's identity.
 
 CREATE TABLE tenants (
     id UUID PRIMARY KEY,
@@ -13,52 +16,60 @@ CREATE TABLE principals (
     id UUID PRIMARY KEY,
     tenant_id UUID NOT NULL REFERENCES tenants(id),
     kind TEXT NOT NULL CHECK (kind IN ('user')),
-    created_at TIMESTAMPTZ NOT NULL
+    created_at TIMESTAMPTZ NOT NULL,
+    UNIQUE (tenant_id, id)
 );
 
 CREATE TABLE users (
-    id UUID PRIMARY KEY REFERENCES principals(id),
+    id UUID PRIMARY KEY,
     tenant_id UUID NOT NULL REFERENCES tenants(id),
     username TEXT NOT NULL,
     email TEXT,
     email_verified BOOLEAN NOT NULL DEFAULT FALSE,
     display_name TEXT,
     created_at TIMESTAMPTZ NOT NULL,
-    UNIQUE (tenant_id, username)
+    UNIQUE (tenant_id, username),
+    UNIQUE (tenant_id, id),
+    FOREIGN KEY (tenant_id, id) REFERENCES principals (tenant_id, id)
 );
 
 CREATE TABLE external_identities (
     id UUID PRIMARY KEY,
     tenant_id UUID NOT NULL REFERENCES tenants(id),
-    user_id UUID NOT NULL REFERENCES users(id),
+    user_id UUID NOT NULL,
     provider TEXT NOT NULL,
     subject TEXT NOT NULL,
-    UNIQUE (tenant_id, provider, subject)
+    UNIQUE (tenant_id, provider, subject),
+    FOREIGN KEY (tenant_id, user_id) REFERENCES users (tenant_id, id)
 );
 
 CREATE TABLE groups (
     id UUID PRIMARY KEY,
     tenant_id UUID NOT NULL REFERENCES tenants(id),
     name TEXT NOT NULL,
-    UNIQUE (tenant_id, name)
+    UNIQUE (tenant_id, name),
+    UNIQUE (tenant_id, id)
 );
 
 CREATE TABLE group_members (
-    group_id UUID NOT NULL REFERENCES groups(id),
-    principal_id UUID NOT NULL REFERENCES principals(id),
     tenant_id UUID NOT NULL REFERENCES tenants(id),
-    PRIMARY KEY (group_id, principal_id)
+    group_id UUID NOT NULL,
+    principal_id UUID NOT NULL,
+    PRIMARY KEY (group_id, principal_id),
+    FOREIGN KEY (tenant_id, group_id) REFERENCES groups (tenant_id, id),
+    FOREIGN KEY (tenant_id, principal_id) REFERENCES principals (tenant_id, id)
 );
 
 CREATE TABLE passkeys (
     id UUID PRIMARY KEY,
     tenant_id UUID NOT NULL REFERENCES tenants(id),
-    user_id UUID NOT NULL REFERENCES users(id),
+    user_id UUID NOT NULL,
     credential_id TEXT NOT NULL UNIQUE,
     passkey_json TEXT NOT NULL,
     name TEXT NOT NULL,
     created_at TIMESTAMPTZ NOT NULL,
-    last_used_at TIMESTAMPTZ
+    last_used_at TIMESTAMPTZ,
+    FOREIGN KEY (tenant_id, user_id) REFERENCES users (tenant_id, id)
 );
 
 CREATE TABLE clients (
@@ -78,33 +89,36 @@ CREATE TABLE auth_codes (
     code_hash TEXT PRIMARY KEY,
     tenant_id UUID NOT NULL REFERENCES tenants(id),
     client_id TEXT NOT NULL,
-    user_id UUID NOT NULL REFERENCES users(id),
+    user_id UUID NOT NULL,
     redirect_uri TEXT NOT NULL,
     scope TEXT NOT NULL,
     nonce TEXT,
     code_challenge TEXT,
     auth_time TIMESTAMPTZ NOT NULL,
     expires_at TIMESTAMPTZ NOT NULL,
-    used_at TIMESTAMPTZ
+    used_at TIMESTAMPTZ,
+    FOREIGN KEY (tenant_id, user_id) REFERENCES users (tenant_id, id)
 );
 
 CREATE TABLE refresh_tokens (
     token_hash TEXT PRIMARY KEY,
     tenant_id UUID NOT NULL REFERENCES tenants(id),
     client_id TEXT NOT NULL,
-    user_id UUID NOT NULL REFERENCES users(id),
+    user_id UUID NOT NULL,
     scope TEXT NOT NULL,
     auth_time TIMESTAMPTZ NOT NULL,
     expires_at TIMESTAMPTZ NOT NULL,
-    revoked_at TIMESTAMPTZ
+    revoked_at TIMESTAMPTZ,
+    FOREIGN KEY (tenant_id, user_id) REFERENCES users (tenant_id, id)
 );
 
 CREATE TABLE sessions (
     id_hash TEXT PRIMARY KEY,
     tenant_id UUID NOT NULL REFERENCES tenants(id),
-    user_id UUID NOT NULL REFERENCES users(id),
+    user_id UUID NOT NULL,
     created_at TIMESTAMPTZ NOT NULL,
-    expires_at TIMESTAMPTZ NOT NULL
+    expires_at TIMESTAMPTZ NOT NULL,
+    FOREIGN KEY (tenant_id, user_id) REFERENCES users (tenant_id, id)
 );
 
 CREATE TABLE setup_tokens (
@@ -119,8 +133,9 @@ CREATE TABLE webauthn_ceremonies (
     tenant_id UUID NOT NULL REFERENCES tenants(id),
     kind TEXT NOT NULL,
     state_json TEXT NOT NULL,
-    user_id UUID REFERENCES users(id),
-    expires_at TIMESTAMPTZ NOT NULL
+    user_id UUID,
+    expires_at TIMESTAMPTZ NOT NULL,
+    FOREIGN KEY (tenant_id, user_id) REFERENCES users (tenant_id, id)
 );
 
 CREATE TABLE signing_keys (
@@ -137,7 +152,8 @@ CREATE TABLE audit_events (
     id UUID PRIMARY KEY,
     tenant_id UUID NOT NULL REFERENCES tenants(id),
     at TIMESTAMPTZ NOT NULL,
-    actor_principal_id UUID REFERENCES principals(id),
+    actor_principal_id UUID,
     action TEXT NOT NULL,
-    detail_json TEXT NOT NULL
+    detail_json TEXT NOT NULL,
+    FOREIGN KEY (tenant_id, actor_principal_id) REFERENCES principals (tenant_id, id)
 );

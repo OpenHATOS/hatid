@@ -10,8 +10,8 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::{
-    AuthCodeRow, CeremonyRow, ClientRow, NewUser, PasskeyRow, RefreshTokenRow, SessionRow,
-    SigningKeyRow, Store, StoreError, TenantRow, UserRow, now, unique_violation,
+    AuthCodeRow, CeremonyRow, ClientRow, NewUser, PasskeyRow, RefreshTokenRow, SecretHash,
+    SessionRow, SigningKeyRow, Store, StoreError, TenantRow, UserRow, now, unique_violation,
 };
 
 pub(super) struct PgStore {
@@ -97,7 +97,7 @@ fn ceremony_from_row(row: &PgRow) -> Result<CeremonyRow, sqlx::Error> {
 
 fn session_from_row(row: &PgRow) -> Result<SessionRow, sqlx::Error> {
     Ok(SessionRow {
-        id_hash: row.try_get("id_hash")?,
+        id_hash: hash_col(row, "id_hash")?,
         tenant_id: TenantId(row.try_get("tenant_id")?),
         user_id: UserId(row.try_get("user_id")?),
         created_at: row.try_get("created_at")?,
@@ -107,7 +107,7 @@ fn session_from_row(row: &PgRow) -> Result<SessionRow, sqlx::Error> {
 
 fn auth_code_from_row(row: &PgRow) -> Result<AuthCodeRow, sqlx::Error> {
     Ok(AuthCodeRow {
-        code_hash: row.try_get("code_hash")?,
+        code_hash: hash_col(row, "code_hash")?,
         tenant_id: TenantId(row.try_get("tenant_id")?),
         client_id: row.try_get("client_id")?,
         user_id: UserId(row.try_get("user_id")?),
@@ -123,7 +123,7 @@ fn auth_code_from_row(row: &PgRow) -> Result<AuthCodeRow, sqlx::Error> {
 
 fn refresh_token_from_row(row: &PgRow) -> Result<RefreshTokenRow, sqlx::Error> {
     Ok(RefreshTokenRow {
-        token_hash: row.try_get("token_hash")?,
+        token_hash: hash_col(row, "token_hash")?,
         tenant_id: TenantId(row.try_get("tenant_id")?),
         client_id: row.try_get("client_id")?,
         user_id: UserId(row.try_get("user_id")?),
@@ -148,6 +148,11 @@ fn signing_key_from_row(row: &PgRow) -> Result<SigningKeyRow, sqlx::Error> {
 
 fn decode_count(count: i64) -> Result<u64, sqlx::Error> {
     u64::try_from(count).map_err(|err| sqlx::Error::Decode(Box::new(err)))
+}
+
+fn hash_col(row: &PgRow, column: &str) -> Result<SecretHash, sqlx::Error> {
+    SecretHash::from_hex(&row.try_get::<String, _>(column)?)
+        .map_err(|err| sqlx::Error::Decode(Box::new(err)))
 }
 
 #[async_trait]
@@ -294,7 +299,7 @@ impl Store for PgStore {
             .fetch_optional(&self.pool)
             .await?;
         let Some(tenant) = tenant else {
-            return Err(StoreError::Db(sqlx::Error::RowNotFound));
+            return Err(StoreError::NotFound);
         };
         sqlx::query(
             "INSERT INTO group_members (group_id, principal_id, tenant_id) VALUES ($1, $2, $3) \
@@ -441,7 +446,7 @@ impl Store for PgStore {
         passkey_json: &str,
         used_at: OffsetDateTime,
     ) -> Result<(), StoreError> {
-        sqlx::query(
+        let result = sqlx::query(
             "UPDATE passkeys SET passkey_json = $1, last_used_at = $2 \
              WHERE tenant_id = $3 AND credential_id = $4",
         )
@@ -451,6 +456,9 @@ impl Store for PgStore {
         .bind(credential_id)
         .execute(&self.pool)
         .await?;
+        if result.rows_affected() == 0 {
+            return Err(StoreError::NotFound);
+        }
         Ok(())
     }
 
@@ -502,7 +510,7 @@ impl Store for PgStore {
             "INSERT INTO sessions (id_hash, tenant_id, user_id, created_at, expires_at) \
              VALUES ($1, $2, $3, $4, $5)",
         )
-        .bind(session.id_hash)
+        .bind(session.id_hash.as_str())
         .bind(session.tenant_id.0)
         .bind(session.user_id.0)
         .bind(session.created_at)
@@ -515,14 +523,14 @@ impl Store for PgStore {
     async fn get_session(
         &self,
         tenant: &TenantId,
-        id_hash: &str,
+        id_hash: &SecretHash,
     ) -> Result<Option<SessionRow>, StoreError> {
         let row = sqlx::query(
             "SELECT id_hash, tenant_id, user_id, created_at, expires_at FROM sessions \
              WHERE tenant_id = $1 AND id_hash = $2 AND expires_at > $3",
         )
         .bind(tenant.0)
-        .bind(id_hash)
+        .bind(id_hash.as_str())
         .bind(now())
         .fetch_optional(&self.pool)
         .await?;
@@ -532,14 +540,14 @@ impl Store for PgStore {
     async fn create_setup_token(
         &self,
         tenant: &TenantId,
-        token_hash: &str,
+        token_hash: &SecretHash,
         expires_at: OffsetDateTime,
     ) -> Result<(), StoreError> {
         sqlx::query(
             "INSERT INTO setup_tokens (token_hash, tenant_id, expires_at, used_at) \
              VALUES ($1, $2, $3, NULL)",
         )
-        .bind(token_hash)
+        .bind(token_hash.as_str())
         .bind(tenant.0)
         .bind(expires_at)
         .execute(&self.pool)
@@ -550,7 +558,7 @@ impl Store for PgStore {
     async fn consume_setup_token(
         &self,
         tenant: &TenantId,
-        token_hash: &str,
+        token_hash: &SecretHash,
     ) -> Result<bool, StoreError> {
         let current = now();
         let result = sqlx::query(
@@ -559,7 +567,7 @@ impl Store for PgStore {
         )
         .bind(current)
         .bind(tenant.0)
-        .bind(token_hash)
+        .bind(token_hash.as_str())
         .execute(&self.pool)
         .await?;
         Ok(result.rows_affected() == 1)
@@ -568,14 +576,14 @@ impl Store for PgStore {
     async fn peek_setup_token(
         &self,
         tenant: &TenantId,
-        token_hash: &str,
+        token_hash: &SecretHash,
     ) -> Result<bool, StoreError> {
         let usable: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM setup_tokens WHERE tenant_id = $1 AND token_hash = $2 \
              AND used_at IS NULL AND expires_at > $3)",
         )
         .bind(tenant.0)
-        .bind(token_hash)
+        .bind(token_hash.as_str())
         .bind(now())
         .fetch_one(&self.pool)
         .await?;
@@ -588,7 +596,7 @@ impl Store for PgStore {
              nonce, code_challenge, auth_time, expires_at, used_at) \
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
         )
-        .bind(code.code_hash)
+        .bind(code.code_hash.as_str())
         .bind(code.tenant_id.0)
         .bind(code.client_id)
         .bind(code.user_id.0)
@@ -607,7 +615,7 @@ impl Store for PgStore {
     async fn consume_auth_code(
         &self,
         tenant: &TenantId,
-        code_hash: &str,
+        code_hash: &SecretHash,
     ) -> Result<Option<AuthCodeRow>, StoreError> {
         let row = sqlx::query(
             "UPDATE auth_codes SET used_at = $1 WHERE tenant_id = $2 AND code_hash = $3 \
@@ -617,7 +625,7 @@ impl Store for PgStore {
         )
         .bind(now())
         .bind(tenant.0)
-        .bind(code_hash)
+        .bind(code_hash.as_str())
         .fetch_optional(&self.pool)
         .await?;
         Ok(row.as_ref().map(auth_code_from_row).transpose()?)
@@ -628,7 +636,7 @@ impl Store for PgStore {
             "INSERT INTO refresh_tokens (token_hash, tenant_id, client_id, user_id, scope, \
              auth_time, expires_at, revoked_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
         )
-        .bind(token.token_hash)
+        .bind(token.token_hash.as_str())
         .bind(token.tenant_id.0)
         .bind(token.client_id)
         .bind(token.user_id.0)
@@ -644,7 +652,7 @@ impl Store for PgStore {
     async fn consume_refresh_token(
         &self,
         tenant: &TenantId,
-        token_hash: &str,
+        token_hash: &SecretHash,
     ) -> Result<Option<RefreshTokenRow>, StoreError> {
         let row = sqlx::query(
             "UPDATE refresh_tokens SET revoked_at = $1 WHERE tenant_id = $2 AND token_hash = $3 \
@@ -654,7 +662,7 @@ impl Store for PgStore {
         )
         .bind(now())
         .bind(tenant.0)
-        .bind(token_hash)
+        .bind(token_hash.as_str())
         .fetch_optional(&self.pool)
         .await?;
         Ok(row.as_ref().map(refresh_token_from_row).transpose()?)
