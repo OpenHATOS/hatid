@@ -24,3 +24,8 @@ undocumented_unsafe_blocks = "warn"
 [workspace.dependencies]
 # CLI
 clap = { version = "4", features = ["derive", "env"] }
+# Shared types
+serde = { version = "1", features = ["derive"] }
+time = { version = "0.3", features = ["serde", "formatting", "parsing"] }
+uuid = { version = "1", features = ["serde", "v4"] }
+serde_json = "1"

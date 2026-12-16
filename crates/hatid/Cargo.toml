@@ -12,5 +12,14 @@ authors.workspace = true
 default = []
 client = []
 
+[dependencies]
+serde.workspace = true
+time.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+time = { workspace = true, features = ["macros"] }
+
 [lints]
 workspace = true
