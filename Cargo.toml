@@ -1,0 +1,57 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+repository = "https://github.com/OpenHATOS/hatid"
+authors = ["OpenHATOS Contributors"]
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.cargo]
+# The Tech Stack is declared up front; crates adopt each entry as they need it.
+unused_workspace_dependencies = "allow"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
+dbg_macro = "warn"
+todo = "warn"
+undocumented_unsafe_blocks = "warn"
+
+[workspace.dependencies]
+# Async & HTTP
+axum = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "sqlite", "postgres", "migrate", "uuid", "time"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "time", "net"] }
+
+# Templates
+askama = "0.16"
+
+# Passkeys, tokens & crypto
+webauthn-rs = "0.6"
+webauthn-authenticator-rs = "0.6"
+jsonwebtoken = "12"
+p256 = "0.14"
+aes-gcm = "0.11"
+sha2 = "0.11"
+keyring = "4"
+
+# CLI
+clap = { version = "4", features = ["derive", "env"] }
+comfy-table = "8"
+
+# Types & observability
+time = "0.3"
+url = "2"
+tracing = "0.1"
+
+# Test
+assert_cmd = "2"

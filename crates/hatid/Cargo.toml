@@ -1,0 +1,16 @@
+[package]
+name = "hatid"
+description = "Shared types and client library for hatid, an OpenID Connect identity provider"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT OR Apache-2.0"
+repository.workspace = true
+authors.workspace = true
+
+[features]
+default = []
+client = []
+
+[lints]
+workspace = true

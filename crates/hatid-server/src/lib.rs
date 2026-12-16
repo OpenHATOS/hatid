@@ -1,0 +1,1 @@
+//! Server library for hatid.

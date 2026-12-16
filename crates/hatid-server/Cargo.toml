@@ -1,0 +1,15 @@
+[package]
+name = "hatid-server"
+description = "OpenID Connect identity provider server for hatid"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "AGPL-3.0-only"
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+clap.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,19 @@
+[package]
+name = "hatid-cli"
+description = "Command-line client for hatid"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "AGPL-3.0-only"
+repository.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "hatid"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+
+[lints]
+workspace = true
