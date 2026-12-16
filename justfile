@@ -21,15 +21,24 @@ test-pg:
         echo "test-pg: needs podman or docker" >&2
         exit 1
     fi
-    name=hatid-test-pg
-    "$engine" rm -f "$name" >/dev/null 2>&1 || true
-    "$engine" run -d --rm --name "$name" -e POSTGRES_PASSWORD=hatid \
-        -p "127.0.0.1:{{pg_port}}:5432" postgres:17 >/dev/null
-    trap '"$engine" stop "$name" >/dev/null 2>&1 || true' EXIT
+    # Start a new container and keep its ID. A port conflict fails here, and
+    # existing containers are never removed.
+    cid=$("$engine" run -d --rm -e POSTGRES_PASSWORD=hatid \
+        -p "127.0.0.1:{{pg_port}}:5432" postgres:17)
+    trap '"$engine" stop "$cid" >/dev/null 2>&1 || true' EXIT
+    ready=0
     for _ in $(seq 60); do
-        "$engine" exec "$name" pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1 && break
+        if "$engine" exec "$cid" pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1; then
+            ready=1
+            break
+        fi
         sleep 1
     done
+    if [ "$ready" -ne 1 ]; then
+        echo "test-pg: PostgreSQL in container $cid was not accepting connections after 60s (port {{pg_port}})" >&2
+        "$engine" logs "$cid" 2>&1 | tail -n 20 >&2 || true
+        exit 1
+    fi
     HATID_TEST_POSTGRES_URL="postgres://postgres:hatid@127.0.0.1:{{pg_port}}/postgres" \
         cargo test --workspace --all-features
 
