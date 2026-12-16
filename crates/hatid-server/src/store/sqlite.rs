@@ -498,11 +498,14 @@ impl Store for SqliteStore {
         tenant: &TenantId,
         credential_id: &str,
         passkey_json: &str,
+        used_at: OffsetDateTime,
     ) -> Result<(), StoreError> {
         sqlx::query(
-            "UPDATE passkeys SET passkey_json = ?1 WHERE tenant_id = ?2 AND credential_id = ?3",
+            "UPDATE passkeys SET passkey_json = ?1, last_used_at = ?2 \
+             WHERE tenant_id = ?3 AND credential_id = ?4",
         )
         .bind(passkey_json)
+        .bind(encode_ts(used_at))
         .bind(tenant.0.to_string())
         .bind(credential_id)
         .execute(&self.pool)

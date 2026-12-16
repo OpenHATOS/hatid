@@ -11,8 +11,8 @@ use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use super::{
-    AuthCodeRow, CeremonyRow, DynStore, NewUser, RefreshTokenRow, SessionRow, StoreError,
-    TenantRow, UserRow, hash_secret, now,
+    AuthCodeRow, CeremonyRow, DynStore, NewUser, PasskeyRow, RefreshTokenRow, SessionRow,
+    StoreError, TenantRow, UserRow, hash_secret, now,
 };
 
 fn past() -> OffsetDateTime {
@@ -304,6 +304,40 @@ async fn membership_roundtrip(store: DynStore) {
     );
 }
 
+async fn passkey_update_sets_last_used(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let user = new_user_in(&store, &tenant.id, "alice").await;
+    store
+        .add_passkey(
+            &tenant.id,
+            PasskeyRow {
+                id: Uuid::new_v4(),
+                user_id: user.id.clone(),
+                credential_id: "cred-1".to_owned(),
+                passkey_json: "{\"counter\":1}".to_owned(),
+                name: "laptop".to_owned(),
+                created_at: now(),
+                last_used_at: None,
+            },
+        )
+        .await
+        .expect("add passkey");
+
+    let used_at = now();
+    store
+        .update_passkey(&tenant.id, "cred-1", "{\"counter\":2}", used_at)
+        .await
+        .expect("update passkey");
+
+    let passkeys = store
+        .passkeys_for_user(&tenant.id, &user.id)
+        .await
+        .expect("list passkeys");
+    assert_eq!(passkeys.len(), 1);
+    assert_eq!(passkeys[0].passkey_json, "{\"counter\":2}");
+    assert_eq!(passkeys[0].last_used_at, Some(used_at));
+}
+
 async fn refresh_token_rotates(store: DynStore) {
     let tenant = new_tenant(&store, "default").await;
     let user = new_user_in(&store, &tenant.id, "alice").await;
@@ -400,6 +434,7 @@ contract_suite!(
         session_expired_is_none,
         ceremony_take_removes_it,
         membership_roundtrip,
+        passkey_update_sets_last_used,
         refresh_token_rotates,
     ]
 );
@@ -417,6 +452,7 @@ contract_suite!(
         session_expired_is_none,
         ceremony_take_removes_it,
         membership_roundtrip,
+        passkey_update_sets_last_used,
         refresh_token_rotates,
     ]
 );

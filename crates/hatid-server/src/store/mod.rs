@@ -338,12 +338,14 @@ pub trait Store: Send + Sync {
     ) -> Result<Vec<PasskeyRow>, StoreError>;
     /// Lists every passkey in the tenant, ordered by registration time.
     async fn all_passkeys(&self, tenant: &TenantId) -> Result<Vec<PasskeyRow>, StoreError>;
-    /// Replaces the serialized state of the passkey with this credential ID.
+    /// Replaces the serialized state of the passkey with this credential ID and records
+    /// `used_at` as its last use.
     async fn update_passkey(
         &self,
         tenant: &TenantId,
         credential_id: &str,
         passkey_json: &str,
+        used_at: OffsetDateTime,
     ) -> Result<(), StoreError>;
     /// Counts the tenant's passkeys.
     async fn count_passkeys(&self, tenant: &TenantId) -> Result<u64, StoreError>;
