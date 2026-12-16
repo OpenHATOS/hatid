@@ -1,6 +1,7 @@
 //! Server configuration: an optional TOML file, overridden by `HATID_*` environment variables.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
@@ -13,19 +14,34 @@ const DEFAULT_ISSUER: &str = "http://localhost:8080";
 const CONTAINER_DATA_DIR: &str = "/var/lib/hatid";
 
 /// Effective server configuration.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Config {
     /// Address the HTTP server binds to.
     pub listen: SocketAddr,
     /// Public issuer URL. Its trailing `/` is stripped before parsing.
     pub issuer: Url,
-    /// Database connection URL.
+    /// Database connection URL. May contain a password; `Debug` redacts it.
     pub database_url: String,
     /// Directory that holds the database and other server state.
     pub data_dir: PathBuf,
 }
 
+// Manual `Debug` so a password in `database_url` never reaches logs or panic messages.
+impl fmt::Debug for Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Config")
+            .field("listen", &self.listen)
+            .field("issuer", &self.issuer)
+            .field("database_url", &redact_database_url(&self.database_url))
+            .field("data_dir", &self.data_dir)
+            .finish()
+    }
+}
+
 /// Why the configuration could not be loaded.
+///
+/// No variant carries the text of the config file, and no issuer variant carries URL
+/// credentials, so `Debug` and `Display` are safe to log.
 #[derive(Debug, Error)]
 #[expect(
     clippy::module_name_repetitions,
@@ -35,14 +51,18 @@ pub enum ConfigError {
     /// The config file could not be read.
     #[error("cannot read config file: {0}")]
     Io(#[from] std::io::Error),
-    /// The config file is not valid TOML for this schema.
-    #[error("cannot parse config file: {0}")]
-    Parse(#[from] toml::de::Error),
+    /// The config file is not valid TOML for this schema. `line` and `column` are 1-based;
+    /// both are 0 when the parser gave no position.
+    #[error("cannot parse config file at line {line}, column {column}")]
+    Parse { line: usize, column: usize },
     /// The issuer uses plain `http` on a host other than `localhost`, `127.0.0.1` or `::1`.
     #[error("issuer {0} uses plain http on a non-loopback host")]
     InsecureIssuer(Url),
-    /// The issuer is not an `http` or `https` URL without a query or fragment.
-    #[error("invalid issuer `{0}`: must be an http or https URL without query or fragment")]
+    /// The issuer is not an `http` or `https` URL without credentials, query or fragment.
+    /// Any credentials are removed from the stored text.
+    #[error(
+        "invalid issuer `{0}`: must be an http or https URL without credentials, query or fragment"
+    )]
     InvalidIssuer(String),
     /// The listen address is not a socket address.
     #[error("invalid listen address `{0}`")]
@@ -84,7 +104,10 @@ impl Config {
     /// directory is relative, or if no data directory can be chosen.
     pub fn load(file: Option<&Path>, env: &HashMap<String, String>) -> Result<Config, ConfigError> {
         let file = match file {
-            Some(path) => toml::from_str::<FileConfig>(&std::fs::read_to_string(path)?)?,
+            Some(path) => {
+                let text = std::fs::read_to_string(path)?;
+                toml::from_str::<FileConfig>(&text).map_err(|err| parse_error(&text, &err))?
+            }
             None => FileConfig::default(),
         };
 
@@ -120,9 +143,7 @@ impl Config {
             .get("HATID_DATABASE_URL")
             .cloned()
             .or(file.database_url)
-            .unwrap_or_else(|| {
-                format!("sqlite://{}?mode=rwc", data_dir.join("hatid.db").display())
-            });
+            .unwrap_or_else(|| default_sqlite_url(&data_dir));
 
         Ok(Config {
             listen,
@@ -133,21 +154,71 @@ impl Config {
     }
 }
 
-/// Parses the issuer, strips its trailing `/`, and enforces the scheme, query, fragment and
-/// plain-`http` host rules.
+/// Turns a TOML parse failure into a position-only error. The document text is never kept,
+/// because the file may hold secrets such as a database password.
+fn parse_error(text: &str, err: &toml::de::Error) -> ConfigError {
+    let Some(span) = err.span() else {
+        return ConfigError::Parse { line: 0, column: 0 };
+    };
+    let before = text.get(..span.start).unwrap_or(text);
+    let line = before.matches('\n').count() + 1;
+    let column = before.rsplit('\n').next().unwrap_or("").chars().count() + 1;
+    ConfigError::Parse { line, column }
+}
+
+/// Parses the issuer, strips its trailing `/`, and enforces the scheme, credential, query,
+/// fragment and plain-`http` host rules.
 fn parse_issuer(raw: &str) -> Result<Url, ConfigError> {
-    let url = Url::parse(raw.trim_end_matches('/'))
-        .map_err(|_| ConfigError::InvalidIssuer(raw.to_owned()))?;
+    let Ok(url) = Url::parse(raw.trim_end_matches('/')) else {
+        return Err(ConfigError::InvalidIssuer(redact_unparsed(raw)));
+    };
     if !matches!(url.scheme(), "http" | "https")
         || url.query().is_some()
         || url.fragment().is_some()
+        || has_credentials(&url)
     {
-        return Err(ConfigError::InvalidIssuer(raw.to_owned()));
+        return Err(ConfigError::InvalidIssuer(without_credentials(&url)));
     }
     if url.scheme() == "http" && !is_loopback_host(&url) {
         return Err(ConfigError::InsecureIssuer(url));
     }
     Ok(url)
+}
+
+/// Whether the URL carries a username or password.
+fn has_credentials(url: &Url) -> bool {
+    !url.username().is_empty() || url.password().is_some()
+}
+
+/// `url` as text with any username and password removed.
+fn without_credentials(url: &Url) -> String {
+    let mut clean = url.clone();
+    // Clearing fails only for URLs that cannot carry credentials, and those have none to clear.
+    let _ = clean.set_username("");
+    let _ = clean.set_password(None);
+    clean.to_string()
+}
+
+/// Text for input that did not parse. Input that might hold credentials is replaced.
+fn redact_unparsed(raw: &str) -> String {
+    if raw.contains('@') {
+        "<unparseable>".to_owned()
+    } else {
+        raw.to_owned()
+    }
+}
+
+/// `database_url` as text with its password replaced by `redacted`.
+fn redact_database_url(raw: &str) -> String {
+    match Url::parse(raw) {
+        Ok(mut url) => {
+            if url.password().is_some() {
+                let _ = url.set_password(Some("redacted"));
+            }
+            url.to_string()
+        }
+        Err(_) => redact_unparsed(raw),
+    }
 }
 
 /// Whether the URL's host is one that may use plain `http`.
@@ -171,6 +242,32 @@ fn default_data_dir(container: bool) -> Result<PathBuf, ConfigError> {
     }
 }
 
+/// The SQLite URL for `data_dir/hatid.db`. The path is percent-encoded, so `?`, `#`, `%` and
+/// spaces in it reach sqlx's parser unchanged.
+fn default_sqlite_url(data_dir: &Path) -> String {
+    let db = data_dir.join("hatid.db");
+    format!(
+        "sqlite://{}?mode=rwc",
+        percent_encode_path(db.as_os_str().as_encoded_bytes())
+    )
+}
+
+/// Percent-encodes every byte except ASCII alphanumerics, `-`, `.`, `_`, `~` and `/`.
+fn percent_encode_path(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(bytes.len());
+    for &byte in bytes {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/') {
+            out.push(char::from(byte));
+        } else {
+            out.push('%');
+            out.push(char::from(HEX[usize::from(byte >> 4)]));
+            out.push(char::from(HEX[usize::from(byte & 0x0F)]));
+        }
+    }
+    out
+}
+
 /// Whether hatid is running in a container: `HATID_CONTAINER=1` or `/.dockerenv` exists.
 fn is_container(env: &HashMap<String, String>) -> bool {
     env.get("HATID_CONTAINER").is_some_and(|value| value == "1") || dockerenv_exists()
@@ -185,7 +282,11 @@ fn dockerenv_exists() -> bool {
 mod tests {
     use std::collections::HashMap;
     use std::net::SocketAddr;
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
+    use std::str::FromStr;
+
+    use sqlx::sqlite::SqliteConnectOptions;
+    use tempfile::NamedTempFile;
 
     use super::{Config, ConfigError};
 
@@ -196,28 +297,19 @@ mod tests {
             .collect()
     }
 
-    /// A TOML file written for one test and removed when the test ends.
-    struct TempToml(PathBuf);
-
-    impl TempToml {
-        fn new(name: &str, contents: &str) -> Self {
-            let path = std::env::temp_dir().join(format!(
-                "hatid-config-test-{}-{name}.toml",
-                std::process::id()
-            ));
-            std::fs::write(&path, contents).expect("write temp config file");
-            Self(path)
-        }
-
-        fn path(&self) -> &Path {
-            &self.0
-        }
+    /// A TOML file holding `contents`, deleted when the returned handle is dropped.
+    fn temp_toml(contents: &str) -> NamedTempFile {
+        let file = tempfile::Builder::new()
+            .suffix(".toml")
+            .tempfile()
+            .expect("create temp config file");
+        std::fs::write(file.path(), contents).expect("write temp config file");
+        file
     }
 
-    impl Drop for TempToml {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
-        }
+    /// Fails if `text` contains `secret`. The secret itself is not printed.
+    fn assert_no_secret(text: &str, secret: &str) {
+        assert!(!text.contains(secret), "a secret leaked into diagnostics");
     }
 
     #[test]
@@ -237,7 +329,7 @@ mod tests {
 
     #[test]
     fn env_overrides_file() {
-        let file = TempToml::new("env-overrides", "issuer = \"https://a.example\"\n");
+        let file = temp_toml("issuer = \"https://a.example\"\n");
         let cfg = Config::load(
             Some(file.path()),
             &env(&[("HATID_ISSUER", "https://b.example")]),
@@ -251,7 +343,7 @@ mod tests {
 
     #[test]
     fn file_values_apply_without_env() {
-        let file = TempToml::new("file-only", "issuer = \"https://a.example\"\n");
+        let file = temp_toml("issuer = \"https://a.example\"\n");
         let cfg = Config::load(Some(file.path()), &HashMap::new()).expect("load");
         assert_eq!(
             cfg.issuer.as_str().trim_end_matches('/'),
@@ -296,6 +388,49 @@ mod tests {
     }
 
     #[test]
+    fn rejects_issuer_with_credentials_and_does_not_echo_them() {
+        for issuer in [
+            "https://svc-user:s3cret@id.example",
+            "http://svc-user:s3cret@id.example",
+            "ftp://svc-user:s3cret@id.example",
+            "ht tp://svc-user:s3cret@id.example",
+        ] {
+            let err = Config::load(None, &env(&[("HATID_ISSUER", issuer)])).unwrap_err();
+            assert!(matches!(err, ConfigError::InvalidIssuer(_)), "{err:?}");
+            for text in [format!("{err:?}"), format!("{err}")] {
+                assert_no_secret(&text, "s3cret");
+                assert_no_secret(&text, "svc-user");
+            }
+        }
+    }
+
+    #[test]
+    fn config_debug_redacts_database_password() {
+        let cfg = Config::load(
+            None,
+            &env(&[("HATID_DATABASE_URL", "postgres://u:s3cret@h/db")]),
+        )
+        .expect("load");
+        let debug = format!("{cfg:?}");
+        assert_no_secret(&debug, "s3cret");
+        assert!(debug.contains("postgres://u:redacted@h/db"), "{debug}");
+    }
+
+    #[test]
+    fn parse_error_reports_position_not_document() {
+        let file = temp_toml("database_url = \"postgres://u:s3cret@h/db\"\nlisten = \n");
+        let err = Config::load(Some(file.path()), &HashMap::new()).unwrap_err();
+        assert!(matches!(err, ConfigError::Parse { line: 2, .. }), "{err:?}");
+        assert_no_secret(&format!("{err:?}"), "s3cret");
+        assert_no_secret(&format!("{err}"), "s3cret");
+
+        let file = temp_toml("databse_url = \"postgres://u:s3cret@h/db\"\n");
+        let err = Config::load(Some(file.path()), &HashMap::new()).unwrap_err();
+        assert_no_secret(&format!("{err:?}"), "s3cret");
+        assert_no_secret(&format!("{err}"), "s3cret");
+    }
+
+    #[test]
     fn strips_trailing_slash_from_issuer() {
         let cfg =
             Config::load(None, &env(&[("HATID_ISSUER", "https://a.example/auth/")])).expect("load");
@@ -320,6 +455,19 @@ mod tests {
     }
 
     #[test]
+    fn default_sqlite_url_round_trips_through_sqlx() {
+        // `?`, `#`, `%` and a space are the characters sqlx's parser would misread.
+        let dir = PathBuf::from("/srv/odd ?dir%#/x");
+        let cfg = Config::load(
+            None,
+            &env(&[("HATID_DATA_DIR", dir.to_str().expect("utf-8 path"))]),
+        )
+        .expect("load");
+        let opts = SqliteConnectOptions::from_str(&cfg.database_url).expect("sqlx parses the URL");
+        assert_eq!(opts.get_filename(), dir.join("hatid.db").as_path());
+    }
+
+    #[test]
     fn issuer_str_has_no_trailing_slash() {
         let cfg =
             Config::load(None, &env(&[("HATID_ISSUER", "http://localhost:8080")])).expect("load");
@@ -338,7 +486,7 @@ mod tests {
 
     #[test]
     fn rejects_relative_data_dir_from_file() {
-        let file = TempToml::new("relative-data-dir", "data_dir = \"data\"\n");
+        let file = temp_toml("data_dir = \"data\"\n");
         let err = Config::load(Some(file.path()), &HashMap::new()).unwrap_err();
         assert!(matches!(err, ConfigError::InvalidDataDir(_)), "{err:?}");
     }
