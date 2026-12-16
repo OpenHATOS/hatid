@@ -56,14 +56,11 @@ pub enum ConfigError {
     #[error("cannot parse config file at line {line}, column {column}")]
     Parse { line: usize, column: usize },
     /// The issuer uses plain `http` on a host other than `localhost`, `127.0.0.1` or `::1`.
-    #[error("issuer {0} uses plain http on a non-loopback host")]
-    InsecureIssuer(Url),
-    /// The issuer is not an `http` or `https` URL without credentials, query or fragment.
-    /// Any credentials are removed from the stored text.
-    #[error(
-        "invalid issuer `{0}`: must be an http or https URL without credentials, query or fragment"
-    )]
-    InvalidIssuer(String),
+    #[error("insecure issuer: {0}")]
+    InsecureIssuer(&'static str),
+    /// The issuer is rejected. The reason is a fixed string; the input is never included.
+    #[error("invalid issuer: {0}")]
+    InvalidIssuer(&'static str),
     /// The listen address is not a socket address.
     #[error("invalid listen address `{0}`")]
     InvalidListen(String),
@@ -167,20 +164,28 @@ fn parse_error(text: &str, err: &toml::de::Error) -> ConfigError {
 }
 
 /// Parses the issuer, strips its trailing `/`, and enforces the scheme, credential, query,
-/// fragment and plain-`http` host rules.
+/// fragment and plain-`http` host rules. Errors carry a fixed reason, never any input.
 fn parse_issuer(raw: &str) -> Result<Url, ConfigError> {
     let Ok(url) = Url::parse(raw.trim_end_matches('/')) else {
-        return Err(ConfigError::InvalidIssuer(redact_unparsed(raw)));
+        return Err(ConfigError::InvalidIssuer("issuer is not a valid URL"));
     };
-    if !matches!(url.scheme(), "http" | "https")
-        || url.query().is_some()
-        || url.fragment().is_some()
-        || has_credentials(&url)
-    {
-        return Err(ConfigError::InvalidIssuer(without_credentials(&url)));
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(ConfigError::InvalidIssuer("issuer must use http or https"));
+    }
+    if has_credentials(&url) {
+        return Err(ConfigError::InvalidIssuer(
+            "issuer must not contain credentials",
+        ));
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err(ConfigError::InvalidIssuer(
+            "issuer must not contain a query or fragment",
+        ));
     }
     if url.scheme() == "http" && !is_loopback_host(&url) {
-        return Err(ConfigError::InsecureIssuer(url));
+        return Err(ConfigError::InsecureIssuer(
+            "plain http is only allowed for localhost, 127.0.0.1 and ::1",
+        ));
     }
     Ok(url)
 }
@@ -190,35 +195,22 @@ fn has_credentials(url: &Url) -> bool {
     !url.username().is_empty() || url.password().is_some()
 }
 
-/// `url` as text with any username and password removed.
-fn without_credentials(url: &Url) -> String {
-    let mut clean = url.clone();
-    // Clearing fails only for URLs that cannot carry credentials, and those have none to clear.
-    let _ = clean.set_username("");
-    let _ = clean.set_password(None);
-    clean.to_string()
-}
-
-/// Text for input that did not parse. Input that might hold credentials is replaced.
-fn redact_unparsed(raw: &str) -> String {
-    if raw.contains('@') {
-        "<unparseable>".to_owned()
-    } else {
-        raw.to_owned()
-    }
-}
-
-/// `database_url` as text with its password replaced by `redacted`.
+/// Fixed-shape form of `database_url` for diagnostics: its scheme and `://[redacted]`, such as
+/// `postgres://[redacted]`. Everything after `://` is dropped, so no part of a password, user,
+/// host, path, query value or fragment can appear. Input without a valid scheme becomes
+/// `[redacted]`.
 fn redact_database_url(raw: &str) -> String {
-    match Url::parse(raw) {
-        Ok(mut url) => {
-            if url.password().is_some() {
-                let _ = url.set_password(Some("redacted"));
-            }
-            url.to_string()
-        }
-        Err(_) => redact_unparsed(raw),
+    match raw.split_once("://") {
+        Some((scheme, _)) if is_scheme(scheme) => format!("{scheme}://[redacted]"),
+        _ => "[redacted]".to_owned(),
     }
+}
+
+/// Whether `text` is a syntactically valid URL scheme (RFC 3986 section 3.1).
+fn is_scheme(text: &str) -> bool {
+    let mut chars = text.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
 }
 
 /// Whether the URL's host is one that may use plain `http`.
@@ -405,15 +397,45 @@ mod tests {
     }
 
     #[test]
-    fn config_debug_redacts_database_password() {
+    fn config_debug_hides_database_secrets() {
+        // Password in userinfo, a query value, a fragment, and malformed input.
+        for raw in [
+            "postgres://u:s3cret@h/db",
+            "postgres://u@h/db?password=s3cret",
+            "postgres://u:pw@h/db#s3cret",
+            "not a url s3cret",
+        ] {
+            let cfg = Config::load(None, &env(&[("HATID_DATABASE_URL", raw)])).expect("load");
+            let debug = format!("{cfg:?}");
+            assert_no_secret(&debug, "s3cret");
+            assert!(debug.contains("[redacted]"), "{debug}");
+        }
+
         let cfg = Config::load(
             None,
             &env(&[("HATID_DATABASE_URL", "postgres://u:s3cret@h/db")]),
         )
         .expect("load");
-        let debug = format!("{cfg:?}");
-        assert_no_secret(&debug, "s3cret");
-        assert!(debug.contains("postgres://u:redacted@h/db"), "{debug}");
+        assert!(
+            format!("{cfg:?}").contains("database_url: \"postgres://[redacted]\""),
+            "{cfg:?}"
+        );
+    }
+
+    #[test]
+    fn invalid_issuer_errors_hide_query_fragment_and_malformed_input() {
+        for issuer in [
+            "https://id.example/?token=s3cret",
+            "https://id.example/#s3cret",
+            "http://id.example/?token=s3cret",
+            "ht tp://id.example s3cret",
+            "not a url s3cret",
+        ] {
+            let err = Config::load(None, &env(&[("HATID_ISSUER", issuer)])).unwrap_err();
+            assert!(matches!(err, ConfigError::InvalidIssuer(_)), "{err:?}");
+            assert_no_secret(&format!("{err:?}"), "s3cret");
+            assert_no_secret(&format!("{err}"), "s3cret");
+        }
     }
 
     #[test]
