@@ -98,7 +98,8 @@ CREATE TABLE auth_codes (
     auth_time TEXT NOT NULL,
     expires_at TEXT NOT NULL,
     used_at TEXT,
-    FOREIGN KEY (tenant_id, user_id) REFERENCES users (tenant_id, id)
+    FOREIGN KEY (tenant_id, user_id) REFERENCES users (tenant_id, id),
+    FOREIGN KEY (tenant_id, client_id) REFERENCES clients (tenant_id, id)
 );
 
 CREATE TABLE refresh_tokens (
@@ -110,7 +111,8 @@ CREATE TABLE refresh_tokens (
     auth_time TEXT NOT NULL,
     expires_at TEXT NOT NULL,
     revoked_at TEXT,
-    FOREIGN KEY (tenant_id, user_id) REFERENCES users (tenant_id, id)
+    FOREIGN KEY (tenant_id, user_id) REFERENCES users (tenant_id, id),
+    FOREIGN KEY (tenant_id, client_id) REFERENCES clients (tenant_id, id)
 );
 
 CREATE TABLE sessions (

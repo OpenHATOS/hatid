@@ -11,8 +11,8 @@ use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use super::{
-    AuthCodeRow, CeremonyRow, DynStore, NewUser, PasskeyRow, RefreshTokenRow, SecretHash,
-    SessionRow, StoreError, TenantRow, UserRow, hash_secret, now,
+    AuthCodeRow, CeremonyRow, ClientRow, DynStore, NewUser, PasskeyRow, RefreshTokenRow,
+    SecretHash, SessionRow, StoreError, TenantRow, UserRow, hash_secret, now,
 };
 
 fn past() -> OffsetDateTime {
@@ -44,6 +44,26 @@ async fn new_user_in(store: &DynStore, tenant: &TenantId, username: &str) -> Use
         .create_user(tenant, new_user(username))
         .await
         .expect("create user")
+}
+
+/// Registers a public client in `tenant`. Codes and refresh tokens must reference one.
+async fn new_client(store: &DynStore, tenant: &TenantId, client_id: &str) {
+    store
+        .upsert_client(
+            tenant,
+            ClientRow {
+                id: client_id.to_owned(),
+                name: "hatid CLI".to_owned(),
+                client_type: "public".to_owned(),
+                secret_hash: None,
+                redirect_uris_json: "[\"http://127.0.0.1/callback\"]".to_owned(),
+                grant_types_json: "[\"authorization_code\",\"refresh_token\"]".to_owned(),
+                scopes_json: "[\"openid\",\"offline_access\"]".to_owned(),
+                skip_consent: true,
+            },
+        )
+        .await
+        .expect("upsert client");
 }
 
 fn auth_code(
@@ -153,9 +173,49 @@ async fn session_rejects_cross_tenant_user(store: DynStore) {
     );
 }
 
+async fn token_rejects_client_from_other_tenant(store: DynStore) {
+    let a = new_tenant(&store, "tenant-a").await;
+    let b = new_tenant(&store, "tenant-b").await;
+    new_client(&store, &b.id, "b-only").await;
+    let user = new_user_in(&store, &a.id, "alice").await;
+
+    let mut code = auth_code(&a.id, &user.id, "code-b-client", future());
+    code.client_id = "b-only".to_owned();
+    let created = store.create_auth_code(code).await;
+    assert!(
+        created.is_err(),
+        "a code for a client registered only in tenant B must be rejected"
+    );
+    assert!(
+        store
+            .consume_auth_code(&a.id, &hash_secret("code-b-client"))
+            .await
+            .expect("consume rejected code")
+            .is_none()
+    );
+
+    let refreshed = store
+        .create_refresh_token(RefreshTokenRow {
+            token_hash: hash_secret("refresh-b-client"),
+            tenant_id: a.id.clone(),
+            client_id: "b-only".to_owned(),
+            user_id: user.id.clone(),
+            scope: "openid offline_access".to_owned(),
+            auth_time: now(),
+            expires_at: future(),
+            revoked_at: None,
+        })
+        .await;
+    assert!(
+        refreshed.is_err(),
+        "a refresh token for a client registered only in tenant B must be rejected"
+    );
+}
+
 async fn auth_code_single_use(store: DynStore) {
     let tenant = new_tenant(&store, "default").await;
     let user = new_user_in(&store, &tenant.id, "alice").await;
+    new_client(&store, &tenant.id, "hatid-cli").await;
     store
         .create_auth_code(auth_code(&tenant.id, &user.id, "code-1", future()))
         .await
@@ -179,6 +239,7 @@ async fn auth_code_single_use(store: DynStore) {
 async fn auth_code_expired_is_none(store: DynStore) {
     let tenant = new_tenant(&store, "default").await;
     let user = new_user_in(&store, &tenant.id, "alice").await;
+    new_client(&store, &tenant.id, "hatid-cli").await;
     store
         .create_auth_code(auth_code(&tenant.id, &user.id, "code-old", past()))
         .await
@@ -442,6 +503,16 @@ async fn secret_hash_rejects_malformed_digest(store: DynStore) {
         .await
         .expect("store a canonical digest");
 
+    // The stored row is found again by the original digest, so the round-trip is exact.
+    let again = SecretHash::from_hex(canonical.as_str()).expect("the original digest parses");
+    assert!(
+        store
+            .peek_setup_token(&tenant.id, &again)
+            .await
+            .expect("peek by the original digest"),
+        "the stored digest must be found again by the original digest"
+    );
+
     let uppercase = canonical.as_str().to_uppercase();
     let malformed = [
         String::new(),
@@ -463,6 +534,7 @@ async fn secret_hash_rejects_malformed_digest(store: DynStore) {
 async fn refresh_token_rotates(store: DynStore) {
     let tenant = new_tenant(&store, "default").await;
     let user = new_user_in(&store, &tenant.id, "alice").await;
+    new_client(&store, &tenant.id, "hatid-cli").await;
     let hash = hash_secret("refresh-1");
     store
         .create_refresh_token(RefreshTokenRow {
@@ -535,6 +607,7 @@ macro_rules! contract_cases {
             duplicate_username_is_conflict,
             membership_rejects_cross_tenant_principal,
             session_rejects_cross_tenant_user,
+            token_rejects_client_from_other_tenant,
             auth_code_single_use,
             auth_code_expired_is_none,
             setup_token_single_use,
