@@ -50,6 +50,9 @@ pub enum ConfigError {
     /// No data directory was given and the platform has none.
     #[error("no data directory is available; set HATID_DATA_DIR")]
     NoDataDir,
+    /// The data directory is relative. It must be absolute so the database URL is unambiguous.
+    #[error("data directory `{}` must be an absolute path", .0.display())]
+    InvalidDataDir(PathBuf),
 }
 
 /// The keys the TOML file may set. Unknown keys are an error so typos surface.
@@ -63,6 +66,12 @@ struct FileConfig {
 }
 
 impl Config {
+    /// The issuer as a string with any trailing `/` removed, for `iss` claims and discovery URLs.
+    #[must_use]
+    pub fn issuer_str(&self) -> &str {
+        self.issuer.as_str().trim_end_matches('/')
+    }
+
     /// Builds the configuration from defaults, then the optional TOML `file`, then `env`.
     ///
     /// `env` is the `HATID_*` map supplied by the caller. This function never reads the
@@ -71,8 +80,8 @@ impl Config {
     /// # Errors
     ///
     /// Returns an error if `file` cannot be read or parsed, if `HATID_LISTEN` or the issuer
-    /// is malformed, if the issuer is plain `http` on a non-loopback host, or if no data
-    /// directory can be chosen.
+    /// is malformed, if the issuer is plain `http` on a non-loopback host, if the data
+    /// directory is relative, or if no data directory can be chosen.
     pub fn load(file: Option<&Path>, env: &HashMap<String, String>) -> Result<Config, ConfigError> {
         let file = match file {
             Some(path) => toml::from_str::<FileConfig>(&std::fs::read_to_string(path)?)?,
@@ -103,6 +112,9 @@ impl Config {
             Some(dir) => dir,
             None => default_data_dir(is_container(env))?,
         };
+        if !data_dir.is_absolute() {
+            return Err(ConfigError::InvalidDataDir(data_dir));
+        }
 
         let database_url = env
             .get("HATID_DATABASE_URL")
@@ -305,5 +317,29 @@ mod tests {
         let cfg = Config::load(None, &env(&[("HATID_DATA_DIR", "/srv/hatid")])).expect("load");
         assert_eq!(cfg.data_dir, PathBuf::from("/srv/hatid"));
         assert_eq!(cfg.database_url, "sqlite:///srv/hatid/hatid.db?mode=rwc");
+    }
+
+    #[test]
+    fn issuer_str_has_no_trailing_slash() {
+        let cfg =
+            Config::load(None, &env(&[("HATID_ISSUER", "http://localhost:8080")])).expect("load");
+        assert_eq!(cfg.issuer_str(), "http://localhost:8080");
+
+        let cfg = Config::load(None, &env(&[("HATID_ISSUER", "https://id.example/base/")]))
+            .expect("load");
+        assert_eq!(cfg.issuer_str(), "https://id.example/base");
+    }
+
+    #[test]
+    fn rejects_relative_data_dir_from_env() {
+        let err = Config::load(None, &env(&[("HATID_DATA_DIR", "data")])).unwrap_err();
+        assert!(matches!(err, ConfigError::InvalidDataDir(_)), "{err:?}");
+    }
+
+    #[test]
+    fn rejects_relative_data_dir_from_file() {
+        let file = TempToml::new("relative-data-dir", "data_dir = \"data\"\n");
+        let err = Config::load(Some(file.path()), &HashMap::new()).unwrap_err();
+        assert!(matches!(err, ConfigError::InvalidDataDir(_)), "{err:?}");
     }
 }
