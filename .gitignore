@@ -26,3 +26,8 @@ rustc-ice-*.txt
 # hatid
 /target
 *.db
+
+# superpowers working state (SDD ledgers/briefs/reviews, brainstorm companion
+# sessions incl. access tokens). Specs and plans live in docs/superpowers/ and
+# are committed.
+.superpowers/
