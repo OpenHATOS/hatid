@@ -320,7 +320,7 @@ impl TokenDir {
     fn make_owner_only(&self) -> Result<(), ClientError> {
         use rustix::fs::{Mode, fchmod, fstat};
         let stat = fstat(&self.fd).map_err(std::io::Error::from)?;
-        if stat.st_mode & 0o777 != 0o700 {
+        if stat.st_mode & 0o7777 != 0o700 {
             fchmod(&self.fd, Mode::RWXU).map_err(std::io::Error::from)?;
         }
         Ok(())
@@ -1287,6 +1287,21 @@ mod tests {
         let err = store.save("work", &sample()).expect_err("untrusted parent");
         assert!(matches!(err, ClientError::UntrustedTokenDirectory { .. }));
         assert!(!parent.join("a").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn special_mode_bits_on_a_trusted_leaf_are_cleared_to_0700() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let dir = root.path().join("tokens");
+        owner_only_dir(&dir);
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o1700)).expect("chmod");
+        let store = FileStore::new(dir.clone());
+        store.save("work", &sample()).expect("save");
+        let meta = fs::metadata(&dir).expect("metadata");
+        assert_eq!(meta.permissions().mode() & 0o7777, 0o700);
+        assert_eq!(meta.uid(), rustix::process::geteuid().as_raw());
     }
 
     #[cfg(unix)]
