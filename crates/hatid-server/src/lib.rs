@@ -12,6 +12,7 @@ use webauthn_rs::prelude::{Url, Webauthn, WebauthnBuilder, WebauthnError};
 pub mod bootstrap;
 pub mod config;
 pub mod crypto;
+pub mod oidc;
 pub mod session;
 pub mod store;
 #[cfg(feature = "test-support")]

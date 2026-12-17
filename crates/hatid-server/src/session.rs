@@ -82,8 +82,8 @@ pub async fn start(state: &AppState, user_id: UserId) -> Result<HeaderValue, Sto
     Ok(HeaderValue::from_str(&cookie).expect("the cookie is built from ASCII"))
 }
 
-/// 32 random bytes as unpadded base64url.
-fn random_value() -> String {
+/// 32 random bytes as unpadded base64url. Session IDs, authorization codes and refresh tokens use it.
+pub(crate) fn random_value() -> String {
     let mut bytes = [0u8; 32];
     rand::fill(&mut bytes[..]);
     URL_SAFE_NO_PAD.encode(bytes)
