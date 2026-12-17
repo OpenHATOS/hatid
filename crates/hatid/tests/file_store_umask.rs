@@ -106,3 +106,71 @@ fn an_existing_unreadable_directory_is_repaired_to_0700() {
     assert_eq!(mode_of(&dir.join("work.json")), 0o600);
     assert_eq!(store.load("work").expect("load"), Some(sample()));
 }
+
+#[test]
+fn racing_first_saves_under_umask_0777_all_succeed() {
+    let root = tempfile::tempdir().expect("a temporary directory");
+    fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).expect("chmod");
+    let dir = root.path().join("tokens");
+    let _umask = UmaskGuard::set(0o777);
+    for round in 0..300 {
+        let _ = fs::remove_dir_all(&dir);
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let handles: Vec<_> = ["one", "two"]
+            .into_iter()
+            .map(|profile| {
+                let barrier = barrier.clone();
+                let dir = dir.clone();
+                std::thread::spawn(move || {
+                    let store = FileStore::new(dir);
+                    barrier.wait();
+                    store.save(profile, &sample())
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle
+                .join()
+                .expect("thread")
+                .unwrap_or_else(|err| panic!("round {round}: {err}"));
+        }
+        assert_eq!(mode_of(&dir), 0o700, "round {round}");
+        let mut names: Vec<_> = fs::read_dir(&dir)
+            .expect("read_dir")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["one.json", "two.json"], "round {round}");
+        for name in names {
+            let path = dir.join(name);
+            assert_eq!(mode_of(&path), 0o600);
+            let json = fs::read(&path).expect("read");
+            serde_json::from_slice::<TokenSet>(&json).expect("valid JSON");
+        }
+    }
+}
+
+#[test]
+fn a_pre_existing_mode_000_leaf_is_repaired_by_save() {
+    let root = tempfile::tempdir().expect("a temporary directory");
+    fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).expect("chmod");
+    let dir = root.path().join("tokens");
+    fs::create_dir(&dir).expect("create");
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o000)).expect("chmod 000");
+    let store = FileStore::new(&dir);
+    store.save("work", &sample()).expect("save repairs it");
+    assert_eq!(mode_of(&dir), 0o700);
+    assert_eq!(mode_of(&dir.join("work.json")), 0o600);
+    assert_eq!(store.load("work").expect("load"), Some(sample()));
+}
+
+#[test]
+fn a_readable_existing_leaf_is_tightened_to_0700_by_save() {
+    let root = tempfile::tempdir().expect("a temporary directory");
+    fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).expect("chmod");
+    let dir = root.path().join("tokens");
+    fs::create_dir(&dir).expect("create");
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).expect("chmod 755");
+    FileStore::new(&dir).save("work", &sample()).expect("save");
+    assert_eq!(mode_of(&dir), 0o700);
+}

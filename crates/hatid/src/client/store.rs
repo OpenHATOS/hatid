@@ -309,7 +309,21 @@ impl TokenDir {
             path: path.display().to_string(),
         };
         dir.check()?;
+        if create {
+            dir.make_owner_only()?;
+        }
         Ok(Some(dir))
+    }
+
+    /// Sets the open, already checked directory to `0700` if it is any other mode. A privileged
+    /// process can open a directory whatever its mode, so the mode is never assumed from the open.
+    fn make_owner_only(&self) -> Result<(), ClientError> {
+        use rustix::fs::{Mode, fchmod, fstat};
+        let stat = fstat(&self.fd).map_err(std::io::Error::from)?;
+        if stat.st_mode & 0o777 != 0o700 {
+            fchmod(&self.fd, Mode::RWXU).map_err(std::io::Error::from)?;
+        }
+        Ok(())
     }
 
     /// Checks the open directory: a directory, owned by the effective user, and not writable by
@@ -447,8 +461,26 @@ fn open_parent(parent: &Path, create: bool) -> Result<Option<rustix::fd::OwnedFd
 /// is not judged here. A missing one is made inside its parent, which must be trusted.
 #[cfg(unix)]
 fn open_dir_creating(path: &Path) -> Result<rustix::fd::OwnedFd, ClientError> {
-    if let Some(fd) = open_dir_by_path(path)? {
-        return Ok(fd);
+    match open_dir_by_path(path) {
+        Ok(Some(fd)) => return Ok(fd),
+        Ok(None) => {}
+        // A directory another call is still making can be unreadable for a moment.
+        Err(ClientError::Io(err)) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+            if let (Some(above), Some(Component::Normal(name))) =
+                (path.parent(), path.components().next_back())
+            {
+                let above = if above.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    above
+                };
+                let above_fd = open_dir_creating(above)?;
+                check_trusted(&above_fd, above)?;
+                return repair_unreadable(&above_fd, name, path);
+            }
+            return Err(ClientError::Io(err));
+        }
+        Err(err) => return Err(err),
     }
     let untrusted = |reason: &'static str| ClientError::UntrustedTokenDirectory {
         path: path.display().to_string(),
@@ -488,11 +520,36 @@ fn make_child(
     if created {
         chmodat(parent, name, Mode::RWXU, AtFlags::empty()).map_err(std::io::Error::from)?;
     }
+    if !created {
+        // Someone else made it, perhaps a moment ago and still unreadable: use the same path as
+        // for any existing directory, including the repair.
+        return repair_or_open(parent, name, shown).map(|fd| (fd, false));
+    }
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let fd = openat(parent, name, flags, Mode::empty())
         .map_err(|err| leaf_error(parent, name, shown, err))?;
     check_same_entry(parent, name, &fd, shown)?;
-    Ok((fd, created))
+    Ok((fd, true))
+}
+
+/// Opens the existing directory `name` in the trusted `parent` without following a link. If the
+/// owner cannot enter it, it is repaired first (see [`repair_unreadable`]).
+#[cfg(unix)]
+fn repair_or_open(
+    parent: &rustix::fd::OwnedFd,
+    name: &std::ffi::OsStr,
+    shown: &Path,
+) -> Result<rustix::fd::OwnedFd, ClientError> {
+    use rustix::fs::{Mode, OFlags, openat};
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    match openat(parent, name, flags, Mode::empty()) {
+        Ok(fd) => {
+            check_same_entry(parent, name, &fd, shown)?;
+            Ok(fd)
+        }
+        Err(err) if err == rustix::io::Errno::ACCESS => repair_unreadable(parent, name, shown),
+        Err(err) => Err(leaf_error(parent, name, shown, err)),
+    }
 }
 
 /// Checks that the open handle `fd` is the entry `name` in `parent` now: the same device and inode.
