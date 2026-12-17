@@ -102,6 +102,7 @@ pub async fn finish(
     let pending: AuthenticateState =
         take_ceremony(&state, "authenticate", request.ceremony_id).await?;
 
+    let rejected = || ApiError::new(StatusCode::UNAUTHORIZED, SIGNIN_FAILED);
     let credential_id = encode_credential_id(request.credential.get_credential_id());
     let row = state
         .store
@@ -109,7 +110,17 @@ pub async fn finish(
         .await?
         .into_iter()
         .find(|row| row.credential_id == credential_id)
-        .ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, SIGNIN_FAILED))?;
+        .ok_or_else(rejected)?;
+
+    // The assertion must name the credential's owner in its user handle. Without this check, a
+    // valid credential could sign in under an account it was not registered to, or with no handle.
+    let (handle_user, _) = state
+        .webauthn
+        .identify_discoverable_authentication(&request.credential)
+        .map_err(|_| rejected())?;
+    if handle_user != row.user_id.0 {
+        return Err(rejected());
+    }
 
     let mut passkey: Passkey =
         serde_json::from_str(&row.passkey_json).map_err(ApiError::internal)?;

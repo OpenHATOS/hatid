@@ -10,8 +10,9 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::{
-    AuthCodeRow, CeremonyRow, ClientRow, NewUser, PasskeyRow, RefreshTokenRow, SecretHash,
-    SessionRow, SigningKeyRow, Store, StoreError, TenantRow, UserRow, now, unique_violation,
+    AuthCodeRow, BootstrapCompletion, CREDENTIAL_REGISTERED, CeremonyRow, ClientRow, NewUser,
+    PasskeyRow, RefreshTokenRow, SecretHash, SessionRow, SigningKeyRow, Store, StoreError,
+    TenantRow, USERNAME_TAKEN, UserRow, now, unique_violation,
 };
 
 pub(super) struct PgStore {
@@ -155,6 +156,139 @@ fn hash_col(row: &PgRow, column: &str) -> Result<SecretHash, sqlx::Error> {
         .map_err(|err| sqlx::Error::Decode(Box::new(err)))
 }
 
+/// Spends the setup token if it is unused and unexpired. Returns `true` when this call spent it.
+async fn consume_setup_token_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tenant: Uuid,
+    token_hash: &SecretHash,
+    current: OffsetDateTime,
+) -> Result<bool, StoreError> {
+    let result = sqlx::query(
+        "UPDATE setup_tokens SET used_at = $1 WHERE tenant_id = $2 AND token_hash = $3 \
+         AND used_at IS NULL AND expires_at > $1",
+    )
+    .bind(current)
+    .bind(tenant)
+    .bind(token_hash.as_str())
+    .execute(&mut **tx)
+    .await?;
+    Ok(result.rows_affected() == 1)
+}
+
+/// Creates the principal and the user row for the administrator.
+async fn insert_user_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tenant: Uuid,
+    user: Uuid,
+    username: &str,
+    display_name: Option<&str>,
+    current: OffsetDateTime,
+) -> Result<(), StoreError> {
+    sqlx::query(
+        "INSERT INTO principals (id, tenant_id, kind, created_at) VALUES ($1, $2, 'user', $3)",
+    )
+    .bind(user)
+    .bind(tenant)
+    .bind(current)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO users (id, tenant_id, username, email, email_verified, display_name, created_at) \
+         VALUES ($1, $2, $3, NULL, false, $4, $5)",
+    )
+    .bind(user)
+    .bind(tenant)
+    .bind(username)
+    .bind(display_name)
+    .bind(current)
+    .execute(&mut **tx)
+    .await
+    .map_err(|err| unique_violation(err, USERNAME_TAKEN))?;
+    Ok(())
+}
+
+/// Adds the user to the admin group, creating the group first if it does not exist.
+async fn join_admin_group_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tenant: Uuid,
+    user: Uuid,
+    group: &str,
+) -> Result<(), StoreError> {
+    let group_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO groups (id, tenant_id, name) VALUES ($1, $2, $3) \
+         ON CONFLICT (tenant_id, name) DO UPDATE SET name = EXCLUDED.name \
+         RETURNING id",
+    )
+    .bind(Uuid::new_v4())
+    .bind(tenant)
+    .bind(group)
+    .fetch_one(&mut **tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO group_members (group_id, principal_id, tenant_id) VALUES ($1, $2, $3) \
+         ON CONFLICT (group_id, principal_id) DO NOTHING",
+    )
+    .bind(group_id)
+    .bind(user)
+    .bind(tenant)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// Stores the administrator's passkey.
+async fn insert_passkey_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tenant: Uuid,
+    user: Uuid,
+    passkey: &PasskeyRow,
+) -> Result<(), StoreError> {
+    sqlx::query(
+        "INSERT INTO passkeys (id, tenant_id, user_id, credential_id, passkey_json, name, \
+         created_at, last_used_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+    )
+    .bind(passkey.id)
+    .bind(tenant)
+    .bind(user)
+    .bind(&passkey.credential_id)
+    .bind(&passkey.passkey_json)
+    .bind(&passkey.name)
+    .bind(passkey.created_at)
+    .bind(passkey.last_used_at)
+    .execute(&mut **tx)
+    .await
+    .map_err(|err| unique_violation(err, CREDENTIAL_REGISTERED))?;
+    Ok(())
+}
+
+/// Locks the issuer and appends the setup's audit event.
+async fn lock_and_audit_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tenant: Uuid,
+    actor: Uuid,
+    action: &str,
+    detail: &serde_json::Value,
+    current: OffsetDateTime,
+) -> Result<(), StoreError> {
+    sqlx::query("UPDATE tenants SET issuer_locked = true WHERE id = $1")
+        .bind(tenant)
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query(
+        "INSERT INTO audit_events (id, tenant_id, at, actor_principal_id, action, detail_json) \
+         VALUES ($1, $2, $3, $4, $5, $6)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(tenant)
+    .bind(current)
+    .bind(actor)
+    .bind(action)
+    .bind(detail.to_string())
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 #[async_trait]
 impl Store for PgStore {
     async fn default_tenant(&self) -> Result<Option<TenantRow>, StoreError> {
@@ -252,9 +386,55 @@ impl Store for PgStore {
         .bind(row.created_at)
         .execute(&mut *tx)
         .await
-        .map_err(|err| unique_violation(err, "username already exists"))?;
+        .map_err(|err| unique_violation(err, USERNAME_TAKEN))?;
         tx.commit().await?;
         Ok(row)
+    }
+
+    async fn complete_bootstrap(
+        &self,
+        tenant: &TenantId,
+        token_hash: &SecretHash,
+        completion: BootstrapCompletion,
+    ) -> Result<Option<UserRow>, StoreError> {
+        let current = now();
+        let user_id = completion.passkey.user_id.clone();
+
+        // Every write runs on this transaction. Returning early drops it, which rolls back.
+        let mut tx = self.pool.begin().await?;
+        if !consume_setup_token_tx(&mut tx, tenant.0, token_hash, current).await? {
+            return Ok(None);
+        }
+        insert_user_tx(
+            &mut tx,
+            tenant.0,
+            user_id.0,
+            &completion.username,
+            completion.display_name.as_deref(),
+            current,
+        )
+        .await?;
+        join_admin_group_tx(&mut tx, tenant.0, user_id.0, &completion.admin_group).await?;
+        insert_passkey_tx(&mut tx, tenant.0, user_id.0, &completion.passkey).await?;
+        lock_and_audit_tx(
+            &mut tx,
+            tenant.0,
+            user_id.0,
+            &completion.audit_action,
+            &completion.audit_detail,
+            current,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(Some(UserRow {
+            id: user_id,
+            tenant_id: tenant.clone(),
+            username: completion.username,
+            email: None,
+            email_verified: false,
+            display_name: completion.display_name,
+            created_at: current,
+        }))
     }
 
     async fn get_user(
@@ -416,7 +596,7 @@ impl Store for PgStore {
         .bind(passkey.last_used_at)
         .execute(&self.pool)
         .await
-        .map_err(|err| unique_violation(err, "credential is already registered"))?;
+        .map_err(|err| unique_violation(err, CREDENTIAL_REGISTERED))?;
         Ok(())
     }
 

@@ -54,24 +54,34 @@ pub enum BuildError {
     /// The issuer cannot be used as a passkey relying party.
     #[error("the issuer cannot be used for passkeys: {0}")]
     Passkeys(#[from] WebauthnError),
+    /// The issuer host is an IP address. Browsers reject IP addresses as passkey hosts, even on
+    /// loopback, so passkey sign-in needs a domain name or `localhost`.
+    #[error(
+        "the issuer {0} uses an IP address, but passkey sign-in needs a domain name or localhost; \
+         change the issuer host and restart"
+    )]
+    IssuerIsIpAddress(String),
 }
 
 /// Opens the store, runs bootstrap, and loads the keys. Returns the shared state and the
 /// bootstrap report, which carries the setup link while no administrator exists.
 ///
+/// The passkey relying party is checked before the store is opened, so an issuer that cannot host
+/// passkeys fails without writing anything.
+///
 /// # Errors
 ///
-/// Returns [`BuildError`] if the store cannot be opened, bootstrap refuses (for example a locked
-/// issuer that differs from the configured one), the keys do not open with `master`, or the
-/// issuer cannot host passkeys.
+/// Returns [`BuildError`] if the issuer cannot host passkeys, the store cannot be opened,
+/// bootstrap refuses (for example a locked issuer that differs from the configured one), or the
+/// keys do not open with `master`.
 pub async fn build_state(
     config: Config,
     master: MasterKey,
 ) -> Result<(AppState, Bootstrap), BuildError> {
+    let webauthn = passkey_relying_party(&config)?;
     let store = store::connect(&config.database_url).await?;
     let boot = bootstrap::run(&store, &master, &config).await?;
     let keyring = Keyring::load(&store, &master, boot.tenant.id.clone()).await?;
-    let webauthn = build_webauthn(&config)?;
     let state = AppState {
         store,
         tenant: boot.tenant.clone(),
@@ -82,7 +92,8 @@ pub async fn build_state(
     Ok((state, boot))
 }
 
-/// Builds the HTTP router for the configured server, with bootstrap applied first.
+/// Builds the HTTP router for the configured server, with bootstrap applied first. This is the
+/// entry point the server binary uses.
 ///
 /// # Errors
 ///
@@ -91,8 +102,33 @@ pub async fn build_app(
     config: Config,
     master: MasterKey,
 ) -> Result<(Router, Bootstrap), BuildError> {
+    let (router, boot, _state) = build_app_with_state(config, master).await?;
+    Ok((router, boot))
+}
+
+/// The same construction as [`build_app`], also returning the shared state. Tests use it to read
+/// the store while the server runs, and the router stays the one production serves.
+///
+/// # Errors
+///
+/// Returns the same errors as [`build_state`].
+pub async fn build_app_with_state(
+    config: Config,
+    master: MasterKey,
+) -> Result<(Router, Bootstrap, AppState), BuildError> {
     let (state, boot) = build_state(config, master).await?;
-    Ok((web::router(state), boot))
+    Ok((web::router(state.clone()), boot, state))
+}
+
+/// The passkey relying party for the configured issuer. Browsers accept only domain names, so an
+/// IP-literal issuer is refused here, with an error that says how to fix it.
+fn passkey_relying_party(config: &Config) -> Result<Webauthn, BuildError> {
+    if config.issuer.domain().is_none() && config.issuer.host_str().is_some() {
+        return Err(BuildError::IssuerIsIpAddress(
+            config.issuer_str().to_owned(),
+        ));
+    }
+    Ok(build_webauthn(config)?)
 }
 
 /// The WebAuthn relying party for the issuer. The RP ID is the issuer's host and the origin is

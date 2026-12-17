@@ -11,8 +11,9 @@ use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use super::{
-    AuthCodeRow, CeremonyRow, ClientRow, DynStore, NewUser, PasskeyRow, RefreshTokenRow,
-    SecretHash, SessionRow, SigningKeyRow, StoreError, TenantRow, UserRow, hash_secret, now,
+    AuthCodeRow, BootstrapCompletion, CREDENTIAL_REGISTERED, CeremonyRow, ClientRow, DynStore,
+    NewUser, PasskeyRow, RefreshTokenRow, SecretHash, SessionRow, SigningKeyRow, StoreError,
+    TenantRow, USERNAME_TAKEN, UserRow, hash_secret, now,
 };
 
 fn past() -> OffsetDateTime {
@@ -689,6 +690,216 @@ async fn add_signing_key_if_none_inserts_once(store: DynStore) {
 /// Expands the contract case list as `#[tokio::test]` functions in the calling module. The list
 /// is written here once; each backend module invokes this macro with its own constructor.
 /// A case is skipped (passes with a notice) when the constructor returns `None`.
+fn passkey_for(user: &UserId, credential_id: &str) -> PasskeyRow {
+    PasskeyRow {
+        id: Uuid::new_v4(),
+        user_id: UserId(user.0),
+        credential_id: credential_id.to_owned(),
+        passkey_json: "{}".to_owned(),
+        name: "test passkey".to_owned(),
+        created_at: now(),
+        last_used_at: None,
+    }
+}
+
+fn completion_for(user: &UserId, username: &str, credential_id: &str) -> BootstrapCompletion {
+    BootstrapCompletion {
+        username: username.to_owned(),
+        display_name: None,
+        passkey: passkey_for(user, credential_id),
+        admin_group: "hatid-admins".to_owned(),
+        audit_action: "admin.bootstrap".to_owned(),
+        audit_detail: serde_json::json!({ "username": username }),
+    }
+}
+
+async fn complete_bootstrap_commits_every_write(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let hash = hash_secret("setup-commit");
+    store
+        .create_setup_token(&tenant.id, &hash, future())
+        .await
+        .expect("create setup token");
+    let admin = UserId(Uuid::new_v4());
+
+    let created = store
+        .complete_bootstrap(
+            &tenant.id,
+            &hash,
+            completion_for(&admin, "alice", "cred-alice"),
+        )
+        .await
+        .expect("complete setup")
+        .expect("the setup token was usable");
+
+    assert_eq!(created.id, admin);
+    assert_eq!(created.username, "alice");
+    assert!(
+        store
+            .is_member(&tenant.id, "hatid-admins", &admin)
+            .await
+            .expect("membership")
+    );
+    assert_eq!(
+        store
+            .passkeys_for_user(&tenant.id, &admin)
+            .await
+            .expect("passkeys")
+            .len(),
+        1
+    );
+    let tenant_row = store
+        .default_tenant()
+        .await
+        .expect("read tenant")
+        .expect("the tenant exists");
+    assert!(tenant_row.issuer_locked);
+    assert!(
+        !store
+            .peek_setup_token(&tenant.id, &hash)
+            .await
+            .expect("peek after use")
+    );
+}
+
+async fn complete_bootstrap_rolls_back_on_duplicate_credential(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let hash = hash_secret("setup-duplicate");
+    store
+        .create_setup_token(&tenant.id, &hash, future())
+        .await
+        .expect("create setup token");
+    // Another user already holds the credential ID the new administrator will register. The
+    // passkey insert fails after the user, the admin membership and the token have been written.
+    let other = new_user_in(&store, &tenant.id, "bob").await;
+    store
+        .add_passkey(&tenant.id, passkey_for(&other.id, "cred-shared"))
+        .await
+        .expect("seed a passkey");
+    let admin = UserId(Uuid::new_v4());
+
+    let err = store
+        .complete_bootstrap(
+            &tenant.id,
+            &hash,
+            completion_for(&admin, "alice", "cred-shared"),
+        )
+        .await
+        .expect_err("the credential is already registered");
+    assert!(
+        matches!(&err, StoreError::Conflict(message) if message == CREDENTIAL_REGISTERED),
+        "{err:?}"
+    );
+
+    assert!(
+        store
+            .peek_setup_token(&tenant.id, &hash)
+            .await
+            .expect("peek after rollback"),
+        "the setup token is still usable"
+    );
+    assert!(
+        store
+            .get_user(&tenant.id, &admin)
+            .await
+            .expect("lookup")
+            .is_none(),
+        "no administrator was created"
+    );
+    assert!(
+        !store
+            .default_tenant()
+            .await
+            .expect("read tenant")
+            .expect("the tenant exists")
+            .issuer_locked,
+        "the issuer stays unlocked"
+    );
+
+    let retry = store
+        .complete_bootstrap(
+            &tenant.id,
+            &hash,
+            completion_for(&admin, "alice", "cred-alice"),
+        )
+        .await
+        .expect("retry setup")
+        .expect("the setup token is still usable");
+    assert_eq!(retry.username, "alice");
+}
+
+async fn complete_bootstrap_rolls_back_on_taken_username(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let hash = hash_secret("setup-taken");
+    store
+        .create_setup_token(&tenant.id, &hash, future())
+        .await
+        .expect("create setup token");
+    new_user_in(&store, &tenant.id, "bob").await;
+    let admin = UserId(Uuid::new_v4());
+
+    let err = store
+        .complete_bootstrap(&tenant.id, &hash, completion_for(&admin, "bob", "cred-bob"))
+        .await
+        .expect_err("the username is taken");
+    assert!(
+        matches!(&err, StoreError::Conflict(message) if message == USERNAME_TAKEN),
+        "{err:?}"
+    );
+    assert!(
+        store
+            .peek_setup_token(&tenant.id, &hash)
+            .await
+            .expect("peek after rollback")
+    );
+    let passkeys = store
+        .passkeys_for_user(&tenant.id, &admin)
+        .await
+        .expect("passkeys");
+    assert_eq!(passkeys.len(), 0, "the failed setup stored no passkey");
+}
+
+async fn complete_bootstrap_refuses_spent_token(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let hash = hash_secret("setup-spent");
+    store
+        .create_setup_token(&tenant.id, &hash, future())
+        .await
+        .expect("create setup token");
+    assert!(
+        store
+            .consume_setup_token(&tenant.id, &hash)
+            .await
+            .expect("spend the token")
+    );
+    let admin = UserId(Uuid::new_v4());
+
+    let outcome = store
+        .complete_bootstrap(
+            &tenant.id,
+            &hash,
+            completion_for(&admin, "alice", "cred-alice"),
+        )
+        .await
+        .expect("a spent token is not an error");
+    assert!(outcome.is_none(), "a spent token completes nothing");
+    assert!(
+        store
+            .get_user(&tenant.id, &admin)
+            .await
+            .expect("lookup")
+            .is_none()
+    );
+    assert!(
+        !store
+            .default_tenant()
+            .await
+            .expect("read tenant")
+            .expect("the tenant exists")
+            .issuer_locked
+    );
+}
+
 macro_rules! contract_cases {
     ($fresh:ident) => {
         contract_cases!(@each $fresh;
@@ -711,6 +922,10 @@ macro_rules! contract_cases {
             duplicate_tenant_slug_is_conflict,
             set_issuer_if_unlocked_respects_lock,
             add_signing_key_if_none_inserts_once,
+            complete_bootstrap_commits_every_write,
+            complete_bootstrap_rolls_back_on_duplicate_credential,
+            complete_bootstrap_rolls_back_on_taken_username,
+            complete_bootstrap_refuses_spent_token,
         );
     };
     (@each $fresh:ident; $($case:ident),+ $(,)?) => {

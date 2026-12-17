@@ -439,6 +439,18 @@ pub trait Store: Send + Sync {
         token_hash: &SecretHash,
     ) -> Result<bool, StoreError>;
 
+    /// Completes first-run setup in one transaction: consumes the setup token if it is unused and
+    /// unexpired, creates the user with the passkey's `user_id`, adds the user to the admin group,
+    /// stores the passkey, locks the issuer, and appends the audit event. Any failure rolls back
+    /// all of it, so the setup token stays usable. Returns `None` with nothing written when the
+    /// token is spent or expired.
+    async fn complete_bootstrap(
+        &self,
+        tenant: &TenantId,
+        token_hash: &SecretHash,
+        completion: BootstrapCompletion,
+    ) -> Result<Option<UserRow>, StoreError>;
+
     /// Stores a new authorization code.
     async fn create_auth_code(&self, code: AuthCodeRow) -> Result<(), StoreError>;
     /// Marks the code used and returns it. Returns `None` if it is missing, used or expired.
@@ -478,6 +490,29 @@ pub trait Store: Send + Sync {
         action: &str,
         detail: serde_json::Value,
     ) -> Result<(), StoreError>;
+}
+
+/// Conflict message for a username that already exists in the tenant.
+pub const USERNAME_TAKEN: &str = "username already exists";
+/// Conflict message for a WebAuthn credential ID that is already registered.
+pub const CREDENTIAL_REGISTERED: &str = "credential is already registered";
+
+/// Everything first-run setup writes, applied as one unit by [`Store::complete_bootstrap`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BootstrapCompletion {
+    /// Login name for the administrator, unique within the tenant.
+    pub username: String,
+    /// Human-readable name, if one was given.
+    pub display_name: Option<String>,
+    /// The passkey the administrator registered. Its `user_id` is the administrator's ID, which is
+    /// also the WebAuthn user handle the passkey was registered with.
+    pub passkey: PasskeyRow,
+    /// Group that grants administrative access, such as `hatid-admins`.
+    pub admin_group: String,
+    /// Audit action to record, such as `admin.bootstrap`.
+    pub audit_action: String,
+    /// Audit detail for the event.
+    pub audit_detail: serde_json::Value,
 }
 
 /// The current UTC time at microsecond precision, the finest either backend stores. Rows the

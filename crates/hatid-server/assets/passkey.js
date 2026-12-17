@@ -45,6 +45,10 @@
     (key.allowCredentials || []).forEach(function (credential) {
       credential.id = toBuffer(credential.id);
     });
+    // The server's challenge asks for conditional mediation, which waits for an autofill field.
+    // This page has none, and the sign-in button should open the passkey picker at once, so the
+    // request asks for modal ("required") mediation instead.
+    options.mediation = "required";
     return options;
   }
 

@@ -23,10 +23,46 @@ use serde::de::DeserializeOwned;
 use serde_json::json;
 use time::Duration;
 use uuid::Uuid;
+use webauthn_rs::prelude::{CreationChallengeResponse, RegisterPublicKeyCredential};
+use webauthn_rs_proto::extensions::RequestRegistrationExtensions;
+use webauthn_rs_proto::options::{AuthenticatorSelectionCriteria, ResidentKeyRequirement};
 
 use crate::AppState;
 use crate::session::SessionUser;
 use crate::store::CeremonyRow;
+
+/// Asks the authenticator for a resident (discoverable) credential, and for the `credProps` output
+/// so the server can tell whether one was kept. Sign-in finds a passkey without a username, so a
+/// credential that is not resident could never sign in.
+pub fn require_resident_key(options: &mut CreationChallengeResponse) {
+    let key = &mut options.public_key;
+    let selection = key
+        .authenticator_selection
+        .get_or_insert_with(AuthenticatorSelectionCriteria::default);
+    selection.resident_key = Some(ResidentKeyRequirement::Required);
+    selection.require_resident_key = true;
+
+    let extensions = key.extensions.get_or_insert(RequestRegistrationExtensions {
+        cred_protect: None,
+        uvm: None,
+        cred_props: None,
+        min_pin_length: None,
+        hmac_create_secret: None,
+    });
+    extensions.cred_props = Some(true);
+}
+
+/// True when the authenticator reported that it did not keep a resident credential. An authenticator
+/// that reports nothing is not treated as non-resident: the request already required one.
+#[must_use]
+pub fn reports_non_resident(credential: &RegisterPublicKeyCredential) -> bool {
+    credential
+        .extensions
+        .cred_props
+        .as_ref()
+        .and_then(|props| props.rk)
+        == Some(false)
+}
 
 /// How long a passkey ceremony may run from its start request to its finish request.
 const CEREMONY_TTL: Duration = Duration::minutes(5);
@@ -44,7 +80,7 @@ const INTERNAL_MESSAGE: &str = "The server could not finish this request. Try ag
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/", get(home))
-        .route("/setup", get(setup::page))
+        .route("/setup", get(setup::page).post(setup::form_fallback))
         .route("/setup/passkey/start", post(setup::start))
         .route("/setup/passkey/finish", post(setup::finish))
         .route("/signin", get(signin::page))

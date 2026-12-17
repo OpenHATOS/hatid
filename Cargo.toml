@@ -34,6 +34,8 @@ askama = "0.16"
 axum = "0.8"
 # Passkeys (WebAuthn)
 webauthn-rs = { version = "0.6", features = ["conditional-ui", "danger-allow-state-serialisation"] }
+# The protocol types webauthn-rs re-exports only from its core crate: creation options, extensions.
+webauthn-rs-proto = "0.6"
 # Server config and errors
 dirs = "7"
 thiserror = "2"
@@ -55,6 +57,5 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["f
 # Test fixtures and async test runtime
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "net", "rt"] }
-# Test-only: HTTP client and WebAuthn software authenticator (behind the test-support feature)
+# Test-only: HTTP client for the test server (behind the test-support feature)
 reqwest = { version = "0.13", default-features = false, features = ["cookies", "json"] }
-webauthn-authenticator-rs = { version = "0.6", features = ["softpasskey"] }

@@ -9,8 +9,8 @@ repository.workspace = true
 authors.workspace = true
 
 [features]
-# Test helpers in `test_support`: a loopback server and WebAuthn software authenticators.
-test-support = ["dep:reqwest", "dep:tempfile", "dep:webauthn-authenticator-rs"]
+# Test helpers in `test_support`: a loopback server and a software passkey for its ceremonies.
+test-support = ["dep:reqwest", "dep:tempfile"]
 
 [dependencies]
 aes-gcm.workspace = true
@@ -38,8 +38,8 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 url.workspace = true
 uuid.workspace = true
-webauthn-authenticator-rs = { workspace = true, optional = true }
 webauthn-rs.workspace = true
+webauthn-rs-proto.workspace = true
 
 [dev-dependencies]
 # Integration tests run against the test helpers, so the crate enables its own feature.
