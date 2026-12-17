@@ -163,10 +163,13 @@ fn parent_dir(path: &Path) -> &Path {
 }
 
 /// Syncs `dir`, then each of its ancestors up to the filesystem root, so every directory entry on
-/// the way to `dir` is durable. An ancestor that cannot be opened for lack of permission is
-/// skipped. Any other error is returned.
+/// the way to `dir` is durable. `dir` itself must sync: any error there is returned. An ancestor
+/// that cannot be opened for lack of permission is skipped, since a deployment may confine the
+/// process below a directory it cannot read. Any other ancestor error is returned.
 fn sync_dir_chain(dir: &Path) -> io::Result<()> {
-    for ancestor in std::path::absolute(dir)?.ancestors() {
+    let dir = std::path::absolute(dir)?;
+    sync_dir(&dir)?;
+    for ancestor in dir.ancestors().skip(1) {
         match sync_dir(ancestor) {
             Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {}
             other => other?,
@@ -225,6 +228,30 @@ mod tests {
         let nested = root.path().join("a").join("b").join("c");
         std::fs::create_dir_all(&nested).expect("nested dirs");
         sync_dir_chain(&nested).expect("sync the directory and its ancestors");
+    }
+
+    #[test]
+    fn unopenable_data_dir_is_an_error() {
+        let root = tempdir().expect("temp dir");
+        let data_dir = root.path().join("data");
+        std::fs::create_dir(&data_dir).expect("data dir");
+        // Write and search, but no read: the key can be published by name, the directory cannot
+        // be opened to sync it.
+        std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o300))
+            .expect("restrict data dir");
+        let opens = std::fs::File::open(&data_dir).is_ok();
+        let result = MasterKey::load_or_create(&data_dir, None);
+        std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o700))
+            .expect("restore data dir");
+        if opens {
+            eprintln!("skipped: the directory permission is not enforced (running as root)");
+            return;
+        }
+        let err = result.expect_err("an unsyncable data dir must not yield a key");
+        assert!(
+            matches!(&err, MasterKeyError::Io(io) if io.kind() == std::io::ErrorKind::PermissionDenied),
+            "{err:?}"
+        );
     }
 
     #[test]

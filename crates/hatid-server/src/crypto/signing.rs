@@ -122,17 +122,17 @@ impl Keyring {
         issuer: &str,
         audience: Option<&str>,
     ) -> Result<C, SigningError> {
-        let now = time::OffsetDateTime::now_utc().unix_timestamp();
-        self.verify_at(token, issuer, audience, now)
+        let now = time::OffsetDateTime::now_utc().unix_timestamp_nanos();
+        self.verify_at(token, issuer, audience, nanos_as_seconds(now))
     }
 
-    /// [`Keyring::verify`] with the current time given as `now`, in Unix seconds.
+    /// [`Keyring::verify`] with the current time given as `now`, in Unix seconds with a fraction.
     fn verify_at<C: DeserializeOwned>(
         &self,
         token: &str,
         issuer: &str,
         audience: Option<&str>,
-        now: i64,
+        now: f64,
     ) -> Result<C, SigningError> {
         let header = jsonwebtoken::decode_header(token)?;
         let kid = header.kid.ok_or(SigningError::UnknownKey)?;
@@ -156,7 +156,7 @@ impl Keyring {
             .ok_or(SigningError::InvalidClaims(
                 "exp must be a number of seconds",
             ))?;
-        if exp <= seconds_as_f64(now) {
+        if exp <= now {
             return Err(SigningError::InvalidClaims("token has expired"));
         }
         if claims.get("iss").and_then(Value::as_str) != Some(issuer) {
@@ -183,14 +183,13 @@ impl Keyring {
     }
 }
 
-/// Unix seconds as the `f64` that a JSON number decodes to, so `exp` can be compared with a whole
-/// second and still keep a fraction.
+/// Unix nanoseconds as seconds with a fraction, the scale of a JSON `exp`.
 #[expect(
     clippy::cast_precision_loss,
-    reason = "Unix times stay far below 2^53 seconds, so the conversion is exact"
+    reason = "Unix times near 2^31 seconds keep sub-microsecond precision in an f64"
 )]
-fn seconds_as_f64(now: i64) -> f64 {
-    now as f64
+fn nanos_as_seconds(nanos: i128) -> f64 {
+    nanos as f64 / 1e9
 }
 
 /// The audiences in an `aud` claim. A string is one audience. An array must hold only strings, so a
@@ -541,60 +540,54 @@ mod tests {
             ring.sign(&json!({"iss": issuer, "aud": "hatid-cli", "sub": "u", "exp": exp}))
                 .expect("sign")
         };
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "the test time is exact in an f64"
+        )]
+        let at = now as f64;
 
         let err = ring
-            .verify_at::<Loose>(&token_expiring_at(now), issuer, Some("hatid-cli"), now)
+            .verify_at::<Loose>(&token_expiring_at(now), issuer, Some("hatid-cli"), at)
             .expect_err("exp equal to the current second is expired");
         assert!(
             matches!(err, SigningError::InvalidClaims("token has expired")),
             "{err:?}"
         );
-        ring.verify_at::<Loose>(&token_expiring_at(now + 1), issuer, Some("hatid-cli"), now)
+        ring.verify_at::<Loose>(&token_expiring_at(now + 1), issuer, Some("hatid-cli"), at)
             .expect("one second of life left is still valid");
         assert!(
-            ring.verify_at::<Loose>(&token_expiring_at(now - 1), issuer, Some("hatid-cli"), now)
+            ring.verify_at::<Loose>(&token_expiring_at(now - 1), issuer, Some("hatid-cli"), at)
                 .is_err(),
             "exp one second in the past is expired"
         );
     }
 
     #[tokio::test]
-    async fn fractional_exp_follows_the_same_rule() {
-        // RFC 7519 allows a NumericDate with a fraction. The same boundary applies to it.
+    async fn fractional_exp_is_compared_with_a_fractional_now() {
+        // RFC 7519 allows a NumericDate with a fraction, and the current time has one too.
         let (_dir, _store, _master, _tenant, ring) = ring_with_one_key().await;
         let issuer = "https://id.example";
-        let now = 1_900_000_000_i64;
-        let token_expiring_at = |exp: f64| {
-            ring.sign(&json!({"iss": issuer, "aud": "hatid-cli", "sub": "u", "exp": exp}))
-                .expect("sign")
+        let now = 1_900_000_000.75_f64;
+        let verify_expiring_at = |exp: f64| {
+            let token = ring
+                .sign(&json!({"iss": issuer, "aud": "hatid-cli", "sub": "u", "exp": exp}))
+                .expect("sign");
+            ring.verify_at::<Loose>(&token, issuer, Some("hatid-cli"), now)
         };
 
-        ring.verify_at::<Loose>(
-            &token_expiring_at(1_900_000_000.5),
-            issuer,
-            Some("hatid-cli"),
-            now,
-        )
-        .expect("half a second of life left is valid");
+        verify_expiring_at(1_900_000_001.0).expect("a quarter second of life left is valid");
+        verify_expiring_at(1_900_000_000.8).expect("a fraction of life left is valid");
         assert!(
-            ring.verify_at::<Loose>(
-                &token_expiring_at(1_900_000_000.0),
-                issuer,
-                Some("hatid-cli"),
-                now
-            )
-            .is_err(),
-            "exp equal to now is expired, fraction or not"
+            verify_expiring_at(1_900_000_000.75).is_err(),
+            "exp equal to the fractional now is expired"
         );
         assert!(
-            ring.verify_at::<Loose>(
-                &token_expiring_at(1_899_999_999.5),
-                issuer,
-                Some("hatid-cli"),
-                now
-            )
-            .is_err(),
-            "a fractional exp in the past is expired"
+            verify_expiring_at(1_900_000_000.5).is_err(),
+            "exp before the fractional now, within the same second, is expired"
+        );
+        assert!(
+            verify_expiring_at(1_900_000_000.0).is_err(),
+            "exp at the whole second is expired"
         );
     }
 
