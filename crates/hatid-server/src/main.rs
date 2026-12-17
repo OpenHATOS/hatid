@@ -97,8 +97,44 @@ async fn serve(
 
     let listener = TcpListener::bind(listen).await?;
     tracing::info!(address = %listen, "serving HTTP");
-    axum::serve(listener, app).await?;
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+    tracing::info!("HTTP server stopped");
     Ok(())
+}
+
+/// Resolves when the process is asked to stop: Ctrl-C everywhere, and SIGTERM on Unix, which is
+/// what `podman stop` and `docker stop` send. PID 1 in a container has no default SIGTERM
+/// handler, so the server installs one itself. A signal that cannot be listened for is logged and
+/// then never fires, so a failed setup does not stop the server.
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        if let Err(err) = tokio::signal::ctrl_c().await {
+            tracing::error!(error = %err, "cannot listen for Ctrl-C");
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(err) => {
+                tracing::error!(error = %err, "cannot listen for SIGTERM");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        () = ctrl_c => {}
+        () = terminate => {}
+    }
+    tracing::info!("shutdown signal received; finishing in-flight requests");
 }
 
 /// Prints the setup link in a box on stdout.

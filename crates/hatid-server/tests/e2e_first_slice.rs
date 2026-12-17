@@ -141,6 +141,20 @@ async fn return_to_rejects_offsite(backend: Backend) {
     assert_eq!(local, "/apps?tab=1", "a relative path is kept");
 }
 
+async fn healthz_ok(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let response = plain_client()
+        .get(server.base.join("/healthz").expect("healthz path"))
+        .send()
+        .await
+        .expect("request the health probe");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.text().await.expect("read body");
+    assert_eq!(body, "ok");
+}
+
 async fn enrolled_user_signs_in(backend: Backend) {
     let Some(server) = start_or_skip(backend).await else {
         return;
@@ -431,4 +445,5 @@ on_both_backends!(
     signin_rejects_mismatched_user_handle,
     setup_form_posts_and_is_not_cached,
     sign_in_button_asks_for_modal_mediation,
+    healthz_ok,
 );

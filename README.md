@@ -1,6 +1,29 @@
 # hatid
 An SSO system: a self-hosted OpenID Connect identity provider.
 
+## Quick start
+
+Run the server in a container (podman or docker), from the repository root:
+
+```sh
+docker compose -f deploy/compose/docker-compose.yml up -d --build
+docker compose -f deploy/compose/docker-compose.yml logs hatid   # prints the setup link
+hatid login --server http://localhost:8080
+```
+
+1. `up` builds the image and starts hatid on <http://localhost:8080>, with SQLite in the `hatid-data` volume.
+2. `logs` prints a setup link. Open it to register the first administrator with a passkey. The link is valid for one hour; for a new one, run `docker compose -f deploy/compose/docker-compose.yml exec hatid /usr/local/bin/hatid-server setup-link`.
+3. `hatid login` signs in through the browser and saves the server for later commands. Build the CLI with `cargo install --path crates/hatid-cli`.
+
+To use PostgreSQL 17 instead of SQLite, start `deploy/compose/docker-compose.postgres.yml` in place of the file above. Change its development password before the stack is reachable from anywhere else.
+
+Notes for a real deployment:
+
+- `HATID_ISSUER` is the URL users type, and it must match what the browser sees. Set it to your public `https://` address. Passkeys need HTTPS everywhere except `localhost`.
+- The issuer is locked when the first passkey is registered, so set it before setup.
+- To use another host port, set `HATID_PORT` and `HATID_ISSUER` together, for example `HATID_PORT=18080 HATID_ISSUER=http://localhost:18080`.
+- `down` keeps the volumes. The `hatid-data` volume holds the master key that seals your data; back it up. `down -v` deletes it.
+
 ## Crates
 
 - `hatid` (MIT OR Apache-2.0): shared types and an optional client library behind the `client` feature.

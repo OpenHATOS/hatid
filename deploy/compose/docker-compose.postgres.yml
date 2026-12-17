@@ -1,0 +1,45 @@
+# hatid with PostgreSQL 17. This file stands alone: pass it with -f instead of merging it with
+# docker-compose.yml. Run from the repository root:
+#
+#   docker compose -f deploy/compose/docker-compose.postgres.yml up -d --build
+#
+# The database password below is a development default. Change it before the stack is reachable
+# from anywhere else. PostgreSQL is not published to the host; only hatid is.
+name: hatid-postgres
+
+services:
+  postgres:
+    image: postgres:17
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: hatid
+      POSTGRES_PASSWORD: hatid
+      POSTGRES_DB: hatid
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U hatid -d hatid"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+
+  hatid:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    image: hatid:dev
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "${HATID_PORT:-8080}:8080"
+    environment:
+      HATID_ISSUER: ${HATID_ISSUER:-http://localhost:8080}
+      HATID_DATABASE_URL: postgres://hatid:hatid@postgres:5432/hatid
+    volumes:
+      - hatid-data:/var/lib/hatid
+
+volumes:
+  pgdata:
+  hatid-data:

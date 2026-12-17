@@ -1,0 +1,21 @@
+# Build output and version control.
+target
+**/target
+.git
+.gitignore
+
+# Working state, documentation, deployment and CI files are not needed to build the server.
+.superpowers
+docs
+deploy
+.github
+justfile
+
+# Local databases, logs and environment files must never enter the build context.
+**/*.db
+**/*.db-journal
+**/*.db-wal
+**/*.db-shm
+*.log
+.env
+.env.*

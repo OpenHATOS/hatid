@@ -80,6 +80,7 @@ const INTERNAL_MESSAGE: &str = "The server could not finish this request. Try ag
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/", get(home))
+        .route("/healthz", get(healthz))
         .route("/setup", get(setup::page).post(setup::form_fallback))
         .route("/setup/passkey/start", post(setup::start))
         .route("/setup/passkey/finish", post(setup::finish))
@@ -150,6 +151,12 @@ async fn home(user: Option<SessionUser>) -> Response {
         ),
         None => Redirect::to("/signin").into_response(),
     }
+}
+
+/// Liveness probe for container runtimes and load balancers. It reads no store and needs no
+/// session, so it answers even while the database is slow.
+async fn healthz() -> &'static str {
+    "ok"
 }
 
 async fn not_found() -> Response {
