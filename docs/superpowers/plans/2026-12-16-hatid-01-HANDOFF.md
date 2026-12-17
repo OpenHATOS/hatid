@@ -26,11 +26,11 @@ Decisions the user made in brainstorming (don't reopen them):
 ## 2. Where the code is
 
 - Repo: `/mnt/storage/projects/OpenHATOS/hatid`, remote `origin` = `https://github.com/OpenHATOS/hatid.git`.
-- Branches, all pushed:
+- Branches:
   - `main`: initial commit only.
-  - `design/initial`: spec and plan.
-  - **`sheepdog/plan1`**: all implementation, HEAD `c064557` or later.
-- Worktree: **`/mnt/storage/projects/OpenHATOS/hatid.worktrees/plan1`** (branch `sheepdog/plan1`). Work there, not in the main checkout.
+  - **`design/initial`**: everything: spec, Plan 1, Tasks 1–5, the status file and this handoff. HEAD is `2daece9` or later. It is checked out in the main checkout, so **work there**, or in a new worktree branched from it.
+  - `sheepdog/plan1` was fast-forwarded into `design/initial`. Its branch, worktree and GitHub copy were deleted on 2026-12-16.
+- Local `design/initial` is ahead of `origin/design/initial`. Push only when the user asks.
 - Nothing is merged and no PR is open. Don't merge or open PRs unless the user asks.
 
 ## 3. Progress on Plan 1
@@ -116,14 +116,14 @@ The user chose **subagent-driven execution with Claude Haiku implementers runnin
   - It is read-only and writes only its review file.
   - Its weekly quota was about **24% left**, resetting Dec 21. Below 20%, switch reviews to `claude --model opus`.
 - **Final step after Task 11:** a whole-branch review on the most capable model, then the finishing-a-branch workflow.
-- **Local SDD workspace, git-ignored** (lost on `git clean -fdx`): `hatid.worktrees/plan1/.superpowers/sdd/2026-12-16-hatid-01-first-slice/`. It holds:
+- **Local SDD workspace, git-ignored** by the root `.gitignore` entry `.superpowers/` (lost on `git clean -fdx`): `/mnt/storage/projects/OpenHATOS/hatid/.superpowers/sdd/2026-12-16-hatid-01-first-slice/`. Its scripts and instructions now point at the main checkout (`/mnt/storage/projects/OpenHATOS/hatid`, branch `design/initial`). Older briefs, reports and diffs still mention the deleted worktree path, and that's expected. It holds:
   - `progress.md`: the ledger with every ruling. Append to it.
   - `implementer-instructions.md`, `reviewer-instructions.md`, `rereview-instructions.md`, `global-constraints.md`.
   - Briefs, reports and reviews for each task.
   - Helper scripts:
     - `dispatch.sh N "title" "rulings"` extracts the brief, records BASE and launches the Haiku implementer.
     - `launch-dev-sonnet.sh` is the Sonnet launcher for fix rounds 4–5.
-    - `review.sh N BASE HEAD` checks the Codex quota gate, launches the reviewer, accepts trust for this worktree, waits and prints the review.
+    - `review.sh N BASE HEAD` checks the Codex quota gate, launches the reviewer, accepts the Codex trust prompt for the repo folder, waits and prints the review.
     - `rereview.sh N R FIXBASE HEAD "findings"` sends a scoped re-review to a reviewer that is still running. If the reviewer was stopped, launch a fresh one.
   - The scripts hardcode the controller's hc address `t12pt` and run id `sd-12161757`. **Update both** with `$HC_TERMINAL_ID` and a new `sd-$(date +%m%d%H%M)` before reuse. The `hc send t12pt` lines in `implementer-instructions.md` need the same change.
 - **Postgres for tests:** `hc run --bg --name pg-hatid -- podman run --rm --name hatid-pg -p 127.0.0.1:55432:5432 -e POSTGRES_PASSWORD=hatid docker.io/library/postgres:17`, then `HATID_TEST_POSTGRES_URL=postgres://postgres:hatid@127.0.0.1:55432/postgres`. It is stopped now. `just test-pg` starts its own temporary container on a separate port.
@@ -133,18 +133,18 @@ The user chose **subagent-driven execution with Claude Haiku implementers runnin
 - The hc core's PATH lacks `~/.local/bin`. Launch harnesses as `env PATH="$PATH" /home/kwhatcher/.local/bin/<claude|codex>`.
 - `claude --allowedTools` takes **one** comma-separated value. Put the prompt after `--`.
 - A long multi-line `hc send` to Claude can sit unsubmitted as `[Pasted text]`. Write fix instructions to a file and send `Read and do: <path>`.
-- Codex asks "Trust this folder?" on first launch in the worktree. Accepting with `hc keys <t> enter` is fine for this run's worktree only.
+- Codex asks "Trust this folder?" the first time it runs in a folder. Accepting it with `hc keys <t> enter` is fine for the hatid repo folder and for worktrees this run creates, and for no others.
 - When Codex starts, it can show an update prompt that swallows keystrokes. Read the screen before typing slash commands.
 - `review-package` prints `wrote <path>: N commit(s), M bytes`. Parse the path, not the last field.
 - An implementer once stopped the shared `hatid-pg` container. The instructions now forbid touching containers the agent didn't start.
 - A secret-scan hook can block the Read tool on files with dummy credentials (`config.rs`, `store/mod.rs`). Use `cat` or `sed -n` instead.
-- Disk use on `/mnt/storage` was 82%, against sheepdog's 85% limit. `target/` in the worktree is large, so `cargo clean` there if needed.
+- Disk use on `/mnt/storage` was 82%, against sheepdog's 85% limit. `target/` grows to several GB, so run `cargo clean` if needed. Removing the old worktree freed 4 GB.
 
 ## 8. Next steps
 
-1. Run `git -C /mnt/storage/projects/OpenHATOS/hatid.worktrees/plan1 status` and `log`, and confirm HEAD is `c064557` or later and the tree is clean.
+1. In `/mnt/storage/projects/OpenHATOS/hatid`, run `git status` and `git log`. Confirm you're on `design/initial`, HEAD is `2daece9` or later, and the tree is clean.
 2. Start Postgres (§7) and run `just check` plus the Postgres tests to confirm a green baseline.
-3. Check the GitHub Actions result for `sheepdog/plan1` and fix CI if it's red. That is a small task of its own.
+3. Once `design/initial` is pushed, check its GitHub Actions result and fix CI if it's red. The run on the old `sheepdog/plan1` branch was never checked. That is a small task of its own.
 4. Dispatch **Task 6** with the rulings from §4 and §5, then Tasks 7–11. Keep one implementer at a time, because tasks depend on each other.
 5. After Task 11, run the final whole-branch review, passing it §6 and the ledger's deferred list, then ask the user how to integrate: PR to `main`, merge, or something else.
 6. Plans 2–7 still need writing, one per subsystem. The roadmap is at the top of Plan 1.

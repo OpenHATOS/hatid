@@ -1,6 +1,6 @@
 # Plan 1 status — paused 2026-12-16 after Task 5
 
-Executed subagent-driven (Claude Haiku implementers, Codex gpt-6.2-sol task reviewers) on branch `sheepdog/plan1`.
+Executed subagent-driven (Claude Haiku implementers, Codex gpt-6.2-sol task reviewers) on branch `sheepdog/plan1`, since fast-forwarded into `design/initial` and deleted.
 
 | Task | State |
 |---|---|
