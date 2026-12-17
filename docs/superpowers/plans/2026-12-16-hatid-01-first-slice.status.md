@@ -1,6 +1,7 @@
-# Plan 1 status — tasks complete 2026-12-17 (final whole-branch review / PR next)
+# Plan 1 status — complete 2026-12-17 (final review approved; PR next)
 
 Executed subagent-driven (Claude Haiku implementers with Sonnet escalation after 3 fix rounds, Codex gpt-6.2-sol task reviewers) on branch `design/initial` (originally `sheepdog/plan1`, since fast-forwarded and deleted).
+Final whole-branch review (Codex gpt-6.2-sol high reasoning, `main 347ecd7..design/initial`) plus five scoped fix rounds (`119f7c7`, `1995d26`, `54a4eee`, `a56b135`, `63a617d`) ended **Approved** with no open Critical/Important findings. Deferred minor findings are triaged in the local SDD ledger.
 
 | Task | State |
 |---|---|
@@ -28,3 +29,4 @@ Deferred minors are listed in the local SDD ledger.
 - `TokenResponse` Debug redacts tokens; absent optional OAuth fields are omitted, not `null`.
 - Setup link is built from the tenant's stored issuer; JWT verification requires exact `iss`, `aud` when given, `exp` with zero leeway.
 - First-run provisioning is retry-safe under concurrent starts (insert-or-reread tenant, conditional first signing key) without a global lock.
+- Final review fixes: automatic startup setup links cannot create admins after the first admin (distinct from deliberate recovery links), setup completion checks the expected issuer atomically, confidential grants without PKCE reject supplied verifiers, ID token `auth_time` uses the stored session creation time, non-root issuer paths are rejected before bootstrap writes, CLI profile store kind persists and logout refuses success while any possible store may retain credentials, expired sign-in ceremonies are reaped in bounded batches with a `(tenant_id, expires_at)` index, and CLI TOML diagnostics redact input text.
