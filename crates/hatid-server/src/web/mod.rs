@@ -88,6 +88,7 @@ pub fn router(state: AppState) -> Router {
         .route("/signin/passkey/finish", post(signin::finish))
         .route("/assets/{name}", get(assets::serve))
         .merge(crate::oidc::router())
+        .merge(crate::admin_api::router())
         .fallback(not_found)
         .layer(middleware::from_fn(csp::apply))
         .with_state(state)

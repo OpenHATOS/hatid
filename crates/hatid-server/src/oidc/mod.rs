@@ -58,19 +58,19 @@ pub fn router() -> Router<AppState> {
 /// The claims of an access token. The ID token has none of `client_id`, `scope` or `jti`, so a
 /// verified ID token does not deserialize as one of these.
 #[derive(Debug, Serialize, Deserialize)]
-struct AccessClaims {
+pub(crate) struct AccessClaims {
     iss: String,
-    sub: String,
+    pub(crate) sub: String,
     aud: String,
     exp: i64,
     iat: i64,
-    scope: String,
+    pub(crate) scope: String,
     client_id: String,
     jti: String,
 }
 
 /// Whether the space-separated `scope` contains `name`.
-fn has_scope(scope: &str, name: &str) -> bool {
+pub(crate) fn has_scope(scope: &str, name: &str) -> bool {
     scope.split_whitespace().any(|item| item == name)
 }
 

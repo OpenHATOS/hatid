@@ -9,6 +9,7 @@ use axum::Router;
 use thiserror::Error;
 use webauthn_rs::prelude::{Url, Webauthn, WebauthnBuilder, WebauthnError};
 
+pub mod admin_api;
 pub mod bootstrap;
 pub mod config;
 pub mod crypto;
