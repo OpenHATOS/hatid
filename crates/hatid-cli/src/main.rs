@@ -147,7 +147,7 @@ async fn main() -> ExitCode {
             ExitCode::from(2)
         }
         Err(Failure::Error(message)) => {
-            eprintln!("error: {message}");
+            eprintln!("error: {}", display::escape_control(&message));
             ExitCode::FAILURE
         }
     }

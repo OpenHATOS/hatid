@@ -41,15 +41,45 @@ pub fn issuer_of(access_token: &str) -> Result<String, Failure> {
 /// Fails unless `access_token` was issued by `server`. Callers check this before any request is
 /// sent with the token.
 ///
+/// The message is fixed text. The token's `iss` claim and the configured URL are both left out:
+/// the claim is data from a token, and the URL may carry credentials.
+///
 /// # Errors
 /// Returns a failure when the token is malformed, or names another issuer.
 pub fn require_issued_by(access_token: &str, server: &Url) -> Result<(), Failure> {
     if issuer_of(access_token)? == expected_issuer(server) {
         Ok(())
     } else {
-        Err(Failure::Error(format!(
-            "stored token does not match the configured server; run: hatid login --server {server}"
-        )))
+        Err(Failure::Error(MISMATCH.to_owned()))
+    }
+}
+
+/// The message for a stored token that belongs to another server, or a server URL that is not
+/// usable. Fixed text, so no part of a token or a URL can reach the output.
+pub const MISMATCH: &str =
+    "stored token does not match the configured server; run: hatid login --server <url>";
+
+/// The message for a configured server URL that may not receive a credential.
+pub const UNUSABLE: &str = "configured server URL is not usable; run: hatid login --server <url>";
+
+/// Whether the configured server may receive a credential: `https`, or `http` on a loopback host,
+/// with no user information, query or fragment. This mirrors the client library's transport rule,
+/// so no credential is read from the configuration for a URL the library would refuse. The library
+/// still checks every URL it uses.
+///
+/// # Errors
+/// Returns a fixed message, which never includes the URL.
+pub fn check_usable(server: &Url) -> Result<(), Failure> {
+    let loopback = matches!(server.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+    let scheme_ok = server.scheme() == "https" || (server.scheme() == "http" && loopback);
+    let plain = server.username().is_empty()
+        && server.password().is_none()
+        && server.query().is_none()
+        && server.fragment().is_none();
+    if scheme_ok && plain {
+        Ok(())
+    } else {
+        Err(Failure::Error(UNUSABLE.to_owned()))
     }
 }
 
@@ -106,6 +136,40 @@ mod tests {
             message.starts_with("stored token does not match the configured server"),
             "{message}"
         );
+    }
+
+    #[test]
+    fn a_hostile_issuer_claim_never_reaches_the_message() {
+        let hostile = token(r#"{"iss":"https://evil.example/\u001b[2J SECRET-MARKER"}"#);
+        let error = require_issued_by(&hostile, &url("http://localhost:8080/"))
+            .expect_err("another issuer is refused");
+        let Failure::Error(message) = error else {
+            panic!("a mismatch is an error");
+        };
+        assert_eq!(message, MISMATCH);
+        assert!(!message.contains("SECRET-MARKER"), "{message}");
+        assert!(!message.chars().any(char::is_control), "{message:?}");
+    }
+
+    #[test]
+    fn a_configured_url_with_credentials_is_not_usable_and_never_echoed() {
+        for hostile in [
+            "https://user:SECRET-MARKER@id.example.test/",
+            "https://SECRET-MARKER@id.example.test/",
+            "https://id.example.test/?token=SECRET-MARKER",
+            "https://id.example.test/#SECRET-MARKER",
+            "http://id.example.test/",
+        ] {
+            let error = check_usable(&url(hostile)).expect_err("the URL is refused");
+            let Failure::Error(message) = error else {
+                panic!("an unusable URL is an error");
+            };
+            assert_eq!(message, UNUSABLE, "{hostile}");
+            assert!(!message.contains("SECRET-MARKER"), "{message}");
+            assert!(!message.contains("user:"), "{message}");
+        }
+        assert!(check_usable(&url("https://id.example.test")).is_ok());
+        assert!(check_usable(&url("http://localhost:8080")).is_ok());
     }
 
     #[test]

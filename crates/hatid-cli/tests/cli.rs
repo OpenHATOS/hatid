@@ -529,3 +529,65 @@ async fn a_token_from_another_server_is_never_sent() {
         }
     }
 }
+
+/// A token-shaped string whose payload names `issuer`. The signature is not checked by the client.
+fn token_naming(issuer: &str) -> String {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let payload = serde_json::json!({"iss": issuer, "sub": "alice"});
+    format!(
+        "{}.{}.sig",
+        URL_SAFE_NO_PAD.encode(br#"{"alg":"ES256"}"#),
+        URL_SAFE_NO_PAD.encode(payload.to_string())
+    )
+}
+
+/// A configured server URL with credentials is refused with fixed text. The URL, its credentials,
+/// and anything else from the configuration stay out of the output.
+#[test]
+fn a_configured_url_with_credentials_is_refused_without_echo() {
+    let sandbox = Sandbox::new();
+    sandbox.write_config("https://user:SECRET-MARKER@id.example.test/");
+    sandbox
+        .token_store()
+        .save(
+            "default",
+            &synthetic_tokens(OffsetDateTime::now_utc() + TimeDuration::hours(1)),
+        )
+        .expect("store a sign-in");
+
+    let output = sandbox.command(&["whoami"]).output().expect("run hatid");
+
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        stderr_text(&output),
+        "error: configured server URL is not usable; run: hatid login --server <url>\n"
+    );
+    assert_eq!(stdout_text(&output), "");
+}
+
+/// A stored token whose `iss` claim carries escape sequences and a secret marker is refused with
+/// fixed text. The claim is not printed, and no control byte reaches the terminal.
+#[tokio::test]
+async fn a_hostile_issuer_claim_is_refused_without_echo() {
+    let sandbox = Sandbox::new();
+    sandbox.write_config("http://localhost:1/");
+    let hostile = token_naming("https://evil.example/\u{1b}[2J SECRET-MARKER");
+    let tokens = TokenSet {
+        access_token: hostile,
+        ..synthetic_tokens(OffsetDateTime::now_utc() + TimeDuration::hours(1))
+    };
+    sandbox
+        .token_store()
+        .save("default", &tokens)
+        .expect("store a sign-in");
+
+    let output = run(sandbox.command(&["whoami"])).await;
+
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        stderr_text(&output),
+        "error: stored token does not match the configured server; run: hatid login --server <url>\n"
+    );
+    assert_eq!(stdout_text(&output), "");
+}

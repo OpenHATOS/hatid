@@ -16,9 +16,12 @@ struct SignedOut<'a> {
 pub fn run(ctx: &Context) -> Result<(), Failure> {
     // The delete runs under the state lock. A refresh that is in flight cannot store its successor
     // after this returns, because it checks under the same lock that the sign-in is still stored.
-    let _lock = StateLock::acquire(&ctx.hatid_dir)?;
-    // Deleting a profile with no stored sign-in succeeds, so logout is safe to repeat.
-    ctx.store.delete(&ctx.profile)?;
+    // Deleting a profile with no stored sign-in succeeds, so logout is safe to repeat. The lock is
+    // released when this block ends, before anything is printed.
+    {
+        let _lock = StateLock::acquire(&ctx.hatid_dir)?;
+        ctx.store.delete(&ctx.profile)?;
+    }
     if ctx.json {
         print_json(&SignedOut {
             profile: &ctx.profile,

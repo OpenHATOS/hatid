@@ -47,11 +47,11 @@ pub async fn run(ctx: &Context, server: &str) -> Result<(), Failure> {
     })
     .await?;
 
-    let issued_by = binding::issuer_of(&tokens.access_token)?;
-    if issued_by != binding::expected_issuer(&issuer) {
-        return Err(Failure::Error(format!(
-            "the sign-in names {issued_by} as its issuer, not {issuer}; nothing was saved"
-        )));
+    if binding::issuer_of(&tokens.access_token)? != binding::expected_issuer(&issuer) {
+        return Err(Failure::Error(
+            "the sign-in was not issued by the server given to --server; nothing was saved"
+                .to_owned(),
+        ));
     }
     commit_sign_in(&*ctx.store, &ctx.hatid_dir, &ctx.profile, &tokens, &issuer)?;
 
