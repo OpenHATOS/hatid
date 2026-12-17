@@ -6,11 +6,17 @@
 FROM rust:1.100-bookworm AS builder
 WORKDIR /src
 
-# Only what cargo needs. The rest of the tree is excluded by .dockerignore.
-COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
+# Build with the image's preinstalled toolchain (Rust 1.100.x). rust-toolchain.toml is deliberately
+# not copied: its `channel = "stable"` would make rustup download a floating compiler. With
+# auto-install disabled, a toolchain that is not preinstalled fails the build instead of fetching.
+ENV RUSTUP_AUTO_INSTALL=0
+
+# Only what cargo needs. The allowlist in .dockerignore keeps everything else out of the context.
+COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 
-RUN cargo build --release --locked -p hatid-server --bin hatid-server \
+RUN rustc --version && cargo --version \
+    && cargo build --release --locked -p hatid-server --bin hatid-server \
     && install -d -o 65532 -g 65532 -m 0700 /var/lib/hatid
 
 FROM gcr.io/distroless/cc-debian12:nonroot

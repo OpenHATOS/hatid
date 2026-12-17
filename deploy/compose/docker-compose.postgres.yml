@@ -4,7 +4,9 @@
 #   docker compose -f deploy/compose/docker-compose.postgres.yml up -d --build
 #
 # The database password below is a development default. Change it before the stack is reachable
-# from anywhere else. PostgreSQL is not published to the host; only hatid is.
+# from anywhere else. PostgreSQL is not published to the host; only hatid is, and only on
+# 127.0.0.1. The server speaks plain HTTP, so for network access put a TLS-terminating reverse proxy
+# in front of it and set HATID_ISSUER to the public https URL.
 name: hatid-postgres
 
 services:
@@ -16,7 +18,9 @@ services:
       POSTGRES_PASSWORD: hatid
       POSTGRES_DB: hatid
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U hatid -d hatid"]
+      # Probe TCP on 127.0.0.1:5432 explicitly. The default pg_isready target is the Unix socket,
+      # which the entrypoint's temporary init server also answers before the real server starts.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -p 5432 -U hatid -d hatid"]
       interval: 5s
       timeout: 5s
       retries: 10
@@ -33,7 +37,7 @@ services:
       postgres:
         condition: service_healthy
     ports:
-      - "${HATID_PORT:-8080}:8080"
+      - "127.0.0.1:${HATID_PORT:-8080}:8080"
     environment:
       HATID_ISSUER: ${HATID_ISSUER:-http://localhost:8080}
       HATID_DATABASE_URL: postgres://hatid:hatid@postgres:5432/hatid
