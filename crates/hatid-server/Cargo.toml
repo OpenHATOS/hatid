@@ -1,0 +1,56 @@
+[package]
+name = "hatid-server"
+description = "OpenID Connect identity provider server for hatid"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "AGPL-3.0-only"
+repository.workspace = true
+authors.workspace = true
+
+[features]
+# Test helpers in `test_support`: a loopback server and a software passkey for its ceremonies.
+test-support = ["dep:reqwest", "dep:tempfile"]
+# The sign-in fixture in `cli_support`: the same helpers for the server and command-line tests. The
+# client library is compiled only with this feature, never with `test-support` alone.
+test-support-client = ["test-support", "hatid/client"]
+
+[dependencies]
+aes-gcm.workspace = true
+async-trait.workspace = true
+askama.workspace = true
+axum.workspace = true
+base64.workspace = true
+clap.workspace = true
+dirs.workspace = true
+hatid = { version = "0.1.0", path = "../hatid" }
+jsonwebtoken.workspace = true
+p256.workspace = true
+rand.workspace = true
+reqwest = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+sqlx = { workspace = true, features = ["macros"] }
+tempfile = { workspace = true, optional = true }
+thiserror.workspace = true
+time = { workspace = true, features = ["macros"] }
+tokio.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+url.workspace = true
+uuid.workspace = true
+webauthn-rs.workspace = true
+webauthn-rs-proto.workspace = true
+
+[dev-dependencies]
+# Integration tests run against the test helpers, so the crate enables its own feature.
+hatid-server = { path = ".", features = ["test-support", "test-support-client"] }
+# The client library's tests drive the sign-in and admin client; only test builds compile it.
+hatid = { version = "0.1.0", path = "../hatid", features = ["client"] }
+tempfile.workspace = true
+
+[lints]
+workspace = true

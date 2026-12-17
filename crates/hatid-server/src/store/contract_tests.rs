@@ -1,0 +1,2296 @@
+//! Behavior every backend must share. Each case is written once and run against SQLite and,
+//! when `HATID_TEST_POSTGRES_URL` is set, against PostgreSQL in a fresh schema.
+
+use std::str::FromStr;
+use std::sync::Arc;
+
+use hatid::{TenantId, UserId};
+use sqlx::Connection;
+use sqlx::postgres::{PgConnectOptions, PgConnection};
+use time::{Duration, OffsetDateTime};
+use uuid::Uuid;
+
+use serde_json::json;
+
+use super::{
+    AuditEvent, AuditRow, AuthCodeRow, BootstrapCompletion, CREDENTIAL_REGISTERED, CeremonyRow,
+    ClientRow, CodeBinding, DynStore, NewUser, PasskeyRow, RefreshTokenRow, SecretHash, SessionRow,
+    SigningKeyRow, StoreError, TenantRow, USERNAME_TAKEN, UserRow, hash_secret, now,
+};
+
+fn past() -> OffsetDateTime {
+    now() - Duration::hours(1)
+}
+
+fn future() -> OffsetDateTime {
+    now() + Duration::hours(1)
+}
+
+const ISSUER: &str = "https://issuer.example";
+
+async fn new_tenant(store: &DynStore, slug: &str) -> TenantRow {
+    store
+        .create_tenant(slug, ISSUER)
+        .await
+        .expect("create tenant")
+}
+
+fn new_user(username: &str) -> NewUser {
+    NewUser {
+        username: username.to_owned(),
+        email: None,
+        email_verified: false,
+        display_name: None,
+    }
+}
+
+async fn new_user_in(store: &DynStore, tenant: &TenantId, username: &str) -> UserRow {
+    store
+        .create_user(tenant, new_user(username))
+        .await
+        .expect("create user")
+}
+
+/// Registers a public client in `tenant`. Codes and refresh tokens must reference one.
+async fn new_client(store: &DynStore, tenant: &TenantId, client_id: &str) {
+    store
+        .upsert_client(
+            tenant,
+            ClientRow {
+                id: client_id.to_owned(),
+                name: "hatid CLI".to_owned(),
+                client_type: "public".to_owned(),
+                secret_hash: None,
+                redirect_uris_json: "[\"http://127.0.0.1/callback\"]".to_owned(),
+                grant_types_json: "[\"authorization_code\",\"refresh_token\"]".to_owned(),
+                scopes_json: "[\"openid\",\"offline_access\"]".to_owned(),
+                skip_consent: true,
+            },
+        )
+        .await
+        .expect("upsert client");
+}
+
+fn auth_code(
+    tenant: &TenantId,
+    user: &UserId,
+    code: &str,
+    expires_at: OffsetDateTime,
+) -> AuthCodeRow {
+    AuthCodeRow {
+        code_hash: hash_secret(code),
+        tenant_id: tenant.clone(),
+        client_id: "hatid-cli".to_owned(),
+        user_id: user.clone(),
+        redirect_uri: "http://127.0.0.1/callback".to_owned(),
+        scope: "openid".to_owned(),
+        nonce: Some("nonce-1".to_owned()),
+        code_challenge: Some("challenge-1".to_owned()),
+        auth_time: now(),
+        expires_at,
+        used_at: None,
+    }
+}
+
+async fn users_are_tenant_scoped(store: DynStore) {
+    let a = new_tenant(&store, "tenant-a").await;
+    let b = new_tenant(&store, "tenant-b").await;
+    let alice = new_user_in(&store, &a.id, "alice").await;
+
+    let in_a = store.list_users(&a.id).await.expect("list tenant a");
+    assert_eq!(in_a.len(), 1);
+    assert_eq!(in_a[0].id, alice.id);
+
+    let in_b = store.list_users(&b.id).await.expect("list tenant b");
+    assert_eq!(in_b, Vec::<UserRow>::new());
+    assert_eq!(store.count_users(&b.id).await.expect("count tenant b"), 0);
+    assert!(
+        store
+            .get_user(&b.id, &alice.id)
+            .await
+            .expect("get from tenant b")
+            .is_none()
+    );
+}
+
+async fn duplicate_username_is_conflict(store: DynStore) {
+    let a = new_tenant(&store, "tenant-a").await;
+    let b = new_tenant(&store, "tenant-b").await;
+    new_user_in(&store, &a.id, "alice").await;
+
+    let again = store.create_user(&a.id, new_user("alice")).await;
+    assert!(
+        matches!(again, Err(StoreError::Conflict(_))),
+        "duplicate username should conflict, got {again:?}"
+    );
+
+    // Usernames are unique per tenant, so tenant B may use the same name.
+    new_user_in(&store, &b.id, "alice").await;
+}
+
+/// The `user.create` event the admin API writes when `actor` creates `username` as `user`.
+fn user_create_audit(actor: UserId, user: &UserId, username: &str) -> AuditEvent {
+    AuditEvent {
+        actor: Some(actor),
+        action: "user.create".to_owned(),
+        detail: json!({ "user_id": user.to_string(), "username": username }),
+    }
+}
+
+/// The `user.create` events the store holds for `tenant`, oldest first.
+async fn user_create_events(store: &DynStore, tenant: &TenantId) -> Vec<AuditRow> {
+    store
+        .list_audit(tenant)
+        .await
+        .expect("list audit events")
+        .into_iter()
+        .filter(|event| event.action == "user.create")
+        .collect()
+}
+
+async fn create_user_audited_writes_user_and_event(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let other = new_tenant(&store, "other").await;
+    let admin = new_user_in(&store, &tenant.id, "alice").await;
+    let bob = UserId(Uuid::new_v4());
+
+    let row = store
+        .create_user_audited(
+            &tenant.id,
+            bob.clone(),
+            new_user("bob"),
+            user_create_audit(admin.id.clone(), &bob, "bob"),
+        )
+        .await
+        .expect("create bob with his audit event");
+    assert_eq!(row.id, bob);
+    assert!(
+        store
+            .get_user(&tenant.id, &bob)
+            .await
+            .expect("read bob")
+            .is_some(),
+        "bob is stored"
+    );
+
+    let events = user_create_events(&store, &tenant.id).await;
+    assert_eq!(events.len(), 1, "one user.create event: {events:?}");
+    assert_eq!(
+        events[0].actor,
+        Some(admin.id.clone()),
+        "the admin is the actor"
+    );
+    assert_eq!(events[0].tenant_id, tenant.id);
+    assert_eq!(events[0].detail["user_id"], json!(bob.to_string()));
+    assert_eq!(events[0].detail["username"], json!("bob"));
+    assert_eq!(
+        user_create_events(&store, &other.id).await,
+        Vec::<AuditRow>::new(),
+        "audit events are tenant-scoped"
+    );
+}
+
+/// An audit event whose actor is no principal makes the audited create fail on its foreign key.
+/// Nothing the create wrote may survive: not the user row, not the principal (so the same ID is
+/// still free), not the username, and not any event.
+async fn create_user_audited_rolls_back_when_audit_fails(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let admin = new_user_in(&store, &tenant.id, "alice").await;
+    let carol = UserId(Uuid::new_v4());
+
+    let unknown_actor = UserId(Uuid::new_v4());
+    let failed = store
+        .create_user_audited(
+            &tenant.id,
+            carol.clone(),
+            new_user("carol"),
+            user_create_audit(unknown_actor, &carol, "carol"),
+        )
+        .await;
+    assert!(
+        matches!(failed, Err(StoreError::Db(_))),
+        "an actor that is no principal fails the audit insert, got {failed:?}"
+    );
+    assert!(
+        store
+            .get_user(&tenant.id, &carol)
+            .await
+            .expect("read carol")
+            .is_none(),
+        "the user row rolled back"
+    );
+    let usernames: Vec<String> = store
+        .list_users(&tenant.id)
+        .await
+        .expect("list users")
+        .into_iter()
+        .map(|user| user.username)
+        .collect();
+    assert_eq!(usernames, ["alice"], "carol's username is not taken");
+    assert_eq!(
+        user_create_events(&store, &tenant.id).await,
+        Vec::<AuditRow>::new(),
+        "a failed create writes no event"
+    );
+
+    // The same ID and username are free again, so the principal rolled back as well.
+    let retried = store
+        .create_user_audited(
+            &tenant.id,
+            carol.clone(),
+            new_user("carol"),
+            user_create_audit(admin.id.clone(), &carol, "carol"),
+        )
+        .await
+        .expect("retry with a real actor");
+    assert_eq!(retried.id, carol);
+    assert_eq!(user_create_events(&store, &tenant.id).await.len(), 1);
+}
+
+/// A username that already exists is a conflict, and the refused create writes no audit event.
+async fn create_user_audited_duplicate_writes_no_event(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let admin = new_user_in(&store, &tenant.id, "alice").await;
+    let first = UserId(Uuid::new_v4());
+    store
+        .create_user_audited(
+            &tenant.id,
+            first.clone(),
+            new_user("bob"),
+            user_create_audit(admin.id.clone(), &first, "bob"),
+        )
+        .await
+        .expect("create bob");
+
+    let second = UserId(Uuid::new_v4());
+    let again = store
+        .create_user_audited(
+            &tenant.id,
+            second.clone(),
+            new_user("bob"),
+            user_create_audit(admin.id.clone(), &second, "bob"),
+        )
+        .await;
+    assert!(
+        matches!(again, Err(StoreError::Conflict(_))),
+        "a duplicate username conflicts, got {again:?}"
+    );
+
+    let events = user_create_events(&store, &tenant.id).await;
+    assert_eq!(
+        events.len(),
+        1,
+        "only the first create is audited: {events:?}"
+    );
+    assert_eq!(events[0].detail["user_id"], json!(first.to_string()));
+    assert!(
+        store
+            .get_user(&tenant.id, &second)
+            .await
+            .expect("read the refused user")
+            .is_none(),
+        "the refused user was not stored"
+    );
+}
+
+async fn membership_rejects_cross_tenant_principal(store: DynStore) {
+    let a = new_tenant(&store, "tenant-a").await;
+    let b = new_tenant(&store, "tenant-b").await;
+    let group = store
+        .ensure_group(&a.id, "hatid-admins")
+        .await
+        .expect("ensure group in tenant a");
+    let outsider = new_user_in(&store, &b.id, "mallory").await;
+
+    let added = store.add_member(&group, &outsider.id).await;
+    assert!(
+        added.is_err(),
+        "a tenant-B principal must not join a tenant-A group"
+    );
+    assert!(
+        !store
+            .is_member(&a.id, "hatid-admins", &outsider.id)
+            .await
+            .expect("is_member after rejected add")
+    );
+}
+
+async fn session_rejects_cross_tenant_user(store: DynStore) {
+    let a = new_tenant(&store, "tenant-a").await;
+    let b = new_tenant(&store, "tenant-b").await;
+    let outsider = new_user_in(&store, &b.id, "mallory").await;
+    let hash = hash_secret("session-cross");
+
+    let created = store
+        .create_session(SessionRow {
+            id_hash: hash.clone(),
+            tenant_id: a.id.clone(),
+            user_id: outsider.id.clone(),
+            created_at: now(),
+            expires_at: future(),
+        })
+        .await;
+    assert!(
+        created.is_err(),
+        "a session for a tenant-B user must not be written under tenant A"
+    );
+    assert!(
+        store
+            .get_session(&a.id, &hash)
+            .await
+            .expect("get rejected session")
+            .is_none()
+    );
+}
+
+async fn token_rejects_client_from_other_tenant(store: DynStore) {
+    let a = new_tenant(&store, "tenant-a").await;
+    let b = new_tenant(&store, "tenant-b").await;
+    new_client(&store, &b.id, "b-only").await;
+    let user = new_user_in(&store, &a.id, "alice").await;
+
+    let mut code = auth_code(&a.id, &user.id, "code-b-client", future());
+    code.client_id = "b-only".to_owned();
+    let created = store.create_auth_code(code).await;
+    assert!(
+        created.is_err(),
+        "a code for a client registered only in tenant B must be rejected"
+    );
+    assert!(
+        store
+            .consume_auth_code(&a.id, &hash_secret("code-b-client"))
+            .await
+            .expect("consume rejected code")
+            .is_none()
+    );
+
+    let refreshed = store
+        .create_refresh_token(RefreshTokenRow {
+            token_hash: hash_secret("refresh-b-client"),
+            tenant_id: a.id.clone(),
+            client_id: "b-only".to_owned(),
+            user_id: user.id.clone(),
+            scope: "openid offline_access".to_owned(),
+            auth_time: now(),
+            expires_at: future(),
+            revoked_at: None,
+        })
+        .await;
+    assert!(
+        refreshed.is_err(),
+        "a refresh token for a client registered only in tenant B must be rejected"
+    );
+}
+
+async fn auth_code_single_use(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let user = new_user_in(&store, &tenant.id, "alice").await;
+    new_client(&store, &tenant.id, "hatid-cli").await;
+    store
+        .create_auth_code(auth_code(&tenant.id, &user.id, "code-1", future()))
+        .await
+        .expect("create auth code");
+
+    let first = store
+        .consume_auth_code(&tenant.id, &hash_secret("code-1"))
+        .await
+        .expect("first consume")
+        .expect("first consume returns the code");
+    assert_eq!(first.user_id, user.id);
+    assert!(first.used_at.is_some());
+
+    let second = store
+        .consume_auth_code(&tenant.id, &hash_secret("code-1"))
+        .await
+        .expect("second consume");
+    assert!(second.is_none(), "a used code must not be returned again");
+}
+
+async fn auth_code_expired_is_none(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let user = new_user_in(&store, &tenant.id, "alice").await;
+    new_client(&store, &tenant.id, "hatid-cli").await;
+    store
+        .create_auth_code(auth_code(&tenant.id, &user.id, "code-old", past()))
+        .await
+        .expect("create auth code");
+
+    let consumed = store
+        .consume_auth_code(&tenant.id, &hash_secret("code-old"))
+        .await
+        .expect("consume expired code");
+    assert!(consumed.is_none(), "an expired code must not be returned");
+}
+
+async fn setup_token_single_use(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let hash = hash_secret("setup-1");
+    store
+        .create_setup_token(&tenant.id, &hash, future(), true)
+        .await
+        .expect("create setup token");
+
+    assert!(
+        store
+            .peek_setup_token(&tenant.id, &hash)
+            .await
+            .expect("peek before use")
+    );
+    assert!(
+        store
+            .consume_setup_token(&tenant.id, &hash)
+            .await
+            .expect("first consume")
+    );
+    assert!(
+        !store
+            .consume_setup_token(&tenant.id, &hash)
+            .await
+            .expect("second consume")
+    );
+    assert!(
+        !store
+            .peek_setup_token(&tenant.id, &hash)
+            .await
+            .expect("peek after use")
+    );
+}
+
+async fn setup_token_expired(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let hash = hash_secret("setup-old");
+    store
+        .create_setup_token(&tenant.id, &hash, past(), true)
+        .await
+        .expect("create setup token");
+
+    assert!(
+        !store
+            .peek_setup_token(&tenant.id, &hash)
+            .await
+            .expect("peek expired")
+    );
+    assert!(
+        !store
+            .consume_setup_token(&tenant.id, &hash)
+            .await
+            .expect("consume expired")
+    );
+}
+
+async fn session_expired_is_none(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let user = new_user_in(&store, &tenant.id, "alice").await;
+    store
+        .create_session(SessionRow {
+            id_hash: hash_secret("session-live"),
+            tenant_id: tenant.id.clone(),
+            user_id: user.id.clone(),
+            created_at: now(),
+            expires_at: future(),
+        })
+        .await
+        .expect("create live session");
+    store
+        .create_session(SessionRow {
+            id_hash: hash_secret("session-old"),
+            tenant_id: tenant.id.clone(),
+            user_id: user.id.clone(),
+            created_at: past() - Duration::hours(1),
+            expires_at: past(),
+        })
+        .await
+        .expect("create expired session");
+
+    let live = store
+        .get_session(&tenant.id, &hash_secret("session-live"))
+        .await
+        .expect("get live session");
+    assert!(live.is_some(), "a live session must be returned");
+    let old = store
+        .get_session(&tenant.id, &hash_secret("session-old"))
+        .await
+        .expect("get expired session");
+    assert!(old.is_none(), "an expired session must not be returned");
+}
+
+async fn ceremony_take_removes_it(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let user = new_user_in(&store, &tenant.id, "alice").await;
+    let id = Uuid::new_v4();
+    store
+        .put_ceremony(CeremonyRow {
+            id,
+            tenant_id: tenant.id.clone(),
+            kind: "register".to_owned(),
+            state_json: "{}".to_owned(),
+            user_id: Some(user.id.clone()),
+            expires_at: future(),
+        })
+        .await
+        .expect("put ceremony");
+
+    let first = store
+        .take_ceremony(&tenant.id, id)
+        .await
+        .expect("first take")
+        .expect("first take returns the ceremony");
+    assert_eq!(first.id, id);
+    assert!(
+        store
+            .take_ceremony(&tenant.id, id)
+            .await
+            .expect("second take")
+            .is_none(),
+        "a taken ceremony must be gone"
+    );
+}
+
+async fn membership_roundtrip(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let user = new_user_in(&store, &tenant.id, "alice").await;
+
+    let first = store
+        .ensure_group(&tenant.id, "hatid-admins")
+        .await
+        .expect("ensure group");
+    let second = store
+        .ensure_group(&tenant.id, "hatid-admins")
+        .await
+        .expect("ensure group again");
+    assert_eq!(first, second, "ensuring a group twice returns the same ID");
+
+    assert!(
+        !store
+            .is_member(&tenant.id, "hatid-admins", &user.id)
+            .await
+            .expect("is_member before add")
+    );
+    store
+        .add_member(&first, &user.id)
+        .await
+        .expect("add member");
+    assert!(
+        store
+            .is_member(&tenant.id, "hatid-admins", &user.id)
+            .await
+            .expect("is_member after add")
+    );
+    assert_eq!(
+        store
+            .user_groups(&tenant.id, &user.id)
+            .await
+            .expect("user groups"),
+        vec!["hatid-admins".to_owned()]
+    );
+}
+
+async fn passkey_update_sets_last_used(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let user = new_user_in(&store, &tenant.id, "alice").await;
+    store
+        .add_passkey(
+            &tenant.id,
+            PasskeyRow {
+                id: Uuid::new_v4(),
+                user_id: user.id.clone(),
+                credential_id: "cred-1".to_owned(),
+                passkey_json: "{\"counter\":1}".to_owned(),
+                name: "laptop".to_owned(),
+                created_at: now(),
+                last_used_at: None,
+            },
+        )
+        .await
+        .expect("add passkey");
+
+    let used_at = now();
+    store
+        .update_passkey(&tenant.id, "cred-1", "{\"counter\":2}", used_at)
+        .await
+        .expect("update passkey");
+
+    let passkeys = store
+        .passkeys_for_user(&tenant.id, &user.id)
+        .await
+        .expect("list passkeys");
+    assert_eq!(passkeys.len(), 1);
+    assert_eq!(passkeys[0].passkey_json, "{\"counter\":2}");
+    assert_eq!(passkeys[0].last_used_at, Some(used_at));
+}
+
+async fn passkey_update_unknown_is_not_found(store: DynStore) {
+    let a = new_tenant(&store, "tenant-a").await;
+    let b = new_tenant(&store, "tenant-b").await;
+    let user = new_user_in(&store, &a.id, "alice").await;
+    store
+        .add_passkey(
+            &a.id,
+            PasskeyRow {
+                id: Uuid::new_v4(),
+                user_id: user.id.clone(),
+                credential_id: "cred-a".to_owned(),
+                passkey_json: "{\"counter\":1}".to_owned(),
+                name: "laptop".to_owned(),
+                created_at: now(),
+                last_used_at: None,
+            },
+        )
+        .await
+        .expect("add passkey");
+
+    let used_at = now();
+    let unknown = store
+        .update_passkey(&a.id, "no-such-credential", "{\"counter\":9}", used_at)
+        .await;
+    assert!(
+        matches!(unknown, Err(StoreError::NotFound)),
+        "an unknown credential must be NotFound, got {unknown:?}"
+    );
+    let wrong_tenant = store
+        .update_passkey(&b.id, "cred-a", "{\"counter\":9}", used_at)
+        .await;
+    assert!(
+        matches!(wrong_tenant, Err(StoreError::NotFound)),
+        "another tenant's credential must be NotFound, got {wrong_tenant:?}"
+    );
+
+    let passkeys = store
+        .passkeys_for_user(&a.id, &user.id)
+        .await
+        .expect("list passkeys");
+    assert_eq!(passkeys[0].passkey_json, "{\"counter\":1}");
+    assert_eq!(passkeys[0].last_used_at, None);
+}
+
+async fn secret_hash_rejects_malformed_digest(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let canonical = hash_secret("setup-canonical");
+    let parsed = SecretHash::from_hex(canonical.as_str()).expect("a canonical digest parses");
+    assert_eq!(parsed, canonical);
+    store
+        .create_setup_token(&tenant.id, &parsed, future(), true)
+        .await
+        .expect("store a canonical digest");
+
+    // The stored row is found again by the original digest, so the round-trip is exact.
+    let again = SecretHash::from_hex(canonical.as_str()).expect("the original digest parses");
+    assert!(
+        store
+            .peek_setup_token(&tenant.id, &again)
+            .await
+            .expect("peek by the original digest"),
+        "the stored digest must be found again by the original digest"
+    );
+
+    let uppercase = canonical.as_str().to_uppercase();
+    let malformed = [
+        String::new(),
+        "not-hex".to_owned(),
+        "a".repeat(63),
+        "a".repeat(65),
+        "g".repeat(64),
+        uppercase,
+        "setup-raw-bearer-value".to_owned(),
+    ];
+    for raw in &malformed {
+        assert!(
+            matches!(SecretHash::from_hex(raw), Err(StoreError::InvalidHash)),
+            "malformed digest {raw:?} must be rejected"
+        );
+    }
+}
+
+async fn refresh_token_rotates(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let user = new_user_in(&store, &tenant.id, "alice").await;
+    new_client(&store, &tenant.id, "hatid-cli").await;
+    let hash = hash_secret("refresh-1");
+    store
+        .create_refresh_token(RefreshTokenRow {
+            token_hash: hash.clone(),
+            tenant_id: tenant.id.clone(),
+            client_id: "hatid-cli".to_owned(),
+            user_id: user.id.clone(),
+            scope: "openid offline_access".to_owned(),
+            auth_time: now(),
+            expires_at: future(),
+            revoked_at: None,
+        })
+        .await
+        .expect("create refresh token");
+
+    let first = store
+        .consume_refresh_token(&tenant.id, &hash)
+        .await
+        .expect("first consume");
+    assert!(first.is_some(), "the first use rotates the token");
+    let second = store
+        .consume_refresh_token(&tenant.id, &hash)
+        .await
+        .expect("second consume");
+    assert!(
+        second.is_none(),
+        "a rotated token must not be accepted again"
+    );
+}
+
+/// A fresh SQLite database that exists only for one test.
+async fn sqlite_store() -> Option<DynStore> {
+    let store = super::sqlite::SqliteStore::in_memory()
+        .await
+        .expect("open in-memory SQLite");
+    Some(Arc::new(store))
+}
+
+/// Creates a fresh PostgreSQL schema for one test and returns its name.
+async fn create_postgres_schema(url: &str) -> String {
+    let schema = format!("t_{}", Uuid::new_v4().simple());
+    let mut admin = PgConnection::connect(url)
+        .await
+        .expect("connect to test PostgreSQL");
+    // `schema` is `t_` plus a UUID generated just above, so it cannot carry SQL.
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        .execute(&mut admin)
+        .await
+        .expect("create test schema");
+    schema
+}
+
+/// A fresh PostgreSQL schema for one test, or `None` when no test server is configured.
+async fn postgres_store() -> Option<DynStore> {
+    let Ok(url) = std::env::var("HATID_TEST_POSTGRES_URL") else {
+        eprintln!("skipping PostgreSQL contract tests: HATID_TEST_POSTGRES_URL is not set");
+        return None;
+    };
+    let schema = create_postgres_schema(&url).await;
+
+    let options = PgConnectOptions::from_str(&url)
+        .expect("valid test PostgreSQL URL")
+        .options([("search_path", schema.as_str())]);
+    let store = super::postgres::PgStore::connect_with(options)
+        .await
+        .expect("open PostgreSQL store");
+    Some(Arc::new(store))
+}
+
+async fn duplicate_tenant_slug_is_conflict(store: DynStore) {
+    new_tenant(&store, "default").await;
+    let err = store
+        .create_tenant("default", "https://other.example")
+        .await
+        .expect_err("a second default tenant must be refused");
+    assert!(matches!(err, StoreError::Conflict(_)), "{err:?}");
+}
+
+async fn set_issuer_if_unlocked_respects_lock(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    assert!(
+        store
+            .set_issuer_if_unlocked(&tenant.id, "https://moved.example")
+            .await
+            .expect("unlocked update")
+    );
+
+    store.lock_issuer(&tenant.id).await.expect("lock issuer");
+    assert!(
+        !store
+            .set_issuer_if_unlocked(&tenant.id, "https://again.example")
+            .await
+            .expect("locked update")
+    );
+    let current = store
+        .default_tenant()
+        .await
+        .expect("read tenant")
+        .expect("tenant exists");
+    assert_eq!(current.issuer, "https://moved.example");
+    assert!(current.issuer_locked);
+}
+
+fn signing_key(tenant: &TenantId, kid: &str) -> SigningKeyRow {
+    SigningKeyRow {
+        kid: kid.to_owned(),
+        tenant_id: tenant.clone(),
+        alg: "ES256".to_owned(),
+        sealed_private_key: vec![1, 2, 3],
+        public_jwk_json: "{}".to_owned(),
+        created_at: now(),
+        retired_at: None,
+    }
+}
+
+async fn add_signing_key_if_none_inserts_once(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    assert!(
+        store
+            .add_signing_key_if_none(signing_key(&tenant.id, "kid-a"))
+            .await
+            .expect("first insert")
+    );
+    assert!(
+        !store
+            .add_signing_key_if_none(signing_key(&tenant.id, "kid-b"))
+            .await
+            .expect("second insert")
+    );
+    let keys = store
+        .active_signing_keys(&tenant.id)
+        .await
+        .expect("list keys");
+    assert_eq!(keys.len(), 1);
+    assert_eq!(keys[0].kid, "kid-a");
+
+    // Rotation still adds a key next to the active one.
+    store
+        .add_signing_key(signing_key(&tenant.id, "kid-c"))
+        .await
+        .expect("rotation insert");
+    assert_eq!(
+        store
+            .active_signing_keys(&tenant.id)
+            .await
+            .expect("list keys")
+            .len(),
+        2
+    );
+}
+
+/// Expands the contract case list as `#[tokio::test]` functions in the calling module. The list
+/// is written here once; each backend module invokes this macro with its own constructor.
+/// A case is skipped (passes with a notice) when the constructor returns `None`.
+fn passkey_for(user: &UserId, credential_id: &str) -> PasskeyRow {
+    PasskeyRow {
+        id: Uuid::new_v4(),
+        user_id: UserId(user.0),
+        credential_id: credential_id.to_owned(),
+        passkey_json: "{}".to_owned(),
+        name: "test passkey".to_owned(),
+        created_at: now(),
+        last_used_at: None,
+    }
+}
+
+fn completion_for(user: &UserId, username: &str, credential_id: &str) -> BootstrapCompletion {
+    BootstrapCompletion {
+        expected_issuer: ISSUER.to_owned(),
+        username: username.to_owned(),
+        display_name: None,
+        passkey: passkey_for(user, credential_id),
+        admin_group: "hatid-admins".to_owned(),
+        audit_action: "admin.bootstrap".to_owned(),
+        audit_detail: serde_json::json!({ "username": username }),
+    }
+}
+
+async fn complete_bootstrap_commits_every_write(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let hash = hash_secret("setup-commit");
+    store
+        .create_setup_token(&tenant.id, &hash, future(), true)
+        .await
+        .expect("create setup token");
+    let admin = UserId(Uuid::new_v4());
+
+    let created = store
+        .complete_bootstrap(
+            &tenant.id,
+            &hash,
+            completion_for(&admin, "alice", "cred-alice"),
+        )
+        .await
+        .expect("complete setup")
+        .expect("the setup token was usable");
+
+    assert_eq!(created.id, admin);
+    assert_eq!(created.username, "alice");
+    assert!(
+        store
+            .is_member(&tenant.id, "hatid-admins", &admin)
+            .await
+            .expect("membership")
+    );
+    assert_eq!(
+        store
+            .passkeys_for_user(&tenant.id, &admin)
+            .await
+            .expect("passkeys")
+            .len(),
+        1
+    );
+    let tenant_row = store
+        .default_tenant()
+        .await
+        .expect("read tenant")
+        .expect("the tenant exists");
+    assert!(tenant_row.issuer_locked);
+    assert!(
+        !store
+            .peek_setup_token(&tenant.id, &hash)
+            .await
+            .expect("peek after use")
+    );
+}
+
+async fn complete_bootstrap_rolls_back_on_duplicate_credential(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let hash = hash_secret("setup-duplicate");
+    store
+        .create_setup_token(&tenant.id, &hash, future(), true)
+        .await
+        .expect("create setup token");
+    // Another user already holds the credential ID the new administrator will register. The
+    // passkey insert fails after the user, the admin membership and the token have been written.
+    let other = new_user_in(&store, &tenant.id, "bob").await;
+    store
+        .add_passkey(&tenant.id, passkey_for(&other.id, "cred-shared"))
+        .await
+        .expect("seed a passkey");
+    let admin = UserId(Uuid::new_v4());
+
+    let err = store
+        .complete_bootstrap(
+            &tenant.id,
+            &hash,
+            completion_for(&admin, "alice", "cred-shared"),
+        )
+        .await
+        .expect_err("the credential is already registered");
+    assert!(
+        matches!(&err, StoreError::Conflict(message) if message == CREDENTIAL_REGISTERED),
+        "{err:?}"
+    );
+
+    assert!(
+        store
+            .peek_setup_token(&tenant.id, &hash)
+            .await
+            .expect("peek after rollback"),
+        "the setup token is still usable"
+    );
+    assert!(
+        store
+            .get_user(&tenant.id, &admin)
+            .await
+            .expect("lookup")
+            .is_none(),
+        "no administrator was created"
+    );
+    assert!(
+        !store
+            .default_tenant()
+            .await
+            .expect("read tenant")
+            .expect("the tenant exists")
+            .issuer_locked,
+        "the issuer stays unlocked"
+    );
+
+    let retry = store
+        .complete_bootstrap(
+            &tenant.id,
+            &hash,
+            completion_for(&admin, "alice", "cred-alice"),
+        )
+        .await
+        .expect("retry setup")
+        .expect("the setup token is still usable");
+    assert_eq!(retry.username, "alice");
+}
+
+async fn complete_bootstrap_rolls_back_on_taken_username(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let hash = hash_secret("setup-taken");
+    store
+        .create_setup_token(&tenant.id, &hash, future(), true)
+        .await
+        .expect("create setup token");
+    new_user_in(&store, &tenant.id, "bob").await;
+    let admin = UserId(Uuid::new_v4());
+
+    let err = store
+        .complete_bootstrap(&tenant.id, &hash, completion_for(&admin, "bob", "cred-bob"))
+        .await
+        .expect_err("the username is taken");
+    assert!(
+        matches!(&err, StoreError::Conflict(message) if message == USERNAME_TAKEN),
+        "{err:?}"
+    );
+    assert!(
+        store
+            .peek_setup_token(&tenant.id, &hash)
+            .await
+            .expect("peek after rollback")
+    );
+    let passkeys = store
+        .passkeys_for_user(&tenant.id, &admin)
+        .await
+        .expect("passkeys");
+    assert_eq!(passkeys.len(), 0, "the failed setup stored no passkey");
+}
+
+async fn complete_bootstrap_refuses_spent_token(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let hash = hash_secret("setup-spent");
+    store
+        .create_setup_token(&tenant.id, &hash, future(), true)
+        .await
+        .expect("create setup token");
+    assert!(
+        store
+            .consume_setup_token(&tenant.id, &hash)
+            .await
+            .expect("spend the token")
+    );
+    let admin = UserId(Uuid::new_v4());
+
+    let outcome = store
+        .complete_bootstrap(
+            &tenant.id,
+            &hash,
+            completion_for(&admin, "alice", "cred-alice"),
+        )
+        .await
+        .expect("a spent token is not an error");
+    assert!(outcome.is_none(), "a spent token completes nothing");
+    assert!(
+        store
+            .get_user(&tenant.id, &admin)
+            .await
+            .expect("lookup")
+            .is_none()
+    );
+    assert!(
+        !store
+            .default_tenant()
+            .await
+            .expect("read tenant")
+            .expect("the tenant exists")
+            .issuer_locked
+    );
+}
+
+fn refresh_token(tenant: &TenantId, user: &UserId, raw: &str) -> RefreshTokenRow {
+    RefreshTokenRow {
+        token_hash: hash_secret(raw),
+        tenant_id: tenant.clone(),
+        client_id: "hatid-cli".to_owned(),
+        user_id: user.clone(),
+        scope: "openid offline_access".to_owned(),
+        auth_time: now(),
+        expires_at: future(),
+        revoked_at: None,
+    }
+}
+
+fn issued_audit(user: &UserId) -> AuditEvent {
+    AuditEvent {
+        actor: Some(user.clone()),
+        action: "token.issued".to_owned(),
+        detail: json!({ "client_id": "hatid-cli" }),
+    }
+}
+
+/// An audit event whose actor is not a principal, so the insert fails on its foreign key.
+fn unknown_actor_audit() -> AuditEvent {
+    AuditEvent {
+        actor: Some(UserId(Uuid::new_v4())),
+        action: "token.issued".to_owned(),
+        detail: json!({ "client_id": "hatid-cli" }),
+    }
+}
+
+const REDIRECT: &str = "http://127.0.0.1/callback";
+
+async fn redeem_binds_client_redirect_and_challenge(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let user = new_user_in(&store, &tenant.id, "alice").await;
+    new_client(&store, &tenant.id, "hatid-cli").await;
+    store
+        .create_auth_code(auth_code(&tenant.id, &user.id, "code-bound", future()))
+        .await
+        .expect("create auth code");
+    let hash = hash_secret("code-bound");
+    let good = CodeBinding {
+        client_id: "hatid-cli",
+        redirect_uri: REDIRECT,
+        challenge: Some("challenge-1"),
+    };
+
+    // Each mismatch returns nothing and leaves the code redeemable.
+    let mismatches = [
+        CodeBinding {
+            client_id: "other",
+            ..good
+        },
+        CodeBinding {
+            redirect_uri: "http://127.0.0.1:9/callback",
+            ..good
+        },
+        CodeBinding {
+            challenge: Some("challenge-2"),
+            ..good
+        },
+        CodeBinding {
+            challenge: None,
+            ..good
+        },
+    ];
+    for binding in mismatches {
+        let refused = store
+            .redeem_auth_code(&tenant.id, &hash, binding, None, issued_audit(&user.id))
+            .await
+            .expect("a mismatch is not a database error");
+        assert!(refused.is_none(), "{binding:?} must not redeem the code");
+        assert!(
+            store
+                .peek_auth_code(&tenant.id, &hash)
+                .await
+                .expect("peek after a mismatch")
+                .is_some(),
+            "a mismatch spends nothing"
+        );
+    }
+
+    let redeemed = store
+        .redeem_auth_code(&tenant.id, &hash, good, None, issued_audit(&user.id))
+        .await
+        .expect("redeem with the right binding")
+        .expect("the right binding redeems the code");
+    assert_eq!(redeemed.user_id, user.id);
+    assert!(
+        store
+            .peek_auth_code(&tenant.id, &hash)
+            .await
+            .expect("peek after redeem")
+            .is_none(),
+        "the redeemed code is spent"
+    );
+    assert!(
+        store
+            .redeem_auth_code(&tenant.id, &hash, good, None, issued_audit(&user.id))
+            .await
+            .expect("second redeem")
+            .is_none(),
+        "a spent code never redeems again"
+    );
+}
+
+async fn unchallenged_code_refuses_a_verifier(store: DynStore) {
+    // A code issued without a challenge (a confidential client's) is bound to no verifier, so a
+    // redemption that carries one is refused and spends nothing. Without one, it redeems.
+    let tenant = new_tenant(&store, "default").await;
+    let user = new_user_in(&store, &tenant.id, "alice").await;
+    new_client(&store, &tenant.id, "hatid-cli").await;
+    let mut code = auth_code(&tenant.id, &user.id, "code-none", future());
+    code.code_challenge = None;
+    store
+        .create_auth_code(code)
+        .await
+        .expect("create auth code");
+    let redeem = |challenge| {
+        let store = store.clone();
+        let tenant = tenant.id.clone();
+        let audit = issued_audit(&user.id);
+        async move {
+            store
+                .redeem_auth_code(
+                    &tenant,
+                    &hash_secret("code-none"),
+                    CodeBinding {
+                        client_id: "hatid-cli",
+                        redirect_uri: REDIRECT,
+                        challenge,
+                    },
+                    None,
+                    audit,
+                )
+                .await
+                .expect("redeem")
+        }
+    };
+    assert!(
+        redeem(Some("challenge-1")).await.is_none(),
+        "a challenge never matches an unchallenged code"
+    );
+    assert!(
+        redeem(None).await.is_some(),
+        "the refusal spent nothing, so the code still redeems"
+    );
+}
+
+async fn redeem_failure_keeps_the_code(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let user = new_user_in(&store, &tenant.id, "alice").await;
+    new_client(&store, &tenant.id, "hatid-cli").await;
+    store
+        .create_auth_code(auth_code(&tenant.id, &user.id, "code-retry", future()))
+        .await
+        .expect("create auth code");
+    let hash = hash_secret("code-retry");
+    let origin = store
+        .peek_auth_code(&tenant.id, &hash)
+        .await
+        .expect("peek")
+        .expect("the code is redeemable");
+    let binding = CodeBinding {
+        client_id: "hatid-cli",
+        redirect_uri: REDIRECT,
+        challenge: Some("challenge-1"),
+    };
+
+    // A successor whose hash is already stored fails its insert, so the redemption rolls back.
+    store
+        .create_refresh_token(code_continuation(&origin, "refresh-taken"))
+        .await
+        .expect("seed a refresh token");
+    let clash = store
+        .redeem_auth_code(
+            &tenant.id,
+            &hash,
+            binding,
+            Some(code_continuation(&origin, "refresh-taken")),
+            issued_audit(&user.id),
+        )
+        .await;
+    assert!(
+        clash.is_err(),
+        "the duplicate successor must fail: {clash:?}"
+    );
+    assert!(
+        store
+            .peek_auth_code(&tenant.id, &hash)
+            .await
+            .expect("peek")
+            .is_some(),
+        "the failed redemption leaves the code unspent"
+    );
+
+    // An audit event that cannot be written fails the same way.
+    let bad_audit = store
+        .redeem_auth_code(
+            &tenant.id,
+            &hash,
+            binding,
+            Some(code_continuation(&origin, "refresh-unwritten")),
+            unknown_actor_audit(),
+        )
+        .await;
+    assert!(
+        bad_audit.is_err(),
+        "the unknown actor must fail: {bad_audit:?}"
+    );
+    assert!(
+        store
+            .peek_auth_code(&tenant.id, &hash)
+            .await
+            .expect("peek")
+            .is_some(),
+        "a failed audit leaves the code unspent"
+    );
+    assert!(
+        store
+            .peek_refresh_token(&tenant.id, &hash_secret("refresh-unwritten"))
+            .await
+            .expect("peek the rolled-back successor")
+            .is_none(),
+        "a failed audit rolls back the successor too"
+    );
+
+    let retry = store
+        .redeem_auth_code(
+            &tenant.id,
+            &hash,
+            binding,
+            Some(code_continuation(&origin, "refresh-fresh")),
+            issued_audit(&user.id),
+        )
+        .await
+        .expect("retry")
+        .expect("the retry redeems the code");
+    assert_eq!(retry.user_id, user.id);
+    assert!(
+        store
+            .peek_refresh_token(&tenant.id, &hash_secret("refresh-fresh"))
+            .await
+            .expect("peek the successor")
+            .is_some(),
+        "the retry stored its successor"
+    );
+}
+
+/// The successor that a redemption of `origin` may store: the same tenant, client, user, scope and
+/// auth time as the code, with a fresh token value and expiry.
+fn code_continuation(origin: &AuthCodeRow, raw: &str) -> RefreshTokenRow {
+    RefreshTokenRow {
+        token_hash: hash_secret(raw),
+        tenant_id: origin.tenant_id.clone(),
+        client_id: origin.client_id.clone(),
+        user_id: origin.user_id.clone(),
+        scope: origin.scope.clone(),
+        auth_time: origin.auth_time,
+        expires_at: future(),
+        revoked_at: None,
+    }
+}
+
+/// One successor per field a redemption must keep, each differing from `origin` in exactly that
+/// field.
+fn code_mismatched_successors(origin: &AuthCodeRow) -> Vec<(&'static str, RefreshTokenRow)> {
+    vec![
+        (
+            "tenant",
+            RefreshTokenRow {
+                tenant_id: TenantId(Uuid::new_v4()),
+                ..code_continuation(origin, "c-tenant")
+            },
+        ),
+        (
+            "client",
+            RefreshTokenRow {
+                client_id: "other-client".to_owned(),
+                ..code_continuation(origin, "c-client")
+            },
+        ),
+        (
+            "user",
+            RefreshTokenRow {
+                user_id: UserId(Uuid::new_v4()),
+                ..code_continuation(origin, "c-user")
+            },
+        ),
+        (
+            "scope",
+            RefreshTokenRow {
+                scope: "openid profile".to_owned(),
+                ..code_continuation(origin, "c-scope")
+            },
+        ),
+        (
+            "auth_time",
+            RefreshTokenRow {
+                auth_time: origin.auth_time - Duration::seconds(1),
+                ..code_continuation(origin, "c-auth")
+            },
+        ),
+        (
+            "revoked",
+            RefreshTokenRow {
+                revoked_at: Some(now()),
+                ..code_continuation(origin, "c-revoked")
+            },
+        ),
+        (
+            "expired",
+            RefreshTokenRow {
+                expires_at: past(),
+                ..code_continuation(origin, "c-expired")
+            },
+        ),
+    ]
+}
+
+/// A redemption whose successor does not continue the code is refused. The code stays redeemable
+/// and no successor is stored. A continuing successor then redeems the code and is stored.
+async fn redeem_successor_must_continue_the_code(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let user = new_user_in(&store, &tenant.id, "alice").await;
+    new_client(&store, &tenant.id, "hatid-cli").await;
+    store
+        .create_auth_code(auth_code(&tenant.id, &user.id, "code-bound", future()))
+        .await
+        .expect("create auth code");
+    let hash = hash_secret("code-bound");
+    let origin = store
+        .peek_auth_code(&tenant.id, &hash)
+        .await
+        .expect("peek")
+        .expect("the code is redeemable");
+    let binding = CodeBinding {
+        client_id: "hatid-cli",
+        redirect_uri: REDIRECT,
+        challenge: Some("challenge-1"),
+    };
+
+    for (field, successor) in code_mismatched_successors(&origin) {
+        let successor_hash = successor.token_hash.clone();
+        let refused = store
+            .redeem_auth_code(
+                &tenant.id,
+                &hash,
+                binding,
+                Some(successor),
+                issued_audit(&user.id),
+            )
+            .await
+            .expect("a mismatched successor is refused, not a database error");
+        assert!(
+            refused.is_none(),
+            "a successor with a different {field} must not redeem"
+        );
+        assert!(
+            store
+                .peek_auth_code(&tenant.id, &hash)
+                .await
+                .expect("peek")
+                .is_some(),
+            "a refused {field} leaves the code redeemable"
+        );
+        assert!(
+            store
+                .peek_refresh_token(&tenant.id, &successor_hash)
+                .await
+                .expect("peek")
+                .is_none(),
+            "a refused {field} stores no successor"
+        );
+    }
+
+    let redeemed = store
+        .redeem_auth_code(
+            &tenant.id,
+            &hash,
+            binding,
+            Some(code_continuation(&origin, "c-valid")),
+            issued_audit(&user.id),
+        )
+        .await
+        .expect("a valid redemption")
+        .expect("a continuing successor redeems the code");
+    assert_eq!(redeemed.user_id, user.id);
+    assert!(
+        store
+            .peek_refresh_token(&tenant.id, &hash_secret("c-valid"))
+            .await
+            .expect("peek")
+            .is_some(),
+        "the continuing successor is stored"
+    );
+}
+
+/// The successor that continues `origin`: the same tenant, client, user, scope and auth time, with
+/// a fresh token value and expiry.
+fn continuation(origin: &RefreshTokenRow, raw: &str) -> RefreshTokenRow {
+    RefreshTokenRow {
+        token_hash: hash_secret(raw),
+        tenant_id: origin.tenant_id.clone(),
+        client_id: origin.client_id.clone(),
+        user_id: origin.user_id.clone(),
+        scope: origin.scope.clone(),
+        auth_time: origin.auth_time,
+        expires_at: future(),
+        revoked_at: None,
+    }
+}
+
+/// Reads a stored refresh token back, so a successor can be built from the row the store holds.
+async fn stored_refresh(store: &DynStore, tenant: &TenantId, raw: &str) -> RefreshTokenRow {
+    store
+        .peek_refresh_token(tenant, &hash_secret(raw))
+        .await
+        .expect("peek")
+        .expect("the token is current")
+}
+
+/// After the rolled-back attempts, a retry succeeds. The old token is then spent, a replay of it
+/// fails, and the retry's successor is the current token.
+async fn retry_after_rollback_then_replay(
+    store: &DynStore,
+    tenant: &TenantId,
+    user: &UserId,
+    origin: &RefreshTokenRow,
+    old: &SecretHash,
+) {
+    let retry = store
+        .rotate_refresh_token(
+            tenant,
+            old,
+            "hatid-cli",
+            Some(continuation(origin, "refresh-retry")),
+            issued_audit(user),
+        )
+        .await
+        .expect("retry the rotation")
+        .expect("the retry rotates the token");
+    assert_eq!(retry.user_id, *user);
+    assert!(
+        store
+            .peek_refresh_token(tenant, old)
+            .await
+            .expect("peek")
+            .is_none(),
+        "the rotated token is spent"
+    );
+    let replay = store
+        .rotate_refresh_token(
+            tenant,
+            old,
+            "hatid-cli",
+            Some(continuation(origin, "refresh-replay")),
+            issued_audit(user),
+        )
+        .await
+        .expect("replay the old token");
+    assert!(replay.is_none(), "reusing the old token fails");
+    assert!(
+        store
+            .peek_refresh_token(tenant, &hash_secret("refresh-retry"))
+            .await
+            .expect("peek")
+            .is_some(),
+        "the retry's successor is the current token"
+    );
+}
+
+async fn rotation_checks_client_and_keeps_old_token_on_failure(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let user = new_user_in(&store, &tenant.id, "alice").await;
+    new_client(&store, &tenant.id, "hatid-cli").await;
+    store
+        .create_refresh_token(refresh_token(&tenant.id, &user.id, "refresh-old"))
+        .await
+        .expect("create refresh token");
+    let old = hash_secret("refresh-old");
+    let origin = stored_refresh(&store, &tenant.id, "refresh-old").await;
+
+    let wrong_client = store
+        .rotate_refresh_token(
+            &tenant.id,
+            &old,
+            "other-client",
+            Some(continuation(&origin, "refresh-wrong")),
+            issued_audit(&user.id),
+        )
+        .await
+        .expect("a wrong client is not a database error");
+    assert!(
+        wrong_client.is_none(),
+        "another client cannot rotate the token"
+    );
+    assert!(
+        store
+            .peek_refresh_token(&tenant.id, &old)
+            .await
+            .expect("peek")
+            .is_some(),
+        "the wrong client spends nothing"
+    );
+
+    store
+        .create_refresh_token(refresh_token(&tenant.id, &user.id, "refresh-taken"))
+        .await
+        .expect("seed a refresh token");
+    let clash = store
+        .rotate_refresh_token(
+            &tenant.id,
+            &old,
+            "hatid-cli",
+            Some(continuation(&origin, "refresh-taken")),
+            issued_audit(&user.id),
+        )
+        .await;
+    assert!(
+        clash.is_err(),
+        "the duplicate successor must fail: {clash:?}"
+    );
+    assert!(
+        store
+            .peek_refresh_token(&tenant.id, &old)
+            .await
+            .expect("peek")
+            .is_some(),
+        "a failed successor insert leaves the old token usable"
+    );
+
+    let bad_audit = store
+        .rotate_refresh_token(
+            &tenant.id,
+            &old,
+            "hatid-cli",
+            Some(continuation(&origin, "refresh-unwritten")),
+            unknown_actor_audit(),
+        )
+        .await;
+    assert!(
+        bad_audit.is_err(),
+        "the unknown actor must fail: {bad_audit:?}"
+    );
+    assert!(
+        store
+            .peek_refresh_token(&tenant.id, &old)
+            .await
+            .expect("peek")
+            .is_some(),
+        "a failed audit leaves the old token usable"
+    );
+    assert!(
+        store
+            .peek_refresh_token(&tenant.id, &hash_secret("refresh-unwritten"))
+            .await
+            .expect("peek")
+            .is_none(),
+        "a failed audit rolls back the successor"
+    );
+
+    retry_after_rollback_then_replay(&store, &tenant.id, &user.id, &origin, &old).await;
+}
+
+/// One successor per field a rotation must keep, each differing from `origin` in exactly that field.
+fn mismatched_successors(origin: &RefreshTokenRow) -> Vec<(&'static str, RefreshTokenRow)> {
+    vec![
+        (
+            "tenant",
+            RefreshTokenRow {
+                tenant_id: TenantId(Uuid::new_v4()),
+                ..continuation(origin, "s-tenant")
+            },
+        ),
+        (
+            "client",
+            RefreshTokenRow {
+                client_id: "other-client".to_owned(),
+                ..continuation(origin, "s-client")
+            },
+        ),
+        (
+            "user",
+            RefreshTokenRow {
+                user_id: UserId(Uuid::new_v4()),
+                ..continuation(origin, "s-user")
+            },
+        ),
+        (
+            "scope",
+            RefreshTokenRow {
+                scope: "openid".to_owned(),
+                ..continuation(origin, "s-scope")
+            },
+        ),
+        (
+            "auth_time",
+            RefreshTokenRow {
+                auth_time: origin.auth_time - Duration::seconds(1),
+                ..continuation(origin, "s-auth")
+            },
+        ),
+        (
+            "revoked",
+            RefreshTokenRow {
+                revoked_at: Some(now()),
+                ..continuation(origin, "s-revoked")
+            },
+        ),
+        (
+            "expired",
+            RefreshTokenRow {
+                expires_at: past(),
+                ..continuation(origin, "s-expired")
+            },
+        ),
+    ]
+}
+
+/// A successor must continue the token it replaces. A mismatch in any bound field, a revoked or
+/// expired successor, or a successor for another tenant is refused without spending the old token
+/// or storing anything.
+async fn rotation_successor_must_continue_the_token(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let user = new_user_in(&store, &tenant.id, "alice").await;
+    new_client(&store, &tenant.id, "hatid-cli").await;
+    store
+        .create_refresh_token(refresh_token(&tenant.id, &user.id, "refresh-bound"))
+        .await
+        .expect("create refresh token");
+    let old = hash_secret("refresh-bound");
+    let origin = stored_refresh(&store, &tenant.id, "refresh-bound").await;
+
+    let mismatches = mismatched_successors(&origin);
+    for (field, successor) in mismatches {
+        let successor_hash = successor.token_hash.clone();
+        let refused = store
+            .rotate_refresh_token(
+                &tenant.id,
+                &old,
+                "hatid-cli",
+                Some(successor),
+                issued_audit(&user.id),
+            )
+            .await
+            .expect("a mismatched successor is refused, not a database error");
+        assert!(
+            refused.is_none(),
+            "a successor with a different {field} must not rotate"
+        );
+        assert!(
+            store
+                .peek_refresh_token(&tenant.id, &old)
+                .await
+                .expect("peek")
+                .is_some(),
+            "a refused {field} leaves the old token usable"
+        );
+        assert!(
+            store
+                .peek_refresh_token(&tenant.id, &successor_hash)
+                .await
+                .expect("peek")
+                .is_none(),
+            "a refused {field} stores no successor"
+        );
+    }
+
+    let rotated = store
+        .rotate_refresh_token(
+            &tenant.id,
+            &old,
+            "hatid-cli",
+            Some(continuation(&origin, "s-valid")),
+            issued_audit(&user.id),
+        )
+        .await
+        .expect("a valid successor")
+        .expect("a continuing successor rotates the token");
+    assert_eq!(rotated.client_id, "hatid-cli");
+    assert!(
+        store
+            .peek_refresh_token(&tenant.id, &hash_secret("s-valid"))
+            .await
+            .expect("peek")
+            .is_some(),
+        "the continuing successor is current"
+    );
+}
+
+/// Two requests peek the same token before either rotates. The rotations run one after the other,
+/// so the second finds the token already revoked, and only the first may succeed.
+async fn rotation_replay_has_one_winner(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let user = new_user_in(&store, &tenant.id, "alice").await;
+    new_client(&store, &tenant.id, "hatid-cli").await;
+    store
+        .create_refresh_token(refresh_token(&tenant.id, &user.id, "refresh-old"))
+        .await
+        .expect("create refresh token");
+    let old = hash_secret("refresh-old");
+    let origin = stored_refresh(&store, &tenant.id, "refresh-old").await;
+
+    assert!(
+        store
+            .peek_refresh_token(&tenant.id, &old)
+            .await
+            .expect("peek")
+            .is_some()
+    );
+    assert!(
+        store
+            .peek_refresh_token(&tenant.id, &old)
+            .await
+            .expect("peek")
+            .is_some()
+    );
+    let winner = store
+        .rotate_refresh_token(
+            &tenant.id,
+            &old,
+            "hatid-cli",
+            Some(continuation(&origin, "refresh-next")),
+            issued_audit(&user.id),
+        )
+        .await
+        .expect("rotate")
+        .expect("the first rotation wins");
+    assert_eq!(winner.client_id, "hatid-cli");
+    let loser = store
+        .rotate_refresh_token(
+            &tenant.id,
+            &old,
+            "hatid-cli",
+            Some(continuation(&origin, "refresh-loser")),
+            issued_audit(&user.id),
+        )
+        .await
+        .expect("rotate again");
+    assert!(
+        loser.is_none(),
+        "the second rotation of the same token is refused"
+    );
+    assert!(
+        store
+            .peek_refresh_token(&tenant.id, &hash_secret("refresh-loser"))
+            .await
+            .expect("peek")
+            .is_none(),
+        "a refused rotation stores no successor"
+    );
+    assert!(
+        store
+            .peek_refresh_token(&tenant.id, &hash_secret("refresh-next"))
+            .await
+            .expect("peek")
+            .is_some(),
+        "the winning successor is current"
+    );
+}
+
+/// The audit action names recorded for the tenant, oldest first.
+async fn audit_actions(store: &DynStore, tenant: &TenantId) -> Vec<String> {
+    store
+        .list_audit(tenant)
+        .await
+        .expect("list audit")
+        .into_iter()
+        .map(|event| event.action)
+        .collect()
+}
+
+/// Asserts that a refused completion left nothing behind: no user, membership, passkey or audit
+/// event, and the issuer lock as given.
+async fn assert_nothing_written(
+    store: &DynStore,
+    tenant: &TenantId,
+    admin: &UserId,
+    locked: bool,
+    audit_before: usize,
+) {
+    assert!(
+        store
+            .get_user(tenant, admin)
+            .await
+            .expect("lookup")
+            .is_none(),
+        "no administrator was created"
+    );
+    assert!(
+        !store
+            .is_member(tenant, "hatid-admins", admin)
+            .await
+            .expect("membership"),
+        "no membership was written"
+    );
+    assert!(
+        store
+            .passkeys_for_user(tenant, admin)
+            .await
+            .expect("passkeys")
+            .is_empty(),
+        "no passkey was written"
+    );
+    assert_eq!(
+        audit_actions(store, tenant).await.len(),
+        audit_before,
+        "no audit event was written"
+    );
+    assert_eq!(
+        store
+            .default_tenant()
+            .await
+            .expect("read tenant")
+            .expect("the tenant exists")
+            .issuer_locked,
+        locked
+    );
+}
+
+async fn automatic_setup_token_is_dead_after_first_admin(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let first = hash_secret("setup-auto-1");
+    let second = hash_secret("setup-auto-2");
+    for hash in [&first, &second] {
+        store
+            .create_setup_token(&tenant.id, hash, future(), true)
+            .await
+            .expect("create automatic token");
+    }
+    let alice = UserId(Uuid::new_v4());
+    store
+        .complete_bootstrap(
+            &tenant.id,
+            &first,
+            completion_for(&alice, "alice", "cred-alice"),
+        )
+        .await
+        .expect("first completion")
+        .expect("the first automatic token completes setup");
+    let audit_before = audit_actions(&store, &tenant.id).await.len();
+
+    let bob = UserId(Uuid::new_v4());
+    let outcome = store
+        .complete_bootstrap(&tenant.id, &second, completion_for(&bob, "bob", "cred-bob"))
+        .await
+        .expect("a stale automatic token is not an error");
+    assert!(outcome.is_none(), "the second automatic link is dead");
+    assert_nothing_written(&store, &tenant.id, &bob, true, audit_before).await;
+    assert!(
+        store
+            .peek_setup_token(&tenant.id, &second)
+            .await
+            .expect("peek after rollback"),
+        "the refused completion did not consume the token"
+    );
+}
+
+async fn recovery_setup_token_works_after_bootstrap(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let first = hash_secret("setup-auto");
+    let recovery = hash_secret("setup-recovery");
+    store
+        .create_setup_token(&tenant.id, &first, future(), true)
+        .await
+        .expect("create automatic token");
+    let alice = UserId(Uuid::new_v4());
+    store
+        .complete_bootstrap(
+            &tenant.id,
+            &first,
+            completion_for(&alice, "alice", "cred-alice"),
+        )
+        .await
+        .expect("first completion")
+        .expect("the automatic token completes setup");
+
+    store
+        .create_setup_token(&tenant.id, &recovery, future(), false)
+        .await
+        .expect("create recovery token");
+    let bob = UserId(Uuid::new_v4());
+    let created = store
+        .complete_bootstrap(
+            &tenant.id,
+            &recovery,
+            completion_for(&bob, "bob", "cred-bob"),
+        )
+        .await
+        .expect("recovery completion")
+        .expect("a deliberate recovery token works on a locked issuer");
+    assert_eq!(created.id, bob);
+    assert!(
+        store
+            .is_member(&tenant.id, "hatid-admins", &bob)
+            .await
+            .expect("membership")
+    );
+}
+
+async fn stale_issuer_completion_rolls_back(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let stale = hash_secret("setup-stale");
+    store
+        .create_setup_token(&tenant.id, &stale, future(), true)
+        .await
+        .expect("create token");
+    // Another startup moved the still-unlocked issuer from the one this process verified.
+    let moved = "https://moved.example";
+    assert!(
+        store
+            .set_issuer_if_unlocked(&tenant.id, moved)
+            .await
+            .expect("move issuer")
+    );
+    let audit_before = audit_actions(&store, &tenant.id).await.len();
+    let admin = UserId(Uuid::new_v4());
+
+    let outcome = store
+        .complete_bootstrap(
+            &tenant.id,
+            &stale,
+            completion_for(&admin, "alice", "cred-alice"),
+        )
+        .await
+        .expect("a stale issuer is not an error");
+    assert!(outcome.is_none(), "a stale completion is refused");
+    assert_nothing_written(&store, &tenant.id, &admin, false, audit_before).await;
+    assert_eq!(
+        store
+            .default_tenant()
+            .await
+            .expect("read tenant")
+            .expect("the tenant exists")
+            .issuer,
+        moved,
+        "the stored issuer is untouched"
+    );
+    assert!(
+        store
+            .peek_setup_token(&tenant.id, &stale)
+            .await
+            .expect("peek after rollback"),
+        "the refused completion did not consume the token"
+    );
+
+    // A fresh setup under the current issuer still succeeds.
+    let fresh = hash_secret("setup-fresh");
+    store
+        .create_setup_token(&tenant.id, &fresh, future(), true)
+        .await
+        .expect("create fresh token");
+    let mut completion = completion_for(&admin, "alice", "cred-alice");
+    moved.clone_into(&mut completion.expected_issuer);
+    store
+        .complete_bootstrap(&tenant.id, &fresh, completion)
+        .await
+        .expect("fresh completion")
+        .expect("setup under the current issuer works");
+    let tenant_row = store
+        .default_tenant()
+        .await
+        .expect("read tenant")
+        .expect("the tenant exists");
+    assert!(tenant_row.issuer_locked);
+    assert_eq!(tenant_row.issuer, moved);
+}
+
+async fn recovery_token_with_wrong_issuer_is_refused(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let recovery = hash_secret("setup-recovery-stale");
+    store
+        .create_setup_token(&tenant.id, &recovery, future(), false)
+        .await
+        .expect("create token");
+    store.lock_issuer(&tenant.id).await.expect("lock issuer");
+    let admin = UserId(Uuid::new_v4());
+    let mut completion = completion_for(&admin, "alice", "cred-alice");
+    "https://other.example".clone_into(&mut completion.expected_issuer);
+    let audit_before = audit_actions(&store, &tenant.id).await.len();
+    let outcome = store
+        .complete_bootstrap(&tenant.id, &recovery, completion)
+        .await
+        .expect("a wrong issuer is not an error");
+    assert!(outcome.is_none());
+    assert_nothing_written(&store, &tenant.id, &admin, true, audit_before).await;
+}
+
+fn ceremony_expiring(tenant: &TenantId, expires_at: OffsetDateTime) -> CeremonyRow {
+    CeremonyRow {
+        id: Uuid::new_v4(),
+        tenant_id: tenant.clone(),
+        kind: "authenticate".to_owned(),
+        state_json: "{}".to_owned(),
+        user_id: None,
+        expires_at,
+    }
+}
+
+async fn expired_ceremonies_are_reaped_and_live_ones_kept(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let other = new_tenant(&store, "other").await;
+    let expired = ceremony_expiring(&tenant.id, past());
+    let live = ceremony_expiring(&tenant.id, future());
+    let foreign = ceremony_expiring(&other.id, past());
+    for row in [&expired, &live, &foreign] {
+        store.put_ceremony(row.clone()).await.expect("put ceremony");
+    }
+
+    let removed = store
+        .delete_expired_ceremonies(&tenant.id, now(), 100)
+        .await
+        .expect("reap");
+    assert_eq!(removed, 1, "only the expired ceremony is removed");
+    assert!(
+        store
+            .take_ceremony(&tenant.id, live.id)
+            .await
+            .expect("take live")
+            .is_some(),
+        "the live ceremony is kept"
+    );
+    // The other tenant's expired row is still stored: taking it deletes it but it is expired, so
+    // use a second reap on that tenant to prove it was untouched by the first.
+    let removed = store
+        .delete_expired_ceremonies(&other.id, now(), 100)
+        .await
+        .expect("reap other tenant");
+    assert_eq!(removed, 1, "cleanup is scoped to its tenant");
+    let removed = store
+        .delete_expired_ceremonies(&tenant.id, now(), 100)
+        .await
+        .expect("reap again");
+    assert_eq!(removed, 0);
+}
+
+async fn ceremony_cleanup_is_bounded(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    for _ in 0..5 {
+        store
+            .put_ceremony(ceremony_expiring(&tenant.id, past()))
+            .await
+            .expect("put ceremony");
+    }
+    let first = store
+        .delete_expired_ceremonies(&tenant.id, now(), 3)
+        .await
+        .expect("first reap");
+    assert_eq!(first, 3, "one call removes at most the limit");
+    let second = store
+        .delete_expired_ceremonies(&tenant.id, now(), 3)
+        .await
+        .expect("second reap");
+    assert_eq!(second, 2, "the next call removes the rest");
+    let third = store
+        .delete_expired_ceremonies(&tenant.id, now(), 3)
+        .await
+        .expect("third reap");
+    assert_eq!(third, 0);
+}
+
+macro_rules! contract_cases {
+    ($fresh:ident) => {
+        contract_cases!(@each $fresh;
+            users_are_tenant_scoped,
+            duplicate_username_is_conflict,
+            create_user_audited_writes_user_and_event,
+            create_user_audited_rolls_back_when_audit_fails,
+            create_user_audited_duplicate_writes_no_event,
+            membership_rejects_cross_tenant_principal,
+            session_rejects_cross_tenant_user,
+            token_rejects_client_from_other_tenant,
+            auth_code_single_use,
+            auth_code_expired_is_none,
+            setup_token_single_use,
+            setup_token_expired,
+            session_expired_is_none,
+            ceremony_take_removes_it,
+            membership_roundtrip,
+            passkey_update_sets_last_used,
+            passkey_update_unknown_is_not_found,
+            secret_hash_rejects_malformed_digest,
+            refresh_token_rotates,
+            duplicate_tenant_slug_is_conflict,
+            set_issuer_if_unlocked_respects_lock,
+            add_signing_key_if_none_inserts_once,
+            complete_bootstrap_commits_every_write,
+            complete_bootstrap_rolls_back_on_duplicate_credential,
+            complete_bootstrap_rolls_back_on_taken_username,
+            complete_bootstrap_refuses_spent_token,
+            automatic_setup_token_is_dead_after_first_admin,
+            recovery_setup_token_works_after_bootstrap,
+            stale_issuer_completion_rolls_back,
+            recovery_token_with_wrong_issuer_is_refused,
+            expired_ceremonies_are_reaped_and_live_ones_kept,
+            ceremony_cleanup_is_bounded,
+            redeem_binds_client_redirect_and_challenge,
+            unchallenged_code_refuses_a_verifier,
+            redeem_failure_keeps_the_code,
+            redeem_successor_must_continue_the_code,
+            rotation_checks_client_and_keeps_old_token_on_failure,
+            rotation_replay_has_one_winner,
+            rotation_successor_must_continue_the_token,
+        );
+    };
+    (@each $fresh:ident; $($case:ident),+ $(,)?) => {
+        $(
+            #[tokio::test]
+            async fn $case() {
+                let Some(store) = $fresh().await else { return };
+                super::$case(store).await;
+            }
+        )+
+    };
+}
+
+/// The first-key insert must not inherit a REPEATABLE READ default from the session. Under that
+/// level its snapshot can predate a rival's commit, and it would then add a second initial key.
+#[tokio::test]
+async fn postgres_first_key_insert_ignores_a_repeatable_read_default() {
+    let Ok(url) = std::env::var("HATID_TEST_POSTGRES_URL") else {
+        eprintln!("skipping PostgreSQL isolation test: HATID_TEST_POSTGRES_URL is not set");
+        return;
+    };
+    let schema = create_postgres_schema(&url).await;
+    let options = PgConnectOptions::from_str(&url)
+        .expect("valid test PostgreSQL URL")
+        .options([
+            ("search_path", schema.as_str()),
+            ("default_transaction_isolation", "repeatable read"),
+        ]);
+    // The store owns its pool, so the racing insert's backend is found by this application name,
+    // which only the store's connections carry in this test.
+    let racer_app = format!("hatid-racer-{}", Uuid::new_v4().simple());
+    let store: DynStore = Arc::new(
+        super::postgres::PgStore::connect_with(options.clone().application_name(&racer_app))
+            .await
+            .expect("open PostgreSQL store"),
+    );
+    let tenant = new_tenant(&store, "default").await;
+
+    // A rival holds the tenant's first-key lock, has inserted its key, and has not committed. An
+    // observer on its own autocommit connection watches the racing insert from outside.
+    let mut rival = PgConnection::connect_with(&options)
+        .await
+        .expect("rival connection");
+    let rival_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut rival)
+        .await
+        .expect("rival backend pid");
+    let mut observer = PgConnection::connect_with(&options)
+        .await
+        .expect("observer connection");
+    let mut rival_tx = rival.begin().await.expect("begin rival transaction");
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(tenant.id.0.to_string())
+        .execute(&mut *rival_tx)
+        .await
+        .expect("rival takes the lock");
+    let rival_key = signing_key(&tenant.id, "kid-rival");
+    sqlx::query(
+        "INSERT INTO signing_keys (kid, tenant_id, alg, sealed_private_key, public_jwk_json, \
+         created_at, retired_at) VALUES ($1, $2, $3, $4, $5, $6, $7)",
+    )
+    .bind(rival_key.kid)
+    .bind(rival_key.tenant_id.0)
+    .bind(rival_key.alg)
+    .bind(rival_key.sealed_private_key)
+    .bind(rival_key.public_jwk_json)
+    .bind(rival_key.created_at)
+    .bind(rival_key.retired_at)
+    .execute(&mut *rival_tx)
+    .await
+    .expect("rival inserts its key");
+
+    let racer = {
+        let store = store.clone();
+        let ours = signing_key(&tenant.id, "kid-ours");
+        tokio::spawn(async move { store.add_signing_key_if_none(ours).await })
+    };
+    // Commit only once the racing insert's backend is blocked by the rival's backend.
+    let mut queued = false;
+    for _ in 0..5_000 {
+        let blocked: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pg_stat_activity \
+             WHERE application_name = $1 AND wait_event_type = 'Lock' \
+             AND $2 = ANY(pg_blocking_pids(pid))",
+        )
+        .bind(&racer_app)
+        .bind(rival_pid)
+        .fetch_one(&mut observer)
+        .await
+        .expect("read activity");
+        if blocked > 0 {
+            queued = true;
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(queued, "the racing insert never waited on the rival's lock");
+    rival_tx.commit().await.expect("commit rival");
+
+    let inserted = racer.await.expect("racer task").expect("store insert");
+    assert!(!inserted, "a key already exists, so no second initial key");
+    let keys = store
+        .active_signing_keys(&tenant.id)
+        .await
+        .expect("list keys");
+    let kids: Vec<&str> = keys.iter().map(|key| key.kid.as_str()).collect();
+    assert_eq!(kids, ["kid-rival"]);
+}
+
+mod sqlite {
+    use super::*;
+
+    contract_cases!(sqlite_store);
+}
+
+mod postgres {
+    use super::*;
+
+    contract_cases!(postgres_store);
+}

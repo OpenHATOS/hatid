@@ -1,0 +1,117 @@
+//! The admin API: JSON routes under `/api/v1` for administrators, authenticated by a bearer access
+//! token.
+//!
+//! A request is an administrator's when its access token verifies, its subject is a user of the
+//! tenant, it carries the `hatid:admin` scope, and the subject is a current member of `hatid-admins`
+//! in the database. Membership is read from the store on every request, never from a claim.
+//!
+//! Every failure is an [`ApiError`] JSON body. A store failure is logged and reported as a generic
+//! 500, so its cause never reaches the client.
+
+pub mod auth;
+pub mod users;
+
+use std::fmt::Display;
+
+use axum::Json;
+use axum::Router;
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use hatid::admin::ApiError;
+
+use crate::AppState;
+
+/// The admin routes. They are merged into the browser router, so they share its state.
+pub fn router() -> Router<AppState> {
+    Router::new()
+        .route("/api/v1/whoami", get(auth::whoami))
+        .route("/api/v1/users", get(users::list).post(users::create))
+}
+
+/// A failed admin API request: its status, its JSON body, and whether it carries the bearer
+/// challenge.
+#[derive(Debug)]
+pub struct Failure {
+    status: StatusCode,
+    body: ApiError,
+    bearer_challenge: bool,
+}
+
+impl Failure {
+    /// No usable access token: missing, not a bearer credential, not verifiable as this issuer's
+    /// access token, or naming no user of this tenant.
+    pub(crate) fn unauthorized() -> Self {
+        Self {
+            status: StatusCode::UNAUTHORIZED,
+            body: api_error("unauthorized", "a valid access token is required"),
+            bearer_challenge: true,
+        }
+    }
+
+    /// A valid token that does not grant administration: no `hatid:admin` scope, or a subject who
+    /// is not a current member of `hatid-admins`.
+    pub(crate) fn forbidden() -> Self {
+        Self {
+            status: StatusCode::FORBIDDEN,
+            body: api_error(
+                "forbidden",
+                "this endpoint needs an administrator token with the hatid:admin scope",
+            ),
+            bearer_challenge: false,
+        }
+    }
+
+    /// The request body is not JSON of the expected shape.
+    pub(crate) fn invalid_request(message: &str) -> Self {
+        Self::with(StatusCode::BAD_REQUEST, "invalid_request", message)
+    }
+
+    /// The request is well formed, but a field breaks a rule.
+    pub(crate) fn validation(message: &str) -> Self {
+        Self::with(StatusCode::UNPROCESSABLE_ENTITY, "validation", message)
+    }
+
+    /// The write clashes with existing data.
+    pub(crate) fn conflict(message: &str) -> Self {
+        Self::with(StatusCode::CONFLICT, "conflict", message)
+    }
+
+    /// A storage failure. The cause is logged, not sent.
+    pub(crate) fn internal(err: impl Display) -> Self {
+        tracing::error!(error = %err, "admin API request failed");
+        Self::with(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            "The server could not finish this request. Try again.",
+        )
+    }
+
+    fn with(status: StatusCode, error: &str, message: &str) -> Self {
+        Self {
+            status,
+            body: api_error(error, message),
+            bearer_challenge: false,
+        }
+    }
+}
+
+/// Builds an [`ApiError`] body from string slices.
+fn api_error(error: &str, message: &str) -> ApiError {
+    ApiError {
+        error: error.to_owned(),
+        message: message.to_owned(),
+    }
+}
+
+impl IntoResponse for Failure {
+    fn into_response(self) -> Response {
+        let mut response = (self.status, Json(self.body)).into_response();
+        if self.bearer_challenge {
+            response
+                .headers_mut()
+                .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+        }
+        response
+    }
+}

@@ -1,0 +1,18 @@
+# Allowlist for the image build. Everything is excluded first, then only the inputs the Dockerfile
+# copies are re-included. Local directories (for example .aws, .config, editor folders, credentials)
+# never enter the build context. Later lines override earlier ones, so the exclusions go last.
+*
+!Cargo.toml
+!Cargo.lock
+!crates
+!crates/**
+
+# Generated and local files under the allowed paths are never build inputs.
+**/target
+**/*.db
+**/*.db-journal
+**/*.db-wal
+**/*.db-shm
+**/*.log
+**/.env
+**/.env.*

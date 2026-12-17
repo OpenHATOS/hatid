@@ -1,0 +1,585 @@
+//! Helpers for tests: a real server on a loopback port, and a software passkey that drives its
+//! ceremonies over HTTP. Compiled only with the `test-support` feature.
+#![expect(
+    clippy::missing_panics_doc,
+    clippy::must_use_candidate,
+    reason = "test helpers panic with a message on any unexpected state"
+)]
+#![expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::decimal_bitwise_operands,
+    reason = "the CBOR writer and the length prefixes are bounded by construction: a credential ID is 32 bytes and every CBOR head is written in its shortest form"
+)]
+
+use std::collections::HashMap;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use hatid::UserId;
+use p256::ecdsa::signature::Signer as _;
+use p256::ecdsa::{Signature, SigningKey};
+use reqwest::StatusCode;
+use reqwest::redirect::Policy;
+use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
+use sqlx::Connection as _;
+use tokio::task::JoinHandle;
+use url::Url;
+use uuid::Uuid;
+use webauthn_rs::prelude::RegisterPublicKeyCredential;
+
+use crate::bootstrap::Bootstrap;
+use crate::config::Config;
+use crate::crypto::master_key::MasterKey;
+use crate::store::PasskeyRow;
+use crate::{AppState, build_app_with_state, web};
+
+/// Which database backend a test server uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Backend {
+    /// A SQLite file in a fresh temporary data directory.
+    Sqlite,
+    /// PostgreSQL, in a fresh schema, from `HATID_TEST_POSTGRES_URL`.
+    Postgres,
+}
+
+/// A running server on `127.0.0.1`, with its issuer set to `http://localhost:{port}`.
+pub struct TestServer {
+    /// The issuer URL, with a trailing `/`.
+    pub base: Url,
+    /// The state the server runs with, for reading the store directly.
+    pub app_state: AppState,
+    /// The one-hour setup link, present while no administrator exists.
+    pub setup_link: Option<Url>,
+    _data_dir: tempfile::TempDir,
+    postgres_schema: Option<PostgresSchema>,
+    task: JoinHandle<()>,
+}
+
+impl Drop for TestServer {
+    fn drop(&mut self) {
+        self.task.abort();
+        if let Some(schema) = self.postgres_schema.take() {
+            schema.drop_best_effort();
+        }
+    }
+}
+
+impl TestServer {
+    /// Starts a server on a fresh loopback port and a fresh database. Returns `None` for
+    /// [`Backend::Postgres`] when `HATID_TEST_POSTGRES_URL` is unset. The router comes from
+    /// [`build_app_with_state`], the same construction the server binary uses.
+    pub async fn try_start(backend: Backend) -> Option<TestServer> {
+        let data_dir = tempfile::tempdir().expect("create a temporary data directory");
+        let (database_url, postgres_schema) = match backend {
+            Backend::Sqlite => (
+                format!("sqlite://{}/hatid.db?mode=rwc", data_dir.path().display()),
+                None,
+            ),
+            Backend::Postgres => {
+                let base = std::env::var("HATID_TEST_POSTGRES_URL").ok()?;
+                let (url, schema) = postgres_schema_url(&base).await;
+                (
+                    url,
+                    Some(PostgresSchema {
+                        admin_url: base,
+                        name: schema,
+                    }),
+                )
+            }
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind a loopback port");
+        let port = listener.local_addr().expect("bound address").port();
+        let issuer = format!("http://localhost:{port}");
+        let env = HashMap::from([
+            (
+                "HATID_DATA_DIR".to_owned(),
+                data_dir.path().display().to_string(),
+            ),
+            ("HATID_ISSUER".to_owned(), issuer.clone()),
+            ("HATID_DATABASE_URL".to_owned(), database_url),
+        ]);
+        let config = Config::load(None, &env).expect("test configuration");
+        let master =
+            MasterKey::load_or_create(&config.data_dir, None).expect("create a master key");
+        let (router, Bootstrap { setup_link, .. }, app_state) =
+            build_app_with_state(config, master)
+                .await
+                .expect("bootstrap the test server");
+
+        let task = tokio::spawn(async move {
+            if let Err(err) = axum::serve(listener, router).await {
+                eprintln!("test server stopped: {err}");
+            }
+        });
+        Some(TestServer {
+            base: Url::parse(&format!("{issuer}/")).expect("issuer URL"),
+            app_state,
+            setup_link,
+            _data_dir: data_dir,
+            postgres_schema,
+            task,
+        })
+    }
+}
+
+/// A PostgreSQL schema created for one test server, dropped when that server is dropped.
+struct PostgresSchema {
+    admin_url: String,
+    name: String,
+}
+
+impl PostgresSchema {
+    /// Drops the schema on a helper thread with its own runtime, because `drop` cannot await. The
+    /// result is ignored: a schema left behind by a failed drop only uses space on the test server.
+    fn drop_best_effort(self) {
+        let _ = std::thread::spawn(move || {
+            let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                .enable_io()
+                .build()
+            else {
+                return;
+            };
+            runtime.block_on(async {
+                if let Ok(mut admin) = sqlx::PgConnection::connect(&self.admin_url).await {
+                    // `name` is `t_` plus a UUID generated by this harness, so it cannot carry SQL.
+                    let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
+                        "DROP SCHEMA IF EXISTS {} CASCADE",
+                        self.name
+                    )))
+                    .execute(&mut admin)
+                    .await;
+                }
+            });
+        })
+        .join();
+    }
+}
+
+/// Creates a fresh PostgreSQL schema. Returns a `postgres:` URL that selects it, and the schema's
+/// name.
+async fn postgres_schema_url(base: &str) -> (String, String) {
+    let schema = format!("t_{}", Uuid::new_v4().simple());
+    let mut admin = sqlx::PgConnection::connect(base)
+        .await
+        .expect("connect to the test PostgreSQL server");
+    // `schema` is `t_` plus a UUID generated just above, so it cannot carry SQL.
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        .execute(&mut admin)
+        .await
+        .expect("create the test schema");
+    let mut url = Url::parse(base).expect("HATID_TEST_POSTGRES_URL is a URL");
+    url.query_pairs_mut()
+        .append_pair("options[search_path]", &schema);
+    (url.into(), schema)
+}
+
+/// The token from the server's setup link.
+pub fn setup_token(server: &TestServer) -> String {
+    let link = server
+        .setup_link
+        .as_ref()
+        .expect("a server without an administrator has a setup link");
+    link.query_pairs()
+        .find(|(key, _)| key == "token")
+        .map(|(_, value)| value.into_owned())
+        .expect("the setup link carries a token")
+}
+
+/// A client that keeps cookies and does not follow redirects.
+fn cookie_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .cookie_store(true)
+        .redirect(Policy::none())
+        .build()
+        .expect("build an HTTP client")
+}
+
+/// A client with no cookie store that does not follow redirects.
+pub fn plain_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .redirect(Policy::none())
+        .build()
+        .expect("build an HTTP client")
+}
+
+/// Posts `body` as JSON and returns the status and the parsed JSON response.
+pub async fn post_json(
+    client: &reqwest::Client,
+    server: &TestServer,
+    path: &str,
+    body: Value,
+) -> (StatusCode, Value) {
+    let response = client
+        .post(server.base.join(path).expect("request path"))
+        .json(&body)
+        .send()
+        .await
+        .expect("send the request");
+    let status = response.status();
+    let value = response.json::<Value>().await.unwrap_or(Value::Null);
+    (status, value)
+}
+
+/// Which user handle a sign-in assertion carries.
+#[derive(Debug, Clone, Copy)]
+pub enum UserHandle {
+    /// The owning user's ID, as the authenticator returns the handle it was given at registration.
+    Owner,
+    /// No user handle at all.
+    Absent,
+    /// Some other user's ID.
+    Other(Uuid),
+}
+
+/// A software passkey that behaves like a platform authenticator for discoverable credentials. It
+/// keeps its credential on the device, names its owner in the user handle, and signs in without an
+/// allow-list. The library's own software authenticators cannot make a resident credential, so this
+/// type builds the WebAuthn messages itself, with P-256 signatures and a small CBOR writer.
+pub struct TestPasskey {
+    key: SigningKey,
+    credential_id: Vec<u8>,
+    /// Whether the credential is kept on the device. A passkey that is not resident reports
+    /// `rk: false` and cannot sign in without an allow-list.
+    resident: bool,
+    /// The user handle the credential was registered with.
+    user_handle: Vec<u8>,
+}
+
+impl TestPasskey {
+    /// A passkey that keeps its credential on the device, as passkey-capable authenticators do.
+    pub fn resident() -> Self {
+        Self::with_residency(true)
+    }
+
+    /// A security key that cannot keep a credential on the device. Setup must refuse it.
+    pub fn non_resident() -> Self {
+        Self::with_residency(false)
+    }
+
+    fn with_residency(resident: bool) -> Self {
+        Self {
+            key: SigningKey::from_slice(&random_32()).expect("a valid P-256 key"),
+            credential_id: random_32().to_vec(),
+            resident,
+            user_handle: Vec::new(),
+        }
+    }
+
+    /// Answers a registration challenge. `options` is the server's creation options, with its
+    /// `publicKey` member. Returns the credential the browser would post.
+    pub fn register(&mut self, base: &Url, options: &Value) -> Value {
+        let key = &options["publicKey"];
+        self.user_handle = decode(key["user"]["id"].as_str().expect("user handle"));
+        let rp_id = key["rp"]["id"].as_str().expect("relying party ID");
+        let client_data = json!({
+            "type": "webauthn.create",
+            "challenge": key["challenge"],
+            "origin": origin(base),
+            "crossOrigin": false,
+        })
+        .to_string();
+
+        let mut auth_data = sha256(rp_id.as_bytes()).to_vec();
+        auth_data.push(0x45); // user present and verified, attested credential data included
+        auth_data.extend([0; 4]); // signature counter
+        auth_data.extend([0; 16]); // AAGUID: an anonymous authenticator
+        auth_data.extend((self.credential_id.len() as u16).to_be_bytes());
+        auth_data.extend(&self.credential_id);
+        auth_data.extend(cose_public_key(&self.key));
+        let mut attestation = Vec::new();
+        cbor_head(&mut attestation, 5, 3);
+        cbor_text(&mut attestation, "fmt");
+        cbor_text(&mut attestation, "none");
+        cbor_text(&mut attestation, "attStmt");
+        cbor_head(&mut attestation, 5, 0);
+        cbor_text(&mut attestation, "authData");
+        cbor_bytes(&mut attestation, &auth_data);
+
+        let id = URL_SAFE_NO_PAD.encode(&self.credential_id);
+        json!({
+            "id": id,
+            "rawId": id,
+            "type": "public-key",
+            "response": {
+                "clientDataJSON": encode(client_data.as_bytes()),
+                "attestationObject": encode(&attestation),
+            },
+            "clientExtensionResults": { "credProps": { "rk": self.resident } },
+        })
+    }
+
+    /// Answers a sign-in challenge. `options` is the server's request options, with its `publicKey`
+    /// member. With an empty allow-list, the authenticator signs with its resident credential.
+    pub fn sign_in(&self, base: &Url, options: &Value, handle: UserHandle) -> Value {
+        let key = &options["publicKey"];
+        let listed = key["allowCredentials"]
+            .as_array()
+            .is_some_and(|list| !list.is_empty());
+        assert!(
+            !listed || self.allowed_by(key),
+            "the request names no credential this passkey holds"
+        );
+        assert!(
+            self.resident || listed,
+            "a passkey that is not resident cannot sign in without an allow-list"
+        );
+
+        let rp_id = key["rpId"].as_str().expect("relying party ID");
+        let client_data = json!({
+            "type": "webauthn.get",
+            "challenge": key["challenge"],
+            "origin": origin(base),
+            "crossOrigin": false,
+        })
+        .to_string();
+        let mut auth_data = sha256(rp_id.as_bytes()).to_vec();
+        auth_data.push(0x05); // user present and verified, as passkeys require
+        auth_data.extend([0; 4]); // signature counter
+        let mut signed = auth_data.clone();
+        signed.extend(sha256(client_data.as_bytes()));
+        let signature: Signature = self.key.sign(&signed);
+
+        let mut response = json!({
+            "authenticatorData": encode(&auth_data),
+            "clientDataJSON": encode(client_data.as_bytes()),
+            "signature": encode(signature.to_der().as_bytes()),
+        });
+        match handle {
+            UserHandle::Owner => response["userHandle"] = json!(encode(&self.user_handle)),
+            UserHandle::Absent => {}
+            UserHandle::Other(other) => {
+                response["userHandle"] = json!(encode(other.as_bytes()));
+            }
+        }
+        let id = URL_SAFE_NO_PAD.encode(&self.credential_id);
+        json!({ "id": id, "rawId": id, "type": "public-key", "response": response })
+    }
+
+    /// Whether the allow-list in `key` names this passkey's credential.
+    fn allowed_by(&self, key: &Value) -> bool {
+        let id = URL_SAFE_NO_PAD.encode(&self.credential_id);
+        key["allowCredentials"]
+            .as_array()
+            .is_some_and(|list| list.iter().any(|entry| entry["id"] == id))
+    }
+}
+
+/// Creates the first administrator through `/setup/passkey/*`, registering a resident passkey.
+/// Returns the cookie-holding client that finished setup, and the passkey for later sign-ins.
+pub async fn register_admin_with_passkey(
+    server: &TestServer,
+    username: &str,
+) -> (reqwest::Client, TestPasskey) {
+    let token = setup_token(server);
+    let client = cookie_client();
+    let (status, started) = post_json(
+        &client,
+        server,
+        "/setup/passkey/start",
+        json!({"token": token, "username": username, "display_name": username}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "setup start: {started}");
+
+    let mut passkey = TestPasskey::resident();
+    let credential = passkey.register(&server.base, &started["options"]);
+    let (status, finished) = post_json(
+        &client,
+        server,
+        "/setup/passkey/finish",
+        json!({
+            "token": token,
+            "ceremony_id": started["ceremony_id"],
+            "credential": credential,
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "setup finish: {finished}");
+    assert_eq!(finished["redirect"], "/");
+    (client, passkey)
+}
+
+/// Registers a resident passkey for an existing user by running a registration ceremony directly
+/// against the server's WebAuthn instance and storing the result. The ceremony names `user` as the
+/// user handle, as the server does for setup. Enrollment pages arrive in a later plan.
+pub async fn enroll_user_passkey(server: &TestServer, user: UserId) -> TestPasskey {
+    let webauthn = &server.app_state.webauthn;
+    let (mut options, state) = webauthn
+        .start_passkey_registration(user.0, "enrolled", "enrolled", None)
+        .expect("start the registration");
+    web::require_resident_key(&mut options);
+    let options = serde_json::to_value(&options).expect("creation options as JSON");
+    let mut passkey = TestPasskey::resident();
+    let credential = passkey.register(&server.base, &options);
+    let credential: RegisterPublicKeyCredential =
+        serde_json::from_value(credential).expect("the credential parses");
+    let stored = webauthn
+        .finish_passkey_registration(&credential, &state)
+        .expect("finish the registration");
+    let row = PasskeyRow {
+        id: Uuid::new_v4(),
+        user_id: user,
+        credential_id: web::encode_credential_id(stored.cred_id().as_slice()),
+        passkey_json: serde_json::to_string(&stored).expect("serialize the passkey"),
+        name: "test passkey".to_owned(),
+        created_at: crate::store::now(),
+        last_used_at: None,
+    };
+    server
+        .app_state
+        .store
+        .add_passkey(&server.app_state.tenant.id, row)
+        .await
+        .expect("store the passkey");
+    passkey
+}
+
+/// Signs in with `passkey` from a cookie-less client, asking for `/` afterwards.
+pub async fn signin(server: &TestServer, passkey: &mut TestPasskey) -> reqwest::Client {
+    signin_with_return_to(server, passkey, "/").await.0
+}
+
+/// Signs in with `passkey` from a cookie-less client and returns the client holding the session,
+/// with the redirect target the server chose for `return_to`.
+pub async fn signin_with_return_to(
+    server: &TestServer,
+    passkey: &mut TestPasskey,
+    return_to: &str,
+) -> (reqwest::Client, String) {
+    let (client, status, finished) =
+        signin_attempt(server, passkey, return_to, UserHandle::Owner).await;
+    assert_eq!(status, StatusCode::OK, "sign-in finish: {finished}");
+    let redirect = finished["redirect"]
+        .as_str()
+        .expect("the finish response names a redirect")
+        .to_owned();
+    (client, redirect)
+}
+
+/// Runs a full sign-in ceremony and returns the cookie-less client, the finish status and the
+/// finish body. `handle` chooses the user handle the assertion carries.
+pub async fn signin_attempt(
+    server: &TestServer,
+    passkey: &mut TestPasskey,
+    return_to: &str,
+    handle: UserHandle,
+) -> (reqwest::Client, StatusCode, Value) {
+    let client = cookie_client();
+    let (status, started) = post_json(
+        &client,
+        server,
+        "/signin/passkey/start",
+        json!({"return_to": return_to}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "sign-in start: {started}");
+
+    // A discoverable sign-in sends no allow-list, so the authenticator picks its resident credential.
+    let allow_list = &started["options"]["publicKey"]["allowCredentials"];
+    assert!(
+        allow_list.is_null() || allow_list.as_array().is_some_and(Vec::is_empty),
+        "the discoverable sign-in sends no allow-list: {allow_list}"
+    );
+
+    let credential = passkey.sign_in(&server.base, &started["options"], handle);
+    let (status, finished) = post_json(
+        &client,
+        server,
+        "/signin/passkey/finish",
+        json!({"ceremony_id": started["ceremony_id"], "credential": credential}),
+    )
+    .await;
+    (client, status, finished)
+}
+
+/// Base64url without padding, as WebAuthn encodes binary fields.
+fn encode(bytes: &[u8]) -> String {
+    URL_SAFE_NO_PAD.encode(bytes)
+}
+
+/// Decodes a base64url field from the server's options.
+fn decode(text: &str) -> Vec<u8> {
+    URL_SAFE_NO_PAD
+        .decode(text)
+        .expect("the field is base64url")
+}
+
+fn sha256(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
+}
+
+/// The origin the browser would report for the server, such as `http://localhost:8080`.
+fn origin(base: &Url) -> String {
+    base.origin().ascii_serialization()
+}
+
+/// A random 32-byte value, from two version-4 UUIDs.
+fn random_32() -> [u8; 32] {
+    let mut bytes = [0; 32];
+    bytes[..16].copy_from_slice(Uuid::new_v4().as_bytes());
+    bytes[16..].copy_from_slice(Uuid::new_v4().as_bytes());
+    bytes
+}
+
+/// The credential public key in COSE form: an EC2 P-256 key with alg ES256.
+fn cose_public_key(key: &SigningKey) -> Vec<u8> {
+    let point = key.verifying_key().to_sec1_point(false);
+    let x = point.x().expect("an uncompressed point has x");
+    let y = point.y().expect("an uncompressed point has y");
+    let mut out = Vec::new();
+    cbor_head(&mut out, 5, 5);
+    cbor_int(&mut out, 1); // kty
+    cbor_int(&mut out, 2); // EC2
+    cbor_int(&mut out, 3); // alg
+    cbor_int(&mut out, -7); // ES256
+    cbor_int(&mut out, -1); // crv
+    cbor_int(&mut out, 1); // P-256
+    cbor_int(&mut out, -2); // x
+    cbor_bytes(&mut out, x.as_slice());
+    cbor_int(&mut out, -3); // y
+    cbor_bytes(&mut out, y.as_slice());
+    out
+}
+
+/// Writes a CBOR item head: the major type and its argument, in the shortest form.
+fn cbor_head(out: &mut Vec<u8>, major: u8, value: u64) {
+    let major = major << 5;
+    match value {
+        0..=23 => out.push(major | value as u8),
+        24..=0xff => {
+            out.push(major | 24);
+            out.push(value as u8);
+        }
+        0x100..=0xffff => {
+            out.push(major | 25);
+            out.extend((value as u16).to_be_bytes());
+        }
+        _ => {
+            out.push(major | 26);
+            out.extend((value as u32).to_be_bytes());
+        }
+    }
+}
+
+fn cbor_int(out: &mut Vec<u8>, value: i64) {
+    if value >= 0 {
+        cbor_head(out, 0, value as u64);
+    } else {
+        cbor_head(out, 1, (-1 - value) as u64);
+    }
+}
+
+fn cbor_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+    cbor_head(out, 2, bytes.len() as u64);
+    out.extend(bytes);
+}
+
+fn cbor_text(out: &mut Vec<u8>, text: &str) {
+    cbor_head(out, 3, text.len() as u64);
+    out.extend(text.as_bytes());
+}

@@ -1,0 +1,1169 @@
+//! PostgreSQL backend. Columns use native `UUID`, `TIMESTAMPTZ`, `BOOLEAN` and `BYTEA` types.
+
+use std::str::FromStr;
+
+use async_trait::async_trait;
+use hatid::{GroupId, TenantId, UserId};
+use sqlx::Row;
+use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions, PgRow};
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use super::{
+    AuditEvent, AuditRow, AuthCodeRow, BootstrapCompletion, CREDENTIAL_REGISTERED, CeremonyRow,
+    ClientRow, CodeBinding, NewUser, PasskeyRow, RefreshTokenRow, SecretHash, SessionRow,
+    SigningKeyRow, Store, StoreError, TenantRow, USERNAME_TAKEN, UserRow, continues,
+    continues_code, new_user_row, now, unique_violation,
+};
+
+pub(super) struct PgStore {
+    pool: PgPool,
+}
+
+impl PgStore {
+    /// Opens the database named by a `postgres:` URL and runs the migrations.
+    pub(super) async fn open(url: &str) -> Result<Self, StoreError> {
+        let options = PgConnectOptions::from_str(url)?;
+        Self::connect_with(options).await
+    }
+
+    /// Opens the database described by `options` and runs the migrations. Tests use this to
+    /// point each test at its own schema through `search_path`.
+    pub(super) async fn connect_with(options: PgConnectOptions) -> Result<Self, StoreError> {
+        let pool = PgPoolOptions::new()
+            .max_connections(4)
+            .connect_with(options)
+            .await?;
+        sqlx::migrate!("migrations/postgres").run(&pool).await?;
+        Ok(Self { pool })
+    }
+}
+
+fn tenant_from_row(row: &PgRow) -> Result<TenantRow, sqlx::Error> {
+    Ok(TenantRow {
+        id: TenantId(row.try_get("id")?),
+        slug: row.try_get("slug")?,
+        issuer: row.try_get("issuer")?,
+        issuer_locked: row.try_get("issuer_locked")?,
+        created_at: row.try_get("created_at")?,
+    })
+}
+
+fn user_from_row(row: &PgRow) -> Result<UserRow, sqlx::Error> {
+    Ok(UserRow {
+        id: UserId(row.try_get("id")?),
+        tenant_id: TenantId(row.try_get("tenant_id")?),
+        username: row.try_get("username")?,
+        email: row.try_get("email")?,
+        email_verified: row.try_get("email_verified")?,
+        display_name: row.try_get("display_name")?,
+        created_at: row.try_get("created_at")?,
+    })
+}
+
+fn client_from_row(row: &PgRow) -> Result<ClientRow, sqlx::Error> {
+    Ok(ClientRow {
+        id: row.try_get("id")?,
+        name: row.try_get("name")?,
+        client_type: row.try_get("client_type")?,
+        secret_hash: row.try_get("secret_hash")?,
+        redirect_uris_json: row.try_get("redirect_uris_json")?,
+        grant_types_json: row.try_get("grant_types_json")?,
+        scopes_json: row.try_get("scopes_json")?,
+        skip_consent: row.try_get("skip_consent")?,
+    })
+}
+
+fn passkey_from_row(row: &PgRow) -> Result<PasskeyRow, sqlx::Error> {
+    Ok(PasskeyRow {
+        id: row.try_get("id")?,
+        user_id: UserId(row.try_get("user_id")?),
+        credential_id: row.try_get("credential_id")?,
+        passkey_json: row.try_get("passkey_json")?,
+        name: row.try_get("name")?,
+        created_at: row.try_get("created_at")?,
+        last_used_at: row.try_get("last_used_at")?,
+    })
+}
+
+fn ceremony_from_row(row: &PgRow) -> Result<CeremonyRow, sqlx::Error> {
+    Ok(CeremonyRow {
+        id: row.try_get("id")?,
+        tenant_id: TenantId(row.try_get("tenant_id")?),
+        kind: row.try_get("kind")?,
+        state_json: row.try_get("state_json")?,
+        user_id: row.try_get::<Option<Uuid>, _>("user_id")?.map(UserId),
+        expires_at: row.try_get("expires_at")?,
+    })
+}
+
+fn session_from_row(row: &PgRow) -> Result<SessionRow, sqlx::Error> {
+    Ok(SessionRow {
+        id_hash: hash_col(row, "id_hash")?,
+        tenant_id: TenantId(row.try_get("tenant_id")?),
+        user_id: UserId(row.try_get("user_id")?),
+        created_at: row.try_get("created_at")?,
+        expires_at: row.try_get("expires_at")?,
+    })
+}
+
+fn auth_code_from_row(row: &PgRow) -> Result<AuthCodeRow, sqlx::Error> {
+    Ok(AuthCodeRow {
+        code_hash: hash_col(row, "code_hash")?,
+        tenant_id: TenantId(row.try_get("tenant_id")?),
+        client_id: row.try_get("client_id")?,
+        user_id: UserId(row.try_get("user_id")?),
+        redirect_uri: row.try_get("redirect_uri")?,
+        scope: row.try_get("scope")?,
+        nonce: row.try_get("nonce")?,
+        code_challenge: row.try_get("code_challenge")?,
+        auth_time: row.try_get("auth_time")?,
+        expires_at: row.try_get("expires_at")?,
+        used_at: row.try_get("used_at")?,
+    })
+}
+
+fn refresh_token_from_row(row: &PgRow) -> Result<RefreshTokenRow, sqlx::Error> {
+    Ok(RefreshTokenRow {
+        token_hash: hash_col(row, "token_hash")?,
+        tenant_id: TenantId(row.try_get("tenant_id")?),
+        client_id: row.try_get("client_id")?,
+        user_id: UserId(row.try_get("user_id")?),
+        scope: row.try_get("scope")?,
+        auth_time: row.try_get("auth_time")?,
+        expires_at: row.try_get("expires_at")?,
+        revoked_at: row.try_get("revoked_at")?,
+    })
+}
+
+fn signing_key_from_row(row: &PgRow) -> Result<SigningKeyRow, sqlx::Error> {
+    Ok(SigningKeyRow {
+        kid: row.try_get("kid")?,
+        tenant_id: TenantId(row.try_get("tenant_id")?),
+        alg: row.try_get("alg")?,
+        sealed_private_key: row.try_get("sealed_private_key")?,
+        public_jwk_json: row.try_get("public_jwk_json")?,
+        created_at: row.try_get("created_at")?,
+        retired_at: row.try_get("retired_at")?,
+    })
+}
+
+fn decode_count(count: i64) -> Result<u64, sqlx::Error> {
+    u64::try_from(count).map_err(|err| sqlx::Error::Decode(Box::new(err)))
+}
+
+fn hash_col(row: &PgRow, column: &str) -> Result<SecretHash, sqlx::Error> {
+    SecretHash::from_hex(&row.try_get::<String, _>(column)?)
+        .map_err(|err| sqlx::Error::Decode(Box::new(err)))
+}
+
+/// Spends the setup token if it is unused and unexpired. Returns `true` when this call spent it.
+/// Inserts a refresh token inside a transaction.
+async fn insert_refresh_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    token: &RefreshTokenRow,
+) -> Result<(), StoreError> {
+    sqlx::query(
+        "INSERT INTO refresh_tokens (token_hash, tenant_id, client_id, user_id, scope, \
+         auth_time, expires_at, revoked_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+    )
+    .bind(token.token_hash.as_str())
+    .bind(token.tenant_id.0)
+    .bind(&token.client_id)
+    .bind(token.user_id.0)
+    .bind(&token.scope)
+    .bind(token.auth_time)
+    .bind(token.expires_at)
+    .bind(token.revoked_at)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// Appends an audit event inside a transaction.
+async fn audit_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tenant: Uuid,
+    audit: &AuditEvent,
+    at: OffsetDateTime,
+) -> Result<(), StoreError> {
+    sqlx::query(
+        "INSERT INTO audit_events (id, tenant_id, at, actor_principal_id, action, detail_json) \
+         VALUES ($1, $2, $3, $4, $5, $6)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(tenant)
+    .bind(at)
+    .bind(audit.actor.as_ref().map(|user| user.0))
+    .bind(&audit.action)
+    .bind(audit.detail.to_string())
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// Spends the setup token if it is unused and unexpired. Returns whether the token is an
+/// automatic startup token, or `None` when the token was not spendable.
+async fn consume_setup_token_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tenant: Uuid,
+    token_hash: &SecretHash,
+    current: OffsetDateTime,
+) -> Result<Option<bool>, StoreError> {
+    let automatic: Option<bool> = sqlx::query_scalar(
+        "UPDATE setup_tokens SET used_at = $1 WHERE tenant_id = $2 AND token_hash = $3 \
+         AND used_at IS NULL AND expires_at > $1 RETURNING automatic",
+    )
+    .bind(current)
+    .bind(tenant)
+    .bind(token_hash.as_str())
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(automatic)
+}
+
+/// Locks the tenant's issuer, but only if it still equals `expected_issuer` and, for an automatic
+/// token, is still unlocked. The conditional update takes the tenant row lock, so it serializes
+/// concurrent setup completions and issuer changes. Returns `true` when this call locked the issuer.
+async fn lock_issuer_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tenant: Uuid,
+    expected_issuer: &str,
+    automatic: bool,
+) -> Result<bool, StoreError> {
+    let result = sqlx::query(
+        "UPDATE tenants SET issuer_locked = true WHERE id = $1 AND issuer = $2 \
+         AND (NOT issuer_locked OR NOT $3)",
+    )
+    .bind(tenant)
+    .bind(expected_issuer)
+    .bind(automatic)
+    .execute(&mut **tx)
+    .await?;
+    Ok(result.rows_affected() == 1)
+}
+
+/// Creates the principal and the user row for `row`, inside a transaction.
+async fn insert_user_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    row: &UserRow,
+) -> Result<(), StoreError> {
+    sqlx::query(
+        "INSERT INTO principals (id, tenant_id, kind, created_at) VALUES ($1, $2, 'user', $3)",
+    )
+    .bind(row.id.0)
+    .bind(row.tenant_id.0)
+    .bind(row.created_at)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO users (id, tenant_id, username, email, email_verified, display_name, created_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7)",
+    )
+    .bind(row.id.0)
+    .bind(row.tenant_id.0)
+    .bind(&row.username)
+    .bind(row.email.as_deref())
+    .bind(row.email_verified)
+    .bind(row.display_name.as_deref())
+    .bind(row.created_at)
+    .execute(&mut **tx)
+    .await
+    .map_err(|err| unique_violation(err, USERNAME_TAKEN))?;
+    Ok(())
+}
+
+/// Reads an audit event row.
+fn audit_from_row(row: &PgRow) -> Result<AuditRow, sqlx::Error> {
+    let detail: String = row.try_get("detail_json")?;
+    Ok(AuditRow {
+        id: row.try_get("id")?,
+        tenant_id: TenantId(row.try_get("tenant_id")?),
+        at: row.try_get("at")?,
+        actor: row
+            .try_get::<Option<Uuid>, _>("actor_principal_id")?
+            .map(UserId),
+        action: row.try_get("action")?,
+        detail: serde_json::from_str(&detail).map_err(|err| sqlx::Error::Decode(Box::new(err)))?,
+    })
+}
+
+/// Adds the user to the admin group, creating the group first if it does not exist.
+async fn join_admin_group_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tenant: Uuid,
+    user: Uuid,
+    group: &str,
+) -> Result<(), StoreError> {
+    let group_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO groups (id, tenant_id, name) VALUES ($1, $2, $3) \
+         ON CONFLICT (tenant_id, name) DO UPDATE SET name = EXCLUDED.name \
+         RETURNING id",
+    )
+    .bind(Uuid::new_v4())
+    .bind(tenant)
+    .bind(group)
+    .fetch_one(&mut **tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO group_members (group_id, principal_id, tenant_id) VALUES ($1, $2, $3) \
+         ON CONFLICT (group_id, principal_id) DO NOTHING",
+    )
+    .bind(group_id)
+    .bind(user)
+    .bind(tenant)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// Stores the administrator's passkey.
+async fn insert_passkey_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tenant: Uuid,
+    user: Uuid,
+    passkey: &PasskeyRow,
+) -> Result<(), StoreError> {
+    sqlx::query(
+        "INSERT INTO passkeys (id, tenant_id, user_id, credential_id, passkey_json, name, \
+         created_at, last_used_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+    )
+    .bind(passkey.id)
+    .bind(tenant)
+    .bind(user)
+    .bind(&passkey.credential_id)
+    .bind(&passkey.passkey_json)
+    .bind(&passkey.name)
+    .bind(passkey.created_at)
+    .bind(passkey.last_used_at)
+    .execute(&mut **tx)
+    .await
+    .map_err(|err| unique_violation(err, CREDENTIAL_REGISTERED))?;
+    Ok(())
+}
+
+/// Appends the setup's audit event.
+async fn setup_audit_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tenant: Uuid,
+    actor: Uuid,
+    action: &str,
+    detail: &serde_json::Value,
+    current: OffsetDateTime,
+) -> Result<(), StoreError> {
+    sqlx::query(
+        "INSERT INTO audit_events (id, tenant_id, at, actor_principal_id, action, detail_json) \
+         VALUES ($1, $2, $3, $4, $5, $6)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(tenant)
+    .bind(current)
+    .bind(actor)
+    .bind(action)
+    .bind(detail.to_string())
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+#[async_trait]
+impl Store for PgStore {
+    async fn default_tenant(&self) -> Result<Option<TenantRow>, StoreError> {
+        let row = sqlx::query(
+            "SELECT id, slug, issuer, issuer_locked, created_at FROM tenants WHERE slug = 'default'",
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.as_ref().map(tenant_from_row).transpose()?)
+    }
+
+    async fn create_tenant(&self, slug: &str, issuer: &str) -> Result<TenantRow, StoreError> {
+        let tenant = TenantRow {
+            id: TenantId(Uuid::new_v4()),
+            slug: slug.to_owned(),
+            issuer: issuer.to_owned(),
+            issuer_locked: false,
+            created_at: now(),
+        };
+        sqlx::query(
+            "INSERT INTO tenants (id, slug, issuer, issuer_locked, created_at) VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(tenant.id.0)
+        .bind(&tenant.slug)
+        .bind(&tenant.issuer)
+        .bind(tenant.issuer_locked)
+        .bind(tenant.created_at)
+        .execute(&self.pool)
+        .await
+        .map_err(|err| unique_violation(err, "tenant slug already exists"))?;
+        Ok(tenant)
+    }
+
+    async fn set_issuer(&self, tenant: &TenantId, issuer: &str) -> Result<(), StoreError> {
+        sqlx::query("UPDATE tenants SET issuer = $1 WHERE id = $2")
+            .bind(issuer)
+            .bind(tenant.0)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    async fn set_issuer_if_unlocked(
+        &self,
+        tenant: &TenantId,
+        issuer: &str,
+    ) -> Result<bool, StoreError> {
+        let result =
+            sqlx::query("UPDATE tenants SET issuer = $1 WHERE id = $2 AND issuer_locked = FALSE")
+                .bind(issuer)
+                .bind(tenant.0)
+                .execute(&self.pool)
+                .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    async fn lock_issuer(&self, tenant: &TenantId) -> Result<(), StoreError> {
+        sqlx::query("UPDATE tenants SET issuer_locked = TRUE WHERE id = $1")
+            .bind(tenant.0)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    async fn create_user(&self, tenant: &TenantId, user: NewUser) -> Result<UserRow, StoreError> {
+        let row = new_user_row(tenant, UserId(Uuid::new_v4()), user);
+        let mut tx = self.pool.begin().await?;
+        insert_user_tx(&mut tx, &row).await?;
+        tx.commit().await?;
+        Ok(row)
+    }
+
+    async fn create_user_audited(
+        &self,
+        tenant: &TenantId,
+        id: UserId,
+        user: NewUser,
+        audit: AuditEvent,
+    ) -> Result<UserRow, StoreError> {
+        let row = new_user_row(tenant, id, user);
+        let mut tx = self.pool.begin().await?;
+        insert_user_tx(&mut tx, &row).await?;
+        audit_tx(&mut tx, tenant.0, &audit, row.created_at).await?;
+        tx.commit().await?;
+        Ok(row)
+    }
+
+    async fn list_audit(&self, tenant: &TenantId) -> Result<Vec<AuditRow>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT id, tenant_id, at, actor_principal_id, action, detail_json \
+             FROM audit_events WHERE tenant_id = $1 ORDER BY at, id",
+        )
+        .bind(tenant.0)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.iter().map(audit_from_row).collect::<Result<_, _>>()?)
+    }
+
+    async fn complete_bootstrap(
+        &self,
+        tenant: &TenantId,
+        token_hash: &SecretHash,
+        completion: BootstrapCompletion,
+    ) -> Result<Option<UserRow>, StoreError> {
+        let current = now();
+        let row = UserRow {
+            id: completion.passkey.user_id.clone(),
+            tenant_id: tenant.clone(),
+            username: completion.username.clone(),
+            email: None,
+            email_verified: false,
+            display_name: completion.display_name.clone(),
+            created_at: current,
+        };
+        let user_id = row.id.clone();
+
+        // Every write runs on this transaction. Returning early drops it, which rolls back.
+        let mut tx = self.pool.begin().await?;
+        let Some(automatic) =
+            consume_setup_token_tx(&mut tx, tenant.0, token_hash, current).await?
+        else {
+            return Ok(None);
+        };
+        if !lock_issuer_tx(&mut tx, tenant.0, &completion.expected_issuer, automatic).await? {
+            return Ok(None);
+        }
+        insert_user_tx(&mut tx, &row).await?;
+        join_admin_group_tx(&mut tx, tenant.0, user_id.0, &completion.admin_group).await?;
+        insert_passkey_tx(&mut tx, tenant.0, user_id.0, &completion.passkey).await?;
+        setup_audit_tx(
+            &mut tx,
+            tenant.0,
+            user_id.0,
+            &completion.audit_action,
+            &completion.audit_detail,
+            current,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(Some(row))
+    }
+
+    async fn get_user(
+        &self,
+        tenant: &TenantId,
+        user: &UserId,
+    ) -> Result<Option<UserRow>, StoreError> {
+        let row = sqlx::query(
+            "SELECT id, tenant_id, username, email, email_verified, display_name, created_at \
+             FROM users WHERE tenant_id = $1 AND id = $2",
+        )
+        .bind(tenant.0)
+        .bind(user.0)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.as_ref().map(user_from_row).transpose()?)
+    }
+
+    async fn list_users(&self, tenant: &TenantId) -> Result<Vec<UserRow>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT id, tenant_id, username, email, email_verified, display_name, created_at \
+             FROM users WHERE tenant_id = $1 ORDER BY username",
+        )
+        .bind(tenant.0)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.iter().map(user_from_row).collect::<Result<_, _>>()?)
+    }
+
+    async fn count_users(&self, tenant: &TenantId) -> Result<u64, StoreError> {
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE tenant_id = $1")
+            .bind(tenant.0)
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(decode_count(count)?)
+    }
+
+    async fn ensure_group(&self, tenant: &TenantId, name: &str) -> Result<GroupId, StoreError> {
+        // DO UPDATE (to the same name) makes RETURNING yield the row on both paths.
+        let id: Uuid = sqlx::query_scalar(
+            "INSERT INTO groups (id, tenant_id, name) VALUES ($1, $2, $3) \
+             ON CONFLICT (tenant_id, name) DO UPDATE SET name = EXCLUDED.name \
+             RETURNING id",
+        )
+        .bind(Uuid::new_v4())
+        .bind(tenant.0)
+        .bind(name)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(GroupId(id))
+    }
+
+    async fn add_member(&self, group: &GroupId, user: &UserId) -> Result<(), StoreError> {
+        let tenant: Option<Uuid> = sqlx::query_scalar("SELECT tenant_id FROM groups WHERE id = $1")
+            .bind(group.0)
+            .fetch_optional(&self.pool)
+            .await?;
+        let Some(tenant) = tenant else {
+            return Err(StoreError::NotFound);
+        };
+        sqlx::query(
+            "INSERT INTO group_members (group_id, principal_id, tenant_id) VALUES ($1, $2, $3) \
+             ON CONFLICT (group_id, principal_id) DO NOTHING",
+        )
+        .bind(group.0)
+        .bind(user.0)
+        .bind(tenant)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn is_member(
+        &self,
+        tenant: &TenantId,
+        group_name: &str,
+        user: &UserId,
+    ) -> Result<bool, StoreError> {
+        let member: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM group_members gm JOIN groups g ON g.id = gm.group_id \
+             WHERE g.tenant_id = $1 AND g.name = $2 AND gm.principal_id = $3)",
+        )
+        .bind(tenant.0)
+        .bind(group_name)
+        .bind(user.0)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(member)
+    }
+
+    async fn user_groups(
+        &self,
+        tenant: &TenantId,
+        user: &UserId,
+    ) -> Result<Vec<String>, StoreError> {
+        let names: Vec<String> = sqlx::query_scalar(
+            "SELECT g.name FROM group_members gm JOIN groups g ON g.id = gm.group_id \
+             WHERE g.tenant_id = $1 AND gm.principal_id = $2 ORDER BY g.name",
+        )
+        .bind(tenant.0)
+        .bind(user.0)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(names)
+    }
+
+    async fn upsert_client(&self, tenant: &TenantId, client: ClientRow) -> Result<(), StoreError> {
+        sqlx::query(
+            "INSERT INTO clients (id, tenant_id, name, client_type, secret_hash, redirect_uris_json, \
+             grant_types_json, scopes_json, skip_consent) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
+             ON CONFLICT (tenant_id, id) DO UPDATE SET name = EXCLUDED.name, \
+             client_type = EXCLUDED.client_type, secret_hash = EXCLUDED.secret_hash, \
+             redirect_uris_json = EXCLUDED.redirect_uris_json, \
+             grant_types_json = EXCLUDED.grant_types_json, scopes_json = EXCLUDED.scopes_json, \
+             skip_consent = EXCLUDED.skip_consent",
+        )
+        .bind(client.id)
+        .bind(tenant.0)
+        .bind(client.name)
+        .bind(client.client_type)
+        .bind(client.secret_hash)
+        .bind(client.redirect_uris_json)
+        .bind(client.grant_types_json)
+        .bind(client.scopes_json)
+        .bind(client.skip_consent)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn get_client(
+        &self,
+        tenant: &TenantId,
+        client_id: &str,
+    ) -> Result<Option<ClientRow>, StoreError> {
+        let row = sqlx::query(
+            "SELECT id, name, client_type, secret_hash, redirect_uris_json, grant_types_json, \
+             scopes_json, skip_consent FROM clients WHERE tenant_id = $1 AND id = $2",
+        )
+        .bind(tenant.0)
+        .bind(client_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.as_ref().map(client_from_row).transpose()?)
+    }
+
+    async fn add_passkey(&self, tenant: &TenantId, passkey: PasskeyRow) -> Result<(), StoreError> {
+        sqlx::query(
+            "INSERT INTO passkeys (id, tenant_id, user_id, credential_id, passkey_json, name, \
+             created_at, last_used_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+        )
+        .bind(passkey.id)
+        .bind(tenant.0)
+        .bind(passkey.user_id.0)
+        .bind(passkey.credential_id)
+        .bind(passkey.passkey_json)
+        .bind(passkey.name)
+        .bind(passkey.created_at)
+        .bind(passkey.last_used_at)
+        .execute(&self.pool)
+        .await
+        .map_err(|err| unique_violation(err, CREDENTIAL_REGISTERED))?;
+        Ok(())
+    }
+
+    async fn passkeys_for_user(
+        &self,
+        tenant: &TenantId,
+        user: &UserId,
+    ) -> Result<Vec<PasskeyRow>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT id, user_id, credential_id, passkey_json, name, created_at, last_used_at \
+             FROM passkeys WHERE tenant_id = $1 AND user_id = $2 ORDER BY created_at, id",
+        )
+        .bind(tenant.0)
+        .bind(user.0)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .iter()
+            .map(passkey_from_row)
+            .collect::<Result<_, _>>()?)
+    }
+
+    async fn all_passkeys(&self, tenant: &TenantId) -> Result<Vec<PasskeyRow>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT id, user_id, credential_id, passkey_json, name, created_at, last_used_at \
+             FROM passkeys WHERE tenant_id = $1 ORDER BY created_at, id",
+        )
+        .bind(tenant.0)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .iter()
+            .map(passkey_from_row)
+            .collect::<Result<_, _>>()?)
+    }
+
+    async fn update_passkey(
+        &self,
+        tenant: &TenantId,
+        credential_id: &str,
+        passkey_json: &str,
+        used_at: OffsetDateTime,
+    ) -> Result<(), StoreError> {
+        let result = sqlx::query(
+            "UPDATE passkeys SET passkey_json = $1, last_used_at = $2 \
+             WHERE tenant_id = $3 AND credential_id = $4",
+        )
+        .bind(passkey_json)
+        .bind(used_at)
+        .bind(tenant.0)
+        .bind(credential_id)
+        .execute(&self.pool)
+        .await?;
+        if result.rows_affected() == 0 {
+            return Err(StoreError::NotFound);
+        }
+        Ok(())
+    }
+
+    async fn count_passkeys(&self, tenant: &TenantId) -> Result<u64, StoreError> {
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM passkeys WHERE tenant_id = $1")
+            .bind(tenant.0)
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(decode_count(count)?)
+    }
+
+    async fn put_ceremony(&self, ceremony: CeremonyRow) -> Result<(), StoreError> {
+        sqlx::query(
+            "INSERT INTO webauthn_ceremonies (id, tenant_id, kind, state_json, user_id, expires_at) \
+             VALUES ($1, $2, $3, $4, $5, $6)",
+        )
+        .bind(ceremony.id)
+        .bind(ceremony.tenant_id.0)
+        .bind(ceremony.kind)
+        .bind(ceremony.state_json)
+        .bind(ceremony.user_id.map(|user| user.0))
+        .bind(ceremony.expires_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn delete_expired_ceremonies(
+        &self,
+        tenant: &TenantId,
+        at: OffsetDateTime,
+        limit: u32,
+    ) -> Result<u64, StoreError> {
+        let result = sqlx::query(
+            "DELETE FROM webauthn_ceremonies WHERE id IN (\
+             SELECT id FROM webauthn_ceremonies WHERE tenant_id = $1 AND expires_at <= $2 \
+             LIMIT $3 FOR UPDATE SKIP LOCKED)",
+        )
+        .bind(tenant.0)
+        .bind(at)
+        .bind(i64::from(limit))
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected())
+    }
+
+    async fn take_ceremony(
+        &self,
+        tenant: &TenantId,
+        id: Uuid,
+    ) -> Result<Option<CeremonyRow>, StoreError> {
+        // Delete first: an expired ceremony is removed too, and only a live one is returned.
+        let row = sqlx::query(
+            "DELETE FROM webauthn_ceremonies WHERE tenant_id = $1 AND id = $2 \
+             RETURNING id, tenant_id, kind, state_json, user_id, expires_at",
+        )
+        .bind(tenant.0)
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let ceremony = row.as_ref().map(ceremony_from_row).transpose()?;
+        let current = now();
+        Ok(ceremony.filter(|ceremony| ceremony.expires_at > current))
+    }
+
+    async fn create_session(&self, session: SessionRow) -> Result<(), StoreError> {
+        sqlx::query(
+            "INSERT INTO sessions (id_hash, tenant_id, user_id, created_at, expires_at) \
+             VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(session.id_hash.as_str())
+        .bind(session.tenant_id.0)
+        .bind(session.user_id.0)
+        .bind(session.created_at)
+        .bind(session.expires_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn get_session(
+        &self,
+        tenant: &TenantId,
+        id_hash: &SecretHash,
+    ) -> Result<Option<SessionRow>, StoreError> {
+        let row = sqlx::query(
+            "SELECT id_hash, tenant_id, user_id, created_at, expires_at FROM sessions \
+             WHERE tenant_id = $1 AND id_hash = $2 AND expires_at > $3",
+        )
+        .bind(tenant.0)
+        .bind(id_hash.as_str())
+        .bind(now())
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.as_ref().map(session_from_row).transpose()?)
+    }
+
+    async fn create_setup_token(
+        &self,
+        tenant: &TenantId,
+        token_hash: &SecretHash,
+        expires_at: OffsetDateTime,
+        automatic: bool,
+    ) -> Result<(), StoreError> {
+        sqlx::query(
+            "INSERT INTO setup_tokens (token_hash, tenant_id, expires_at, used_at, automatic) \
+             VALUES ($1, $2, $3, NULL, $4)",
+        )
+        .bind(token_hash.as_str())
+        .bind(tenant.0)
+        .bind(expires_at)
+        .bind(automatic)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn consume_setup_token(
+        &self,
+        tenant: &TenantId,
+        token_hash: &SecretHash,
+    ) -> Result<bool, StoreError> {
+        let current = now();
+        let result = sqlx::query(
+            "UPDATE setup_tokens SET used_at = $1 WHERE tenant_id = $2 AND token_hash = $3 \
+             AND used_at IS NULL AND expires_at > $1",
+        )
+        .bind(current)
+        .bind(tenant.0)
+        .bind(token_hash.as_str())
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    async fn peek_setup_token(
+        &self,
+        tenant: &TenantId,
+        token_hash: &SecretHash,
+    ) -> Result<bool, StoreError> {
+        let usable: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM setup_tokens WHERE tenant_id = $1 AND token_hash = $2 \
+             AND used_at IS NULL AND expires_at > $3)",
+        )
+        .bind(tenant.0)
+        .bind(token_hash.as_str())
+        .bind(now())
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(usable)
+    }
+
+    async fn create_auth_code(&self, code: AuthCodeRow) -> Result<(), StoreError> {
+        sqlx::query(
+            "INSERT INTO auth_codes (code_hash, tenant_id, client_id, user_id, redirect_uri, scope, \
+             nonce, code_challenge, auth_time, expires_at, used_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+        )
+        .bind(code.code_hash.as_str())
+        .bind(code.tenant_id.0)
+        .bind(code.client_id)
+        .bind(code.user_id.0)
+        .bind(code.redirect_uri)
+        .bind(code.scope)
+        .bind(code.nonce)
+        .bind(code.code_challenge)
+        .bind(code.auth_time)
+        .bind(code.expires_at)
+        .bind(code.used_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn consume_auth_code(
+        &self,
+        tenant: &TenantId,
+        code_hash: &SecretHash,
+    ) -> Result<Option<AuthCodeRow>, StoreError> {
+        let row = sqlx::query(
+            "UPDATE auth_codes SET used_at = $1 WHERE tenant_id = $2 AND code_hash = $3 \
+             AND used_at IS NULL AND expires_at > $1 \
+             RETURNING code_hash, tenant_id, client_id, user_id, redirect_uri, scope, nonce, \
+             code_challenge, auth_time, expires_at, used_at",
+        )
+        .bind(now())
+        .bind(tenant.0)
+        .bind(code_hash.as_str())
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.as_ref().map(auth_code_from_row).transpose()?)
+    }
+
+    async fn create_refresh_token(&self, token: RefreshTokenRow) -> Result<(), StoreError> {
+        sqlx::query(
+            "INSERT INTO refresh_tokens (token_hash, tenant_id, client_id, user_id, scope, \
+             auth_time, expires_at, revoked_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+        )
+        .bind(token.token_hash.as_str())
+        .bind(token.tenant_id.0)
+        .bind(token.client_id)
+        .bind(token.user_id.0)
+        .bind(token.scope)
+        .bind(token.auth_time)
+        .bind(token.expires_at)
+        .bind(token.revoked_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn consume_refresh_token(
+        &self,
+        tenant: &TenantId,
+        token_hash: &SecretHash,
+    ) -> Result<Option<RefreshTokenRow>, StoreError> {
+        let row = sqlx::query(
+            "UPDATE refresh_tokens SET revoked_at = $1 WHERE tenant_id = $2 AND token_hash = $3 \
+             AND revoked_at IS NULL AND expires_at > $1 \
+             RETURNING token_hash, tenant_id, client_id, user_id, scope, auth_time, expires_at, \
+             revoked_at",
+        )
+        .bind(now())
+        .bind(tenant.0)
+        .bind(token_hash.as_str())
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.as_ref().map(refresh_token_from_row).transpose()?)
+    }
+
+    async fn peek_auth_code(
+        &self,
+        tenant: &TenantId,
+        code_hash: &SecretHash,
+    ) -> Result<Option<AuthCodeRow>, StoreError> {
+        let row = sqlx::query(
+            "SELECT code_hash, tenant_id, client_id, user_id, redirect_uri, scope, nonce, \
+             code_challenge, auth_time, expires_at, used_at FROM auth_codes \
+             WHERE tenant_id = $1 AND code_hash = $2 AND used_at IS NULL AND expires_at > $3",
+        )
+        .bind(tenant.0)
+        .bind(code_hash.as_str())
+        .bind(now())
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.as_ref().map(auth_code_from_row).transpose()?)
+    }
+
+    async fn redeem_auth_code(
+        &self,
+        tenant: &TenantId,
+        code_hash: &SecretHash,
+        binding: CodeBinding<'_>,
+        successor: Option<RefreshTokenRow>,
+        audit: AuditEvent,
+    ) -> Result<Option<AuthCodeRow>, StoreError> {
+        let at = now();
+
+        // Every write runs on this transaction. Returning early drops it, which rolls back.
+        let mut tx = self.pool.begin().await?;
+        let row = sqlx::query(
+            "UPDATE auth_codes SET used_at = $1 WHERE tenant_id = $2 AND code_hash = $3 \
+             AND used_at IS NULL AND expires_at > $1 AND client_id = $4 AND redirect_uri = $5 \
+             AND code_challenge IS NOT DISTINCT FROM $6 \
+             RETURNING code_hash, tenant_id, client_id, user_id, redirect_uri, scope, nonce, \
+             code_challenge, auth_time, expires_at, used_at",
+        )
+        .bind(at)
+        .bind(tenant.0)
+        .bind(code_hash.as_str())
+        .bind(binding.client_id)
+        .bind(binding.redirect_uri)
+        .bind(binding.challenge)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let code = auth_code_from_row(&row)?;
+        if let Some(successor) = &successor {
+            if !continues_code(&code, successor, at) {
+                // Rolling back spends nothing: the code stays redeemable and no successor is stored.
+                tx.rollback().await?;
+                return Ok(None);
+            }
+            insert_refresh_tx(&mut tx, successor).await?;
+        }
+        audit_tx(&mut tx, tenant.0, &audit, at).await?;
+        tx.commit().await?;
+        Ok(Some(code))
+    }
+
+    async fn peek_refresh_token(
+        &self,
+        tenant: &TenantId,
+        token_hash: &SecretHash,
+    ) -> Result<Option<RefreshTokenRow>, StoreError> {
+        let row = sqlx::query(
+            "SELECT token_hash, tenant_id, client_id, user_id, scope, auth_time, expires_at, \
+             revoked_at FROM refresh_tokens \
+             WHERE tenant_id = $1 AND token_hash = $2 AND revoked_at IS NULL AND expires_at > $3",
+        )
+        .bind(tenant.0)
+        .bind(token_hash.as_str())
+        .bind(now())
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.as_ref().map(refresh_token_from_row).transpose()?)
+    }
+
+    async fn rotate_refresh_token(
+        &self,
+        tenant: &TenantId,
+        token_hash: &SecretHash,
+        client_id: &str,
+        successor: Option<RefreshTokenRow>,
+        audit: AuditEvent,
+    ) -> Result<Option<RefreshTokenRow>, StoreError> {
+        let at = now();
+
+        // Every write runs on this transaction. Returning early drops it, which rolls back.
+        let mut tx = self.pool.begin().await?;
+        let row = sqlx::query(
+            "UPDATE refresh_tokens SET revoked_at = $1 WHERE tenant_id = $2 AND token_hash = $3 \
+             AND revoked_at IS NULL AND expires_at > $1 AND client_id = $4 \
+             RETURNING token_hash, tenant_id, client_id, user_id, scope, auth_time, expires_at, \
+             revoked_at",
+        )
+        .bind(at)
+        .bind(tenant.0)
+        .bind(token_hash.as_str())
+        .bind(client_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let rotated = refresh_token_from_row(&row)?;
+        if let Some(successor) = &successor {
+            if !continues(&rotated, successor, at) {
+                // Rolling back revokes nothing: the old token stays usable and no successor is stored.
+                tx.rollback().await?;
+                return Ok(None);
+            }
+            insert_refresh_tx(&mut tx, successor).await?;
+        }
+        audit_tx(&mut tx, tenant.0, &audit, at).await?;
+        tx.commit().await?;
+        Ok(Some(rotated))
+    }
+
+    async fn add_signing_key(&self, key: SigningKeyRow) -> Result<(), StoreError> {
+        sqlx::query(
+            "INSERT INTO signing_keys (kid, tenant_id, alg, sealed_private_key, public_jwk_json, \
+             created_at, retired_at) VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        )
+        .bind(key.kid)
+        .bind(key.tenant_id.0)
+        .bind(key.alg)
+        .bind(key.sealed_private_key)
+        .bind(key.public_jwk_json)
+        .bind(key.created_at)
+        .bind(key.retired_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn add_signing_key_if_none(&self, key: SigningKeyRow) -> Result<bool, StoreError> {
+        // The session may default to a stricter level, such as REPEATABLE READ, whose snapshot
+        // would predate a commit made while this statement waits. So READ COMMITTED is set first,
+        // before any query in the transaction takes a snapshot.
+        // Concurrent inserts for one tenant wait on this transaction-scoped advisory lock, so
+        // each sees the other's committed key. Under READ COMMITTED the bare statement alone
+        // would not be enough.
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(key.tenant_id.0.to_string())
+            .execute(&mut *tx)
+            .await?;
+        let result = sqlx::query(
+            "INSERT INTO signing_keys (kid, tenant_id, alg, sealed_private_key, public_jwk_json, \
+             created_at, retired_at) \
+             SELECT $1::text, $2::uuid, $3::text, $4::bytea, $5::text, $6::timestamptz, \
+             $7::timestamptz \
+             WHERE NOT EXISTS (SELECT 1 FROM signing_keys WHERE tenant_id = $2::uuid \
+             AND retired_at IS NULL)",
+        )
+        .bind(key.kid)
+        .bind(key.tenant_id.0)
+        .bind(key.alg)
+        .bind(key.sealed_private_key)
+        .bind(key.public_jwk_json)
+        .bind(key.created_at)
+        .bind(key.retired_at)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    async fn active_signing_keys(
+        &self,
+        tenant: &TenantId,
+    ) -> Result<Vec<SigningKeyRow>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT kid, tenant_id, alg, sealed_private_key, public_jwk_json, created_at, retired_at \
+             FROM signing_keys WHERE tenant_id = $1 AND retired_at IS NULL ORDER BY created_at, kid",
+        )
+        .bind(tenant.0)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .iter()
+            .map(signing_key_from_row)
+            .collect::<Result<_, _>>()?)
+    }
+
+    async fn append_audit(
+        &self,
+        tenant: &TenantId,
+        actor: Option<UserId>,
+        action: &str,
+        detail: serde_json::Value,
+    ) -> Result<(), StoreError> {
+        sqlx::query(
+            "INSERT INTO audit_events (id, tenant_id, at, actor_principal_id, action, detail_json) \
+             VALUES ($1, $2, $3, $4, $5, $6)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(tenant.0)
+        .bind(now())
+        .bind(actor.map(|user| user.0))
+        .bind(action)
+        .bind(detail.to_string())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+}

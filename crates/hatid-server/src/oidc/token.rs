@@ -1,0 +1,510 @@
+//! `POST /token`: the authorization code and refresh token grants, and client authentication.
+//!
+//! Every response is marked `Cache-Control: no-store`. Failures are JSON with an OAuth error code and
+//! a status: 400 for protocol errors, 401 `invalid_client` for client authentication (with a
+//! `WWW-Authenticate: Basic` challenge when the client tried HTTP Basic), and 500 `server_error` for a
+//! storage or signing failure, whose cause is logged and never sent.
+//!
+//! A grant is spent in the same step as the token it produces. The request is checked against the
+//! stored grant first, the tokens are built, and then one store call spends the grant, stores the
+//! successor refresh token, and appends the audit event, or does none of them. A request that fails
+//! any check therefore leaves the grant usable, and no token is returned unless it was recorded.
+
+use axum::Json;
+use axum::extract::Form;
+use axum::extract::State;
+use axum::extract::rejection::FormRejection;
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use base64::Engine as _;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use hatid::UserId;
+use hatid::oidc::{OAuthError, TokenResponse};
+use serde::Deserialize;
+use serde_json::json;
+use subtle::ConstantTimeEq as _;
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use super::{
+    ACCESS_TOKEN_TTL, AccessClaims, ID_TOKEN_TTL, REFRESH_TOKEN_TTL, has_scope, is_pkce_verifier,
+    no_store, s256, s256_digest, user_claims,
+};
+use crate::AppState;
+use crate::session::random_value;
+use crate::store::{AuditEvent, ClientRow, CodeBinding, RefreshTokenRow, SecretHash, UserRow, now};
+
+/// The form fields the token endpoint reads. Unknown fields are ignored. The struct has no `Debug`,
+/// so a secret cannot reach a log through it.
+#[derive(Deserialize)]
+pub struct TokenForm {
+    grant_type: Option<String>,
+    code: Option<String>,
+    redirect_uri: Option<String>,
+    code_verifier: Option<String>,
+    refresh_token: Option<String>,
+    client_id: Option<String>,
+    client_secret: Option<String>,
+}
+
+/// Handles `POST /token`.
+pub async fn token(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    form: Result<Form<TokenForm>, FormRejection>,
+) -> Response {
+    let Ok(Form(form)) = form else {
+        return Failure::invalid_request("the body must be a form-encoded request").into_response();
+    };
+    match exchange(&state, &headers, &form).await {
+        Ok(tokens) => no_store((StatusCode::OK, Json(tokens)).into_response()),
+        Err(failure) => failure.into_response(),
+    }
+}
+
+/// A failed token request: its status, its OAuth error, and whether a Basic challenge goes with it.
+#[derive(Debug)]
+struct Failure {
+    status: StatusCode,
+    error: OAuthError,
+    basic_challenge: bool,
+}
+
+impl Failure {
+    fn bad_request(error: &str, description: &str) -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            error: OAuthError {
+                error: error.to_owned(),
+                error_description: Some(description.to_owned()),
+            },
+            basic_challenge: false,
+        }
+    }
+
+    fn invalid_request(description: &str) -> Self {
+        Self::bad_request("invalid_request", description)
+    }
+
+    /// The one error for every way a code or refresh token can be unusable, so the response does not
+    /// say which check failed.
+    fn invalid_grant() -> Self {
+        Self::bad_request(
+            "invalid_grant",
+            "the grant is invalid, expired, already used, or does not match this client",
+        )
+    }
+
+    /// The one error for every client authentication failure, so the response does not say whether
+    /// the client exists.
+    fn invalid_client(basic: bool) -> Self {
+        Self {
+            status: StatusCode::UNAUTHORIZED,
+            error: OAuthError {
+                error: "invalid_client".to_owned(),
+                error_description: Some("client authentication failed".to_owned()),
+            },
+            basic_challenge: basic,
+        }
+    }
+
+    /// A storage or signing failure. The cause is logged and never sent to the client.
+    fn server(err: impl std::fmt::Display) -> Self {
+        tracing::error!(error = %err, "token request failed");
+        Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            error: OAuthError {
+                error: "server_error".to_owned(),
+                error_description: None,
+            },
+            basic_challenge: false,
+        }
+    }
+}
+
+impl IntoResponse for Failure {
+    fn into_response(self) -> Response {
+        let mut response = (self.status, Json(self.error)).into_response();
+        if self.basic_challenge {
+            response
+                .headers_mut()
+                .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Basic"));
+        }
+        no_store(response)
+    }
+}
+
+/// Authenticates the client, checks the grant type against what the client may use, and runs the
+/// grant.
+async fn exchange(
+    state: &AppState,
+    headers: &HeaderMap,
+    form: &TokenForm,
+) -> Result<TokenResponse, Failure> {
+    let client = authenticate_client(state, headers, form).await?;
+    let grant = form
+        .grant_type
+        .as_deref()
+        .ok_or_else(|| Failure::invalid_request("grant_type is required"))?;
+    if grant != "authorization_code" && grant != "refresh_token" {
+        return Err(Failure::bad_request(
+            "unsupported_grant_type",
+            "the grant type is not supported",
+        ));
+    }
+    let allowed: Vec<String> =
+        serde_json::from_str(&client.grant_types_json).map_err(Failure::server)?;
+    if !allowed.iter().any(|item| item == grant) {
+        return Err(Failure::bad_request(
+            "unauthorized_client",
+            "this client may not use this grant type",
+        ));
+    }
+
+    if grant == "authorization_code" {
+        authorization_code(state, &client, form).await
+    } else {
+        refresh_token(state, &client, form).await
+    }
+}
+
+/// Identifies the client and checks its credentials. A public client identifies itself with
+/// `client_id` and sends no secret. A confidential client authenticates with its secret, by HTTP
+/// Basic (`client_secret_basic`) or in the form (`client_secret_post`). It may not use both.
+async fn authenticate_client(
+    state: &AppState,
+    headers: &HeaderMap,
+    form: &TokenForm,
+) -> Result<ClientRow, Failure> {
+    let (client_id, secret, via_basic) = if let Some((id, secret)) = basic_credentials(headers)? {
+        if form.client_secret.is_some() {
+            return Err(Failure::invalid_request(
+                "use one client authentication method",
+            ));
+        }
+        if form.client_id.as_deref().is_some_and(|other| other != id) {
+            return Err(Failure::invalid_client(true));
+        }
+        (id, Some(secret), true)
+    } else {
+        let id = form
+            .client_id
+            .clone()
+            .ok_or_else(|| Failure::invalid_client(false))?;
+        (id, form.client_secret.clone(), false)
+    };
+
+    let client = state
+        .store
+        .get_client(&state.tenant.id, &client_id)
+        .await
+        .map_err(Failure::server)?
+        .ok_or_else(|| Failure::invalid_client(via_basic))?;
+    // An empty secret is no secret, so a public client that sends `client_id:` is accepted.
+    let presented = secret.filter(|value| !value.is_empty());
+    match client.client_type.as_str() {
+        "public" => match presented {
+            None => Ok(client),
+            Some(_) => Err(Failure::invalid_client(via_basic)),
+        },
+        "confidential" => {
+            let verified = match (presented.as_deref(), client.secret_hash.as_deref()) {
+                (Some(secret), Some(stored)) => bool::from(
+                    SecretHash::of(secret)
+                        .as_str()
+                        .as_bytes()
+                        .ct_eq(stored.as_bytes()),
+                ),
+                _ => false,
+            };
+            if verified {
+                Ok(client)
+            } else {
+                Err(Failure::invalid_client(via_basic))
+            }
+        }
+        _ => Err(Failure::server("the client has an unknown type")),
+    }
+}
+
+/// The client ID and secret from an `Authorization: Basic` header, or `None` when there is no Basic
+/// credential. RFC 6749 §2.3.1 form-decodes both halves.
+fn basic_credentials(headers: &HeaderMap) -> Result<Option<(String, String)>, Failure> {
+    let Some(value) = headers.get(header::AUTHORIZATION) else {
+        return Ok(None);
+    };
+    let text = value.to_str().map_err(|_| Failure::invalid_client(true))?;
+    let Some((scheme, encoded)) = text.split_once(' ') else {
+        return Ok(None);
+    };
+    if !scheme.eq_ignore_ascii_case("basic") {
+        return Ok(None);
+    }
+    let decoded = STANDARD
+        .decode(encoded.trim())
+        .map_err(|_| Failure::invalid_client(true))?;
+    let decoded = String::from_utf8(decoded).map_err(|_| Failure::invalid_client(true))?;
+    let (id, secret) = decoded
+        .split_once(':')
+        .ok_or_else(|| Failure::invalid_client(true))?;
+    Ok(Some((form_decode(id), form_decode(secret))))
+}
+
+/// Undoes the `application/x-www-form-urlencoded` encoding of one value.
+fn form_decode(text: &str) -> String {
+    url::form_urlencoded::parse(format!("v={text}").as_bytes())
+        .next()
+        .map_or_else(String::new, |(_, value)| value.into_owned())
+}
+
+/// `grant_type=authorization_code`. The code is looked up and checked first, with nothing spent. The
+/// tokens are then built, and the code is spent in the same store call that stores the successor
+/// refresh token and the audit event.
+async fn authorization_code(
+    state: &AppState,
+    client: &ClientRow,
+    form: &TokenForm,
+) -> Result<TokenResponse, Failure> {
+    let code = form
+        .code
+        .as_deref()
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| Failure::invalid_request("code is required"))?;
+    let redirect_uri = form
+        .redirect_uri
+        .as_deref()
+        .ok_or_else(|| Failure::invalid_request("redirect_uri is required"))?;
+    let hash = SecretHash::of(code);
+
+    let row = state
+        .store
+        .peek_auth_code(&state.tenant.id, &hash)
+        .await
+        .map_err(Failure::server)?
+        .ok_or_else(Failure::invalid_grant)?;
+    if row.client_id != client.id || row.redirect_uri != redirect_uri {
+        return Err(Failure::invalid_grant());
+    }
+    // The expected challenge is the S256 of the verifier. The digests are compared in constant time,
+    // and that expected value is then the one the redemption must match.
+    let challenge = match row.code_challenge.as_deref() {
+        Some(stored) => {
+            let verifier = form
+                .code_verifier
+                .as_deref()
+                .filter(|value| is_pkce_verifier(value))
+                .ok_or_else(Failure::invalid_grant)?;
+            let stored_digest = URL_SAFE_NO_PAD
+                .decode(stored)
+                .map_err(|_| Failure::invalid_grant())?;
+            if !bool::from(
+                s256_digest(verifier)
+                    .as_slice()
+                    .ct_eq(stored_digest.as_slice()),
+            ) {
+                return Err(Failure::invalid_grant());
+            }
+            Some(s256(verifier))
+        }
+        // A code issued without a challenge was not bound to any verifier. A verifier sent with it
+        // is a downgrade, so it is refused here, before anything is spent. Without a verifier, the
+        // code still redeems.
+        None if form
+            .code_verifier
+            .as_deref()
+            .is_some_and(|value| !value.is_empty()) =>
+        {
+            return Err(Failure::invalid_grant());
+        }
+        None => None,
+    };
+
+    let user = load_user(state, &row.user_id).await?;
+    let issued = build_tokens(
+        state,
+        client,
+        &user,
+        &row.scope,
+        row.nonce.as_deref(),
+        row.auth_time,
+    )
+    .await?;
+    let binding = CodeBinding {
+        client_id: &client.id,
+        redirect_uri,
+        challenge: challenge.as_deref(),
+    };
+    let redeemed = state
+        .store
+        .redeem_auth_code(
+            &state.tenant.id,
+            &hash,
+            binding,
+            issued.successor,
+            issued_event(&user, client),
+        )
+        .await
+        .map_err(Failure::server)?;
+    if redeemed.is_none() {
+        return Err(Failure::invalid_grant());
+    }
+    Ok(issued.response)
+}
+
+/// `grant_type=refresh_token`. The token is looked up and checked first, with nothing revoked. The
+/// new tokens are built, and the old token is revoked in the same store call that stores the
+/// successor and the audit event. The `scope` parameter is ignored: a refresh keeps the granted scope.
+async fn refresh_token(
+    state: &AppState,
+    client: &ClientRow,
+    form: &TokenForm,
+) -> Result<TokenResponse, Failure> {
+    let presented = form
+        .refresh_token
+        .as_deref()
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| Failure::invalid_request("refresh_token is required"))?;
+    let hash = SecretHash::of(presented);
+
+    let row = state
+        .store
+        .peek_refresh_token(&state.tenant.id, &hash)
+        .await
+        .map_err(Failure::server)?
+        .ok_or_else(Failure::invalid_grant)?;
+    if row.client_id != client.id {
+        return Err(Failure::invalid_grant());
+    }
+
+    let user = load_user(state, &row.user_id).await?;
+    let issued = build_tokens(state, client, &user, &row.scope, None, row.auth_time).await?;
+    let rotated = state
+        .store
+        .rotate_refresh_token(
+            &state.tenant.id,
+            &hash,
+            &client.id,
+            issued.successor,
+            issued_event(&user, client),
+        )
+        .await
+        .map_err(Failure::server)?;
+    if rotated.is_none() {
+        // Another request rotated the token first, or it was revoked meanwhile. No tokens are sent.
+        return Err(Failure::invalid_grant());
+    }
+    Ok(issued.response)
+}
+
+async fn load_user(state: &AppState, user_id: &UserId) -> Result<UserRow, Failure> {
+    state
+        .store
+        .get_user(&state.tenant.id, user_id)
+        .await
+        .map_err(Failure::server)?
+        .ok_or_else(Failure::invalid_grant)
+}
+
+/// The audit event for a token issue: the user, and the client that asked.
+fn issued_event(user: &UserRow, client: &ClientRow) -> AuditEvent {
+    AuditEvent {
+        actor: Some(user.id.clone()),
+        action: "token.issued".to_owned(),
+        detail: json!({ "client_id": client.id }),
+    }
+}
+
+/// The tokens for a granted scope, and the refresh token row that records them. Nothing is stored
+/// here. The caller stores the row together with the change that spends the grant, and sends the
+/// response only if that change commits.
+///
+/// The access token always comes with the scope. The ID token comes only with `openid`, and always
+/// carries `preferred_username`. The refresh token comes only with `offline_access`.
+struct Issued {
+    response: TokenResponse,
+    successor: Option<RefreshTokenRow>,
+}
+
+async fn build_tokens(
+    state: &AppState,
+    client: &ClientRow,
+    user: &UserRow,
+    scope: &str,
+    nonce: Option<&str>,
+    auth_time: OffsetDateTime,
+) -> Result<Issued, Failure> {
+    let issued_at = now();
+    let issuer = state.config.issuer_str();
+    let subject = user.id.to_string();
+    // Groups are read only when the ID token will carry them. The access token has no groups claim.
+    let groups = if has_scope(scope, "openid") && has_scope(scope, "groups") {
+        state
+            .store
+            .user_groups(&state.tenant.id, &user.id)
+            .await
+            .map_err(Failure::server)?
+    } else {
+        Vec::new()
+    };
+
+    let access = AccessClaims {
+        iss: issuer.to_owned(),
+        sub: subject.clone(),
+        aud: client.id.clone(),
+        exp: (issued_at + ACCESS_TOKEN_TTL).unix_timestamp(),
+        iat: issued_at.unix_timestamp(),
+        scope: scope.to_owned(),
+        client_id: client.id.clone(),
+        jti: Uuid::new_v4().to_string(),
+    };
+    let access_token = state.keyring.sign(&access).map_err(Failure::server)?;
+
+    let id_token = if has_scope(scope, "openid") {
+        let mut claims = user_claims(scope, user, &groups);
+        claims.insert("preferred_username".to_owned(), json!(user.username));
+        claims.insert("iss".to_owned(), json!(issuer));
+        claims.insert("sub".to_owned(), json!(subject));
+        claims.insert("aud".to_owned(), json!(client.id));
+        claims.insert("iat".to_owned(), json!(issued_at.unix_timestamp()));
+        claims.insert(
+            "exp".to_owned(),
+            json!((issued_at + ID_TOKEN_TTL).unix_timestamp()),
+        );
+        claims.insert("auth_time".to_owned(), json!(auth_time.unix_timestamp()));
+        if let Some(nonce) = nonce {
+            claims.insert("nonce".to_owned(), json!(nonce));
+        }
+        Some(state.keyring.sign(&claims).map_err(Failure::server)?)
+    } else {
+        None
+    };
+
+    let (refresh_token, successor) = if has_scope(scope, "offline_access") {
+        let raw = random_value();
+        let row = RefreshTokenRow {
+            token_hash: SecretHash::of(&raw),
+            tenant_id: state.tenant.id.clone(),
+            client_id: client.id.clone(),
+            user_id: user.id.clone(),
+            scope: scope.to_owned(),
+            auth_time,
+            expires_at: issued_at + REFRESH_TOKEN_TTL,
+            revoked_at: None,
+        };
+        (Some(raw), Some(row))
+    } else {
+        (None, None)
+    };
+
+    Ok(Issued {
+        response: TokenResponse {
+            access_token,
+            token_type: "Bearer".to_owned(),
+            expires_in: u64::try_from(ACCESS_TOKEN_TTL.whole_seconds()).unwrap_or_default(),
+            id_token,
+            refresh_token,
+            scope: Some(scope.to_owned()),
+        },
+        successor,
+    })
+}

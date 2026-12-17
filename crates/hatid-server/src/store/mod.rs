@@ -1,0 +1,732 @@
+//! Tenant-scoped storage behind the [`Store`] trait.
+//!
+//! SQLite (`sqlite:` URLs) and PostgreSQL (`postgres:` URLs) implement the trait and pass the
+//! same contract tests. Every method that touches a tenant-scoped table takes the [`TenantId`]
+//! it works within. Secrets (codes, refresh tokens, session IDs, setup tokens) are stored only
+//! as [`hash_secret`] output.
+
+mod postgres;
+mod sqlite;
+
+#[cfg(test)]
+mod contract_tests;
+
+use std::fmt::{self, Write as _};
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use hatid::{GroupId, TenantId, UserId};
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+/// Shared handle to whichever backend the database URL selected.
+pub type DynStore = Arc<dyn Store>;
+
+/// A SHA-256 digest, as 64 lowercase hex characters. Codes, tokens, session IDs and setup
+/// tokens are stored only in this form. The field is private, so the only ways to make one
+/// are hashing a raw secret with [`SecretHash::of`] or checking a digest with
+/// [`SecretHash::from_hex`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecretHash(String);
+
+impl SecretHash {
+    /// Hashes a raw secret.
+    #[must_use]
+    pub fn of(raw: &str) -> Self {
+        let digest = Sha256::digest(raw.as_bytes());
+        let mut hex = String::with_capacity(digest.len() * 2);
+        for byte in digest {
+            write!(hex, "{byte:02x}").expect("writing to a String cannot fail");
+        }
+        Self(hex)
+    }
+
+    /// Accepts an existing digest only if it is 64 lowercase hex characters.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::InvalidHash`] for any other input. The input is not echoed.
+    pub fn from_hex(hex: &str) -> Result<Self, StoreError> {
+        let canonical = hex.len() == 64
+            && hex
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+        if canonical {
+            Ok(Self(hex.to_owned()))
+        } else {
+            Err(StoreError::InvalidHash)
+        }
+    }
+
+    /// The digest as lowercase hex.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Connects to the database named by `database_url` and runs that backend's migrations.
+///
+/// `sqlite:` URLs select SQLite. `postgres:` and `postgresql:` URLs select PostgreSQL.
+///
+/// # Errors
+///
+/// Returns [`StoreError::Db`] for an unsupported URL or a database that cannot be opened, and
+/// [`StoreError::Migrate`] when a migration fails. Neither error includes the URL.
+pub async fn connect(database_url: &str) -> Result<DynStore, StoreError> {
+    let store: DynStore = if database_url.starts_with("sqlite:") {
+        Arc::new(sqlite::SqliteStore::open(database_url).await?)
+    } else if database_url.starts_with("postgres:") || database_url.starts_with("postgresql:") {
+        Arc::new(postgres::PgStore::open(database_url).await?)
+    } else {
+        return Err(StoreError::Db(sqlx::Error::Configuration(
+            "unsupported database URL scheme; expected sqlite: or postgres:".into(),
+        )));
+    };
+    Ok(store)
+}
+
+/// Hashes a raw secret. Same as [`SecretHash::of`]; later code calls this name.
+#[must_use]
+pub fn hash_secret(raw: &str) -> SecretHash {
+    SecretHash::of(raw)
+}
+
+/// Why a store operation failed. No variant carries a database URL.
+#[derive(Debug, Error)]
+#[expect(
+    clippy::module_name_repetitions,
+    reason = "StoreError is the name fixed by the server design"
+)]
+pub enum StoreError {
+    /// The write clashes with an existing row, such as a duplicate username.
+    #[error("conflict: {0}")]
+    Conflict(String),
+    /// A database operation failed.
+    #[error("database error: {0}")]
+    Db(#[from] sqlx::Error),
+    /// The row to change does not exist in this tenant.
+    #[error("not found")]
+    NotFound,
+    /// A digest is not 64 lowercase hex characters.
+    #[error("invalid secret hash: expected 64 lowercase hex characters")]
+    InvalidHash,
+    /// A migration could not be applied.
+    #[error("migration failed: {0}")]
+    Migrate(#[from] sqlx::migrate::MigrateError),
+}
+
+/// A tenant: an isolated namespace with its own issuer, users, clients and keys.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TenantRow {
+    /// Tenant identifier.
+    pub id: TenantId,
+    /// Unique short name. The bootstrap tenant is `default`.
+    pub slug: String,
+    /// Issuer URL that tokens from this tenant carry.
+    pub issuer: String,
+    /// Once locked, the issuer may not change without the `change-issuer` command.
+    pub issuer_locked: bool,
+    /// When the tenant was created, in UTC.
+    pub created_at: OffsetDateTime,
+}
+
+/// Input for [`Store::create_user`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewUser {
+    /// Login name, unique within the tenant.
+    pub username: String,
+    /// Contact address, if one is known.
+    pub email: Option<String>,
+    /// Whether the address has been verified.
+    pub email_verified: bool,
+    /// Human-readable name.
+    pub display_name: Option<String>,
+}
+
+/// A user account. The user's ID is also its principal ID.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserRow {
+    /// User identifier.
+    pub id: UserId,
+    /// Tenant the user belongs to.
+    pub tenant_id: TenantId,
+    /// Login name, unique within the tenant.
+    pub username: String,
+    /// Contact address, if one is known.
+    pub email: Option<String>,
+    /// Whether the address has been verified.
+    pub email_verified: bool,
+    /// Human-readable name.
+    pub display_name: Option<String>,
+    /// When the account was created, in UTC.
+    pub created_at: OffsetDateTime,
+}
+
+/// An OAuth client. Its primary key is `(tenant, id)`, so the tenant comes from the method call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientRow {
+    /// Client identifier, such as `hatid-cli`.
+    pub id: String,
+    /// Display name.
+    pub name: String,
+    /// `public` or `confidential`.
+    pub client_type: String,
+    /// SHA-256 of the client secret. Set only for confidential clients.
+    pub secret_hash: Option<String>,
+    /// JSON array of allowed redirect URIs.
+    pub redirect_uris_json: String,
+    /// JSON array of allowed grant types.
+    pub grant_types_json: String,
+    /// JSON array of allowed scopes.
+    pub scopes_json: String,
+    /// Whether the consent screen is skipped for this client.
+    pub skip_consent: bool,
+}
+
+/// A stored authorization code. Only its hash is kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthCodeRow {
+    /// SHA-256 of the code.
+    pub code_hash: SecretHash,
+    /// Tenant the code was issued in.
+    pub tenant_id: TenantId,
+    /// Client the code was issued to.
+    pub client_id: String,
+    /// User who authenticated.
+    pub user_id: UserId,
+    /// Redirect URI the code is bound to.
+    pub redirect_uri: String,
+    /// Space-separated granted scopes.
+    pub scope: String,
+    /// `nonce` from the authorization request, echoed into the ID token.
+    pub nonce: Option<String>,
+    /// PKCE `code_challenge`, if the client sent one.
+    pub code_challenge: Option<String>,
+    /// When the user authenticated. The ID token's `auth_time` comes from here.
+    pub auth_time: OffsetDateTime,
+    /// When the code stops being valid.
+    pub expires_at: OffsetDateTime,
+    /// When the code was consumed. `None` until then.
+    pub used_at: Option<OffsetDateTime>,
+}
+
+/// A stored refresh token. Only its hash is kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefreshTokenRow {
+    /// SHA-256 of the token.
+    pub token_hash: SecretHash,
+    /// Tenant the token was issued in.
+    pub tenant_id: TenantId,
+    /// Client the token was issued to.
+    pub client_id: String,
+    /// User the token represents.
+    pub user_id: UserId,
+    /// Space-separated granted scopes.
+    pub scope: String,
+    /// When the user authenticated, carried forward to refreshed ID tokens.
+    pub auth_time: OffsetDateTime,
+    /// When the token stops being valid.
+    pub expires_at: OffsetDateTime,
+    /// When the token was rotated away. `None` while it is current.
+    pub revoked_at: Option<OffsetDateTime>,
+}
+
+/// A browser session. Only the hash of its ID is kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionRow {
+    /// SHA-256 of the session ID.
+    pub id_hash: SecretHash,
+    /// Tenant the session belongs to.
+    pub tenant_id: TenantId,
+    /// User the session signs in.
+    pub user_id: UserId,
+    /// When the session started.
+    pub created_at: OffsetDateTime,
+    /// When the session stops being valid.
+    pub expires_at: OffsetDateTime,
+}
+
+/// A registered passkey. Its tenant comes from the method call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PasskeyRow {
+    /// Passkey row identifier.
+    pub id: Uuid,
+    /// User the passkey belongs to.
+    pub user_id: UserId,
+    /// WebAuthn credential ID, base64url. Unique across all tenants.
+    pub credential_id: String,
+    /// Serialized WebAuthn passkey state.
+    pub passkey_json: String,
+    /// Label the user gave the passkey.
+    pub name: String,
+    /// When the passkey was registered.
+    pub created_at: OffsetDateTime,
+    /// When the passkey last signed in. `None` if it never has.
+    pub last_used_at: Option<OffsetDateTime>,
+}
+
+/// An in-flight WebAuthn ceremony, taken exactly once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CeremonyRow {
+    /// Ceremony identifier.
+    pub id: Uuid,
+    /// Tenant the ceremony runs in.
+    pub tenant_id: TenantId,
+    /// What the ceremony does, such as `register` or `authenticate`.
+    pub kind: String,
+    /// Serialized WebAuthn state the finish step needs.
+    pub state_json: String,
+    /// User the ceremony is for, if known up front.
+    pub user_id: Option<UserId>,
+    /// When the ceremony stops being valid.
+    pub expires_at: OffsetDateTime,
+}
+
+/// A signing key. Its private half is sealed with the master key.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SigningKeyRow {
+    /// Key ID that appears in token headers.
+    pub kid: String,
+    /// Tenant that owns the key.
+    pub tenant_id: TenantId,
+    /// JWS algorithm, such as `ES256`.
+    pub alg: String,
+    /// Sealed private key bytes.
+    pub sealed_private_key: Vec<u8>,
+    /// Public key as a JWK JSON object.
+    pub public_jwk_json: String,
+    /// When the key was created.
+    pub created_at: OffsetDateTime,
+    /// When the key was retired. `None` while it is active.
+    pub retired_at: Option<OffsetDateTime>,
+}
+
+// Manual `Debug` so sealed key bytes never reach logs.
+impl fmt::Debug for SigningKeyRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SigningKeyRow")
+            .field("kid", &self.kid)
+            .field("tenant_id", &self.tenant_id)
+            .field("alg", &self.alg)
+            .field("sealed_private_key", &"[redacted]")
+            .field("public_jwk_json", &self.public_jwk_json)
+            .field("created_at", &self.created_at)
+            .field("retired_at", &self.retired_at)
+            .finish()
+    }
+}
+
+/// Tenant-scoped persistence. Each method runs in one statement or one transaction.
+#[async_trait]
+pub trait Store: Send + Sync {
+    /// Returns the tenant with slug `default`, if bootstrap has created it.
+    async fn default_tenant(&self) -> Result<Option<TenantRow>, StoreError>;
+    /// Creates a tenant with a new ID and an unlocked issuer.
+    async fn create_tenant(&self, slug: &str, issuer: &str) -> Result<TenantRow, StoreError>;
+    /// Replaces the tenant's issuer URL, whether or not it is locked. The explicit issuer-change
+    /// operation uses this.
+    async fn set_issuer(&self, tenant: &TenantId, issuer: &str) -> Result<(), StoreError>;
+    /// Replaces the tenant's issuer URL only while it is unlocked. The check and the write are one
+    /// statement. Returns `true` if the tenant was updated, and `false` if it is locked or missing.
+    async fn set_issuer_if_unlocked(
+        &self,
+        tenant: &TenantId,
+        issuer: &str,
+    ) -> Result<bool, StoreError>;
+    /// Marks the tenant's issuer as locked.
+    async fn lock_issuer(&self, tenant: &TenantId) -> Result<(), StoreError>;
+
+    /// Creates a user and its principal together.
+    async fn create_user(&self, tenant: &TenantId, user: NewUser) -> Result<UserRow, StoreError>;
+    /// Creates the user `id` and its principal, and appends `audit`, all in one transaction. A
+    /// duplicate username, an audit actor that is not a principal, or any other failure rolls the
+    /// whole write back, so no user, principal or audit event is left behind.
+    async fn create_user_audited(
+        &self,
+        tenant: &TenantId,
+        id: UserId,
+        user: NewUser,
+        audit: AuditEvent,
+    ) -> Result<UserRow, StoreError>;
+    /// Returns the user with this ID in this tenant.
+    async fn get_user(
+        &self,
+        tenant: &TenantId,
+        user: &UserId,
+    ) -> Result<Option<UserRow>, StoreError>;
+    /// Lists the tenant's users, ordered by username.
+    async fn list_users(&self, tenant: &TenantId) -> Result<Vec<UserRow>, StoreError>;
+    /// Lists the tenant's audit events, oldest first.
+    async fn list_audit(&self, tenant: &TenantId) -> Result<Vec<AuditRow>, StoreError>;
+    /// Counts the tenant's users.
+    async fn count_users(&self, tenant: &TenantId) -> Result<u64, StoreError>;
+
+    /// Returns the ID of the named group, creating the group if needed.
+    async fn ensure_group(&self, tenant: &TenantId, name: &str) -> Result<GroupId, StoreError>;
+    /// Adds a principal to a group. Adding an existing member changes nothing.
+    async fn add_member(&self, group: &GroupId, user: &UserId) -> Result<(), StoreError>;
+    /// Reports whether the user belongs to the named group in this tenant.
+    async fn is_member(
+        &self,
+        tenant: &TenantId,
+        group_name: &str,
+        user: &UserId,
+    ) -> Result<bool, StoreError>;
+    /// Lists the names of the groups the user belongs to, ordered by name.
+    async fn user_groups(
+        &self,
+        tenant: &TenantId,
+        user: &UserId,
+    ) -> Result<Vec<String>, StoreError>;
+
+    /// Inserts a client, or replaces the client with the same ID in this tenant.
+    async fn upsert_client(&self, tenant: &TenantId, client: ClientRow) -> Result<(), StoreError>;
+    /// Returns the client with this ID in this tenant.
+    async fn get_client(
+        &self,
+        tenant: &TenantId,
+        client_id: &str,
+    ) -> Result<Option<ClientRow>, StoreError>;
+
+    /// Stores a newly registered passkey.
+    async fn add_passkey(&self, tenant: &TenantId, passkey: PasskeyRow) -> Result<(), StoreError>;
+    /// Lists one user's passkeys, ordered by registration time.
+    async fn passkeys_for_user(
+        &self,
+        tenant: &TenantId,
+        user: &UserId,
+    ) -> Result<Vec<PasskeyRow>, StoreError>;
+    /// Lists every passkey in the tenant, ordered by registration time.
+    async fn all_passkeys(&self, tenant: &TenantId) -> Result<Vec<PasskeyRow>, StoreError>;
+    /// Replaces the serialized state of the passkey with this credential ID and records
+    /// `used_at` as its last use. Returns `NotFound` if no passkey in the tenant matches.
+    async fn update_passkey(
+        &self,
+        tenant: &TenantId,
+        credential_id: &str,
+        passkey_json: &str,
+        used_at: OffsetDateTime,
+    ) -> Result<(), StoreError>;
+    /// Counts the tenant's passkeys.
+    async fn count_passkeys(&self, tenant: &TenantId) -> Result<u64, StoreError>;
+
+    /// Stores an in-flight WebAuthn ceremony.
+    async fn put_ceremony(&self, ceremony: CeremonyRow) -> Result<(), StoreError>;
+    /// Deletes at most `limit` of the tenant's ceremonies that expired at or before `at`, and
+    /// returns how many it deleted. Live ceremonies are never touched.
+    async fn delete_expired_ceremonies(
+        &self,
+        tenant: &TenantId,
+        at: OffsetDateTime,
+        limit: u32,
+    ) -> Result<u64, StoreError>;
+    /// Deletes the ceremony and returns it. Returns `None` if it is missing or expired.
+    async fn take_ceremony(
+        &self,
+        tenant: &TenantId,
+        id: Uuid,
+    ) -> Result<Option<CeremonyRow>, StoreError>;
+
+    /// Stores a new session.
+    async fn create_session(&self, session: SessionRow) -> Result<(), StoreError>;
+    /// Returns the session with this ID hash, or `None` if it is missing or expired.
+    async fn get_session(
+        &self,
+        tenant: &TenantId,
+        id_hash: &SecretHash,
+    ) -> Result<Option<SessionRow>, StoreError>;
+
+    /// Stores a setup token by its hash. An `automatic` token is one that startup minted while no
+    /// administrator existed. It completes setup only while the issuer is still unlocked. A
+    /// deliberate recovery token (`automatic` false) may also complete setup after the issuer is
+    /// locked.
+    async fn create_setup_token(
+        &self,
+        tenant: &TenantId,
+        token_hash: &SecretHash,
+        expires_at: OffsetDateTime,
+        automatic: bool,
+    ) -> Result<(), StoreError>;
+    /// Marks the setup token used. Returns `true` only for the first valid use.
+    async fn consume_setup_token(
+        &self,
+        tenant: &TenantId,
+        token_hash: &SecretHash,
+    ) -> Result<bool, StoreError>;
+    /// Reports whether the setup token exists, is unused and is unexpired. Changes nothing.
+    async fn peek_setup_token(
+        &self,
+        tenant: &TenantId,
+        token_hash: &SecretHash,
+    ) -> Result<bool, StoreError>;
+
+    /// Completes first-run setup in one transaction: consumes the setup token if it is unused and
+    /// unexpired, creates the user with the passkey's `user_id`, adds the user to the admin group,
+    /// stores the passkey, locks the issuer, and appends the audit event. Any failure rolls back
+    /// all of it, so the setup token stays usable. Returns `None` with nothing written when the
+    /// token is spent or expired, when the tenant's stored issuer is not
+    /// [`BootstrapCompletion::expected_issuer`], or when the token is automatic and the issuer is
+    /// already locked. The conditional issuer lock is the serialization point for concurrent
+    /// completions and issuer changes.
+    async fn complete_bootstrap(
+        &self,
+        tenant: &TenantId,
+        token_hash: &SecretHash,
+        completion: BootstrapCompletion,
+    ) -> Result<Option<UserRow>, StoreError>;
+
+    /// Stores a new authorization code.
+    async fn create_auth_code(&self, code: AuthCodeRow) -> Result<(), StoreError>;
+    /// Marks the code used and returns it. Returns `None` if it is missing, used or expired.
+    async fn consume_auth_code(
+        &self,
+        tenant: &TenantId,
+        code_hash: &SecretHash,
+    ) -> Result<Option<AuthCodeRow>, StoreError>;
+
+    /// Stores a new refresh token.
+    async fn create_refresh_token(&self, token: RefreshTokenRow) -> Result<(), StoreError>;
+    /// Revokes the refresh token (rotation) and returns it. Returns `None` if it is missing,
+    /// revoked or expired.
+    async fn consume_refresh_token(
+        &self,
+        tenant: &TenantId,
+        token_hash: &SecretHash,
+    ) -> Result<Option<RefreshTokenRow>, StoreError>;
+
+    /// Returns the code if it is unused and unexpired. Changes nothing, so a caller can check the
+    /// request before it spends the code.
+    async fn peek_auth_code(
+        &self,
+        tenant: &TenantId,
+        code_hash: &SecretHash,
+    ) -> Result<Option<AuthCodeRow>, StoreError>;
+    /// Spends the code and, in the same transaction, stores `successor` (when given) and appends
+    /// `audit`. The code is spent only if it is unused, unexpired, and matches `binding` in every
+    /// field. Otherwise this returns `None` and writes nothing, so a rejected request leaves the code
+    /// usable. Any failure rolls the whole transaction back.
+    async fn redeem_auth_code(
+        &self,
+        tenant: &TenantId,
+        code_hash: &SecretHash,
+        binding: CodeBinding<'_>,
+        successor: Option<RefreshTokenRow>,
+        audit: AuditEvent,
+    ) -> Result<Option<AuthCodeRow>, StoreError>;
+    /// Returns the refresh token if it is current: unrevoked and unexpired. Changes nothing.
+    async fn peek_refresh_token(
+        &self,
+        tenant: &TenantId,
+        token_hash: &SecretHash,
+    ) -> Result<Option<RefreshTokenRow>, StoreError>;
+    /// Revokes the refresh token and, in the same transaction, stores `successor` (when given) and
+    /// appends `audit`. The token is revoked only if it is current and was issued to `client_id`.
+    /// Otherwise this returns `None` and writes nothing. Any failure rolls the whole transaction
+    /// back, so the old token stays usable.
+    async fn rotate_refresh_token(
+        &self,
+        tenant: &TenantId,
+        token_hash: &SecretHash,
+        client_id: &str,
+        successor: Option<RefreshTokenRow>,
+        audit: AuditEvent,
+    ) -> Result<Option<RefreshTokenRow>, StoreError>;
+
+    /// Stores a signing key.
+    async fn add_signing_key(&self, key: SigningKeyRow) -> Result<(), StoreError>;
+    /// Stores the key only if its tenant has no active key. The check and the insert are atomic,
+    /// so two concurrent bootstraps cannot both insert. Returns `true` if the key was stored.
+    /// Rotation still adds keys with [`Store::add_signing_key`].
+    async fn add_signing_key_if_none(&self, key: SigningKeyRow) -> Result<bool, StoreError>;
+    /// Lists the tenant's keys that have not been retired, ordered by creation time.
+    async fn active_signing_keys(
+        &self,
+        tenant: &TenantId,
+    ) -> Result<Vec<SigningKeyRow>, StoreError>;
+
+    /// Appends an audit event. Events are never updated or deleted.
+    async fn append_audit(
+        &self,
+        tenant: &TenantId,
+        actor: Option<UserId>,
+        action: &str,
+        detail: serde_json::Value,
+    ) -> Result<(), StoreError>;
+}
+
+/// Conflict message for a username that already exists in the tenant.
+pub const USERNAME_TAKEN: &str = "username already exists";
+/// Conflict message for a WebAuthn credential ID that is already registered.
+pub const CREDENTIAL_REGISTERED: &str = "credential is already registered";
+
+/// What an authorization code redemption must match. A redemption that differs in any field spends
+/// nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CodeBinding<'a> {
+    /// The client that presents the code.
+    pub client_id: &'a str,
+    /// The redirect URI the request carries.
+    pub redirect_uri: &'a str,
+    /// The S256 challenge the request's verifier produces. It must equal the code's stored
+    /// challenge exactly: `None` matches only a code issued without a challenge, and a challenge
+    /// never matches such a code.
+    pub challenge: Option<&'a str>,
+}
+
+/// An audit event written in the same transaction as the change it records.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AuditEvent {
+    /// The principal the event concerns, if any.
+    pub actor: Option<UserId>,
+    /// The event name, such as `token.issued`.
+    pub action: String,
+    /// The event's details.
+    pub detail: serde_json::Value,
+}
+
+/// A stored audit event, as [`Store::list_audit`] returns it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AuditRow {
+    /// Event identifier.
+    pub id: Uuid,
+    /// Tenant the event belongs to.
+    pub tenant_id: TenantId,
+    /// When the event was recorded, in UTC.
+    pub at: OffsetDateTime,
+    /// The principal the event concerns, if any.
+    pub actor: Option<UserId>,
+    /// The event name, such as `user.create`.
+    pub action: String,
+    /// The event's details.
+    pub detail: serde_json::Value,
+}
+
+/// Everything first-run setup writes, applied as one unit by [`Store::complete_bootstrap`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BootstrapCompletion {
+    /// The issuer the completing process verified the passkey against. Setup commits only while
+    /// the tenant still stores exactly this issuer.
+    pub expected_issuer: String,
+    /// Login name for the administrator, unique within the tenant.
+    pub username: String,
+    /// Human-readable name, if one was given.
+    pub display_name: Option<String>,
+    /// The passkey the administrator registered. Its `user_id` is the administrator's ID, which is
+    /// also the WebAuthn user handle the passkey was registered with.
+    pub passkey: PasskeyRow,
+    /// Group that grants administrative access, such as `hatid-admins`.
+    pub admin_group: String,
+    /// Audit action to record, such as `admin.bootstrap`.
+    pub audit_action: String,
+    /// Audit detail for the event.
+    pub audit_detail: serde_json::Value,
+}
+
+/// The current UTC time at microsecond precision, the finest either backend stores. Rows the
+/// store creates therefore read back exactly as they were written.
+/// Whether `successor` continues the refresh token `origin` that it replaces: the same tenant,
+/// client, user, scope and auth time, not revoked, and unexpired at `at`. A rotation whose successor
+/// does not continue the token is refused, so the successor can never grant anything the old token
+/// did not.
+pub(super) fn continues(
+    origin: &RefreshTokenRow,
+    successor: &RefreshTokenRow,
+    at: OffsetDateTime,
+) -> bool {
+    successor.tenant_id == origin.tenant_id
+        && successor.client_id == origin.client_id
+        && successor.user_id == origin.user_id
+        && successor.scope == origin.scope
+        && successor.auth_time == origin.auth_time
+        && successor.revoked_at.is_none()
+        && successor.expires_at > at
+}
+
+/// Whether `successor` continues the authorization code `origin` that redeems to it: the same
+/// tenant, client, user, scope and auth time, not revoked, and unexpired at `at`. A redemption whose
+/// successor does not continue the code is refused, so the successor can grant nothing the code did
+/// not.
+pub(super) fn continues_code(
+    origin: &AuthCodeRow,
+    successor: &RefreshTokenRow,
+    at: OffsetDateTime,
+) -> bool {
+    successor.tenant_id == origin.tenant_id
+        && successor.client_id == origin.client_id
+        && successor.user_id == origin.user_id
+        && successor.scope == origin.scope
+        && successor.auth_time == origin.auth_time
+        && successor.revoked_at.is_none()
+        && successor.expires_at > at
+}
+
+/// The row a new user is stored as, with `id` as both the user and principal ID.
+pub(super) fn new_user_row(tenant: &TenantId, id: UserId, user: NewUser) -> UserRow {
+    UserRow {
+        id,
+        tenant_id: tenant.clone(),
+        username: user.username,
+        email: user.email,
+        email_verified: user.email_verified,
+        display_name: user.display_name,
+        created_at: now(),
+    }
+}
+
+pub(super) fn now() -> OffsetDateTime {
+    let current = OffsetDateTime::now_utc();
+    current
+        .replace_nanosecond(current.microsecond() * 1_000)
+        .expect("a whole microsecond is a valid nanosecond")
+}
+
+/// Maps a unique-constraint violation to [`StoreError::Conflict`] and passes other errors on.
+pub(super) fn unique_violation(err: sqlx::Error, message: &str) -> StoreError {
+    if err
+        .as_database_error()
+        .is_some_and(sqlx::error::DatabaseError::is_unique_violation)
+    {
+        StoreError::Conflict(message.to_owned())
+    } else {
+        StoreError::Db(err)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{connect, hash_secret};
+
+    #[test]
+    fn hash_secret_is_sha256_lowercase_hex() {
+        assert_eq!(
+            hash_secret("abc").as_str(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[tokio::test]
+    async fn connect_opens_sqlite_file_and_migrates() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let url = format!("sqlite://{}/hatid.db?mode=rwc", dir.path().display());
+        let store = connect(&url).await.expect("connect to a new SQLite file");
+        assert!(
+            store
+                .default_tenant()
+                .await
+                .expect("query a migrated schema")
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn connect_rejects_unknown_scheme_without_echoing_url() {
+        let Err(err) = connect("mysql://hatid:s3cret@db.example/hatid").await else {
+            panic!("an unknown scheme must be rejected");
+        };
+        assert!(!err.to_string().contains("s3cret"));
+        assert!(!format!("{err:?}").contains("s3cret"));
+    }
+}
