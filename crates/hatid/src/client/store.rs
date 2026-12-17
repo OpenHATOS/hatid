@@ -1,27 +1,80 @@
 //! Token storage: the OS credential store, or a file for hosts without one.
+//!
+//! # Which store is used
+//!
+//! [`default_store`] chooses one store and keeps it for the caller's use. It chooses the OS
+//! credential store when a write, read-back and delete round-trip succeeds there, under a random
+//! probe account that is removed afterwards. Otherwise it chooses [`FileStore`] in
+//! `dirs::config_dir()/hatid/tokens`, or, when no configuration directory is known, a store whose
+//! operations return [`ClientError::NoConfigDirectory`]. A platform call that does not return
+//! within a few seconds counts as unavailable.
+//!
+//! There is no per-operation fallback. [`KeyringStore`] reads and writes only the keyring, and
+//! [`FileStore`] only files. A token set too large for the platform store is an error, not a split.
+//!
+//! # Profile names
+//!
+//! A profile name is one ordinary file-name component: 1 to 64 ASCII letters, digits, `.`, `_` or
+//! `-`. It may not be `.` or `..`, end in `.`, or use a Windows device name (`CON`, `PRN`, `AUX`,
+//! `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`, in any case, before the first `.`).
+//!
+//! # Platforms
+//!
+//! On Unix, files and the store's directory are owner-only (`0600` and `0700`). Other platforms
+//! have no equivalent that this crate can set, so [`FileStore::save`] returns
+//! [`ClientError::PermissionsUnavailable`] there, rather than writing a file that inherits the
+//! directory's access list. Loading and deleting still work.
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind, Write as _};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::sync::mpsc;
+use std::time::Duration;
 
-use super::{ClientError, TokenSet};
+use super::{ClientError, TokenSet, random_token};
 
 /// The service name every token set is stored under.
 const SERVICE: &str = "hatid";
 
-/// An account that is only ever read, to find out whether the OS credential store works here.
-const PROBE_ACCOUNT: &str = "hatid-probe";
+/// The longest profile name, in bytes.
+const MAX_PROFILE_LEN: usize = 64;
 
-/// Rejects profile names that cannot name one token set: empty names, path separators, NUL, and
-/// `..`, so a name can never reach outside the store.
+/// How long the keyring probe may take before the keyring counts as unavailable.
+const PROBE_LIMIT: Duration = Duration::from_secs(5);
+
+/// The most UTF-16 code units a Windows credential may hold: 2,560 bytes.
+#[cfg(any(windows, test))]
+const WINDOWS_CREDENTIAL_LIMIT_UNITS: usize = 1280;
+
+/// Whether `profile` may name a token set. See the module documentation for the rules.
 fn validate_profile(profile: &str) -> Result<(), ClientError> {
-    let unsafe_name =
-        profile.is_empty() || profile.contains(['/', '\\', '\0']) || profile.contains("..");
-    if unsafe_name {
-        Err(ClientError::InvalidProfile(profile.to_owned()))
-    } else {
+    if profile_is_valid(profile) {
         Ok(())
+    } else {
+        Err(ClientError::InvalidProfile(profile.to_owned()))
     }
+}
+
+fn profile_is_valid(profile: &str) -> bool {
+    let length_ok = (1..=MAX_PROFILE_LEN).contains(&profile.len());
+    let characters_ok = profile
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'));
+    let dots_ok = profile != "." && profile != ".." && !profile.ends_with('.');
+    let base = profile
+        .split('.')
+        .next()
+        .unwrap_or(profile)
+        .to_ascii_uppercase();
+    length_ok && characters_ok && dots_ok && !is_reserved_device(&base)
+}
+
+/// Whether `base` (upper case, without extension) is a Windows device name.
+fn is_reserved_device(base: &str) -> bool {
+    let numbered = base.len() == 4
+        && (base.starts_with("COM") || base.starts_with("LPT"))
+        && matches!(base.as_bytes()[3], b'1'..=b'9');
+    matches!(base, "CON" | "PRN" | "AUX" | "NUL") || numbered
 }
 
 /// The keyring entry for a profile.
@@ -41,7 +94,8 @@ pub trait TokenStore {
     /// Stores `ts` under `profile`, replacing any earlier token set.
     ///
     /// # Errors
-    /// Returns an error if the profile name is invalid, or the store cannot be written.
+    /// Returns an error if the profile name is invalid, the store cannot be written, or the
+    /// platform cannot keep the file owner-only.
     fn save(&self, profile: &str, ts: &TokenSet) -> Result<(), ClientError>;
 
     /// Removes the token set for `profile`. Removing a profile that has none succeeds.
@@ -52,6 +106,9 @@ pub trait TokenStore {
 }
 
 /// The OS credential store: service `hatid`, account = profile.
+///
+/// Its calls block until the platform answers, so call them from a thread that can wait (not from
+/// an async task that other work depends on).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct KeyringStore;
 
@@ -65,8 +122,13 @@ impl TokenStore for KeyringStore {
     }
 
     fn save(&self, profile: &str, ts: &TokenSet) -> Result<(), ClientError> {
+        let entry = keyring_entry(profile)?;
         let json = serde_json::to_string(ts)?;
-        keyring_entry(profile)?.set_password(&json)?;
+        #[cfg(windows)]
+        {
+            check_windows_payload(&json)?;
+        }
+        entry.set_password(&json)?;
         Ok(())
     }
 
@@ -78,7 +140,19 @@ impl TokenStore for KeyringStore {
     }
 }
 
-/// One JSON file per profile, `<dir>/<profile>.json`, readable only by the owner.
+/// Refuses a payload the Windows credential store would reject, with a clear error.
+#[cfg(any(windows, test))]
+fn check_windows_payload(json: &str) -> Result<(), ClientError> {
+    if json.encode_utf16().count() > WINDOWS_CREDENTIAL_LIMIT_UNITS {
+        Err(ClientError::TokenSetTooLarge {
+            limit_units: WINDOWS_CREDENTIAL_LIMIT_UNITS,
+        })
+    } else {
+        Ok(())
+    }
+}
+
+/// One JSON file per profile, `<dir>/<profile>.json`, readable only by the owner on Unix.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileStore {
     dir: PathBuf,
@@ -90,13 +164,16 @@ impl FileStore {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
         Self { dir: dir.into() }
     }
-}
 
-impl FileStore {
-    /// The file for `profile`, after the name is checked.
+    /// The file for `profile`. The name is one normal path component, checked after joining.
     fn path(&self, profile: &str) -> Result<PathBuf, ClientError> {
         validate_profile(profile)?;
-        Ok(self.dir.join(format!("{profile}.json")))
+        let name = format!("{profile}.json");
+        let mut parts = Path::new(&name).components();
+        match (parts.next(), parts.next()) {
+            (Some(Component::Normal(_)), None) => Ok(self.dir.join(name)),
+            _ => Err(ClientError::InvalidProfile(profile.to_owned())),
+        }
     }
 }
 
@@ -110,14 +187,9 @@ impl TokenStore for FileStore {
     }
 
     fn save(&self, profile: &str, ts: &TokenSet) -> Result<(), ClientError> {
-        let path = self.path(profile)?;
+        let target = self.path(profile)?;
         let json = serde_json::to_vec(ts)?;
-        create_private_dir(&self.dir)?;
-        // Write beside the target and rename over it, so a reader never sees a half-written file.
-        let temp = path.with_extension("json.tmp");
-        write_private(&temp, &json)?;
-        fs::rename(&temp, &path)?;
-        Ok(())
+        save_private(&self.dir, &target, &json)
     }
 
     fn delete(&self, profile: &str) -> Result<(), ClientError> {
@@ -129,63 +201,137 @@ impl TokenStore for FileStore {
     }
 }
 
-/// Creates `dir` and its missing parents, readable only by the owner on Unix.
-fn create_private_dir(dir: &Path) -> io::Result<()> {
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt as _;
-        builder.mode(0o700);
+/// Replaces `target` with `json`, owner-only, through a temporary file in the same directory.
+///
+/// The temporary name is random and the file is created with `create_new`, so an entry already at
+/// that name (a symlink, a file, a predictable name from an earlier writer) is never followed or
+/// truncated. The temporary file is removed if any step fails.
+#[cfg(unix)]
+fn save_private(dir: &Path, target: &Path, json: &[u8]) -> Result<(), ClientError> {
+    create_private_dir(dir)?;
+    let temp = dir.join(format!(".save-{}.tmp", random_token()));
+    let result = write_new_private(&temp, json).and_then(|()| fs::rename(&temp, target));
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
     }
-    builder.create(dir)
+    result.map_err(ClientError::from)
 }
 
-/// Writes `bytes` to `path`, replacing any file there, readable only by the owner on Unix. The mode
-/// is set on the open file as well, so a file left behind with wider permissions is narrowed too.
-fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let mut options = OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-    let mut file = options.open(path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        file.set_permissions(fs::Permissions::from_mode(0o600))?;
-    }
+/// Creates a file that did not exist, with mode `0600`, and writes `bytes` to it.
+#[cfg(unix)]
+fn write_new_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
     file.write_all(bytes)?;
     file.sync_all()
 }
 
-/// Whether the OS credential store answers here: reading a probe account either finds it missing
-/// or finds it, and a platform failure (no session bus, no keyring daemon) means it does not.
-fn keyring_available() -> bool {
-    let Ok(entry) = keyring::Entry::new(SERVICE, PROBE_ACCOUNT) else {
-        return false;
-    };
-    matches!(entry.get_password(), Ok(_) | Err(keyring::Error::NoEntry))
+/// Creates `dir` if it is missing. Only the leaf is made private (`0700`); its parents are created
+/// with the ordinary mode.
+#[cfg(unix)]
+fn create_private_dir(dir: &Path) -> io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    if dir.is_dir() {
+        return Ok(());
+    }
+    if let Some(parent) = dir.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    match fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == ErrorKind::AlreadyExists && dir.is_dir() => Ok(()),
+        Err(err) => Err(err),
+    }
 }
 
-/// The directory of the file fallback: `hatid/tokens` under the user's configuration directory.
-fn default_token_dir() -> PathBuf {
-    dirs::config_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("hatid")
-        .join("tokens")
+/// Without owner-only permissions this platform cannot keep a token file private, so saving
+/// refuses before anything is written.
+#[cfg(not(unix))]
+fn save_private(_dir: &Path, _target: &Path, _json: &[u8]) -> Result<(), ClientError> {
+    Err(ClientError::PermissionsUnavailable)
 }
 
-/// The store a command-line client should use: the OS credential store when it works here,
-/// otherwise a [`FileStore`] in the user's configuration directory.
+/// The store the chosen policy returns when a file store has no directory to live in.
+struct NoConfigDirStore;
+
+impl TokenStore for NoConfigDirStore {
+    fn load(&self, _profile: &str) -> Result<Option<TokenSet>, ClientError> {
+        Err(ClientError::NoConfigDirectory)
+    }
+
+    fn save(&self, _profile: &str, _ts: &TokenSet) -> Result<(), ClientError> {
+        Err(ClientError::NoConfigDirectory)
+    }
+
+    fn delete(&self, _profile: &str) -> Result<(), ClientError> {
+        Err(ClientError::NoConfigDirectory)
+    }
+}
+
+/// Which store the policy picks. Kept apart from the platform calls so the policy can be tested.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Selection {
+    Keyring,
+    File(PathBuf),
+    NoDirectory,
+}
+
+/// The policy: the keyring when it works, otherwise a file store under `config_dir`, otherwise
+/// nothing usable.
+fn select(keyring_works: bool, config_dir: Option<PathBuf>) -> Selection {
+    if keyring_works {
+        Selection::Keyring
+    } else {
+        match config_dir {
+            Some(dir) => Selection::File(dir.join("hatid").join("tokens")),
+            None => Selection::NoDirectory,
+        }
+    }
+}
+
+/// Runs `probe` on its own thread and reports its answer, or `false` if it has not answered within
+/// `limit`. An abandoned probe keeps running on its thread; its answer is dropped.
+fn probe_within(limit: Duration, probe: impl FnOnce() -> bool + Send + 'static) -> bool {
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(probe());
+    });
+    receiver.recv_timeout(limit).unwrap_or(false)
+}
+
+/// Writes, reads back and deletes a probe entry under a random account, using a fresh entry for
+/// each step. A backend that keeps nothing between entries (a mock) fails the read-back, so it
+/// never counts as a store.
+fn keyring_round_trip() -> bool {
+    let account = format!("probe-{}", random_token());
+    let value = random_token();
+    let stored =
+        keyring::Entry::new(SERVICE, &account).and_then(|entry| entry.set_password(&value));
+    let read = keyring::Entry::new(SERVICE, &account).and_then(|entry| entry.get_password());
+    let echoed = matches!(read, Ok(ref text) if *text == value);
+    let deleted =
+        keyring::Entry::new(SERVICE, &account).and_then(|entry| entry.delete_credential());
+    let gone = matches!(
+        keyring::Entry::new(SERVICE, &account).and_then(|entry| entry.get_password()),
+        Err(keyring::Error::NoEntry)
+    );
+    stored.is_ok() && echoed && deleted.is_ok() && gone
+}
+
+/// The store a command-line client should use. See the module documentation for the policy.
+///
+/// Calling this creates and removes one probe entry in the OS credential store, if there is one.
 #[must_use]
 pub fn default_store() -> Box<dyn TokenStore> {
-    if keyring_available() {
-        Box::new(KeyringStore)
-    } else {
-        Box::new(FileStore::new(default_token_dir()))
+    let keyring_works = probe_within(PROBE_LIMIT, keyring_round_trip);
+    match select(keyring_works, dirs::config_dir()) {
+        Selection::Keyring => Box::new(KeyringStore),
+        Selection::File(dir) => Box::new(FileStore::new(dir)),
+        Selection::NoDirectory => Box::new(NoConfigDirStore),
     }
 }
 
@@ -208,8 +354,9 @@ mod tests {
     fn file_store_roundtrip_and_mode_0600() {
         let root = tempfile::tempdir().expect("a temporary directory");
         // The directory does not exist yet: the first save creates it.
-        let store = FileStore::new(root.path().join("tokens"));
-        let path = root.path().join("tokens").join("work.json");
+        let dir = root.path().join("tokens");
+        let store = FileStore::new(&dir);
+        let path = dir.join("work.json");
 
         assert_eq!(store.load("work").expect("load"), None);
 
@@ -225,11 +372,15 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
-            let mode = std::fs::metadata(&path)
-                .expect("metadata")
-                .permissions()
-                .mode();
-            assert_eq!(mode & 0o777, 0o600, "mode is {:o}", mode & 0o777);
+            let mode = fs::metadata(&path).expect("metadata").permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "file mode is {:o}", mode & 0o777);
+            let dir_mode = fs::metadata(&dir).expect("metadata").permissions().mode();
+            assert_eq!(
+                dir_mode & 0o777,
+                0o700,
+                "directory mode is {:o}",
+                dir_mode & 0o777
+            );
         }
 
         // A second save replaces the first and keeps the mode.
@@ -246,16 +397,48 @@ mod tests {
     }
 
     #[test]
-    fn file_store_rejects_profiles_that_name_paths() {
+    fn profile_names_must_be_one_plain_component() {
+        for valid in ["default", "alice", "work-1.a_b"] {
+            assert!(profile_is_valid(valid), "{valid:?} should be accepted");
+        }
+        let long = "a".repeat(MAX_PROFILE_LEN + 1);
+        for invalid in [
+            "",
+            ".",
+            "..",
+            "../x",
+            "a/b",
+            "a\\b",
+            "C:foo",
+            "foo:bar",
+            "CON",
+            "con.json",
+            "NUL.txt",
+            "COM1",
+            "lpt9.x",
+            "trailing.",
+            "a b",
+            "tab\tname",
+            "new\nline",
+            long.as_str(),
+        ] {
+            assert!(!profile_is_valid(invalid), "{invalid:?} should be refused");
+        }
+    }
+
+    #[test]
+    fn file_store_refuses_invalid_profiles_and_writes_nothing() {
         let root = tempfile::tempdir().expect("a temporary directory");
         let store = FileStore::new(root.path());
         for bad in [
             "",
             "..",
             "../escape",
-            "nested/profile",
-            "back\\slash",
-            "a..b",
+            "a/b",
+            "a\\b",
+            "C:foo",
+            "CON",
+            "con.json",
         ] {
             let err = store.save(bad, &sample()).expect_err(bad);
             assert!(
@@ -264,11 +447,146 @@ mod tests {
             );
         }
         assert!(
-            std::fs::read_dir(root.path())
-                .expect("list")
-                .next()
-                .is_none(),
+            fs::read_dir(root.path()).expect("list").next().is_none(),
             "nothing was written"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn overlapping_saves_leave_a_valid_token_set_and_no_temporary_files() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let store = FileStore::new(root.path().join("tokens"));
+        std::thread::scope(|scope| {
+            for writer in 0..8 {
+                let store = &store;
+                scope.spawn(move || {
+                    for round in 0..25 {
+                        let mut ts = sample();
+                        ts.access_token = format!("at-{writer}-{round}");
+                        store
+                            .save("shared", &ts)
+                            .expect("a concurrent save succeeds");
+                    }
+                });
+            }
+        });
+        let loaded = store.load("shared").expect("load").expect("a token set");
+        assert!(loaded.access_token.starts_with("at-"), "{loaded:?}");
+        let leftovers: Vec<_> = fs::read_dir(root.path().join("tokens"))
+            .expect("list")
+            .map(|entry| entry.expect("entry").file_name())
+            .filter(|name| name.to_string_lossy() != "shared.json")
+            .collect();
+        assert!(leftovers.is_empty(), "temporary files left: {leftovers:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn predictable_temporary_names_are_neither_followed_nor_truncated() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let dir = root.path().join("tokens");
+        fs::create_dir(&dir).expect("create the directory");
+        let victim = root.path().join("victim.txt");
+        fs::write(&victim, "keep me").expect("victim");
+        // The names an earlier writer, or an attacker, might guess.
+        for name in ["work.json.tmp", ".work.json.tmp", "work.tmp"] {
+            std::os::unix::fs::symlink(&victim, dir.join(name)).expect("symlink");
+        }
+        fs::write(dir.join(".work.json.tmp.old"), "stale").expect("stale file");
+
+        let store = FileStore::new(&dir);
+        store.save("work", &sample()).expect("save succeeds");
+
+        assert_eq!(store.load("work").expect("load"), Some(sample()));
+        assert_eq!(fs::read_to_string(&victim).expect("victim"), "keep me");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_save_removes_its_temporary_file() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let dir = root.path().join("tokens");
+        fs::create_dir(&dir).expect("create the directory");
+        // A directory where the token file should be makes the final rename fail.
+        fs::create_dir(dir.join("work.json")).expect("blocking directory");
+        let store = FileStore::new(&dir);
+
+        let err = store.save("work", &sample()).expect_err("the rename fails");
+        assert!(matches!(err, ClientError::Io(_)), "{err:?}");
+        let names: Vec<_> = fs::read_dir(&dir)
+            .expect("list")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect();
+        assert_eq!(names, ["work.json"], "no temporary file is left behind");
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn saving_refuses_where_owner_only_files_cannot_be_made() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let store = FileStore::new(root.path());
+        let err = store
+            .save("work", &sample())
+            .expect_err("no owner-only files here");
+        assert!(
+            matches!(err, ClientError::PermissionsUnavailable),
+            "{err:?}"
+        );
+        assert!(fs::read_dir(root.path()).expect("list").next().is_none());
+    }
+
+    #[test]
+    fn the_policy_prefers_the_keyring_and_falls_back_to_the_config_directory() {
+        let config = PathBuf::from("/config-root");
+        assert_eq!(select(true, Some(config.clone())), Selection::Keyring);
+        assert_eq!(select(true, None), Selection::Keyring);
+        assert_eq!(
+            select(false, Some(config.clone())),
+            Selection::File(config.join("hatid").join("tokens"))
+        );
+        assert_eq!(select(false, None), Selection::NoDirectory);
+    }
+
+    #[test]
+    fn a_probe_that_never_answers_counts_as_unavailable() {
+        let started = std::time::Instant::now();
+        let answered = probe_within(Duration::from_millis(50), || {
+            std::thread::sleep(Duration::from_secs(5));
+            true
+        });
+        assert!(!answered);
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert!(probe_within(Duration::from_secs(5), || true));
+        assert!(!probe_within(Duration::from_secs(5), || false));
+    }
+
+    #[test]
+    fn without_a_config_directory_every_operation_reports_it() {
+        let store = NoConfigDirStore;
+        assert!(matches!(
+            store.load("work"),
+            Err(ClientError::NoConfigDirectory)
+        ));
+        assert!(matches!(
+            store.save("work", &sample()),
+            Err(ClientError::NoConfigDirectory)
+        ));
+        assert!(matches!(
+            store.delete("work"),
+            Err(ClientError::NoConfigDirectory)
+        ));
+    }
+
+    #[test]
+    fn the_windows_limit_counts_utf16_units() {
+        assert!(check_windows_payload(&"a".repeat(1280)).is_ok());
+        assert!(matches!(
+            check_windows_payload(&"a".repeat(1281)),
+            Err(ClientError::TokenSetTooLarge { limit_units: 1280 })
+        ));
+        // Each emoji is two UTF-16 units, so 640 of them fill the limit exactly.
+        assert!(check_windows_payload(&"😀".repeat(640)).is_ok());
+        assert!(check_windows_payload(&"😀".repeat(641)).is_err());
     }
 }

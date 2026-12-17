@@ -2,14 +2,15 @@
 //! and the admin client. Each case runs on SQLite, and on PostgreSQL when `HATID_TEST_POSTGRES_URL`
 //! is set.
 
+mod cli_support;
 mod common;
 
-use std::time::Duration;
-
+use cli_support::{assert_loopback_page, cli_login, sign_in_as_cli};
 use common::*;
 use hatid::admin::CreateUserRequest;
-use hatid::client::{AdminClient, ClientError, login_loopback, refresh};
+use hatid::client::{AdminClient, ClientError, refresh};
 use hatid::{ADMIN_SCOPE, CLI_CLIENT_ID};
+use reqwest::StatusCode;
 
 async fn cli_loopback_login(backend: Backend) {
     let Some(server) = start_or_skip(backend).await else {
@@ -71,20 +72,16 @@ async fn loopback_state_mismatch_errors(backend: Backend) {
     };
     let (browser, _passkey) = register_admin_with_passkey(&server, "alice").await;
 
-    // The browser answers with a different `state` than the one the CLI sent.
-    let options = cli_login_options(&server);
-    let login = login_loopback(&options, |authorize| {
-        spawn_loopback_browser(browser.clone(), authorize.clone(), Some("tampered"));
-        Ok(())
-    });
-    let result = tokio::time::timeout(Duration::from_secs(60), login)
-        .await
-        .expect("the mismatch is reported without waiting for the five-minute limit");
+    // The browser answers with a different `state` than the one the CLI sent. The sign-in is still
+    // bounded by its deadline, so a hang shows up as a timeout error rather than a stuck test.
+    let (result, delivered) = sign_in_as_cli(&server, &browser, Some("tampered")).await;
 
     assert!(
         matches!(result, Err(ClientError::StateMismatch)),
         "expected a state mismatch, got {result:?}"
     );
+    let delivered = delivered.expect("the browser received a page");
+    assert_loopback_page(&delivered, StatusCode::BAD_REQUEST, "did not complete");
 }
 
 async fn admin_client_lists_and_creates_users(backend: Backend) {

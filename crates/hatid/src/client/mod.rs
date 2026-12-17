@@ -2,6 +2,11 @@
 //!
 //! Compiled only with the `client` feature. Nothing here reads process environment; callers pass
 //! the issuer, the client ID and the storage they choose.
+//!
+//! Transport rule: every URL that receives a credential (the issuer, the endpoints it advertises,
+//! and the admin server) must be `https`, or `http` to `localhost`, `127.0.0.1` or `[::1]`. No
+//! URL may carry user information, a query or a fragment. Paths are built from components, so a
+//! route can never be absorbed by a query or fragment on the base.
 
 pub mod admin;
 pub mod login;
@@ -14,6 +19,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
 use time::{Duration, OffsetDateTime};
+use url::Url;
 
 pub use admin::AdminClient;
 pub use login::{LoginOptions, login_loopback, refresh};
@@ -24,6 +30,9 @@ const REFRESH_MARGIN_SECS: i64 = 60;
 
 /// The longest a single HTTP request may take.
 const HTTP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Hosts that may be reached over plain `http`, as RFC 8252 allows for native applications.
+const LOOPBACK_HOSTS: [&str; 3] = ["localhost", "127.0.0.1", "[::1]"];
 
 /// The HTTP client for token and admin calls. Redirects are not followed: a redirect is an error,
 /// never a second request that could carry the tokens somewhere else.
@@ -39,6 +48,61 @@ fn random_token() -> String {
     let mut bytes = [0_u8; 32];
     rand::fill(&mut bytes[..]);
     URL_SAFE_NO_PAD.encode(bytes)
+}
+
+/// The error for a URL that may not be used. `what` names the URL's role; `reason` says what is
+/// wrong with it. The URL itself is never echoed, so credentials in it cannot leak into a message.
+pub(crate) fn unsafe_url(what: &'static str, reason: &'static str) -> ClientError {
+    ClientError::UnsafeUrl { what, reason }
+}
+
+/// Checks a URL that will receive a credential or serve a page: `https`, or `http` to a loopback
+/// host, with no user information, query or fragment.
+pub(crate) fn check_base(url: &Url, what: &'static str) -> Result<(), ClientError> {
+    let loopback = url
+        .host_str()
+        .is_some_and(|host| LOOPBACK_HOSTS.contains(&host));
+    let scheme_ok = url.scheme() == "https" || (url.scheme() == "http" && loopback);
+    if !scheme_ok {
+        return Err(unsafe_url(
+            what,
+            "the scheme must be https, or http on localhost, 127.0.0.1 or [::1]",
+        ));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(unsafe_url(what, "must not carry a user name or password"));
+    }
+    if url.query().is_some() {
+        return Err(unsafe_url(what, "must not have a query"));
+    }
+    if url.fragment().is_some() {
+        return Err(unsafe_url(what, "must not have a fragment"));
+    }
+    Ok(())
+}
+
+/// The URL for `segments` appended to `base`'s path. The base's own path is kept, so an issuer
+/// under a path prefix keeps that prefix. The base is checked first.
+pub(crate) fn join_path(
+    base: &Url,
+    what: &'static str,
+    segments: &[&str],
+) -> Result<Url, ClientError> {
+    check_base(base, what)?;
+    let mut url = base.clone();
+    {
+        let mut parts = url
+            .path_segments_mut()
+            .map_err(|()| unsafe_url(what, "cannot take a path"))?;
+        parts.pop_if_empty().extend(segments);
+    }
+    Ok(url)
+}
+
+/// The issuer as the server writes it in its `issuer` field: no trailing slash.
+pub(crate) fn issuer_text(issuer: &Url) -> &str {
+    let text = issuer.as_str();
+    text.strip_suffix('/').unwrap_or(text)
 }
 
 /// The tokens from one sign-in, and when the access token expires.
@@ -85,14 +149,20 @@ pub enum ClientError {
     /// The discovery document is missing, malformed, or names a different issuer.
     #[error("the discovery document is invalid: {0}")]
     Discovery(String),
+    /// A URL was refused before any credential was sent to it.
+    #[error("refused unsafe {what}: {reason}")]
+    UnsafeUrl {
+        what: &'static str,
+        reason: &'static str,
+    },
     /// The server's response breaks the protocol, such as a callback without a code.
     #[error("the server response is invalid: {0}")]
     Protocol(String),
     /// The callback's `state` is not the one this sign-in started with.
     #[error("the sign-in response does not match this sign-in (state mismatch)")]
     StateMismatch,
-    /// No sign-in completed within five minutes.
-    #[error("no sign-in completed within five minutes")]
+    /// The sign-in, from discovery to the token exchange, did not finish within five minutes.
+    #[error("the sign-in did not finish within five minutes")]
     Timeout,
     /// The authorization server refused a request, with its OAuth error code.
     #[error("the server returned {error}")]
@@ -113,6 +183,19 @@ pub enum ClientError {
     /// The profile name cannot name a stored token set.
     #[error("invalid profile name {0:?}")]
     InvalidProfile(String),
+    /// No configuration directory is known, so the file token store has nowhere to live.
+    #[error("cannot determine the configuration directory for token storage")]
+    NoConfigDirectory,
+    /// This platform cannot restrict a token file to its owner, so the file store will not write.
+    #[error(
+        "owner-only file permissions are not available on this platform, so tokens cannot be saved to a file here"
+    )]
+    PermissionsUnavailable,
+    /// The token set is larger than the Windows credential store accepts.
+    #[error(
+        "the token set is too large for the Windows credential store (limit {limit_units} UTF-16 units)"
+    )]
+    TokenSetTooLarge { limit_units: usize },
     /// An HTTP request failed.
     #[error("HTTP request failed: {0}")]
     Http(#[from] reqwest::Error),
@@ -159,5 +242,86 @@ mod tests {
         let now = OffsetDateTime::now_utc();
         assert!(token_set(now + Duration::seconds(30)).needs_refresh());
         assert!(!token_set(now + Duration::seconds(600)).needs_refresh());
+    }
+
+    fn url(text: &str) -> Url {
+        Url::parse(text).expect("a valid URL in the test")
+    }
+
+    #[test]
+    fn base_urls_must_be_https_or_loopback_http() {
+        for accepted in [
+            "https://id.example.test",
+            "https://id.example.test/tenant/",
+            "http://localhost:8080",
+            "http://127.0.0.1:1",
+            "http://[::1]:1",
+        ] {
+            assert!(check_base(&url(accepted), "test URL").is_ok(), "{accepted}");
+        }
+        for refused in [
+            "http://id.example.test",
+            "http://127.0.0.2:8080",
+            "ftp://id.example.test",
+            "file:///etc/passwd",
+        ] {
+            assert!(
+                matches!(
+                    check_base(&url(refused), "test URL"),
+                    Err(ClientError::UnsafeUrl { .. })
+                ),
+                "{refused}"
+            );
+        }
+    }
+
+    #[test]
+    fn base_urls_refuse_user_info_query_and_fragment() {
+        for refused in [
+            "https://user:secret@id.example.test",
+            "https://user@id.example.test",
+            "https://id.example.test/?x=1",
+            "https://id.example.test/#frag",
+        ] {
+            assert!(
+                matches!(
+                    check_base(&url(refused), "test URL"),
+                    Err(ClientError::UnsafeUrl { .. })
+                ),
+                "{refused}"
+            );
+        }
+    }
+
+    #[test]
+    fn joined_paths_keep_the_base_prefix_with_or_without_a_trailing_slash() {
+        let with_slash = join_path(
+            &url("https://id.example.test/tenant/"),
+            "test URL",
+            &[".well-known", "openid-configuration"],
+        )
+        .expect("a joined URL");
+        assert_eq!(
+            with_slash.as_str(),
+            "https://id.example.test/tenant/.well-known/openid-configuration"
+        );
+
+        let without = join_path(
+            &url("http://localhost:8080"),
+            "test URL",
+            &["api", "v1", "whoami"],
+        )
+        .expect("a joined URL");
+        assert_eq!(without.as_str(), "http://localhost:8080/api/v1/whoami");
+    }
+
+    #[test]
+    fn a_query_on_the_base_is_refused_before_joining() {
+        let refused = join_path(
+            &url("https://id.example.test/?evil=1"),
+            "test URL",
+            &["api", "v1", "whoami"],
+        );
+        assert!(matches!(refused, Err(ClientError::UnsafeUrl { .. })));
     }
 }
