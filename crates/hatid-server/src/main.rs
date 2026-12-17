@@ -4,9 +4,11 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use hatid_server::bootstrap;
+use hatid_server::build_app;
 use hatid_server::config::Config;
 use hatid_server::crypto::master_key::MasterKey;
 use hatid_server::store;
+use tokio::net::TcpListener;
 use url::Url;
 
 /// Identity provider server for hatid.
@@ -61,29 +63,41 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
 
     let config = Config::load(cli.config.as_deref(), &env)?;
     std::fs::create_dir_all(&config.data_dir)?;
-    let store = store::connect(&config.database_url).await?;
 
     match cli.command.unwrap_or(Command::Serve) {
-        Command::Serve => {
-            let master = MasterKey::load_or_create(
-                &config.data_dir,
-                env.get("HATID_MASTER_KEY").map(String::as_str),
-            )?;
-            let boot = bootstrap::run(&store, &master, &config).await?;
-            if let Some(link) = &boot.setup_link {
-                tracing::warn!(
-                    setup_link = %link,
-                    "no administrator exists; open the setup link to create one"
-                );
-                print_setup_banner(link);
-            }
-            tracing::info!("bootstrap complete");
-        }
+        Command::Serve => serve(config, &env).await?,
         Command::SetupLink => {
+            let store = store::connect(&config.database_url).await?;
             let link = bootstrap::mint_setup_link(&store).await?;
             println!("{link}");
         }
     }
+    Ok(())
+}
+
+/// Bootstraps the store, then serves HTTP on the configured address until the process stops.
+async fn serve(
+    config: Config,
+    env: &HashMap<String, String>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let master = MasterKey::load_or_create(
+        &config.data_dir,
+        env.get("HATID_MASTER_KEY").map(String::as_str),
+    )?;
+    let listen = config.listen;
+    let (app, boot) = build_app(config, master).await?;
+    if let Some(link) = &boot.setup_link {
+        tracing::warn!(
+            setup_link = %link,
+            "no administrator exists; open the setup link to create one"
+        );
+        print_setup_banner(link);
+    }
+    tracing::info!("bootstrap complete");
+
+    let listener = TcpListener::bind(listen).await?;
+    tracing::info!(address = %listen, "serving HTTP");
+    axum::serve(listener, app).await?;
     Ok(())
 }
 

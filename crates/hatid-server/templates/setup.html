@@ -1,0 +1,18 @@
+{% extends "base.html" %}
+{% block title %}Set up hatid{% endblock %}
+{% block content %}
+  <h1>Set up hatid</h1>
+  <p>Create the first administrator. Their passkey will be bound to the issuer below, and the issuer locks once the passkey is saved.</p>
+  <p class="issuer">Issuer: <strong>{{ issuer }}</strong></p>
+  {% if warn_localhost %}
+  <p class="warning" role="alert">This issuer is <code>localhost</code>, but this page was opened from another host. A passkey bound to <code>localhost</code> cannot be used from here. Open the setup link on the server itself, or set the public issuer and restart.</p>
+  {% endif %}
+  <form id="setup-form" data-passkey-flow="register" data-start="/setup/passkey/start" data-finish="/setup/passkey/finish">
+    <input type="hidden" name="token" value="{{ token }}">
+    <label>Username <input name="username" required maxlength="64" autocomplete="username"></label>
+    <label>Display name <input name="display_name" maxlength="128" autocomplete="name"></label>
+    <button type="submit">Register a passkey and create the administrator</button>
+  </form>
+  <p id="status" role="status" aria-live="polite"></p>
+  <noscript><p>Setup needs JavaScript to register a passkey.</p></noscript>
+{% endblock %}

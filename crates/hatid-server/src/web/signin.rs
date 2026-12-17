@@ -1,0 +1,186 @@
+//! Passkey sign-in. The browser asks for a discoverable-credential challenge, so no username is
+//! needed. The server finds the passkey by its credential ID and signs in its user.
+
+use askama::Template;
+use axum::Json;
+use axum::extract::{Query, State};
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use uuid::Uuid;
+use webauthn_rs::prelude::{DiscoverableAuthentication, Passkey, PublicKeyCredential};
+
+use crate::AppState;
+use crate::session;
+use crate::store::now;
+
+use super::{ApiError, Started, encode_credential_id, put_ceremony, render, take_ceremony};
+
+const SIGNIN_FAILED: &str = "That passkey could not sign you in. Try again.";
+
+#[derive(Template)]
+#[template(path = "signin.html")]
+struct SigninPage {
+    return_to: String,
+}
+
+/// The sign-in page's query: `?return_to=`.
+#[derive(Deserialize)]
+pub struct PageQuery {
+    return_to: Option<String>,
+}
+
+/// The start request. Its `return_to` is checked again before it is kept.
+#[derive(Deserialize)]
+pub struct StartRequest {
+    #[serde(default)]
+    return_to: String,
+}
+
+/// Server-held state between start and finish. It keeps the checked redirect target.
+#[derive(Serialize, Deserialize)]
+struct AuthenticateState {
+    authentication: DiscoverableAuthentication,
+    return_to: String,
+}
+
+#[derive(Deserialize)]
+pub struct FinishRequest {
+    ceremony_id: Uuid,
+    credential: PublicKeyCredential,
+}
+
+/// `GET /signin`: the sign-in page. `return_to` is checked before it reaches the form.
+pub async fn page(Query(query): Query<PageQuery>) -> Response {
+    render(
+        StatusCode::OK,
+        &SigninPage {
+            return_to: safe_return_to(query.return_to.as_deref()),
+        },
+    )
+}
+
+/// `POST /signin/passkey/start`: a discoverable-credential challenge and its ceremony.
+///
+/// # Errors
+///
+/// Returns 500 when the challenge cannot be built or the ceremony cannot be stored.
+pub async fn start(
+    State(state): State<AppState>,
+    Json(request): Json<StartRequest>,
+) -> Result<Json<Started<webauthn_rs::prelude::RequestChallengeResponse>>, ApiError> {
+    let (options, authentication) = state
+        .webauthn
+        .start_discoverable_authentication()
+        .map_err(ApiError::internal)?;
+    let ceremony_id = put_ceremony(
+        &state,
+        "authenticate",
+        &AuthenticateState {
+            authentication,
+            return_to: safe_return_to(Some(&request.return_to)),
+        },
+    )
+    .await?;
+    Ok(Json(Started {
+        ceremony_id,
+        options,
+    }))
+}
+
+/// `POST /signin/passkey/finish`: verifies the assertion, records the use, and starts a session.
+///
+/// # Errors
+///
+/// Returns 410 for an expired ceremony, 401 when the passkey is unknown or fails verification, and
+/// 500 when the store fails.
+pub async fn finish(
+    State(state): State<AppState>,
+    Json(request): Json<FinishRequest>,
+) -> Result<Response, ApiError> {
+    let pending: AuthenticateState =
+        take_ceremony(&state, "authenticate", request.ceremony_id).await?;
+
+    let credential_id = encode_credential_id(request.credential.get_credential_id());
+    let row = state
+        .store
+        .all_passkeys(&state.tenant.id)
+        .await?
+        .into_iter()
+        .find(|row| row.credential_id == credential_id)
+        .ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, SIGNIN_FAILED))?;
+
+    let mut passkey: Passkey =
+        serde_json::from_str(&row.passkey_json).map_err(ApiError::internal)?;
+    let result = state
+        .webauthn
+        .finish_discoverable_authentication_v2(
+            &request.credential,
+            pending.authentication,
+            &passkey,
+        )
+        .map_err(|_| ApiError::new(StatusCode::UNAUTHORIZED, SIGNIN_FAILED))?;
+
+    passkey.update_credential(&result);
+    let passkey_json = serde_json::to_string(&passkey).map_err(ApiError::internal)?;
+    state
+        .store
+        .update_passkey(&state.tenant.id, &row.credential_id, &passkey_json, now())
+        .await?;
+
+    let user = state
+        .store
+        .get_user(&state.tenant.id, &row.user_id)
+        .await?
+        .ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, SIGNIN_FAILED))?;
+    let cookie = session::start(&state, user.id).await?;
+    Ok((
+        [(header::SET_COOKIE, cookie)],
+        Json(json!({ "redirect": pending.return_to })),
+    )
+        .into_response())
+}
+
+/// Accepts only a path on this site: a single leading `/`, with no backslash and no control
+/// characters, which a browser might read as another host. Anything else becomes `/`.
+#[must_use]
+pub fn safe_return_to(raw: Option<&str>) -> String {
+    match raw {
+        Some(path)
+            if path.starts_with('/')
+                && !path.starts_with("//")
+                && !path.contains('\\')
+                && !path.chars().any(char::is_control) =>
+        {
+            path.to_owned()
+        }
+        _ => "/".to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::safe_return_to;
+
+    #[test]
+    fn local_paths_are_kept() {
+        assert_eq!(safe_return_to(Some("/apps?tab=1")), "/apps?tab=1");
+        assert_eq!(safe_return_to(Some("/")), "/");
+    }
+
+    #[test]
+    fn anything_that_leaves_the_site_becomes_root() {
+        for raw in [
+            "//evil.example",
+            "/\\evil.example",
+            "https://evil.example",
+            "evil.example",
+            "/\nSet-Cookie",
+            "",
+        ] {
+            assert_eq!(safe_return_to(Some(raw)), "/", "{raw:?}");
+        }
+        assert_eq!(safe_return_to(None), "/");
+    }
+}

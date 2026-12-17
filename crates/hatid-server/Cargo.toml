@@ -8,9 +8,15 @@ license = "AGPL-3.0-only"
 repository.workspace = true
 authors.workspace = true
 
+[features]
+# Test helpers in `test_support`: a loopback server and WebAuthn software authenticators.
+test-support = ["dep:reqwest", "dep:tempfile", "dep:webauthn-authenticator-rs"]
+
 [dependencies]
 aes-gcm.workspace = true
 async-trait.workspace = true
+askama.workspace = true
+axum.workspace = true
 base64.workspace = true
 clap.workspace = true
 dirs.workspace = true
@@ -18,10 +24,12 @@ hatid = { version = "0.1.0", path = "../hatid" }
 jsonwebtoken.workspace = true
 p256.workspace = true
 rand.workspace = true
+reqwest = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 sqlx = { workspace = true, features = ["macros"] }
+tempfile = { workspace = true, optional = true }
 thiserror.workspace = true
 time = { workspace = true, features = ["macros"] }
 tokio.workspace = true
@@ -30,8 +38,12 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 url.workspace = true
 uuid.workspace = true
+webauthn-authenticator-rs = { workspace = true, optional = true }
+webauthn-rs.workspace = true
 
 [dev-dependencies]
+# Integration tests run against the test helpers, so the crate enables its own feature.
+hatid-server = { path = ".", features = ["test-support"] }
 tempfile.workspace = true
 
 [lints]

@@ -1,0 +1,207 @@
+//! Browser routes: first-run setup, passkey sign-in, the home page, and the embedded assets.
+//!
+//! Pages are askama templates, served under a strict CSP. Passkey ceremonies are JSON endpoints
+//! that `assets/passkey.js` drives. Each ceremony's state is stored in the database under a random
+//! ID and taken exactly once.
+
+pub mod assets;
+pub mod csp;
+pub mod setup;
+pub mod signin;
+
+use std::fmt::Display;
+
+use askama::Template;
+use axum::http::StatusCode;
+use axum::response::{Html, IntoResponse, Redirect, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router, middleware};
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde_json::json;
+use time::Duration;
+use uuid::Uuid;
+
+use crate::AppState;
+use crate::session::SessionUser;
+use crate::store::CeremonyRow;
+
+/// How long a passkey ceremony may run from its start request to its finish request.
+const CEREMONY_TTL: Duration = Duration::minutes(5);
+
+/// Shown when a setup link is unknown, used, or past its hour.
+pub(crate) const SETUP_LINK_INVALID: &str = "This setup link is invalid or expired. Run hatid-server setup-link on the server to get a new one.";
+
+/// Shown when a ceremony is unknown, already finished, or past its five minutes.
+pub(crate) const CEREMONY_EXPIRED: &str =
+    "That step took too long or was already used. Start again.";
+
+const INTERNAL_MESSAGE: &str = "The server could not finish this request. Try again.";
+
+/// The complete router for the browser surface, with the CSP and header layer on every response.
+pub fn router(state: AppState) -> Router {
+    Router::new()
+        .route("/", get(home))
+        .route("/setup", get(setup::page))
+        .route("/setup/passkey/start", post(setup::start))
+        .route("/setup/passkey/finish", post(setup::finish))
+        .route("/signin", get(signin::page))
+        .route("/signin/passkey/start", post(signin::start))
+        .route("/signin/passkey/finish", post(signin::finish))
+        .route("/assets/{name}", get(assets::serve))
+        .fallback(not_found)
+        .layer(middleware::from_fn(csp::apply))
+        .with_state(state)
+}
+
+/// The message page shared by every error and status screen.
+#[derive(Template)]
+#[template(path = "message.html")]
+struct MessagePage {
+    title: String,
+    heading: String,
+    message: String,
+}
+
+/// Renders a template as an HTML response with `status`.
+pub(crate) fn render<T: Template>(status: StatusCode, page: &T) -> Response {
+    match page.render() {
+        Ok(html) => (status, Html(html)).into_response(),
+        // The template is fixed at build time, so this only happens on a bug. Avoid rendering
+        // another template here, which could fail the same way.
+        Err(err) => {
+            tracing::error!(error = %err, "template failed to render");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+/// A message page with `heading` as its title and heading.
+pub(crate) fn message_page(status: StatusCode, heading: &str, message: &str) -> Response {
+    render(
+        status,
+        &MessagePage {
+            title: heading.to_owned(),
+            heading: heading.to_owned(),
+            message: message.to_owned(),
+        },
+    )
+}
+
+/// An HTML page for an unexpected failure. The cause is logged, not shown.
+pub(crate) fn internal_error(err: impl Display) -> Response {
+    tracing::error!(error = %err, "request failed");
+    message_page(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "Something went wrong",
+        INTERNAL_MESSAGE,
+    )
+}
+
+async fn home(user: Option<SessionUser>) -> Response {
+    match user {
+        Some(user) => render(
+            StatusCode::OK,
+            &MessagePage {
+                title: "hatid".to_owned(),
+                heading: "Signed in".to_owned(),
+                message: format!("Signed in as {}", user.username),
+            },
+        ),
+        None => Redirect::to("/signin").into_response(),
+    }
+}
+
+async fn not_found() -> Response {
+    message_page(
+        StatusCode::NOT_FOUND,
+        "Not found",
+        "There is nothing at this address.",
+    )
+}
+
+/// A JSON error for the passkey endpoints. `assets/passkey.js` shows `message` to the user.
+#[derive(Debug)]
+pub struct ApiError {
+    status: StatusCode,
+    message: String,
+}
+
+impl ApiError {
+    #[must_use]
+    pub fn new(status: StatusCode, message: &str) -> Self {
+        Self {
+            status,
+            message: message.to_owned(),
+        }
+    }
+
+    /// Logs the cause and returns a generic 500. The cause never reaches the response.
+    pub fn internal(err: impl Display) -> Self {
+        tracing::error!(error = %err, "request failed");
+        Self::new(StatusCode::INTERNAL_SERVER_ERROR, INTERNAL_MESSAGE)
+    }
+}
+
+impl From<crate::store::StoreError> for ApiError {
+    fn from(err: crate::store::StoreError) -> Self {
+        Self::internal(err)
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.status, Json(json!({ "error": self.message }))).into_response()
+    }
+}
+
+/// The JSON body that starts a ceremony: its ID, and the options the browser needs.
+#[derive(Serialize)]
+pub struct Started<T> {
+    ceremony_id: Uuid,
+    options: T,
+}
+
+/// Stores a ceremony's state under a fresh random ID that expires after [`CEREMONY_TTL`].
+pub(crate) async fn put_ceremony(
+    state: &AppState,
+    kind: &str,
+    value: &impl Serialize,
+) -> Result<Uuid, ApiError> {
+    let id = Uuid::new_v4();
+    let state_json = serde_json::to_string(value).map_err(ApiError::internal)?;
+    state
+        .store
+        .put_ceremony(CeremonyRow {
+            id,
+            tenant_id: state.tenant.id.clone(),
+            kind: kind.to_owned(),
+            state_json,
+            user_id: None,
+            expires_at: crate::store::now() + CEREMONY_TTL,
+        })
+        .await?;
+    Ok(id)
+}
+
+/// Takes a ceremony exactly once. A ceremony that is missing, expired, or of another kind is
+/// reported as expired, so a replayed finish request gets nothing.
+pub(crate) async fn take_ceremony<T: DeserializeOwned>(
+    state: &AppState,
+    kind: &str,
+    id: Uuid,
+) -> Result<T, ApiError> {
+    match state.store.take_ceremony(&state.tenant.id, id).await? {
+        Some(row) if row.kind == kind => {
+            serde_json::from_str(&row.state_json).map_err(ApiError::internal)
+        }
+        _ => Err(ApiError::new(StatusCode::GONE, CEREMONY_EXPIRED)),
+    }
+}
+
+/// The text form of a WebAuthn credential ID, as stored in `passkeys.credential_id`.
+pub(crate) fn encode_credential_id(id: &[u8]) -> String {
+    URL_SAFE_NO_PAD.encode(id)
+}
