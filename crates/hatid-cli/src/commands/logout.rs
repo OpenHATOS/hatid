@@ -1,9 +1,10 @@
-//! `hatid logout`: deletes the stored sign-in for the profile. The server in the configuration is
-//! kept, so signing in again needs no `--server`.
+//! `hatid logout`: deletes the stored sign-in for the profile. Only the sign-in is removed. The
+//! saved server stays in the configuration, and `hatid login` still needs `--server`.
 
 use serde::Serialize;
 
 use super::print_json;
+use crate::lock::StateLock;
 use crate::{Context, Failure};
 
 #[derive(Serialize)]
@@ -13,6 +14,9 @@ struct SignedOut<'a> {
 }
 
 pub fn run(ctx: &Context) -> Result<(), Failure> {
+    // The delete runs under the state lock. A refresh that is in flight cannot store its successor
+    // after this returns, because it checks under the same lock that the sign-in is still stored.
+    let _lock = StateLock::acquire(&ctx.hatid_dir)?;
     // Deleting a profile with no stored sign-in succeeds, so logout is safe to repeat.
     ctx.store.delete(&ctx.profile)?;
     if ctx.json {

@@ -11,6 +11,8 @@ use webauthn_rs::prelude::{Url, Webauthn, WebauthnBuilder, WebauthnError};
 
 pub mod admin_api;
 pub mod bootstrap;
+#[cfg(feature = "test-support-client")]
+pub mod cli_support;
 pub mod config;
 pub mod crypto;
 pub mod oidc;

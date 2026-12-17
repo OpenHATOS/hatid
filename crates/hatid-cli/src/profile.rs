@@ -1,13 +1,18 @@
 //! The command-line client's configuration: the server each profile signs in to. The file holds no
 //! secrets. Tokens live in the token store, under the same profile name.
+//!
+//! A save replaces the whole file at once: the new contents are written to a temporary file in the
+//! same directory and renamed over the configuration. A crash leaves the old file or the new one,
+//! never a truncated file. Callers hold the state lock across the read and the save.
 
 use std::collections::BTreeMap;
-use std::fs;
-use std::io;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use url::Url;
+use uuid::Uuid;
 
 /// The whole configuration file: `[profiles.<name>]` tables, each with a `server`.
 #[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,10 +45,10 @@ pub enum ConfigError {
     Encode(#[from] toml::ser::Error),
 }
 
-/// The configuration file under the configuration directory: `hatid/config.toml`.
+/// The configuration file in the `hatid` directory: `config.toml`.
 #[must_use]
-pub fn config_path(config_dir: &Path) -> PathBuf {
-    config_dir.join("hatid").join("config.toml")
+pub fn config_file(hatid_dir: &Path) -> PathBuf {
+    hatid_dir.join("config.toml")
 }
 
 /// Reads the configuration. A missing file is an empty configuration; a file that cannot be read
@@ -66,11 +71,12 @@ pub fn load(path: &Path) -> Result<Config, ConfigError> {
     }
 }
 
-/// Saves `server` for `profile`, keeping every other profile in the file.
+/// Saves `server` for `profile`, keeping every other profile in the file. The caller holds the
+/// state lock.
 ///
 /// # Errors
 /// Returns the read error when the existing file is unreadable or malformed (so it is not
-/// overwritten), and [`ConfigError::Write`] when the file or its directory cannot be written.
+/// overwritten), and [`ConfigError::Write`] when the new file cannot be written in place.
 pub fn save_server(path: &Path, profile: &str, server: &Url) -> Result<(), ConfigError> {
     let mut config = load(path)?;
     config.profiles.insert(
@@ -87,7 +93,42 @@ pub fn save_server(path: &Path, profile: &str, server: &Url) -> Result<(), Confi
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(write_error)?;
     }
-    fs::write(path, text).map_err(write_error)
+    write_atomically(path, text.as_bytes())
+}
+
+/// Writes `bytes` to a new temporary file beside `path`, then renames it over `path`. The
+/// temporary file is removed if anything fails.
+fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), ConfigError> {
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let temp = dir.join(format!(".config-{}.tmp", Uuid::new_v4()));
+    let result = write_then_rename(&temp, path, bytes);
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result.map_err(|source| ConfigError::Write {
+        path: path.to_owned(),
+        source,
+    })
+}
+
+fn write_then_rename(temp: &Path, path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut file = create_private_new(temp)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(temp, path)
+}
+
+/// Creates a file that must not exist yet, readable and writable only by the owner on Unix.
+fn create_private_new(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
 }
 
 /// The server a profile signs in to, if the configuration names one.
@@ -98,7 +139,10 @@ pub fn server_for<'a>(config: &'a Config, profile: &str) -> Option<&'a Url> {
 
 #[cfg(test)]
 mod tests {
+    use std::thread;
+
     use super::*;
+    use crate::lock::StateLock;
 
     fn url(text: &str) -> Url {
         Url::parse(text).expect("a valid URL in the test")
@@ -181,5 +225,43 @@ mod tests {
 
         fs::write(&path, "[profiles.default]\nserver = \"not a url\"\n").expect("write a bad URL");
         assert!(matches!(load(&path), Err(ConfigError::Parse { .. })));
+    }
+
+    #[test]
+    fn writers_under_the_lock_keep_every_profile_and_leave_no_temporary_file() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let hatid_dir = dir.path().join("hatid");
+        let path = config_file(&hatid_dir);
+        thread::scope(|scope| {
+            for writer in 0..2 {
+                let hatid_dir = &hatid_dir;
+                let path = &path;
+                scope.spawn(move || {
+                    for n in 0..20 {
+                        let _lock = StateLock::acquire(hatid_dir).expect("take the state lock");
+                        save_server(
+                            path,
+                            &format!("p{writer}-{n}"),
+                            &url("http://localhost:8080"),
+                        )
+                        .expect("save a profile");
+                    }
+                });
+            }
+        });
+
+        let config = load(&path).expect("read the configuration");
+        assert_eq!(
+            config.profiles.len(),
+            40,
+            "every writer's profiles are kept"
+        );
+        let leftovers: Vec<_> = fs::read_dir(&hatid_dir)
+            .expect("list the directory")
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".config-"))
+            .collect();
+        assert!(leftovers.is_empty(), "temporary files left: {leftovers:?}");
     }
 }

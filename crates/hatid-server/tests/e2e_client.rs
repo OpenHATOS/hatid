@@ -2,14 +2,13 @@
 //! and the admin client. Each case runs on SQLite, and on PostgreSQL when `HATID_TEST_POSTGRES_URL`
 //! is set.
 
-mod cli_support;
 mod common;
 
-use cli_support::{assert_loopback_page, cli_login, sign_in_as_cli};
 use common::*;
 use hatid::admin::CreateUserRequest;
 use hatid::client::{AdminClient, ClientError, refresh};
 use hatid::{ADMIN_SCOPE, CLI_CLIENT_ID};
+use hatid_server::cli_support::{assert_loopback_page, cli_login, sign_in_as_cli};
 use reqwest::StatusCode;
 
 async fn cli_loopback_login(backend: Backend) {

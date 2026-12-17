@@ -3,19 +3,18 @@
 //! needs owner-only Unix permissions, so the whole file is compiled on Unix only.
 #![cfg(unix)]
 
+use std::io::ErrorKind;
+use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::Output;
-use std::time::Duration;
 
 use assert_cmd::Command;
-use hatid::client::{FileStore, LoginOptions, TokenSet, TokenStore, login_loopback};
-use hatid::{ADMIN_SCOPE, CLI_CLIENT_ID};
+use hatid::ADMIN_SCOPE;
+use hatid::client::{FileStore, TokenSet, TokenStore};
+use hatid_server::cli_support::cli_login;
 use hatid_server::test_support::{Backend, TestServer, register_admin_with_passkey};
-use reqwest::StatusCode;
-use reqwest::header::LOCATION;
 use serde_json::Value;
 use time::{Duration as TimeDuration, OffsetDateTime};
-use url::Url;
 
 /// One test's home directory. The CLI finds its configuration and tokens through the environment,
 /// so every file it touches lives here and nothing touches the real user's files.
@@ -43,6 +42,10 @@ impl Sandbox {
         self.config_dir().join("hatid")
     }
 
+    fn config_file(&self) -> PathBuf {
+        self.hatid_dir().join("config.toml")
+    }
+
     /// The token store the CLI uses under this home.
     fn token_store(&self) -> FileStore {
         FileStore::new(self.hatid_dir().join("tokens"))
@@ -52,7 +55,7 @@ impl Sandbox {
     fn write_config(&self, server: &str) {
         std::fs::create_dir_all(self.hatid_dir()).expect("create the configuration directory");
         std::fs::write(
-            self.hatid_dir().join("config.toml"),
+            self.config_file(),
             format!("[profiles.default]\nserver = \"{server}\"\n"),
         )
         .expect("write the configuration");
@@ -86,6 +89,10 @@ fn stdout_json(output: &Output) -> Value {
     })
 }
 
+fn stdout_text(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
 fn stderr_text(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
@@ -104,21 +111,34 @@ fn synthetic_tokens(expires_at: OffsetDateTime) -> TokenSet {
     }
 }
 
-/// Checks that no command output contains a token from `tokens`.
-fn assert_no_secrets(output: &Output, tokens: &TokenSet) {
-    let text = format!("{}{}", stdout_text(output), stderr_text(output));
-    let secrets = [
-        Some(tokens.access_token.as_str()),
-        tokens.refresh_token.as_deref(),
-        tokens.id_token.as_deref(),
-    ];
-    for secret in secrets.into_iter().flatten() {
-        assert!(!text.contains(secret), "a token was printed: {text}");
+/// The same sign-in, five minutes past its expiry. The refresh token is still valid.
+fn expired(tokens: &TokenSet) -> TokenSet {
+    TokenSet {
+        expires_at: OffsetDateTime::now_utc() - TimeDuration::minutes(5),
+        ..tokens.clone()
     }
 }
 
-fn stdout_text(output: &Output) -> String {
-    String::from_utf8_lossy(&output.stdout).into_owned()
+/// Checks that no output stream contains a token from `tokens`. A failure names the stream and
+/// the kind of token only: the output and the token itself stay out of the test log.
+fn assert_no_secrets(output: &Output, tokens: &TokenSet) {
+    let streams = [("stdout", &output.stdout), ("stderr", &output.stderr)];
+    let secrets = [
+        ("access token", Some(tokens.access_token.as_str())),
+        ("refresh token", tokens.refresh_token.as_deref()),
+        ("ID token", tokens.id_token.as_deref()),
+    ];
+    for (stream, bytes) in streams {
+        let text = String::from_utf8_lossy(bytes);
+        for (kind, secret) in secrets {
+            if let Some(secret) = secret {
+                assert!(
+                    !text.contains(secret),
+                    "the {stream} of hatid contains the {kind}; output withheld"
+                );
+            }
+        }
+    }
 }
 
 async fn start(backend: Backend) -> Option<TestServer> {
@@ -129,81 +149,6 @@ async fn start(backend: Backend) -> Option<TestServer> {
     server
 }
 
-/// Signs in as the command-line client through the loopback redirect. `browser` is signed in as
-/// the administrator and plays the browser's half: it follows the authorization redirect to the
-/// callback, and the sign-in completes with the tokens.
-async fn cli_sign_in(server: &TestServer, browser: &reqwest::Client) -> TokenSet {
-    let options = LoginOptions {
-        issuer: server.base.clone(),
-        client_id: CLI_CLIENT_ID.to_owned(),
-        scopes: [
-            "openid",
-            "profile",
-            "email",
-            "groups",
-            "offline_access",
-            ADMIN_SCOPE,
-        ]
-        .map(str::to_owned)
-        .into(),
-    };
-    let (sender, receiver) = std::sync::mpsc::channel();
-    let browser = browser.clone();
-    let tokens = tokio::time::timeout(
-        Duration::from_secs(60),
-        login_loopback(&options, move |authorize| {
-            let task = tokio::spawn(play_browser(browser, authorize.clone()));
-            let _ = sender.send(task);
-            Ok(())
-        }),
-    )
-    .await
-    .expect("the sign-in finishes within a minute")
-    .expect("the loopback sign-in succeeds");
-
-    let task = receiver.recv().expect("the browser was opened");
-    let (status, body) = task
-        .await
-        .expect("the browser task finishes")
-        .expect("the browser received the callback page");
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert!(body.contains("You can close this tab."), "{body}");
-    tokens
-}
-
-/// The browser half of a loopback sign-in: sends the authorization request, follows the redirect
-/// to the callback, and returns the callback page's status and body.
-async fn play_browser(
-    browser: reqwest::Client,
-    authorize: Url,
-) -> Result<(StatusCode, String), String> {
-    let redirect = browser
-        .get(authorize)
-        .send()
-        .await
-        .map_err(|err| format!("the authorization request failed: {err}"))?;
-    if redirect.status() != StatusCode::FOUND {
-        return Err(format!(
-            "the authorization request answered {}",
-            redirect.status()
-        ));
-    }
-    let location = redirect
-        .headers()
-        .get(LOCATION)
-        .and_then(|value| value.to_str().ok())
-        .ok_or("the redirect has no Location header")?;
-    let callback = Url::parse(location).map_err(|err| err.to_string())?;
-    let page = browser
-        .get(callback)
-        .send()
-        .await
-        .map_err(|err| format!("the callback request failed: {err}"))?;
-    let status = page.status();
-    let body = page.text().await.map_err(|err| err.to_string())?;
-    Ok((status, body))
-}
-
 #[test]
 fn not_logged_in_exits_2() {
     let sandbox = Sandbox::new();
@@ -212,8 +157,9 @@ fn not_logged_in_exits_2() {
         let output = sandbox.command(args).output().expect("run hatid");
         assert_eq!(output.status.code(), Some(2), "{args:?}");
         assert_eq!(stderr_text(&output), NOT_SIGNED_IN, "{args:?}");
-        assert!(
-            output.stdout.is_empty(),
+        assert_eq!(
+            stdout_text(&output),
+            "",
             "{args:?} prints nothing on stdout"
         );
     }
@@ -241,16 +187,17 @@ fn tokens_without_a_server_are_not_signed_in() {
 fn malformed_configuration_exits_1() {
     let sandbox = Sandbox::new();
     std::fs::create_dir_all(sandbox.hatid_dir()).expect("create the configuration directory");
-    std::fs::write(
-        sandbox.hatid_dir().join("config.toml"),
-        "[profiles.default\n",
-    )
-    .expect("write a broken configuration");
+    std::fs::write(sandbox.config_file(), "[profiles.default\n")
+        .expect("write a broken configuration");
 
     let output = sandbox.command(&["whoami"]).output().expect("run hatid");
 
     assert_eq!(output.status.code(), Some(1));
-    assert!(stderr_text(&output).starts_with("error: "), "{output:?}");
+    assert!(
+        stderr_text(&output).starts_with("error: "),
+        "{}",
+        stderr_text(&output)
+    );
     assert_eq!(stdout_text(&output), "");
 }
 
@@ -295,8 +242,58 @@ fn login_refuses_a_plain_http_server_before_opening_a_browser() {
         stderr_text(&output)
     );
     assert!(
-        !sandbox.hatid_dir().join("config.toml").exists(),
+        !sandbox.config_file().exists(),
         "a refused sign-in saves no configuration"
+    );
+}
+
+#[test]
+fn a_failed_login_keeps_the_prior_sign_in() {
+    let sandbox = Sandbox::new();
+    sandbox.write_config("http://localhost:8080/");
+    let store = sandbox.token_store();
+    let prior = synthetic_tokens(OffsetDateTime::now_utc() + TimeDuration::hours(1));
+    store.save("default", &prior).expect("store a sign-in");
+    let config_before = std::fs::read(sandbox.config_file()).expect("read the configuration");
+
+    // Nothing listens on port 1, so discovery fails before any browser would open.
+    let output = sandbox
+        .command(&["login", "--server", "http://127.0.0.1:1"])
+        .output()
+        .expect("run hatid");
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr_text(&output).starts_with("error: "),
+        "{}",
+        stderr_text(&output)
+    );
+    assert_eq!(
+        store.load("default").expect("read the store"),
+        Some(prior),
+        "the prior sign-in is untouched"
+    );
+    assert_eq!(
+        std::fs::read(sandbox.config_file()).expect("read the configuration"),
+        config_before,
+        "the prior configuration is untouched"
+    );
+}
+
+#[test]
+fn login_rejects_a_malformed_server_url() {
+    let sandbox = Sandbox::new();
+
+    let output = sandbox
+        .command(&["login", "--server", "not a url"])
+        .output()
+        .expect("run hatid");
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr_text(&output).starts_with("error: invalid server URL"),
+        "{}",
+        stderr_text(&output)
     );
 }
 
@@ -331,24 +328,7 @@ fn an_invalid_profile_name_exits_1_before_anything_is_read_or_opened() {
         "{}",
         stderr_text(&login)
     );
-    assert!(!sandbox.hatid_dir().join("config.toml").exists());
-}
-
-#[test]
-fn login_rejects_a_malformed_server_url() {
-    let sandbox = Sandbox::new();
-
-    let output = sandbox
-        .command(&["login", "--server", "not a url"])
-        .output()
-        .expect("run hatid");
-
-    assert_eq!(output.status.code(), Some(1));
-    assert!(
-        stderr_text(&output).starts_with("error: invalid server URL"),
-        "{}",
-        stderr_text(&output)
-    );
+    assert!(!sandbox.config_file().exists());
 }
 
 async fn user_add_json_on(backend: Backend) {
@@ -356,7 +336,7 @@ async fn user_add_json_on(backend: Backend) {
         return;
     };
     let (browser, _passkey) = register_admin_with_passkey(&server, "alice").await;
-    let tokens = cli_sign_in(&server, &browser).await;
+    let tokens = cli_login(&server, &browser).await;
     let sandbox = Sandbox::new();
     sandbox.write_config(server.base.as_str());
     sandbox
@@ -416,16 +396,12 @@ async fn refresh_renews_an_expired_sign_in_on(backend: Backend) {
         return;
     };
     let (browser, _passkey) = register_admin_with_passkey(&server, "alice").await;
-    let tokens = cli_sign_in(&server, &browser).await;
+    let tokens = cli_login(&server, &browser).await;
     let sandbox = Sandbox::new();
     sandbox.write_config(server.base.as_str());
     let store = sandbox.token_store();
-    let expired = TokenSet {
-        expires_at: OffsetDateTime::now_utc() - TimeDuration::minutes(5),
-        ..tokens.clone()
-    };
     store
-        .save("default", &expired)
+        .save("default", &expired(&tokens))
         .expect("store an expired sign-in");
 
     let output = run(sandbox.command(&["--json", "whoami"])).await;
@@ -450,4 +426,106 @@ async fn refresh_renews_an_expired_sign_in() {
 #[tokio::test]
 async fn refresh_renews_an_expired_sign_in_postgres() {
     refresh_renews_an_expired_sign_in_on(Backend::Postgres).await;
+}
+
+/// A logout that runs alongside an expired `whoami` must leave nothing behind: a refresh that
+/// finishes after the logout may not store its successor.
+async fn logout_beats_a_refresh_on(backend: Backend) {
+    let Some(server) = start(backend).await else {
+        return;
+    };
+    let (browser, _passkey) = register_admin_with_passkey(&server, "alice").await;
+    let sandbox = Sandbox::new();
+    sandbox.write_config(server.base.as_str());
+    let store = sandbox.token_store();
+
+    for round in 0..5 {
+        let tokens = cli_login(&server, &browser).await;
+        store
+            .save("default", &expired(&tokens))
+            .expect("store an expired sign-in");
+
+        let (whoami, logout) = tokio::join!(
+            run(sandbox.command(&["--json", "whoami"])),
+            run(sandbox.command(&["logout"])),
+        );
+
+        assert_eq!(
+            logout.status.code(),
+            Some(0),
+            "round {round}: {}",
+            stderr_text(&logout)
+        );
+        assert!(
+            matches!(whoami.status.code(), Some(0 | 2)),
+            "round {round}: whoami exits 0 or 2, not {:?}: {}",
+            whoami.status.code(),
+            stderr_text(&whoami)
+        );
+        assert_no_secrets(&whoami, &tokens);
+        assert!(
+            store.load("default").expect("read the store").is_none(),
+            "round {round}: a sign-in was left behind after logout"
+        );
+    }
+}
+
+#[tokio::test]
+async fn logout_beats_a_refresh() {
+    logout_beats_a_refresh_on(Backend::Sqlite).await;
+}
+
+#[tokio::test]
+async fn logout_beats_a_refresh_postgres() {
+    logout_beats_a_refresh_on(Backend::Postgres).await;
+}
+
+/// A stored sign-in issued by one server is never sent to another. The configuration points at a
+/// local listener that never answers; no connection may reach it, whether or not the stored
+/// token has expired (an expired token would be refreshed, which is a request).
+#[tokio::test]
+async fn a_token_from_another_server_is_never_sent() {
+    let Some(server) = start(Backend::Sqlite).await else {
+        return;
+    };
+    let (browser, _passkey) = register_admin_with_passkey(&server, "alice").await;
+    let tokens = cli_login(&server, &browser).await;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind a loopback port");
+    listener
+        .set_nonblocking(true)
+        .expect("make the listener non-blocking");
+    let other = format!(
+        "http://127.0.0.1:{}/",
+        listener.local_addr().expect("address").port()
+    );
+
+    let sandbox = Sandbox::new();
+    sandbox.write_config(&other);
+    let store = sandbox.token_store();
+
+    for (label, stored) in [("fresh", tokens.clone()), ("expired", expired(&tokens))] {
+        store.save("default", &stored).expect("store the sign-in");
+
+        let output = run(sandbox.command(&["whoami"])).await;
+
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{label}: {}",
+            stderr_text(&output)
+        );
+        assert!(
+            stderr_text(&output)
+                .starts_with("error: stored token does not match the configured server"),
+            "{label}: {}",
+            stderr_text(&output)
+        );
+        assert_no_secrets(&output, &tokens);
+        match listener.accept() {
+            Err(err) if err.kind() == ErrorKind::WouldBlock => {}
+            Ok(_) => panic!("{label}: a connection reached the other server"),
+            Err(err) => panic!("{label}: the listener failed: {err}"),
+        }
+    }
 }

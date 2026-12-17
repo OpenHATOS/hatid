@@ -1,7 +1,13 @@
 //! The command-line side of the client tests: a sign-in against a live server, with a signed-in
 //! browser that follows the authorization redirect to the loopback listener and reports what it
-//! received. Lives in the integration tests, not in `test-support`, so consumers of that feature
-//! do not compile the client library.
+//! received. Shared by this crate's integration tests and by `hatid-cli`'s tests. It is behind
+//! `test-support-client`, which is the only test feature that compiles the client library, so
+//! plain `test-support` consumers do not build it.
+#![expect(
+    clippy::missing_panics_doc,
+    clippy::must_use_candidate,
+    reason = "test helpers panic with a message on any unexpected state"
+)]
 
 use std::time::Duration;
 
@@ -12,7 +18,7 @@ use reqwest::header::{CONTENT_SECURITY_POLICY, LOCATION};
 use tokio::task::JoinHandle;
 use url::Url;
 
-use crate::common::TestServer;
+use crate::test_support::TestServer;
 
 /// The policy the loopback pages must carry, written out here so the tests do not reuse the
 /// constant under test.

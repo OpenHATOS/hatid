@@ -2,7 +2,10 @@
 //!
 //! Exit codes: 0 on success, 1 for any error, 2 when the profile has no stored sign-in.
 
+mod binding;
 mod commands;
+mod display;
+mod lock;
 mod profile;
 
 use std::path::PathBuf;
@@ -27,13 +30,14 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Sign in through the browser, and save the sign-in and the server for the profile.
+    /// Sign in through the browser. Saves the sign-in and the server for the profile. `--server`
+    /// is required on every login; the saved server is used by the other commands.
     Login {
         /// The hatid server, such as `https://id.example.test`
         #[arg(long)]
         server: String,
     },
-    /// Delete the stored sign-in for the profile.
+    /// Delete the stored sign-in for the profile. The saved server is kept.
     Logout,
     /// Show the signed-in user.
     Whoami,
@@ -80,32 +84,35 @@ impl From<profile::ConfigError> for Failure {
     }
 }
 
-/// What every command shares: the profile, the output mode, the configuration file, and the store
-/// that holds the sign-in.
+/// What every command shares: the profile, the output mode, the `hatid` directory with its
+/// configuration and lock, and the store that holds the sign-in.
 pub struct Context {
     pub profile: String,
     pub json: bool,
+    pub hatid_dir: PathBuf,
     pub config_file: PathBuf,
     pub store: Box<dyn TokenStore>,
 }
 
 impl Context {
     /// The context for this run. `HATID_TOKEN_STORE=file` keeps tokens in a file under the
-    /// configuration directory. Otherwise the OS credential store is used, with a file fallback.
+    /// `hatid` directory. Otherwise the OS credential store is used, with a file fallback.
     fn new(cli: &Cli) -> Result<Self, Failure> {
         let config_dir = dirs::config_dir().ok_or_else(|| {
             Failure::Error("cannot determine the configuration directory".to_owned())
         })?;
+        let hatid_dir = config_dir.join("hatid");
         let store: Box<dyn TokenStore> =
             if std::env::var("HATID_TOKEN_STORE").is_ok_and(|v| v == "file") {
-                Box::new(FileStore::new(config_dir.join("hatid").join("tokens")))
+                Box::new(FileStore::new(hatid_dir.join("tokens")))
             } else {
                 default_store()
             };
         Ok(Self {
             profile: cli.profile.clone(),
             json: cli.json,
-            config_file: profile::config_path(&config_dir),
+            config_file: profile::config_file(&hatid_dir),
+            hatid_dir,
             store,
         })
     }

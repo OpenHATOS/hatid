@@ -1714,6 +1714,7 @@ name = "hatid-cli"
 version = "0.1.0"
 dependencies = [
  "assert_cmd",
+ "base64 0.22.1",
  "clap",
  "comfy-table",
  "dirs",
@@ -1729,6 +1730,7 @@ dependencies = [
  "tokio",
  "toml",
  "url",
+ "uuid",
 ]
 
 [[package]]

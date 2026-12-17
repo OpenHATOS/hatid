@@ -11,6 +11,9 @@ authors.workspace = true
 [features]
 # Test helpers in `test_support`: a loopback server and a software passkey for its ceremonies.
 test-support = ["dep:reqwest", "dep:tempfile"]
+# The sign-in fixture in `cli_support`: the same helpers for the server and command-line tests. The
+# client library is compiled only with this feature, never with `test-support` alone.
+test-support-client = ["test-support", "hatid/client"]
 
 [dependencies]
 aes-gcm.workspace = true
@@ -44,7 +47,7 @@ webauthn-rs-proto.workspace = true
 
 [dev-dependencies]
 # Integration tests run against the test helpers, so the crate enables its own feature.
-hatid-server = { path = ".", features = ["test-support"] }
+hatid-server = { path = ".", features = ["test-support", "test-support-client"] }
 # The client library's tests drive the sign-in and admin client; only test builds compile it.
 hatid = { version = "0.1.0", path = "../hatid", features = ["client"] }
 tempfile.workspace = true
