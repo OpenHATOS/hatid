@@ -1053,6 +1053,11 @@ async fn redeem_failure_keeps_the_code(store: DynStore) {
         .await
         .expect("create auth code");
     let hash = hash_secret("code-retry");
+    let origin = store
+        .peek_auth_code(&tenant.id, &hash)
+        .await
+        .expect("peek")
+        .expect("the code is redeemable");
     let binding = CodeBinding {
         client_id: "hatid-cli",
         redirect_uri: REDIRECT,
@@ -1061,7 +1066,7 @@ async fn redeem_failure_keeps_the_code(store: DynStore) {
 
     // A successor whose hash is already stored fails its insert, so the redemption rolls back.
     store
-        .create_refresh_token(refresh_token(&tenant.id, &user.id, "refresh-taken"))
+        .create_refresh_token(code_continuation(&origin, "refresh-taken"))
         .await
         .expect("seed a refresh token");
     let clash = store
@@ -1069,7 +1074,7 @@ async fn redeem_failure_keeps_the_code(store: DynStore) {
             &tenant.id,
             &hash,
             binding,
-            Some(refresh_token(&tenant.id, &user.id, "refresh-taken")),
+            Some(code_continuation(&origin, "refresh-taken")),
             issued_audit(&user.id),
         )
         .await;
@@ -1092,7 +1097,7 @@ async fn redeem_failure_keeps_the_code(store: DynStore) {
             &tenant.id,
             &hash,
             binding,
-            Some(refresh_token(&tenant.id, &user.id, "refresh-unwritten")),
+            Some(code_continuation(&origin, "refresh-unwritten")),
             unknown_actor_audit(),
         )
         .await;
@@ -1122,7 +1127,7 @@ async fn redeem_failure_keeps_the_code(store: DynStore) {
             &tenant.id,
             &hash,
             binding,
-            Some(refresh_token(&tenant.id, &user.id, "refresh-fresh")),
+            Some(code_continuation(&origin, "refresh-fresh")),
             issued_audit(&user.id),
         )
         .await
@@ -1136,6 +1141,155 @@ async fn redeem_failure_keeps_the_code(store: DynStore) {
             .expect("peek the successor")
             .is_some(),
         "the retry stored its successor"
+    );
+}
+
+/// The successor that a redemption of `origin` may store: the same tenant, client, user, scope and
+/// auth time as the code, with a fresh token value and expiry.
+fn code_continuation(origin: &AuthCodeRow, raw: &str) -> RefreshTokenRow {
+    RefreshTokenRow {
+        token_hash: hash_secret(raw),
+        tenant_id: origin.tenant_id.clone(),
+        client_id: origin.client_id.clone(),
+        user_id: origin.user_id.clone(),
+        scope: origin.scope.clone(),
+        auth_time: origin.auth_time,
+        expires_at: future(),
+        revoked_at: None,
+    }
+}
+
+/// One successor per field a redemption must keep, each differing from `origin` in exactly that
+/// field.
+fn code_mismatched_successors(origin: &AuthCodeRow) -> Vec<(&'static str, RefreshTokenRow)> {
+    vec![
+        (
+            "tenant",
+            RefreshTokenRow {
+                tenant_id: TenantId(Uuid::new_v4()),
+                ..code_continuation(origin, "c-tenant")
+            },
+        ),
+        (
+            "client",
+            RefreshTokenRow {
+                client_id: "other-client".to_owned(),
+                ..code_continuation(origin, "c-client")
+            },
+        ),
+        (
+            "user",
+            RefreshTokenRow {
+                user_id: UserId(Uuid::new_v4()),
+                ..code_continuation(origin, "c-user")
+            },
+        ),
+        (
+            "scope",
+            RefreshTokenRow {
+                scope: "openid profile".to_owned(),
+                ..code_continuation(origin, "c-scope")
+            },
+        ),
+        (
+            "auth_time",
+            RefreshTokenRow {
+                auth_time: origin.auth_time - Duration::seconds(1),
+                ..code_continuation(origin, "c-auth")
+            },
+        ),
+        (
+            "revoked",
+            RefreshTokenRow {
+                revoked_at: Some(now()),
+                ..code_continuation(origin, "c-revoked")
+            },
+        ),
+        (
+            "expired",
+            RefreshTokenRow {
+                expires_at: past(),
+                ..code_continuation(origin, "c-expired")
+            },
+        ),
+    ]
+}
+
+/// A redemption whose successor does not continue the code is refused. The code stays redeemable
+/// and no successor is stored. A continuing successor then redeems the code and is stored.
+async fn redeem_successor_must_continue_the_code(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let user = new_user_in(&store, &tenant.id, "alice").await;
+    new_client(&store, &tenant.id, "hatid-cli").await;
+    store
+        .create_auth_code(auth_code(&tenant.id, &user.id, "code-bound", future()))
+        .await
+        .expect("create auth code");
+    let hash = hash_secret("code-bound");
+    let origin = store
+        .peek_auth_code(&tenant.id, &hash)
+        .await
+        .expect("peek")
+        .expect("the code is redeemable");
+    let binding = CodeBinding {
+        client_id: "hatid-cli",
+        redirect_uri: REDIRECT,
+        challenge: Some("challenge-1"),
+    };
+
+    for (field, successor) in code_mismatched_successors(&origin) {
+        let successor_hash = successor.token_hash.clone();
+        let refused = store
+            .redeem_auth_code(
+                &tenant.id,
+                &hash,
+                binding,
+                Some(successor),
+                issued_audit(&user.id),
+            )
+            .await
+            .expect("a mismatched successor is refused, not a database error");
+        assert!(
+            refused.is_none(),
+            "a successor with a different {field} must not redeem"
+        );
+        assert!(
+            store
+                .peek_auth_code(&tenant.id, &hash)
+                .await
+                .expect("peek")
+                .is_some(),
+            "a refused {field} leaves the code redeemable"
+        );
+        assert!(
+            store
+                .peek_refresh_token(&tenant.id, &successor_hash)
+                .await
+                .expect("peek")
+                .is_none(),
+            "a refused {field} stores no successor"
+        );
+    }
+
+    let redeemed = store
+        .redeem_auth_code(
+            &tenant.id,
+            &hash,
+            binding,
+            Some(code_continuation(&origin, "c-valid")),
+            issued_audit(&user.id),
+        )
+        .await
+        .expect("a valid redemption")
+        .expect("a continuing successor redeems the code");
+    assert_eq!(redeemed.user_id, user.id);
+    assert!(
+        store
+            .peek_refresh_token(&tenant.id, &hash_secret("c-valid"))
+            .await
+            .expect("peek")
+            .is_some(),
+        "the continuing successor is stored"
     );
 }
 
@@ -1532,6 +1686,7 @@ macro_rules! contract_cases {
             redeem_binds_client_redirect_and_challenge,
             unchallenged_code_ignores_a_verifier,
             redeem_failure_keeps_the_code,
+            redeem_successor_must_continue_the_code,
             rotation_checks_client_and_keeps_old_token_on_failure,
             rotation_replay_has_one_winner,
             rotation_successor_must_continue_the_token,

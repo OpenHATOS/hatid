@@ -12,7 +12,8 @@ use uuid::Uuid;
 use super::{
     AuditEvent, AuthCodeRow, BootstrapCompletion, CREDENTIAL_REGISTERED, CeremonyRow, ClientRow,
     CodeBinding, NewUser, PasskeyRow, RefreshTokenRow, SecretHash, SessionRow, SigningKeyRow,
-    Store, StoreError, TenantRow, USERNAME_TAKEN, UserRow, continues, now, unique_violation,
+    Store, StoreError, TenantRow, USERNAME_TAKEN, UserRow, continues, continues_code, now,
+    unique_violation,
 };
 
 pub(super) struct PgStore {
@@ -956,6 +957,11 @@ impl Store for PgStore {
         };
         let code = auth_code_from_row(&row)?;
         if let Some(successor) = &successor {
+            if !continues_code(&code, successor, at) {
+                // Rolling back spends nothing: the code stays redeemable and no successor is stored.
+                tx.rollback().await?;
+                return Ok(None);
+            }
             insert_refresh_tx(&mut tx, successor).await?;
         }
         audit_tx(&mut tx, tenant.0, &audit, at).await?;

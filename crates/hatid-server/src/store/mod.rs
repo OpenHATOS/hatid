@@ -597,6 +597,24 @@ pub(super) fn continues(
         && successor.expires_at > at
 }
 
+/// Whether `successor` continues the authorization code `origin` that redeems to it: the same
+/// tenant, client, user, scope and auth time, not revoked, and unexpired at `at`. A redemption whose
+/// successor does not continue the code is refused, so the successor can grant nothing the code did
+/// not.
+pub(super) fn continues_code(
+    origin: &AuthCodeRow,
+    successor: &RefreshTokenRow,
+    at: OffsetDateTime,
+) -> bool {
+    successor.tenant_id == origin.tenant_id
+        && successor.client_id == origin.client_id
+        && successor.user_id == origin.user_id
+        && successor.scope == origin.scope
+        && successor.auth_time == origin.auth_time
+        && successor.revoked_at.is_none()
+        && successor.expires_at > at
+}
+
 pub(super) fn now() -> OffsetDateTime {
     let current = OffsetDateTime::now_utc();
     current
