@@ -1,30 +1,38 @@
 //! `POST /token`: the authorization code and refresh token grants, and client authentication.
 //!
-//! Every response is marked `Cache-Control: no-store`. Failures are JSON with an OAuth error code
-//! and a status. Client authentication failures are 401; a `WWW-Authenticate: Basic` challenge goes
-//! with them when the client tried HTTP Basic.
+//! Every response is marked `Cache-Control: no-store`. Failures are JSON with an OAuth error code and
+//! a status: 400 for protocol errors, 401 `invalid_client` for client authentication (with a
+//! `WWW-Authenticate: Basic` challenge when the client tried HTTP Basic), and 500 `server_error` for a
+//! storage or signing failure, whose cause is logged and never sent.
+//!
+//! A grant is spent in the same step as the token it produces. The request is checked against the
+//! stored grant first, the tokens are built, and then one store call spends the grant, stores the
+//! successor refresh token, and appends the audit event, or does none of them. A request that fails
+//! any check therefore leaves the grant usable, and no token is returned unless it was recorded.
 
 use axum::Json;
+use axum::extract::Form;
+use axum::extract::State;
 use axum::extract::rejection::FormRejection;
-use axum::extract::{Form, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use hatid::UserId;
 use hatid::oidc::{OAuthError, TokenResponse};
 use serde::Deserialize;
 use serde_json::json;
+use subtle::ConstantTimeEq as _;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::{
-    ACCESS_TOKEN_TTL, AccessClaims, ID_TOKEN_TTL, REFRESH_TOKEN_TTL, constant_time_eq, has_scope,
-    is_pkce_value, no_store, s256, user_claims,
+    ACCESS_TOKEN_TTL, AccessClaims, ID_TOKEN_TTL, REFRESH_TOKEN_TTL, has_scope, is_pkce_verifier,
+    no_store, s256, s256_digest, user_claims,
 };
 use crate::AppState;
 use crate::session::random_value;
-use crate::store::{ClientRow, RefreshTokenRow, SecretHash, UserRow, now};
+use crate::store::{AuditEvent, ClientRow, CodeBinding, RefreshTokenRow, SecretHash, UserRow, now};
 
 /// The form fields the token endpoint reads. Unknown fields are ignored. The struct has no `Debug`,
 /// so a secret cannot reach a log through it.
@@ -78,8 +86,8 @@ impl Failure {
         Self::bad_request("invalid_request", description)
     }
 
-    /// The one error for every way a code or refresh token can be unusable, so the response does
-    /// not say which check failed.
+    /// The one error for every way a code or refresh token can be unusable, so the response does not
+    /// say which check failed.
     fn invalid_grant() -> Self {
         Self::bad_request(
             "invalid_grant",
@@ -201,9 +209,11 @@ async fn authenticate_client(
         },
         "confidential" => {
             let verified = match (presented.as_deref(), client.secret_hash.as_deref()) {
-                (Some(secret), Some(stored)) => constant_time_eq(
-                    SecretHash::of(secret).as_str().as_bytes(),
-                    stored.as_bytes(),
+                (Some(secret), Some(stored)) => bool::from(
+                    SecretHash::of(secret)
+                        .as_str()
+                        .as_bytes()
+                        .ct_eq(stored.as_bytes()),
                 ),
                 _ => false,
             };
@@ -247,7 +257,9 @@ fn form_decode(text: &str) -> String {
         .map_or_else(String::new, |(_, value)| value.into_owned())
 }
 
-/// `grant_type=authorization_code`: redeems a code once, with its redirect URI and PKCE verifier.
+/// `grant_type=authorization_code`. The code is looked up and checked first, with nothing spent. The
+/// tokens are then built, and the code is spent in the same store call that stores the successor
+/// refresh token and the audit event.
 async fn authorization_code(
     state: &AppState,
     client: &ClientRow,
@@ -262,30 +274,43 @@ async fn authorization_code(
         .redirect_uri
         .as_deref()
         .ok_or_else(|| Failure::invalid_request("redirect_uri is required"))?;
+    let hash = SecretHash::of(code);
 
-    // The lookup spends the code, so every check after it fails with the code already used.
     let row = state
         .store
-        .consume_auth_code(&state.tenant.id, &SecretHash::of(code))
+        .peek_auth_code(&state.tenant.id, &hash)
         .await
         .map_err(Failure::server)?
         .ok_or_else(Failure::invalid_grant)?;
     if row.client_id != client.id || row.redirect_uri != redirect_uri {
         return Err(Failure::invalid_grant());
     }
-    if let Some(challenge) = row.code_challenge.as_deref() {
-        let verifier = form
-            .code_verifier
-            .as_deref()
-            .filter(|value| is_pkce_value(value))
-            .ok_or_else(Failure::invalid_grant)?;
-        if !constant_time_eq(s256(verifier).as_bytes(), challenge.as_bytes()) {
-            return Err(Failure::invalid_grant());
+    // The expected challenge is the S256 of the verifier. The digests are compared in constant time,
+    // and that expected value is then the one the redemption must match.
+    let challenge = match row.code_challenge.as_deref() {
+        Some(stored) => {
+            let verifier = form
+                .code_verifier
+                .as_deref()
+                .filter(|value| is_pkce_verifier(value))
+                .ok_or_else(Failure::invalid_grant)?;
+            let stored_digest = URL_SAFE_NO_PAD
+                .decode(stored)
+                .map_err(|_| Failure::invalid_grant())?;
+            if !bool::from(
+                s256_digest(verifier)
+                    .as_slice()
+                    .ct_eq(stored_digest.as_slice()),
+            ) {
+                return Err(Failure::invalid_grant());
+            }
+            Some(s256(verifier))
         }
-    }
+        None => None,
+    };
 
     let user = load_user(state, &row.user_id).await?;
-    issue(
+    let issued = build_tokens(
         state,
         client,
         &user,
@@ -293,11 +318,32 @@ async fn authorization_code(
         row.nonce.as_deref(),
         row.auth_time,
     )
-    .await
+    .await?;
+    let binding = CodeBinding {
+        client_id: &client.id,
+        redirect_uri,
+        challenge: challenge.as_deref(),
+    };
+    let redeemed = state
+        .store
+        .redeem_auth_code(
+            &state.tenant.id,
+            &hash,
+            binding,
+            issued.successor,
+            issued_event(&user, client),
+        )
+        .await
+        .map_err(Failure::server)?;
+    if redeemed.is_none() {
+        return Err(Failure::invalid_grant());
+    }
+    Ok(issued.response)
 }
 
-/// `grant_type=refresh_token`: rotates the refresh token. The presented token is revoked by the
-/// lookup, so reusing it fails. The granted scope is kept, and the `scope` parameter is ignored.
+/// `grant_type=refresh_token`. The token is looked up and checked first, with nothing revoked. The
+/// new tokens are built, and the old token is revoked in the same store call that stores the
+/// successor and the audit event. The `scope` parameter is ignored: a refresh keeps the granted scope.
 async fn refresh_token(
     state: &AppState,
     client: &ClientRow,
@@ -308,9 +354,11 @@ async fn refresh_token(
         .as_deref()
         .filter(|value| !value.is_empty())
         .ok_or_else(|| Failure::invalid_request("refresh_token is required"))?;
+    let hash = SecretHash::of(presented);
+
     let row = state
         .store
-        .consume_refresh_token(&state.tenant.id, &SecretHash::of(presented))
+        .peek_refresh_token(&state.tenant.id, &hash)
         .await
         .map_err(Failure::server)?
         .ok_or_else(Failure::invalid_grant)?;
@@ -319,7 +367,23 @@ async fn refresh_token(
     }
 
     let user = load_user(state, &row.user_id).await?;
-    issue(state, client, &user, &row.scope, None, row.auth_time).await
+    let issued = build_tokens(state, client, &user, &row.scope, None, row.auth_time).await?;
+    let rotated = state
+        .store
+        .rotate_refresh_token(
+            &state.tenant.id,
+            &hash,
+            &client.id,
+            issued.successor,
+            issued_event(&user, client),
+        )
+        .await
+        .map_err(Failure::server)?;
+    if rotated.is_none() {
+        // Another request rotated the token first, or it was revoked meanwhile. No tokens are sent.
+        return Err(Failure::invalid_grant());
+    }
+    Ok(issued.response)
 }
 
 async fn load_user(state: &AppState, user_id: &UserId) -> Result<UserRow, Failure> {
@@ -331,25 +395,47 @@ async fn load_user(state: &AppState, user_id: &UserId) -> Result<UserRow, Failur
         .ok_or_else(Failure::invalid_grant)
 }
 
-/// Issues the tokens for a granted scope: an access token always, an ID token when `openid` was
-/// granted, and a refresh token when `offline_access` was granted. The refresh token is new on each
-/// call, because the grant that asked for it has already revoked its predecessor.
-async fn issue(
+/// The audit event for a token issue: the user, and the client that asked.
+fn issued_event(user: &UserRow, client: &ClientRow) -> AuditEvent {
+    AuditEvent {
+        actor: Some(user.id.clone()),
+        action: "token.issued".to_owned(),
+        detail: json!({ "client_id": client.id }),
+    }
+}
+
+/// The tokens for a granted scope, and the refresh token row that records them. Nothing is stored
+/// here. The caller stores the row together with the change that spends the grant, and sends the
+/// response only if that change commits.
+///
+/// The access token always comes with the scope. The ID token comes only with `openid`, and always
+/// carries `preferred_username`. The refresh token comes only with `offline_access`.
+struct Issued {
+    response: TokenResponse,
+    successor: Option<RefreshTokenRow>,
+}
+
+async fn build_tokens(
     state: &AppState,
     client: &ClientRow,
     user: &UserRow,
     scope: &str,
     nonce: Option<&str>,
     auth_time: OffsetDateTime,
-) -> Result<TokenResponse, Failure> {
+) -> Result<Issued, Failure> {
     let issued_at = now();
     let issuer = state.config.issuer_str();
     let subject = user.id.to_string();
-    let groups = state
-        .store
-        .user_groups(&state.tenant.id, &user.id)
-        .await
-        .map_err(Failure::server)?;
+    // Groups are read only when a claim will carry them.
+    let groups = if has_scope(scope, "groups") {
+        state
+            .store
+            .user_groups(&state.tenant.id, &user.id)
+            .await
+            .map_err(Failure::server)?
+    } else {
+        Vec::new()
+    };
 
     let access = AccessClaims {
         iss: issuer.to_owned(),
@@ -365,6 +451,7 @@ async fn issue(
 
     let id_token = if has_scope(scope, "openid") {
         let mut claims = user_claims(scope, user, &groups);
+        claims.insert("preferred_username".to_owned(), json!(user.username));
         claims.insert("iss".to_owned(), json!(issuer));
         claims.insert("sub".to_owned(), json!(subject));
         claims.insert("aud".to_owned(), json!(client.id));
@@ -382,44 +469,32 @@ async fn issue(
         None
     };
 
-    let refresh_token = if has_scope(scope, "offline_access") {
+    let (refresh_token, successor) = if has_scope(scope, "offline_access") {
         let raw = random_value();
-        state
-            .store
-            .create_refresh_token(RefreshTokenRow {
-                token_hash: SecretHash::of(&raw),
-                tenant_id: state.tenant.id.clone(),
-                client_id: client.id.clone(),
-                user_id: user.id.clone(),
-                scope: scope.to_owned(),
-                auth_time,
-                expires_at: issued_at + REFRESH_TOKEN_TTL,
-                revoked_at: None,
-            })
-            .await
-            .map_err(Failure::server)?;
-        Some(raw)
+        let row = RefreshTokenRow {
+            token_hash: SecretHash::of(&raw),
+            tenant_id: state.tenant.id.clone(),
+            client_id: client.id.clone(),
+            user_id: user.id.clone(),
+            scope: scope.to_owned(),
+            auth_time,
+            expires_at: issued_at + REFRESH_TOKEN_TTL,
+            revoked_at: None,
+        };
+        (Some(raw), Some(row))
     } else {
-        None
+        (None, None)
     };
 
-    state
-        .store
-        .append_audit(
-            &state.tenant.id,
-            Some(user.id.clone()),
-            "token.issued",
-            json!({ "client_id": client.id }),
-        )
-        .await
-        .map_err(Failure::server)?;
-
-    Ok(TokenResponse {
-        access_token,
-        token_type: "Bearer".to_owned(),
-        expires_in: u64::try_from(ACCESS_TOKEN_TTL.whole_seconds()).unwrap_or_default(),
-        id_token,
-        refresh_token,
-        scope: Some(scope.to_owned()),
+    Ok(Issued {
+        response: TokenResponse {
+            access_token,
+            token_type: "Bearer".to_owned(),
+            expires_in: u64::try_from(ACCESS_TOKEN_TTL.whole_seconds()).unwrap_or_default(),
+            id_token,
+            refresh_token,
+            scope: Some(scope.to_owned()),
+        },
+        successor,
     })
 }

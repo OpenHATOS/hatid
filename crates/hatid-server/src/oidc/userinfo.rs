@@ -39,9 +39,14 @@ pub async fn userinfo(State(state): State<AppState>, headers: HeaderMap) -> Resp
         Ok(None) => return unauthorized(Some("invalid_token")),
         Err(err) => return crate::web::internal_error(err),
     };
-    let groups = match state.store.user_groups(&state.tenant.id, &user_id).await {
-        Ok(groups) => groups,
-        Err(err) => return crate::web::internal_error(err),
+    // Groups are read only when the claims will include them.
+    let groups = if has_scope(&claims.scope, "groups") {
+        match state.store.user_groups(&state.tenant.id, &user_id).await {
+            Ok(groups) => groups,
+            Err(err) => return crate::web::internal_error(err),
+        }
+    } else {
+        Vec::new()
     };
 
     let mut body = user_claims(&claims.scope, &user, &groups);

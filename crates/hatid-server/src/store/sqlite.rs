@@ -13,9 +13,9 @@ use time::{OffsetDateTime, UtcOffset};
 use uuid::Uuid;
 
 use super::{
-    AuthCodeRow, BootstrapCompletion, CREDENTIAL_REGISTERED, CeremonyRow, ClientRow, NewUser,
-    PasskeyRow, RefreshTokenRow, SecretHash, SessionRow, SigningKeyRow, Store, StoreError,
-    TenantRow, USERNAME_TAKEN, UserRow, now, unique_violation,
+    AuditEvent, AuthCodeRow, BootstrapCompletion, CREDENTIAL_REGISTERED, CeremonyRow, ClientRow,
+    CodeBinding, NewUser, PasskeyRow, RefreshTokenRow, SecretHash, SessionRow, SigningKeyRow,
+    Store, StoreError, TenantRow, USERNAME_TAKEN, UserRow, now, unique_violation,
 };
 
 /// Fixed-width UTC timestamp with nanoseconds, so text order matches time order.
@@ -338,6 +338,50 @@ async fn lock_and_audit_tx(
     .bind(actor)
     .bind(action)
     .bind(detail.to_string())
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// Inserts a refresh token inside a transaction.
+async fn insert_refresh_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    token: &RefreshTokenRow,
+) -> Result<(), StoreError> {
+    sqlx::query(
+        "INSERT INTO refresh_tokens (token_hash, tenant_id, client_id, user_id, scope, \
+         auth_time, expires_at, revoked_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+    )
+    .bind(token.token_hash.as_str())
+    .bind(token.tenant_id.0.to_string())
+    .bind(&token.client_id)
+    .bind(token.user_id.0.to_string())
+    .bind(&token.scope)
+    .bind(encode_ts(token.auth_time))
+    .bind(encode_ts(token.expires_at))
+    .bind(token.revoked_at.map(encode_ts))
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// Appends an audit event inside a transaction.
+async fn audit_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tenant: &str,
+    audit: &AuditEvent,
+    at: &str,
+) -> Result<(), StoreError> {
+    sqlx::query(
+        "INSERT INTO audit_events (id, tenant_id, at, actor_principal_id, action, detail_json) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+    )
+    .bind(Uuid::new_v4().to_string())
+    .bind(tenant)
+    .bind(at)
+    .bind(audit.actor.as_ref().map(|user| user.0.to_string()))
+    .bind(&audit.action)
+    .bind(audit.detail.to_string())
     .execute(&mut **tx)
     .await?;
     Ok(())
@@ -920,6 +964,119 @@ impl Store for SqliteStore {
         .fetch_optional(&self.pool)
         .await?;
         Ok(row.as_ref().map(refresh_token_from_row).transpose()?)
+    }
+
+    async fn peek_auth_code(
+        &self,
+        tenant: &TenantId,
+        code_hash: &SecretHash,
+    ) -> Result<Option<AuthCodeRow>, StoreError> {
+        let row = sqlx::query(
+            "SELECT code_hash, tenant_id, client_id, user_id, redirect_uri, scope, nonce, \
+             code_challenge, auth_time, expires_at, used_at FROM auth_codes \
+             WHERE tenant_id = ?1 AND code_hash = ?2 AND used_at IS NULL AND expires_at > ?3",
+        )
+        .bind(tenant.0.to_string())
+        .bind(code_hash.as_str())
+        .bind(encode_ts(now()))
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.as_ref().map(auth_code_from_row).transpose()?)
+    }
+
+    async fn redeem_auth_code(
+        &self,
+        tenant: &TenantId,
+        code_hash: &SecretHash,
+        binding: CodeBinding<'_>,
+        successor: Option<RefreshTokenRow>,
+        audit: AuditEvent,
+    ) -> Result<Option<AuthCodeRow>, StoreError> {
+        let tenant_text = tenant.0.to_string();
+        let at = encode_ts(now());
+
+        // Every write runs on this transaction. Returning early drops it, which rolls back.
+        let mut tx = self.pool.begin().await?;
+        let row = sqlx::query(
+            "UPDATE auth_codes SET used_at = ?1 WHERE tenant_id = ?2 AND code_hash = ?3 \
+             AND used_at IS NULL AND expires_at > ?1 AND client_id = ?4 AND redirect_uri = ?5 \
+             AND (code_challenge IS NULL OR code_challenge = ?6) \
+             RETURNING code_hash, tenant_id, client_id, user_id, redirect_uri, scope, nonce, \
+             code_challenge, auth_time, expires_at, used_at",
+        )
+        .bind(&at)
+        .bind(&tenant_text)
+        .bind(code_hash.as_str())
+        .bind(binding.client_id)
+        .bind(binding.redirect_uri)
+        .bind(binding.challenge)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let code = auth_code_from_row(&row)?;
+        if let Some(successor) = &successor {
+            insert_refresh_tx(&mut tx, successor).await?;
+        }
+        audit_tx(&mut tx, &tenant_text, &audit, &at).await?;
+        tx.commit().await?;
+        Ok(Some(code))
+    }
+
+    async fn peek_refresh_token(
+        &self,
+        tenant: &TenantId,
+        token_hash: &SecretHash,
+    ) -> Result<Option<RefreshTokenRow>, StoreError> {
+        let row = sqlx::query(
+            "SELECT token_hash, tenant_id, client_id, user_id, scope, auth_time, expires_at, \
+             revoked_at FROM refresh_tokens \
+             WHERE tenant_id = ?1 AND token_hash = ?2 AND revoked_at IS NULL AND expires_at > ?3",
+        )
+        .bind(tenant.0.to_string())
+        .bind(token_hash.as_str())
+        .bind(encode_ts(now()))
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.as_ref().map(refresh_token_from_row).transpose()?)
+    }
+
+    async fn rotate_refresh_token(
+        &self,
+        tenant: &TenantId,
+        token_hash: &SecretHash,
+        client_id: &str,
+        successor: Option<RefreshTokenRow>,
+        audit: AuditEvent,
+    ) -> Result<Option<RefreshTokenRow>, StoreError> {
+        let tenant_text = tenant.0.to_string();
+        let at = encode_ts(now());
+
+        // Every write runs on this transaction. Returning early drops it, which rolls back.
+        let mut tx = self.pool.begin().await?;
+        let row = sqlx::query(
+            "UPDATE refresh_tokens SET revoked_at = ?1 WHERE tenant_id = ?2 AND token_hash = ?3 \
+             AND revoked_at IS NULL AND expires_at > ?1 AND client_id = ?4 \
+             RETURNING token_hash, tenant_id, client_id, user_id, scope, auth_time, expires_at, \
+             revoked_at",
+        )
+        .bind(&at)
+        .bind(&tenant_text)
+        .bind(token_hash.as_str())
+        .bind(client_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let rotated = refresh_token_from_row(&row)?;
+        if let Some(successor) = &successor {
+            insert_refresh_tx(&mut tx, successor).await?;
+        }
+        audit_tx(&mut tx, &tenant_text, &audit, &at).await?;
+        tx.commit().await?;
+        Ok(Some(rotated))
     }
 
     async fn add_signing_key(&self, key: SigningKeyRow) -> Result<(), StoreError> {

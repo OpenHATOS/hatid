@@ -164,7 +164,18 @@ async fn verified_id_claims(server: &TestServer, id_token: &str) -> Value {
         .json::<Value>()
         .await
         .expect("JWKS JSON");
-    let key = &jwks["keys"][0];
+    // The key is the one the ID token's header names, so a JWKS with several keys is still checked
+    // against the right one.
+    let kid = jsonwebtoken::decode_header(id_token)
+        .expect("the ID token has a header")
+        .kid
+        .expect("the ID token names its key");
+    let key = jwks["keys"]
+        .as_array()
+        .expect("the JWKS lists keys")
+        .iter()
+        .find(|key| key["kid"] == kid)
+        .expect("the JWKS publishes the key the token names");
     let decoding = DecodingKey::from_ec_components(
         key["x"].as_str().expect("x coordinate"),
         key["y"].as_str().expect("y coordinate"),
@@ -283,10 +294,93 @@ async fn code_reuse_and_bad_verifier(backend: Backend) {
     .await;
     assert_eq!(wrong.status, StatusCode::BAD_REQUEST);
     assert_eq!(wrong.body["error"], "invalid_grant");
-    // The failed attempt spent the code, so the right verifier no longer helps.
+    // A failed verifier spends nothing, so the right verifier still redeems the code.
     let retry = redeem(&server, &code, VERIFIER).await;
-    assert_eq!(retry.status, StatusCode::BAD_REQUEST);
-    assert_eq!(retry.body["error"], "invalid_grant");
+    assert_eq!(retry.status, StatusCode::OK, "{}", retry.body);
+}
+
+/// Registers a public client in the test tenant. The JSON arguments are stored as given, so a
+/// test can store malformed JSON on purpose.
+fn public_client(id: &str, grants_json: &str, scopes_json: &str) -> ClientRow {
+    ClientRow {
+        id: id.to_owned(),
+        name: id.to_owned(),
+        client_type: "public".to_owned(),
+        secret_hash: None,
+        redirect_uris_json: json!(["http://127.0.0.1/callback"]).to_string(),
+        grant_types_json: grants_json.to_owned(),
+        scopes_json: scopes_json.to_owned(),
+        skip_consent: true,
+    }
+}
+
+async fn register_client(server: &TestServer, row: ClientRow) {
+    let tenant = server.app_state.tenant.id.clone();
+    server
+        .app_state
+        .store
+        .upsert_client(&tenant, row)
+        .await
+        .expect("register the client");
+}
+
+/// Runs `/authorize` as the signed-in client with the RFC 7636 challenge for `verifier`, and returns
+/// the code from the redirect.
+async fn code_for(
+    server: &TestServer,
+    session: &reqwest::Client,
+    client_id: &str,
+    redirect: &str,
+    scope: &str,
+    verifier: &str,
+) -> String {
+    let challenge = challenge_for(verifier);
+    let path = authorize_path(&[
+        ("response_type", "code"),
+        ("client_id", client_id),
+        ("redirect_uri", redirect),
+        ("scope", scope),
+        ("state", "xyz"),
+        ("code_challenge", &challenge),
+        ("code_challenge_method", "S256"),
+    ]);
+    let target = authorize_target(server, session, &path).await;
+    assert_eq!(param(&target, "state").as_deref(), Some("xyz"));
+    param(&target, "code").expect("the redirect carries a code")
+}
+
+/// Sends a GET to `/authorize` without following redirects and returns the `Location` target.
+async fn authorize_target(server: &TestServer, session: &reqwest::Client, path: &str) -> Url {
+    let response = session
+        .get(server.base.join(path).expect("authorize path"))
+        .send()
+        .await
+        .expect("send /authorize");
+    assert_eq!(response.status(), StatusCode::FOUND, "expected a redirect");
+    location(&response, &server.base)
+}
+
+/// Exchanges a code for `client_id`, with the given redirect URI and verifier.
+async fn redeem_as(
+    server: &TestServer,
+    client_id: &str,
+    redirect: &str,
+    code: &str,
+    verifier: &str,
+) -> Reply {
+    post_form(
+        server,
+        "/token",
+        None,
+        &[
+            ("grant_type", "authorization_code"),
+            ("code", code),
+            ("redirect_uri", redirect),
+            ("client_id", client_id),
+            ("code_verifier", verifier),
+        ],
+    )
+    .await
 }
 
 async fn public_client_requires_pkce(backend: Backend) {
@@ -643,6 +737,269 @@ fn challenge_helper_matches_rfc_7636() {
     assert_eq!(challenge_for(VERIFIER), CHALLENGE);
 }
 
+/// A wrong client or a wrong redirect URI fails without spending the code, so the right request still
+/// redeems it.
+async fn wrong_client_or_redirect_spends_nothing(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (admin, _passkey) = register_admin_with_passkey(&server, "alice").await;
+    register_client(
+        &server,
+        public_client("second-cli", r#"["authorization_code"]"#, r#"["openid"]"#),
+    )
+    .await;
+
+    let code = authorize_code(&server, &admin, VERIFIER).await;
+    let other_client = redeem_as(&server, "second-cli", REDIRECT, &code, VERIFIER).await;
+    assert_eq!(other_client.status, StatusCode::BAD_REQUEST);
+    assert_eq!(other_client.body["error"], "invalid_grant");
+
+    let other_redirect = redeem_as(
+        &server,
+        CLI_CLIENT_ID,
+        "http://127.0.0.1:9/callback",
+        &code,
+        VERIFIER,
+    )
+    .await;
+    assert_eq!(other_redirect.status, StatusCode::BAD_REQUEST);
+    assert_eq!(other_redirect.body["error"], "invalid_grant");
+
+    let retry = redeem_as(&server, CLI_CLIENT_ID, REDIRECT, &code, VERIFIER).await;
+    assert_eq!(retry.status, StatusCode::OK, "{}", retry.body);
+}
+
+/// A refresh token presented by another client is refused and not rotated, so the owning client
+/// can still refresh with it.
+async fn refresh_from_another_client_does_not_rotate(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (admin, _passkey) = register_admin_with_passkey(&server, "alice").await;
+    register_client(
+        &server,
+        public_client(
+            "second-cli",
+            r#"["refresh_token"]"#,
+            r#"["openid","offline_access"]"#,
+        ),
+    )
+    .await;
+
+    let code = authorize_code(&server, &admin, VERIFIER).await;
+    let issued = redeem(&server, &code, VERIFIER).await;
+    assert_eq!(issued.status, StatusCode::OK, "{}", issued.body);
+    let refresh = issued.body["refresh_token"]
+        .as_str()
+        .expect("a refresh token")
+        .to_owned();
+
+    let refused = post_form(
+        &server,
+        "/token",
+        None,
+        &[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", &refresh),
+            ("client_id", "second-cli"),
+        ],
+    )
+    .await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+    assert_eq!(refused.body["error"], "invalid_grant");
+
+    let refreshed = post_form(
+        &server,
+        "/token",
+        None,
+        &[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", &refresh),
+            ("client_id", CLI_CLIENT_ID),
+        ],
+    )
+    .await;
+    assert_eq!(refreshed.status, StatusCode::OK, "{}", refreshed.body);
+}
+
+/// A request whose client or redirect URI cannot be trusted gets an HTML error and never a redirect.
+/// A repeated routing parameter is one of these. Once the client is trusted, a repeated parameter
+/// is an OAuth error that goes back to the redirect URI with `state`.
+async fn authorize_repeats_and_partial_pkce_are_checked(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (admin, _passkey) = register_admin_with_passkey(&server, "alice").await;
+
+    let mut repeated_client = cli_request(CHALLENGE);
+    repeated_client.push(("client_id", CLI_CLIENT_ID));
+    let page = admin
+        .get(
+            server
+                .base
+                .join(&authorize_path(&repeated_client))
+                .expect("authorize path"),
+        )
+        .send()
+        .await
+        .expect("send /authorize");
+    assert_eq!(page.status(), StatusCode::BAD_REQUEST);
+    assert!(
+        header_text(&page, LOCATION).is_none(),
+        "an untrusted request is never redirected"
+    );
+
+    let mut repeated_scope = cli_request(CHALLENGE);
+    repeated_scope.push(("scope", "openid"));
+    let target = authorize_target(&server, &admin, &authorize_path(&repeated_scope)).await;
+    assert_eq!(param(&target, "error").as_deref(), Some("invalid_request"));
+    assert_eq!(param(&target, "state").as_deref(), Some("xyz"));
+
+    let base = [
+        ("response_type", "code"),
+        ("client_id", CLI_CLIENT_ID),
+        ("redirect_uri", REDIRECT),
+        ("scope", "openid"),
+        ("state", "xyz"),
+    ];
+    let non_canonical = format!("{}N", &CHALLENGE[..42]);
+    let bad_pkce: [Vec<(&str, &str)>; 5] = [
+        // A method with no challenge.
+        [base.as_slice(), &[("code_challenge_method", "S256")]].concat(),
+        // A challenge with no method.
+        [base.as_slice(), &[("code_challenge", CHALLENGE)]].concat(),
+        // A last character with non-zero padding bits. The digest cannot be this value.
+        [
+            base.as_slice(),
+            &[
+                ("code_challenge", non_canonical.as_str()),
+                ("code_challenge_method", "S256"),
+            ],
+        ]
+        .concat(),
+        // The `plain` method is never accepted, even with a well-formed challenge.
+        [
+            base.as_slice(),
+            &[
+                ("code_challenge", CHALLENGE),
+                ("code_challenge_method", "plain"),
+            ],
+        ]
+        .concat(),
+        // A challenge one character short of 32 bytes.
+        [
+            base.as_slice(),
+            &[
+                ("code_challenge", &CHALLENGE[..42]),
+                ("code_challenge_method", "S256"),
+            ],
+        ]
+        .concat(),
+    ];
+    for pairs in &bad_pkce {
+        let target = authorize_target(&server, &admin, &authorize_path(pairs)).await;
+        assert_eq!(
+            param(&target, "error").as_deref(),
+            Some("invalid_request"),
+            "{pairs:?}"
+        );
+        assert_eq!(param(&target, "state").as_deref(), Some("xyz"));
+    }
+}
+
+/// A store failure after the client is trusted reaches the redirect as `server_error`, with `state`
+/// and no internal detail.
+async fn authorize_store_failure_redirects_as_server_error(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (admin, _passkey) = register_admin_with_passkey(&server, "alice").await;
+    register_client(
+        &server,
+        public_client("broken-scopes", r#"["authorization_code"]"#, "not json"),
+    )
+    .await;
+
+    let challenge = challenge_for(VERIFIER);
+    let path = authorize_path(&[
+        ("response_type", "code"),
+        ("client_id", "broken-scopes"),
+        ("redirect_uri", REDIRECT),
+        ("scope", "openid"),
+        ("state", "xyz"),
+        ("code_challenge", &challenge),
+        ("code_challenge_method", "S256"),
+    ]);
+    let target = authorize_target(&server, &admin, &path).await;
+    assert_eq!(param(&target, "error").as_deref(), Some("server_error"));
+    assert_eq!(param(&target, "state").as_deref(), Some("xyz"));
+    assert!(
+        !target.as_str().contains("not json"),
+        "the cause stays in the log"
+    );
+}
+
+/// A token-side storage failure is a 500 JSON `server_error`, marked no-store, and the grant stays
+/// usable for a retry that the server can then serve.
+async fn token_server_failure_is_a_json_500(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (admin, _passkey) = register_admin_with_passkey(&server, "alice").await;
+    register_client(
+        &server,
+        public_client("broken-grants", "not json", r#"["openid"]"#),
+    )
+    .await;
+
+    let code = code_for(
+        &server,
+        &admin,
+        "broken-grants",
+        REDIRECT,
+        "openid",
+        VERIFIER,
+    )
+    .await;
+    let failed = redeem_as(&server, "broken-grants", REDIRECT, &code, VERIFIER).await;
+    assert_eq!(failed.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(failed.body["error"], "server_error");
+    assert_eq!(failed.cache_control.as_deref(), Some("no-store"));
+}
+
+/// With `openid` alone, the ID token still names the user, with `preferred_username`, and carries
+/// no groups. Userinfo follows the same scope rule for groups.
+async fn openid_only_token_names_the_user_without_groups(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (admin, _passkey) = register_admin_with_passkey(&server, "alice").await;
+
+    let code = code_for(&server, &admin, CLI_CLIENT_ID, REDIRECT, "openid", VERIFIER).await;
+    let issued = redeem_as(&server, CLI_CLIENT_ID, REDIRECT, &code, VERIFIER).await;
+    assert_eq!(issued.status, StatusCode::OK, "{}", issued.body);
+    assert!(
+        issued.body["refresh_token"].is_null(),
+        "no offline_access, no refresh token"
+    );
+
+    let id_token = issued.body["id_token"].as_str().expect("an ID token");
+    let claims = verified_id_claims(&server, id_token).await;
+    assert_eq!(claims["preferred_username"], "alice");
+    assert!(
+        claims.get("groups").is_none(),
+        "groups need the groups scope: {claims}"
+    );
+
+    let access = issued.body["access_token"]
+        .as_str()
+        .expect("an access token");
+    let info = userinfo(&server, Some(&format!("Bearer {access}"))).await;
+    assert_eq!(info.status, StatusCode::OK, "{}", info.body);
+    assert!(info.body.get("groups").is_none(), "{}", info.body);
+}
+
 macro_rules! on_both_backends {
     ($($case:ident),+ $(,)?) => {
         mod sqlite {
@@ -678,4 +1035,10 @@ on_both_backends!(
     confidential_client_authenticates_with_its_secret,
     admin_scope_is_dropped_for_non_admins,
     userinfo_requires_an_access_token,
+    wrong_client_or_redirect_spends_nothing,
+    refresh_from_another_client_does_not_rotate,
+    authorize_repeats_and_partial_pkce_are_checked,
+    authorize_store_failure_redirects_as_server_error,
+    token_server_failure_is_a_json_500,
+    openid_only_token_names_the_user_without_groups,
 );

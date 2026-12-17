@@ -470,6 +470,44 @@ pub trait Store: Send + Sync {
         token_hash: &SecretHash,
     ) -> Result<Option<RefreshTokenRow>, StoreError>;
 
+    /// Returns the code if it is unused and unexpired. Changes nothing, so a caller can check the
+    /// request before it spends the code.
+    async fn peek_auth_code(
+        &self,
+        tenant: &TenantId,
+        code_hash: &SecretHash,
+    ) -> Result<Option<AuthCodeRow>, StoreError>;
+    /// Spends the code and, in the same transaction, stores `successor` (when given) and appends
+    /// `audit`. The code is spent only if it is unused, unexpired, and matches `binding` in every
+    /// field. Otherwise this returns `None` and writes nothing, so a rejected request leaves the code
+    /// usable. Any failure rolls the whole transaction back.
+    async fn redeem_auth_code(
+        &self,
+        tenant: &TenantId,
+        code_hash: &SecretHash,
+        binding: CodeBinding<'_>,
+        successor: Option<RefreshTokenRow>,
+        audit: AuditEvent,
+    ) -> Result<Option<AuthCodeRow>, StoreError>;
+    /// Returns the refresh token if it is current: unrevoked and unexpired. Changes nothing.
+    async fn peek_refresh_token(
+        &self,
+        tenant: &TenantId,
+        token_hash: &SecretHash,
+    ) -> Result<Option<RefreshTokenRow>, StoreError>;
+    /// Revokes the refresh token and, in the same transaction, stores `successor` (when given) and
+    /// appends `audit`. The token is revoked only if it is current and was issued to `client_id`.
+    /// Otherwise this returns `None` and writes nothing. Any failure rolls the whole transaction
+    /// back, so the old token stays usable.
+    async fn rotate_refresh_token(
+        &self,
+        tenant: &TenantId,
+        token_hash: &SecretHash,
+        client_id: &str,
+        successor: Option<RefreshTokenRow>,
+        audit: AuditEvent,
+    ) -> Result<Option<RefreshTokenRow>, StoreError>;
+
     /// Stores a signing key.
     async fn add_signing_key(&self, key: SigningKeyRow) -> Result<(), StoreError>;
     /// Stores the key only if its tenant has no active key. The check and the insert are atomic,
@@ -496,6 +534,30 @@ pub trait Store: Send + Sync {
 pub const USERNAME_TAKEN: &str = "username already exists";
 /// Conflict message for a WebAuthn credential ID that is already registered.
 pub const CREDENTIAL_REGISTERED: &str = "credential is already registered";
+
+/// What an authorization code redemption must match. A redemption that differs in any field spends
+/// nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CodeBinding<'a> {
+    /// The client that presents the code.
+    pub client_id: &'a str,
+    /// The redirect URI the request carries.
+    pub redirect_uri: &'a str,
+    /// The S256 challenge the request's verifier produces. `None` matches only a code issued without
+    /// a challenge.
+    pub challenge: Option<&'a str>,
+}
+
+/// An audit event written in the same transaction as the change it records.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AuditEvent {
+    /// The principal the event concerns, if any.
+    pub actor: Option<UserId>,
+    /// The event name, such as `token.issued`.
+    pub action: String,
+    /// The event's details.
+    pub detail: serde_json::Value,
+}
 
 /// Everything first-run setup writes, applied as one unit by [`Store::complete_bootstrap`].
 #[derive(Debug, Clone, PartialEq, Eq)]

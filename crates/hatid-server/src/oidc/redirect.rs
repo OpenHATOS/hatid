@@ -1,115 +1,186 @@
 //! Redirect URI matching.
 //!
-//! A registered URI matches a requested one only by exact string, with one exception. A registration
-//! of plain `http` on a loopback address (`127.0.0.1` or `[::1]`) with no port accepts any port, so
-//! a command-line client can listen on whichever port is free (RFC 8252 §7.3).
+//! A registered URI matches a requested one by exact string, with one exception. A loopback
+//! registration (plain `http` on `127.0.0.1` or `[::1]`, with no port) accepts any port in the
+//! request, so a command-line client can listen on whichever port is free (RFC 8252 §7.3). Only the
+//! port may vary. The rest of the requested text must equal the registered text byte for byte. The
+//! URL parser is used only to check syntax, because it rewrites host aliases and dot segments, which
+//! would make different spellings compare equal.
 
 use url::Url;
 
-/// Whether `requested` is one of the `registered` redirect URIs. A requested URI that does not
-/// parse, or that carries a fragment, matches nothing.
+/// The host spellings that count as loopback. Any other spelling, such as `127.1`, is not loopback
+/// and matches only by exact string.
+const LOOPBACK_HOSTS: [&str; 2] = ["127.0.0.1", "[::1]"];
+
+/// Whether `requested` is one of the `registered` redirect URIs. A requested URI must be valid and
+/// fragment-free.
 #[must_use]
 pub fn matches(registered: &[String], requested: &str) -> bool {
-    let Ok(requested_url) = Url::parse(requested) else {
-        return false;
-    };
-    if requested_url.fragment().is_some() {
+    if requested.contains('#') || Url::parse(requested).is_err() {
         return false;
     }
     registered
         .iter()
-        .any(|uri| uri == requested || loopback_matches(uri, &requested_url))
+        .any(|uri| uri == requested || loopback_matches(uri, requested))
 }
 
-/// The loopback rule: the registration is plain `http` on `127.0.0.1` or `[::1]` with no port, and
-/// the request agrees on scheme, host and path, and carries no userinfo, query or fragment that
-/// the registration lacks.
-fn loopback_matches(registered: &str, requested: &Url) -> bool {
-    let Ok(registered_url) = Url::parse(registered) else {
-        return false;
-    };
-    let loopback_host = matches!(registered_url.host_str(), Some("127.0.0.1" | "[::1]"));
-    if registered_url.scheme() != "http" || !loopback_host || has_explicit_port(registered) {
+/// The loopback rule, on the text of both URIs. The registration must be a valid, fragment-free
+/// `http` URI whose host is a loopback spelling and which has no port. The request must have the
+/// same scheme, host and everything after the port.
+fn loopback_matches(registered: &str, requested: &str) -> bool {
+    if registered.contains('#') || Url::parse(registered).is_err() {
         return false;
     }
-    requested.scheme() == "http"
-        && requested.host_str() == registered_url.host_str()
-        && requested.path() == registered_url.path()
-        && requested.query() == registered_url.query()
-        && requested.username().is_empty()
-        && requested.password().is_none()
-        && registered_url.username().is_empty()
-        && registered_url.password().is_none()
+    let Some(registered_tail) = registered.strip_prefix("http://") else {
+        return false;
+    };
+    let Some(host) = LOOPBACK_HOSTS
+        .into_iter()
+        .find(|host| registered_tail.starts_with(host))
+    else {
+        return false;
+    };
+    // The registration names no port: what follows the host is a path, or nothing.
+    let registered_rest = &registered_tail[host.len()..];
+    if !(registered_rest.is_empty() || registered_rest.starts_with('/')) {
+        return false;
+    }
+
+    let Some(requested_tail) = requested.strip_prefix("http://") else {
+        return false;
+    };
+    let Some(after_host) = requested_tail.strip_prefix(host) else {
+        return false;
+    };
+    let requested_rest = match after_host.strip_prefix(':') {
+        Some(with_port) => {
+            let digits = with_port
+                .find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(with_port.len());
+            let (port, rest) = with_port.split_at(digits);
+            if !is_port(port) {
+                return false;
+            }
+            rest
+        }
+        None => after_host,
+    };
+    requested_rest == registered_rest
 }
 
-/// Whether the authority of `raw` spells a port. The URL parser drops a default port such as `:80`,
-/// so the text decides.
-fn has_explicit_port(raw: &str) -> bool {
-    let Some((_, after_scheme)) = raw.split_once("://") else {
-        return true;
-    };
-    let authority = after_scheme
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or_default();
-    let host_and_port = authority
-        .rsplit_once('@')
-        .map_or(authority, |(_, rest)| rest);
-    match host_and_port.strip_prefix('[') {
-        Some(bracketed) => bracketed
-            .split_once(']')
-            .is_some_and(|(_, rest)| !rest.is_empty()),
-        None => host_and_port.contains(':'),
-    }
+/// A TCP port written in decimal: one to five digits, from 1 to 65535.
+fn is_port(text: &str) -> bool {
+    !text.is_empty()
+        && text.bytes().all(|byte| byte.is_ascii_digit())
+        && text.parse::<u16>().is_ok_and(|port| port != 0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::matches;
 
+    fn registered(uri: &str) -> Vec<String> {
+        vec![uri.to_owned()]
+    }
+
     #[test]
     fn loopback_registration_accepts_any_port() {
-        let loopback = vec!["http://127.0.0.1/callback".to_owned()];
+        let loopback = registered("http://127.0.0.1/callback");
         assert!(matches(&loopback, "http://127.0.0.1:53817/callback"));
+        assert!(matches(&loopback, "http://127.0.0.1:1/callback"));
+        assert!(matches(&loopback, "http://127.0.0.1:65535/callback"));
+        assert!(matches(&loopback, "http://127.0.0.1/callback"));
         assert!(!matches(&loopback, "http://127.0.0.1:53817/other"));
         assert!(!matches(&loopback, "http://127.0.0.1.evil.com/callback"));
         assert!(!matches(&loopback, "https://127.0.0.1/callback"));
     }
 
     #[test]
+    fn loopback_port_is_the_only_variable_part() {
+        let loopback = registered("http://127.0.0.1/callback");
+        for requested in [
+            "http://127.0.0.1/Callback",
+            "http://127.0.0.1/callback/",
+            "http://127.0.0.1/callback?x=1",
+            "http://127.0.0.1/callback#frag",
+            "http://127.0.0.1/a/../callback",
+            "http://127.0.0.1/./callback",
+            "http://127.0.0.1//callback",
+            "http://127.0.0.1%2e/callback",
+            "http://127.0.0.1%2Fcallback",
+            "http://127.0.0.1:/callback",
+            "http://127.0.0.1:0/callback",
+            "http://127.0.0.1:65536/callback",
+            "http://127.0.0.1:+5/callback",
+            "http://127.0.0.1:5:6/callback",
+            "http://user@127.0.0.1/callback",
+            "http://user:pw@127.0.0.1:5/callback",
+            "HTTP://127.0.0.1/callback",
+            "http://127.0.0.2/callback",
+            "http://127.0.0.10:5/callback",
+            "http://127.1/callback",
+            "http://127.0.1/callback",
+            "http://2130706433/callback",
+            "http://0x7f.0.0.1/callback",
+            "http://localhost/callback",
+        ] {
+            assert!(!matches(&loopback, requested), "{requested} must not match");
+        }
+    }
+
+    #[test]
     fn exact_registration_requires_the_same_string() {
-        let app = vec!["https://app.example/cb".to_owned()];
+        let app = registered("https://app.example/cb");
         assert!(matches(&app, "https://app.example/cb"));
         assert!(!matches(&app, "https://app.example:443/cb/"));
         assert!(!matches(&app, "https://app.example/cb?x=1"));
+        assert!(!matches(&app, "https://app.example/CB"));
+    }
+
+    #[test]
+    fn non_loopback_alias_registration_is_exact_only() {
+        let alias = registered("http://127.1/callback");
+        assert!(matches(&alias, "http://127.1/callback"));
+        assert!(!matches(&alias, "http://127.1:9/callback"));
     }
 
     #[test]
     fn ipv6_loopback_accepts_any_port() {
-        let loopback = vec!["http://[::1]/callback".to_owned()];
+        let loopback = registered("http://[::1]/callback");
         assert!(matches(&loopback, "http://[::1]:9000/callback"));
         assert!(!matches(&loopback, "http://[::1]:9000/callback?x=1"));
         assert!(!matches(&loopback, "http://[::2]:9000/callback"));
+        assert!(!matches(&loopback, "http://[0::1]:9000/callback"));
+        assert!(!matches(&loopback, "http://[::0001]:9000/callback"));
     }
 
     #[test]
     fn loopback_registration_with_a_port_is_exact() {
-        let fixed = vec!["http://127.0.0.1:8080/callback".to_owned()];
+        let fixed = registered("http://127.0.0.1:8080/callback");
         assert!(matches(&fixed, "http://127.0.0.1:8080/callback"));
         assert!(!matches(&fixed, "http://127.0.0.1:9090/callback"));
 
         // The URL parser drops a default port, so the registration's text decides this case.
-        let default_port = vec!["http://127.0.0.1:80/callback".to_owned()];
+        let default_port = registered("http://127.0.0.1:80/callback");
         assert!(matches(&default_port, "http://127.0.0.1:80/callback"));
         assert!(!matches(&default_port, "http://127.0.0.1:9/callback"));
     }
 
     #[test]
     fn fragments_and_malformed_uris_never_match() {
-        let loopback = vec!["http://127.0.0.1/callback".to_owned()];
+        let loopback = registered("http://127.0.0.1/callback");
         assert!(!matches(&loopback, "http://127.0.0.1/callback#frag"));
+        assert!(!matches(&loopback, "http://127.0.0.1:5/callback#frag"));
         assert!(!matches(&loopback, "not a uri"));
         assert!(!matches(&[], "http://127.0.0.1/callback"));
+
+        // A registration with a fragment is refused, even as an exact match.
+        let fragment = registered("http://127.0.0.1/callback#x");
+        assert!(!matches(&fragment, "http://127.0.0.1/callback#x"));
+        assert!(!matches(&fragment, "http://127.0.0.1:9/callback#x"));
+        let https_fragment = registered("https://app.example/cb#x");
+        assert!(!matches(&https_fragment, "https://app.example/cb#x"));
     }
 
     #[test]
@@ -119,5 +190,6 @@ mod tests {
             "http://127.0.0.1/callback".to_owned(),
         ];
         assert!(matches(&uris, "http://127.0.0.1:1/callback"));
+        assert!(matches(&uris, "https://a.example/cb"));
     }
 }

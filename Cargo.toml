@@ -46,6 +46,7 @@ async-trait = "0.1"
 sha2 = "0.10"
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite", "postgres", "migrate", "uuid", "time"] }
 # Keys, sealing and tokens
+subtle = "2"
 aes-gcm = "0.11"
 base64 = "0.22"
 jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto"] }

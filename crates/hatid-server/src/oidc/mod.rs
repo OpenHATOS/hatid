@@ -97,29 +97,32 @@ fn user_claims(scope: &str, user: &UserRow, groups: &[String]) -> Map<String, Va
     claims
 }
 
-/// The PKCE rule for a verifier or an S256 challenge: 43 to 128 characters from the unreserved set
-/// (RFC 7636 §4.1, §4.2).
-fn is_pkce_value(value: &str) -> bool {
+/// The PKCE rule for a code verifier: 43 to 128 characters from the unreserved set (RFC 7636 §4.1).
+fn is_pkce_verifier(value: &str) -> bool {
     (43..=128).contains(&value.len())
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~'))
 }
 
-/// The S256 transform: base64url of the SHA-256 of the verifier, without padding.
-fn s256(verifier: &str) -> String {
-    URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
+/// Whether `value` is a canonical S256 challenge: the unpadded base64url of exactly 32 bytes, with
+/// no non-zero bits left over in the last character. Any other text can never equal the challenge
+/// the verifier produces, so it is refused at `/authorize`.
+fn is_s256_challenge(value: &str) -> bool {
+    match URL_SAFE_NO_PAD.decode(value) {
+        Ok(bytes) => bytes.len() == 32 && URL_SAFE_NO_PAD.encode(&bytes) == value,
+        Err(_) => false,
+    }
 }
 
-/// Compares two byte strings without stopping at the first difference, so timing does not reveal
-/// how much of a secret matched.
-fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    left.len() == right.len()
-        && left
-            .iter()
-            .zip(right)
-            .fold(0_u8, |acc, (a, b)| acc | (a ^ b))
-            == 0
+/// The S256 transform as the raw 32-byte digest: SHA-256 of the verifier.
+fn s256_digest(verifier: &str) -> [u8; 32] {
+    Sha256::digest(verifier.as_bytes()).into()
+}
+
+/// The S256 transform as text: base64url of the digest, without padding.
+fn s256(verifier: &str) -> String {
+    URL_SAFE_NO_PAD.encode(s256_digest(verifier))
 }
 
 /// Marks a response as not to be stored by any cache. Token and userinfo responses carry personal

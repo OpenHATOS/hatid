@@ -10,10 +10,12 @@ use sqlx::postgres::{PgConnectOptions, PgConnection};
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
+use serde_json::json;
+
 use super::{
-    AuthCodeRow, BootstrapCompletion, CREDENTIAL_REGISTERED, CeremonyRow, ClientRow, DynStore,
-    NewUser, PasskeyRow, RefreshTokenRow, SecretHash, SessionRow, SigningKeyRow, StoreError,
-    TenantRow, USERNAME_TAKEN, UserRow, hash_secret, now,
+    AuditEvent, AuthCodeRow, BootstrapCompletion, CREDENTIAL_REGISTERED, CeremonyRow, ClientRow,
+    CodeBinding, DynStore, NewUser, PasskeyRow, RefreshTokenRow, SecretHash, SessionRow,
+    SigningKeyRow, StoreError, TenantRow, USERNAME_TAKEN, UserRow, hash_secret, now,
 };
 
 fn past() -> OffsetDateTime {
@@ -900,6 +902,394 @@ async fn complete_bootstrap_refuses_spent_token(store: DynStore) {
     );
 }
 
+fn refresh_token(tenant: &TenantId, user: &UserId, raw: &str) -> RefreshTokenRow {
+    RefreshTokenRow {
+        token_hash: hash_secret(raw),
+        tenant_id: tenant.clone(),
+        client_id: "hatid-cli".to_owned(),
+        user_id: user.clone(),
+        scope: "openid offline_access".to_owned(),
+        auth_time: now(),
+        expires_at: future(),
+        revoked_at: None,
+    }
+}
+
+fn issued_audit(user: &UserId) -> AuditEvent {
+    AuditEvent {
+        actor: Some(user.clone()),
+        action: "token.issued".to_owned(),
+        detail: json!({ "client_id": "hatid-cli" }),
+    }
+}
+
+/// An audit event whose actor is not a principal, so the insert fails on its foreign key.
+fn unknown_actor_audit() -> AuditEvent {
+    AuditEvent {
+        actor: Some(UserId(Uuid::new_v4())),
+        action: "token.issued".to_owned(),
+        detail: json!({ "client_id": "hatid-cli" }),
+    }
+}
+
+const REDIRECT: &str = "http://127.0.0.1/callback";
+
+async fn redeem_binds_client_redirect_and_challenge(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let user = new_user_in(&store, &tenant.id, "alice").await;
+    new_client(&store, &tenant.id, "hatid-cli").await;
+    store
+        .create_auth_code(auth_code(&tenant.id, &user.id, "code-bound", future()))
+        .await
+        .expect("create auth code");
+    let hash = hash_secret("code-bound");
+    let good = CodeBinding {
+        client_id: "hatid-cli",
+        redirect_uri: REDIRECT,
+        challenge: Some("challenge-1"),
+    };
+
+    // Each mismatch returns nothing and leaves the code redeemable.
+    let mismatches = [
+        CodeBinding {
+            client_id: "other",
+            ..good
+        },
+        CodeBinding {
+            redirect_uri: "http://127.0.0.1:9/callback",
+            ..good
+        },
+        CodeBinding {
+            challenge: Some("challenge-2"),
+            ..good
+        },
+        CodeBinding {
+            challenge: None,
+            ..good
+        },
+    ];
+    for binding in mismatches {
+        let refused = store
+            .redeem_auth_code(&tenant.id, &hash, binding, None, issued_audit(&user.id))
+            .await
+            .expect("a mismatch is not a database error");
+        assert!(refused.is_none(), "{binding:?} must not redeem the code");
+        assert!(
+            store
+                .peek_auth_code(&tenant.id, &hash)
+                .await
+                .expect("peek after a mismatch")
+                .is_some(),
+            "a mismatch spends nothing"
+        );
+    }
+
+    let redeemed = store
+        .redeem_auth_code(&tenant.id, &hash, good, None, issued_audit(&user.id))
+        .await
+        .expect("redeem with the right binding")
+        .expect("the right binding redeems the code");
+    assert_eq!(redeemed.user_id, user.id);
+    assert!(
+        store
+            .peek_auth_code(&tenant.id, &hash)
+            .await
+            .expect("peek after redeem")
+            .is_none(),
+        "the redeemed code is spent"
+    );
+    assert!(
+        store
+            .redeem_auth_code(&tenant.id, &hash, good, None, issued_audit(&user.id))
+            .await
+            .expect("second redeem")
+            .is_none(),
+        "a spent code never redeems again"
+    );
+}
+
+async fn unchallenged_code_ignores_a_verifier(store: DynStore) {
+    // A code issued without a challenge (a confidential client's) has nothing to match, so a
+    // verifier sent with it is ignored. A challenged code still needs its challenge, shown by
+    // `redeem_binds_client_redirect_and_challenge`.
+    let tenant = new_tenant(&store, "default").await;
+    let user = new_user_in(&store, &tenant.id, "alice").await;
+    new_client(&store, &tenant.id, "hatid-cli").await;
+    for (raw, challenge) in [("code-plain", Some("challenge-1")), ("code-none", None)] {
+        let mut code = auth_code(&tenant.id, &user.id, raw, future());
+        code.code_challenge = None;
+        store
+            .create_auth_code(code)
+            .await
+            .expect("create auth code");
+        let binding = CodeBinding {
+            client_id: "hatid-cli",
+            redirect_uri: REDIRECT,
+            challenge,
+        };
+        assert!(
+            store
+                .redeem_auth_code(
+                    &tenant.id,
+                    &hash_secret(raw),
+                    binding,
+                    None,
+                    issued_audit(&user.id)
+                )
+                .await
+                .expect("redeem")
+                .is_some(),
+            "{raw} redeems with {challenge:?}"
+        );
+    }
+}
+
+async fn redeem_failure_keeps_the_code(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let user = new_user_in(&store, &tenant.id, "alice").await;
+    new_client(&store, &tenant.id, "hatid-cli").await;
+    store
+        .create_auth_code(auth_code(&tenant.id, &user.id, "code-retry", future()))
+        .await
+        .expect("create auth code");
+    let hash = hash_secret("code-retry");
+    let binding = CodeBinding {
+        client_id: "hatid-cli",
+        redirect_uri: REDIRECT,
+        challenge: Some("challenge-1"),
+    };
+
+    // A successor whose hash is already stored fails its insert, so the redemption rolls back.
+    store
+        .create_refresh_token(refresh_token(&tenant.id, &user.id, "refresh-taken"))
+        .await
+        .expect("seed a refresh token");
+    let clash = store
+        .redeem_auth_code(
+            &tenant.id,
+            &hash,
+            binding,
+            Some(refresh_token(&tenant.id, &user.id, "refresh-taken")),
+            issued_audit(&user.id),
+        )
+        .await;
+    assert!(
+        clash.is_err(),
+        "the duplicate successor must fail: {clash:?}"
+    );
+    assert!(
+        store
+            .peek_auth_code(&tenant.id, &hash)
+            .await
+            .expect("peek")
+            .is_some(),
+        "the failed redemption leaves the code unspent"
+    );
+
+    // An audit event that cannot be written fails the same way.
+    let bad_audit = store
+        .redeem_auth_code(
+            &tenant.id,
+            &hash,
+            binding,
+            Some(refresh_token(&tenant.id, &user.id, "refresh-unwritten")),
+            unknown_actor_audit(),
+        )
+        .await;
+    assert!(
+        bad_audit.is_err(),
+        "the unknown actor must fail: {bad_audit:?}"
+    );
+    assert!(
+        store
+            .peek_auth_code(&tenant.id, &hash)
+            .await
+            .expect("peek")
+            .is_some(),
+        "a failed audit leaves the code unspent"
+    );
+    assert!(
+        store
+            .peek_refresh_token(&tenant.id, &hash_secret("refresh-unwritten"))
+            .await
+            .expect("peek the rolled-back successor")
+            .is_none(),
+        "a failed audit rolls back the successor too"
+    );
+
+    let retry = store
+        .redeem_auth_code(
+            &tenant.id,
+            &hash,
+            binding,
+            Some(refresh_token(&tenant.id, &user.id, "refresh-fresh")),
+            issued_audit(&user.id),
+        )
+        .await
+        .expect("retry")
+        .expect("the retry redeems the code");
+    assert_eq!(retry.user_id, user.id);
+    assert!(
+        store
+            .peek_refresh_token(&tenant.id, &hash_secret("refresh-fresh"))
+            .await
+            .expect("peek the successor")
+            .is_some(),
+        "the retry stored its successor"
+    );
+}
+
+async fn rotation_checks_client_and_keeps_old_token_on_failure(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let user = new_user_in(&store, &tenant.id, "alice").await;
+    new_client(&store, &tenant.id, "hatid-cli").await;
+    store
+        .create_refresh_token(refresh_token(&tenant.id, &user.id, "refresh-old"))
+        .await
+        .expect("create refresh token");
+    let old = hash_secret("refresh-old");
+
+    let wrong_client = store
+        .rotate_refresh_token(
+            &tenant.id,
+            &old,
+            "other-client",
+            Some(refresh_token(&tenant.id, &user.id, "refresh-wrong")),
+            issued_audit(&user.id),
+        )
+        .await
+        .expect("a wrong client is not a database error");
+    assert!(
+        wrong_client.is_none(),
+        "another client cannot rotate the token"
+    );
+    assert!(
+        store
+            .peek_refresh_token(&tenant.id, &old)
+            .await
+            .expect("peek")
+            .is_some(),
+        "the wrong client spends nothing"
+    );
+
+    store
+        .create_refresh_token(refresh_token(&tenant.id, &user.id, "refresh-taken"))
+        .await
+        .expect("seed a refresh token");
+    let clash = store
+        .rotate_refresh_token(
+            &tenant.id,
+            &old,
+            "hatid-cli",
+            Some(refresh_token(&tenant.id, &user.id, "refresh-taken")),
+            issued_audit(&user.id),
+        )
+        .await;
+    assert!(
+        clash.is_err(),
+        "the duplicate successor must fail: {clash:?}"
+    );
+    assert!(
+        store
+            .peek_refresh_token(&tenant.id, &old)
+            .await
+            .expect("peek")
+            .is_some(),
+        "a failed successor insert leaves the old token usable"
+    );
+
+    let bad_audit = store
+        .rotate_refresh_token(
+            &tenant.id,
+            &old,
+            "hatid-cli",
+            Some(refresh_token(&tenant.id, &user.id, "refresh-unwritten")),
+            unknown_actor_audit(),
+        )
+        .await;
+    assert!(
+        bad_audit.is_err(),
+        "the unknown actor must fail: {bad_audit:?}"
+    );
+    assert!(
+        store
+            .peek_refresh_token(&tenant.id, &old)
+            .await
+            .expect("peek")
+            .is_some(),
+        "a failed audit leaves the old token usable"
+    );
+    assert!(
+        store
+            .peek_refresh_token(&tenant.id, &hash_secret("refresh-unwritten"))
+            .await
+            .expect("peek")
+            .is_none(),
+        "a failed audit rolls back the successor"
+    );
+}
+
+/// Two requests read the same token before either rotates. Only the first may succeed.
+async fn rotation_race_has_one_winner(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let user = new_user_in(&store, &tenant.id, "alice").await;
+    new_client(&store, &tenant.id, "hatid-cli").await;
+    store
+        .create_refresh_token(refresh_token(&tenant.id, &user.id, "refresh-old"))
+        .await
+        .expect("create refresh token");
+    let old = hash_secret("refresh-old");
+    assert!(
+        store
+            .peek_refresh_token(&tenant.id, &old)
+            .await
+            .expect("peek")
+            .is_some()
+    );
+    let winner = store
+        .rotate_refresh_token(
+            &tenant.id,
+            &old,
+            "hatid-cli",
+            Some(refresh_token(&tenant.id, &user.id, "refresh-next")),
+            issued_audit(&user.id),
+        )
+        .await
+        .expect("rotate")
+        .expect("the first rotation wins");
+    assert_eq!(winner.client_id, "hatid-cli");
+    let loser = store
+        .rotate_refresh_token(
+            &tenant.id,
+            &old,
+            "hatid-cli",
+            Some(refresh_token(&tenant.id, &user.id, "refresh-loser")),
+            issued_audit(&user.id),
+        )
+        .await
+        .expect("rotate again");
+    assert!(
+        loser.is_none(),
+        "the second rotation of the same token is refused"
+    );
+    assert!(
+        store
+            .peek_refresh_token(&tenant.id, &hash_secret("refresh-loser"))
+            .await
+            .expect("peek")
+            .is_none(),
+        "a refused rotation stores no successor"
+    );
+    assert!(
+        store
+            .peek_refresh_token(&tenant.id, &hash_secret("refresh-next"))
+            .await
+            .expect("peek")
+            .is_some(),
+        "the winning successor is current"
+    );
+}
+
 macro_rules! contract_cases {
     ($fresh:ident) => {
         contract_cases!(@each $fresh;
@@ -926,6 +1316,11 @@ macro_rules! contract_cases {
             complete_bootstrap_rolls_back_on_duplicate_credential,
             complete_bootstrap_rolls_back_on_taken_username,
             complete_bootstrap_refuses_spent_token,
+            redeem_binds_client_redirect_and_challenge,
+            unchallenged_code_ignores_a_verifier,
+            redeem_failure_keeps_the_code,
+            rotation_checks_client_and_keeps_old_token_on_failure,
+            rotation_race_has_one_winner,
         );
     };
     (@each $fresh:ident; $($case:ident),+ $(,)?) => {

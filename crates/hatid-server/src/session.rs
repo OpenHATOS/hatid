@@ -2,7 +2,7 @@
 //! session lasts 14 days from sign-in.
 
 use axum::extract::{FromRequestParts, OptionalFromRequestParts};
-use axum::http::{HeaderValue, header::COOKIE, request::Parts};
+use axum::http::{HeaderMap, HeaderValue, header::COOKIE, request::Parts};
 use axum::response::{IntoResponse, Redirect, Response};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -89,11 +89,18 @@ pub(crate) fn random_value() -> String {
     URL_SAFE_NO_PAD.encode(bytes)
 }
 
-/// Reads the session cookie and resolves it to a user. `Ok(None)` means no valid session.
-async fn lookup(parts: &Parts, state: &AppState) -> Result<Option<SessionUser>, Response> {
+/// The user behind the session cookie in `headers`. `Ok(None)` means no valid session. A store
+/// failure is an error, so a caller can tell "signed out" from "could not check".
+///
+/// # Errors
+///
+/// Returns [`StoreError`] if the session or user cannot be read.
+pub(crate) async fn current_user(
+    headers: &HeaderMap,
+    state: &AppState,
+) -> Result<Option<SessionUser>, StoreError> {
     let name = cookie_name(&state.config);
-    let value = parts
-        .headers
+    let value = headers
         .get_all(COOKIE)
         .iter()
         .filter_map(|header| header.to_str().ok())
@@ -105,19 +112,13 @@ async fn lookup(parts: &Parts, state: &AppState) -> Result<Option<SessionUser>, 
     };
 
     let hash = SecretHash::of(value);
-    let Some(session) = state
-        .store
-        .get_session(&state.tenant.id, &hash)
-        .await
-        .map_err(internal_error)?
-    else {
+    let Some(session) = state.store.get_session(&state.tenant.id, &hash).await? else {
         return Ok(None);
     };
     let Some(user) = state
         .store
         .get_user(&state.tenant.id, &session.user_id)
-        .await
-        .map_err(internal_error)?
+        .await?
     else {
         return Ok(None);
     };
@@ -135,7 +136,10 @@ impl FromRequestParts<AppState> for SessionUser {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        match lookup(parts, state).await? {
+        match current_user(&parts.headers, state)
+            .await
+            .map_err(internal_error)?
+        {
             Some(user) => Ok(user),
             None => Err(Redirect::to("/signin").into_response()),
         }
@@ -150,7 +154,9 @@ impl OptionalFromRequestParts<AppState> for SessionUser {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Option<Self>, Self::Rejection> {
-        lookup(parts, state).await
+        current_user(&parts.headers, state)
+            .await
+            .map_err(internal_error)
     }
 }
 
