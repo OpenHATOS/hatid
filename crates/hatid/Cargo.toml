@@ -17,6 +17,7 @@ client = [
     "dep:keyring",
     "dep:rand",
     "dep:reqwest",
+    "dep:rustix",
     "dep:serde_json",
     "dep:sha2",
     "dep:subtle",
@@ -42,10 +43,16 @@ thiserror = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
 
+# Owner checks on token directories: the effective user ID, through a safe API.
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["process"], optional = true }
+
 [dev-dependencies]
 serde_json.workspace = true
 tempfile.workspace = true
 time = { workspace = true, features = ["macros"] }
+# Signals between the sign-in tests and their fake identity provider.
+tokio = { workspace = true, features = ["sync"] }
 
 [lints]
 workspace = true

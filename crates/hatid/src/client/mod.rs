@@ -191,6 +191,12 @@ pub enum ClientError {
         "owner-only file permissions are not available on this platform, so tokens cannot be saved to a file here"
     )]
     PermissionsUnavailable,
+    /// No native credential store exists on this platform, so the keyring is not used.
+    #[error("no OS credential store is available on this platform")]
+    KeyringUnsupported,
+    /// The directory for token files is not one only the owner can write to.
+    #[error("the token directory {path} is not trusted: {reason}")]
+    UntrustedTokenDirectory { path: String, reason: &'static str },
     /// The token set is larger than the Windows credential store accepts.
     #[error(
         "the token set is too large for the Windows credential store (limit {limit_units} UTF-16 units)"

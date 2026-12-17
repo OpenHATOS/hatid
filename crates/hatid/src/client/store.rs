@@ -20,13 +20,22 @@
 //!
 //! # Platforms
 //!
-//! On Unix, files and the store's directory are owner-only (`0600` and `0700`). Other platforms
-//! have no equivalent that this crate can set, so [`FileStore::save`] returns
-//! [`ClientError::PermissionsUnavailable`] there, rather than writing a file that inherits the
-//! directory's access list. Loading and deleting still work.
+//! On Unix, files are written `0600`, and a missing token directory is created `0700`. An existing
+//! token directory must be a real directory (not a symbolic link) owned by the current user and not
+//! writable by group or others; [`FileStore::save`] refuses anything else before writing. Parents
+//! of the token directory are not checked. Other platforms have no equivalent that this crate can
+//! set, so [`FileStore::save`] returns [`ClientError::PermissionsUnavailable`] there, rather than
+//! writing a file that inherits the directory's access list. Loading and deleting still work.
+//!
+//! The keyring is used only where the `keyring` crate has a native store (Linux, the BSDs, macOS,
+//! iOS and Windows). Elsewhere it would fall back to an in-memory mock, so every keyring operation
+//! returns [`ClientError::KeyringUnsupported`] instead.
+//!
+//! The keyring calls block until the platform answers. Call them from a thread that can wait, not
+//! from an async task that other work depends on.
 
-use std::fs::{self, OpenOptions};
-use std::io::{self, ErrorKind, Write as _};
+use std::fs;
+use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -77,9 +86,31 @@ fn is_reserved_device(base: &str) -> bool {
     matches!(base, "CON" | "PRN" | "AUX" | "NUL") || numbered
 }
 
+/// Whether the keyring crate has a native credential store for `target_os`. Elsewhere it compiles in
+/// an in-memory mock that keeps nothing, so a token written there would silently be lost. The
+/// features in `Cargo.toml` select a native store on every platform listed here: Secret Service on
+/// Linux, the BSDs and the other Unix-like targets, Keychain on macOS and iOS, and Credential
+/// Manager on Windows.
+fn keyring_backend_supported_on(target_os: &str) -> bool {
+    matches!(
+        target_os,
+        "linux" | "freebsd" | "openbsd" | "macos" | "ios" | "windows"
+    )
+}
+
+/// Refuses keyring use on a platform that has only the mock.
+fn check_keyring_supported(target_os: &str) -> Result<(), ClientError> {
+    if keyring_backend_supported_on(target_os) {
+        Ok(())
+    } else {
+        Err(ClientError::KeyringUnsupported)
+    }
+}
+
 /// The keyring entry for a profile.
 fn keyring_entry(profile: &str) -> Result<keyring::Entry, ClientError> {
     validate_profile(profile)?;
+    check_keyring_supported(std::env::consts::OS)?;
     Ok(keyring::Entry::new(SERVICE, profile)?)
 }
 
@@ -203,49 +234,105 @@ impl TokenStore for FileStore {
 
 /// Replaces `target` with `json`, owner-only, through a temporary file in the same directory.
 ///
-/// The temporary name is random and the file is created with `create_new`, so an entry already at
-/// that name (a symlink, a file, a predictable name from an earlier writer) is never followed or
-/// truncated. The temporary file is removed if any step fails.
+/// The directory must pass [`prepare_token_dir`]. The temporary name is random, so no predictable
+/// name is ever followed or truncated.
 #[cfg(unix)]
 fn save_private(dir: &Path, target: &Path, json: &[u8]) -> Result<(), ClientError> {
-    create_private_dir(dir)?;
+    prepare_token_dir(dir)?;
     let temp = dir.join(format!(".save-{}.tmp", random_token()));
-    let result = write_new_private(&temp, json).and_then(|()| fs::rename(&temp, target));
-    if result.is_err() {
-        let _ = fs::remove_file(&temp);
-    }
-    result.map_err(ClientError::from)
+    save_via(&temp, target, json)
 }
 
-/// Creates a file that did not exist, with mode `0600`, and writes `bytes` to it.
+/// Writes `json` to `temp`, then renames `temp` over `target`.
+///
+/// `temp` is created with `create_new`. If that fails, nothing is removed, because the path was
+/// not created by this call and belongs to someone else. Once this call has created it, every
+/// later failure removes it again.
 #[cfg(unix)]
-fn write_new_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    use std::os::unix::fs::OpenOptionsExt as _;
-    let mut file = OpenOptions::new()
+fn save_via(temp: &Path, target: &Path, json: &[u8]) -> Result<(), ClientError> {
+    let mut file = create_new_private(temp)?;
+    let written = write_and_sync(&mut file, json).and_then(|()| fs::rename(temp, target));
+    drop(file);
+    if written.is_err() {
+        let _ = fs::remove_file(temp);
+    }
+    written.map_err(ClientError::from)
+}
+
+/// Creates a file that did not exist, and sets its mode to `0600` on the open handle.
+///
+/// The umask can only remove bits from the creation mode, so a restrictive umask could leave the
+/// owner without read or write. Setting the mode explicitly prevents that.
+#[cfg(unix)]
+fn create_new_private(path: &Path) -> std::io::Result<fs::File> {
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+    let file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(path)?;
+    if let Err(err) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
+        // This call created the file, so it may remove it.
+        drop(file);
+        let _ = fs::remove_file(path);
+        return Err(err);
+    }
+    Ok(file)
+}
+
+#[cfg(unix)]
+fn write_and_sync(file: &mut fs::File, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
     file.write_all(bytes)?;
     file.sync_all()
 }
 
-/// Creates `dir` if it is missing. Only the leaf is made private (`0700`); its parents are created
-/// with the ordinary mode.
+/// Makes sure `dir` can hold token files. A missing directory is created owner-only (`0700`); an
+/// existing one must pass [`trusted_dir`]. Missing parents are created with the ordinary mode and
+/// are not checked: only the token directory itself is held to the owner-only rule.
 #[cfg(unix)]
-fn create_private_dir(dir: &Path) -> io::Result<()> {
-    use std::os::unix::fs::DirBuilderExt as _;
-    if dir.is_dir() {
+fn prepare_token_dir(dir: &Path) -> Result<(), ClientError> {
+    use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => trusted_dir(dir, &meta),
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            if let Some(parent) = dir.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+                fs::create_dir_all(parent)?;
+            }
+            match fs::DirBuilder::new().mode(0o700).create(dir) {
+                Ok(()) => {}
+                // Another writer created it first, so judge what is there now.
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
+                Err(err) => return Err(err.into()),
+            }
+            trusted_dir(dir, &fs::symlink_metadata(dir)?)?;
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+            Ok(())
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// Refuses a directory that is not a real directory owned by the effective user, or that group or
+/// others can write to. A symbolic link is refused even when it points at a good directory.
+#[cfg(unix)]
+fn trusted_dir(dir: &Path, meta: &fs::Metadata) -> Result<(), ClientError> {
+    use std::os::unix::fs::MetadataExt as _;
+    let problem = if meta.file_type().is_symlink() {
+        "it is a symbolic link"
+    } else if !meta.is_dir() {
+        "it is not a directory"
+    } else if meta.uid() != rustix::process::geteuid().as_raw() {
+        "it is not owned by the current user"
+    } else if meta.mode() & 0o022 != 0 {
+        "group or others can write to it"
+    } else {
         return Ok(());
-    }
-    if let Some(parent) = dir.parent().filter(|parent| !parent.as_os_str().is_empty()) {
-        fs::create_dir_all(parent)?;
-    }
-    match fs::DirBuilder::new().mode(0o700).create(dir) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == ErrorKind::AlreadyExists && dir.is_dir() => Ok(()),
-        Err(err) => Err(err),
-    }
+    };
+    Err(ClientError::UntrustedTokenDirectory {
+        path: dir.display().to_string(),
+        reason: problem,
+    })
 }
 
 /// Without owner-only permissions this platform cannot keep a token file private, so saving
@@ -307,6 +394,9 @@ fn probe_within(limit: Duration, probe: impl FnOnce() -> bool + Send + 'static) 
 /// each step. A backend that keeps nothing between entries (a mock) fails the read-back, so it
 /// never counts as a store.
 fn keyring_round_trip() -> bool {
+    if !keyring_backend_supported_on(std::env::consts::OS) {
+        return false;
+    }
     let account = format!("probe-{}", random_token());
     let value = random_token();
     let stored =
@@ -350,6 +440,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn missing_profiles_load_as_none_and_delete_quietly_everywhere() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let store = FileStore::new(root.path().join("never-created"));
+        assert_eq!(store.load("work").expect("load"), None);
+        store
+            .delete("work")
+            .expect("deleting a missing profile succeeds");
+    }
+
+    /// Creates `path` as a directory that only its owner may enter (`0700`), whatever the umask.
+    #[cfg(unix)]
+    fn owner_only_dir(path: &Path) {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::create_dir(path).expect("create the directory");
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).expect("chmod");
+    }
+
+    #[cfg(unix)]
     #[test]
     fn file_store_roundtrip_and_mode_0600() {
         let root = tempfile::tempdir().expect("a temporary directory");
@@ -486,7 +595,7 @@ mod tests {
     fn predictable_temporary_names_are_neither_followed_nor_truncated() {
         let root = tempfile::tempdir().expect("a temporary directory");
         let dir = root.path().join("tokens");
-        fs::create_dir(&dir).expect("create the directory");
+        owner_only_dir(&dir);
         let victim = root.path().join("victim.txt");
         fs::write(&victim, "keep me").expect("victim");
         // The names an earlier writer, or an attacker, might guess.
@@ -507,7 +616,7 @@ mod tests {
     fn a_failed_save_removes_its_temporary_file() {
         let root = tempfile::tempdir().expect("a temporary directory");
         let dir = root.path().join("tokens");
-        fs::create_dir(&dir).expect("create the directory");
+        owner_only_dir(&dir);
         // A directory where the token file should be makes the final rename fail.
         fs::create_dir(dir.join("work.json")).expect("blocking directory");
         let store = FileStore::new(&dir);
@@ -519,6 +628,116 @@ mod tests {
             .map(|entry| entry.expect("entry").file_name())
             .collect();
         assert_eq!(names, ["work.json"], "no temporary file is left behind");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_token_directory_is_refused_before_writing() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let real = root.path().join("real");
+        owner_only_dir(&real);
+        let link = root.path().join("link");
+        symlink(&real, &link).expect("symlink");
+
+        let err = FileStore::new(&link)
+            .save("work", &sample())
+            .expect_err("a symbolic link is refused");
+        assert!(
+            matches!(
+                err,
+                ClientError::UntrustedTokenDirectory {
+                    reason: "it is a symbolic link",
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        assert!(
+            fs::read_dir(&real).expect("list").next().is_none(),
+            "nothing was written through the link"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_token_directory_that_others_can_write_to_is_refused() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let dir = root.path().join("tokens");
+        owner_only_dir(&dir);
+        let store = FileStore::new(&dir);
+        for mode in [0o770, 0o707, 0o777] {
+            fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).expect("chmod");
+            let err = store
+                .save("work", &sample())
+                .expect_err("a shared directory is refused");
+            assert!(
+                matches!(
+                    err,
+                    ClientError::UntrustedTokenDirectory {
+                        reason: "group or others can write to it",
+                        ..
+                    }
+                ),
+                "mode {mode:o}: {err:?}"
+            );
+        }
+        assert!(
+            fs::read_dir(&dir).expect("list").next().is_none(),
+            "nothing was written"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_token_directory_is_created_owner_only() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let dir = root.path().join("config").join("hatid").join("tokens");
+        FileStore::new(&dir)
+            .save("work", &sample())
+            .expect("save creates the directory");
+        let mode = fs::metadata(&dir).expect("metadata").permissions().mode();
+        assert_eq!(mode & 0o777, 0o700, "directory mode is {:o}", mode & 0o777);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_taken_temporary_name_is_neither_removed_nor_used() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let dir = root.path().join("tokens");
+        owner_only_dir(&dir);
+        let taken = dir.join(".save-taken.tmp");
+        fs::write(&taken, "someone else's file").expect("a foreign file");
+        let target = dir.join("work.json");
+
+        let err = save_via(&taken, &target, b"{}").expect_err("the name is taken");
+        assert!(
+            matches!(err, ClientError::Io(ref io) if io.kind() == ErrorKind::AlreadyExists),
+            "{err:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(&taken).expect("the foreign file is still there"),
+            "someone else's file"
+        );
+        assert!(!target.exists(), "nothing was saved");
+    }
+
+    #[test]
+    fn the_keyring_is_refused_where_only_the_mock_exists() {
+        for supported in ["linux", "freebsd", "openbsd", "macos", "ios", "windows"] {
+            assert!(check_keyring_supported(supported).is_ok(), "{supported}");
+        }
+        for unsupported in ["plan9", "android", "unknown"] {
+            assert!(
+                matches!(
+                    check_keyring_supported(unsupported),
+                    Err(ClientError::KeyringUnsupported)
+                ),
+                "{unsupported}"
+            );
+        }
     }
 
     #[cfg(not(unix))]

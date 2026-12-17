@@ -1,6 +1,7 @@
 //! OIDC sign-in with the authorization code flow over a loopback redirect (RFC 8252), and token
 //! refresh.
 
+use std::future::Future;
 use std::time::Duration as StdDuration;
 
 use reqwest::header::CONTENT_TYPE;
@@ -73,7 +74,7 @@ pub async fn login_loopback(
     opts: &LoginOptions,
     open: impl FnOnce(&Url) -> Result<(), ClientError>,
 ) -> Result<TokenSet, ClientError> {
-    login_within(opts, open, SIGN_IN_TIMEOUT).await
+    login_until(opts, open, tokio::time::sleep(SIGN_IN_TIMEOUT)).await
 }
 
 /// Exchanges the refresh token in `ts` for a new token set.
@@ -114,17 +115,22 @@ pub async fn refresh(
     Ok(renewed)
 }
 
-/// The sign-in under `limit`. `login_loopback` passes the five-minute limit; tests pass shorter
-/// ones to see the deadline take effect.
-async fn login_within(
+/// The sign-in, ending with [`ClientError::Timeout`] when `deadline` completes first.
+///
+/// `login_loopback` passes a five-minute sleep. Tests pass a future they complete themselves, so
+/// each phase can be shown to have been reached before the deadline fires. Dropping the sign-in
+/// drops its listener and any request in flight.
+async fn login_until(
     opts: &LoginOptions,
     open: impl FnOnce(&Url) -> Result<(), ClientError>,
-    limit: StdDuration,
+    deadline: impl Future<Output = ()>,
 ) -> Result<TokenSet, ClientError> {
     check_base(&opts.issuer, "issuer URL")?;
-    tokio::time::timeout(limit, sign_in(opts, open))
-        .await
-        .map_err(|_| ClientError::Timeout)?
+    tokio::select! {
+        biased;
+        () = deadline => Err(ClientError::Timeout),
+        result = sign_in(opts, open) => result,
+    }
 }
 
 async fn sign_in(
@@ -281,24 +287,28 @@ async fn accept_callback(listener: &TcpListener) -> Result<(TcpStream, Url), Cli
     }
 }
 
-/// Reads a request head: everything up to and including the blank line. End of input before the
-/// blank line, or a head over the size limit, is an error, so a truncated request is never
-/// mistaken for a complete one.
+/// Reads a request head: everything up to and including the blank line.
+///
+/// The head must end within [`REQUEST_LIMIT`] bytes. Reads never take more than the room left under
+/// the limit, so a terminator that would end past it is never seen. End of input before the blank
+/// line, or a head over the limit, is an error, so a truncated request is never mistaken for a
+/// complete one.
 async fn read_head(stream: &mut TcpStream) -> std::io::Result<Vec<u8>> {
     let mut head = Vec::with_capacity(1024);
     let mut chunk = [0_u8; 1024];
     loop {
         if let Some(end) = head.windows(4).position(|window| window == b"\r\n\r\n") {
+            if end + 4 > REQUEST_LIMIT {
+                return Err(head_too_large());
+            }
             head.truncate(end + 4);
             return Ok(head);
         }
-        if head.len() > REQUEST_LIMIT {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "the request head is too large",
-            ));
+        if head.len() >= REQUEST_LIMIT {
+            return Err(head_too_large());
         }
-        let read = stream.read(&mut chunk).await?;
+        let room = (REQUEST_LIMIT - head.len()).min(chunk.len());
+        let read = stream.read(&mut chunk[..room]).await?;
         if read == 0 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
@@ -307,6 +317,13 @@ async fn read_head(stream: &mut TcpStream) -> std::io::Result<Vec<u8>> {
         }
         head.extend_from_slice(&chunk[..read]);
     }
+}
+
+fn head_too_large() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        "the request head is too large",
+    )
 }
 
 /// The target of a complete `GET` request head, from `GET <target> HTTP/1.1`. `None` for any other
@@ -338,9 +355,10 @@ async fn respond(stream: &mut TcpStream, status: &str, page: &str) {
 
 /// Reads the authorization code from the callback's query, after checking `state`.
 ///
-/// `state` must appear exactly once and equal the expected value, compared in constant time. A
-/// server `error` is reported with its OAuth code. `code` must appear exactly once and be
-/// non-empty. Repeated `error`, `error_description` and `code` parameters are refused.
+/// `state` must appear exactly once and equal the expected value, compared in constant time. Then
+/// every recognized parameter (`code`, `error`, `error_description`) is read, and any repeat is
+/// refused, before anything branches on which of them is present. A server `error` is reported
+/// with its OAuth code. Otherwise `code` must appear exactly once and be non-empty.
 fn callback_code(callback: &Url, expected_state: &str) -> Result<String, ClientError> {
     let pairs: Vec<(String, String)> = callback
         .query_pairs()
@@ -356,14 +374,16 @@ fn callback_code(callback: &Url, expected_state: &str) -> Result<String, ClientE
         return Err(ClientError::StateMismatch);
     }
 
-    if let Some(error) = single(&pairs, "error")? {
-        let description = single(&pairs, "error_description")?.map(str::to_owned);
+    let code = single(&pairs, "code")?;
+    let error = single(&pairs, "error")?;
+    let description = single(&pairs, "error_description")?;
+    if let Some(error) = error {
         return Err(ClientError::OAuth {
             error: error.to_owned(),
-            description,
+            description: description.map(str::to_owned),
         });
     }
-    match single(&pairs, "code")? {
+    match code {
         Some(code) if !code.is_empty() => Ok(code.to_owned()),
         _ => Err(ClientError::Protocol(
             "the callback carries no authorization code".to_owned(),
@@ -418,12 +438,17 @@ async fn token_request(
     endpoint: &Url,
     pairs: &[(&str, &str)],
 ) -> Result<TokenResponse, ClientError> {
-    let mut form = url::form_urlencoded::Serializer::new(String::new());
-    form.extend_pairs(pairs);
+    // The form is encoded in its own scope: the serializer is not `Send`, so it must not live
+    // across the await below, or no future that calls this can be spawned.
+    let body = {
+        let mut form = url::form_urlencoded::Serializer::new(String::new());
+        form.extend_pairs(pairs);
+        form.finish()
+    };
     let response = http
         .post(endpoint.clone())
         .header(CONTENT_TYPE, FORM)
-        .body(form.finish())
+        .body(body)
         .send()
         .await?;
     decode_token(response).await
@@ -452,7 +477,10 @@ mod tests {
     use std::cell::Cell;
     use std::collections::HashMap;
     use std::net::SocketAddr;
-    use std::time::Instant;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use tokio::sync::{Notify, oneshot};
 
     use super::*;
 
@@ -605,6 +633,64 @@ mod tests {
                 callback_code(&callback, "s1")
             );
         }
+    }
+
+    #[test]
+    fn a_code_with_a_repeated_error_description_is_refused_not_exchanged() {
+        let callback = url(
+            "http://127.0.0.1:4000/callback?code=a&state=s1&error_description=d&error_description=e",
+        );
+        assert!(matches!(
+            callback_code(&callback, "s1"),
+            Err(ClientError::Protocol(_))
+        ));
+    }
+
+    /// Hands `bytes` to `read_head` over a loopback connection, then closes it.
+    async fn read_head_of(bytes: Vec<u8>) -> std::io::Result<Vec<u8>> {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("address");
+        let client = tokio::spawn(async move {
+            let mut stream = TcpStream::connect(addr).await.expect("connect");
+            stream.write_all(&bytes).await.expect("write");
+            stream.shutdown().await.expect("close");
+        });
+        let (mut stream, _) = listener.accept().await.expect("accept");
+        let head = read_head(&mut stream).await;
+        client.await.expect("the client task");
+        head
+    }
+
+    /// A request head of exactly `total` bytes, ending in the blank line.
+    fn head_of_len(total: usize) -> Vec<u8> {
+        let start: &[u8] = b"GET /callback?code=c&state=s HTTP/1.1\r\nX-Pad: ";
+        let end: &[u8] = b"\r\n\r\n";
+        let pad = vec![b'a'; total - start.len() - end.len()];
+        [start, &pad, end].concat()
+    }
+
+    #[tokio::test]
+    async fn a_head_must_end_within_the_size_limit() {
+        let fits = read_head_of(head_of_len(REQUEST_LIMIT))
+            .await
+            .expect("a head of exactly the limit is read");
+        assert_eq!(fits.len(), REQUEST_LIMIT);
+
+        // The blank line ends two bytes past the limit, so it is never read as the end of the head.
+        let too_large = read_head_of(head_of_len(REQUEST_LIMIT + 2)).await;
+        assert_eq!(
+            too_large.expect_err("an oversized head is refused").kind(),
+            std::io::ErrorKind::InvalidData
+        );
+    }
+
+    #[tokio::test]
+    async fn a_head_that_ends_before_its_blank_line_is_an_eof_error() {
+        let truncated = read_head_of(b"GET /callback?code=c HTTP/1.1\r\n".to_vec()).await;
+        assert_eq!(
+            truncated.expect_err("a truncated head is refused").kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
     }
 
     #[test]
@@ -809,42 +895,70 @@ mod tests {
         assert_eq!(callback.query(), Some("code=c&state=s"));
     }
 
-    /// A loopback identity provider that serves discovery and never answers its token endpoint.
-    async fn stalling_idp() -> Url {
+    /// The request on which the fake identity provider stalls. Discovery is otherwise answered.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Stall {
+        Nothing,
+        Discovery,
+        TokenExchange,
+    }
+
+    /// A loopback identity provider. `arrived` is notified when the stalled request arrives, and
+    /// that request is never answered, so the sign-in waits on it until its deadline.
+    struct Idp {
+        url: Url,
+        arrived: Arc<Notify>,
+    }
+
+    async fn idp(stall: Stall) -> Idp {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let issuer = format!(
+        let base = format!(
             "http://127.0.0.1:{}",
             listener.local_addr().expect("address").port()
         );
-        let doc = document(
-            &issuer,
-            &format!("{issuer}/authorize"),
-            &format!("{issuer}/token"),
-        );
-        let body = serde_json::to_string(&doc).expect("discovery JSON");
+        let body = serde_json::to_string(&document(
+            &base,
+            &format!("{base}/authorize"),
+            &format!("{base}/token"),
+        ))
+        .expect("discovery JSON");
+        let arrived = Arc::new(Notify::new());
+        let signal = arrived.clone();
         tokio::spawn(async move {
             loop {
                 let Ok((mut stream, _)) = listener.accept().await else {
                     return;
                 };
                 let body = body.clone();
+                let signal = signal.clone();
                 tokio::spawn(async move {
                     let mut buffer = [0_u8; 4096];
                     let read = stream.read(&mut buffer).await.unwrap_or(0);
-                    if buffer[..read].starts_with(b"GET /.well-known/openid-configuration") {
+                    let discovery =
+                        buffer[..read].starts_with(b"GET /.well-known/openid-configuration");
+                    let stalled = if discovery {
+                        stall == Stall::Discovery
+                    } else {
+                        stall == Stall::TokenExchange
+                    };
+                    if stalled {
+                        signal.notify_one();
+                        std::future::pending::<()>().await;
+                    } else if discovery {
                         let reply = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
                              Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                             body.len()
                         );
                         let _ = stream.write_all(reply.as_bytes()).await;
-                    } else {
-                        tokio::time::sleep(StdDuration::from_secs(3600)).await;
                     }
                 });
             }
         });
-        url(&issuer)
+        Idp {
+            url: url(&base),
+            arrived,
+        }
     }
 
     fn opts(issuer: Url) -> LoginOptions {
@@ -855,41 +969,111 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn a_browser_that_never_calls_back_hits_the_deadline() {
-        let issuer = stalling_idp().await;
-        let started = Instant::now();
-        let result = login_within(&opts(issuer), |_| Ok(()), StdDuration::from_millis(300)).await;
-        assert!(matches!(result, Err(ClientError::Timeout)), "{result:?}");
-        assert!(started.elapsed() < StdDuration::from_secs(10));
+    /// The browser half of a sign-in that is answered at once. It follows the authorization URL's
+    /// redirect with a code and the right `state`, and reports the status of the page it gets back.
+    fn answering_browser(
+        page: oneshot::Sender<reqwest::StatusCode>,
+    ) -> impl FnOnce(&Url) -> Result<(), ClientError> + Send + 'static {
+        move |authorize: &Url| {
+            let params: HashMap<String, String> = authorize
+                .query_pairs()
+                .map(|(key, value)| (key.into_owned(), value.into_owned()))
+                .collect();
+            let callback = format!(
+                "{}?code=abc&state={}",
+                params["redirect_uri"], params["state"]
+            );
+            tokio::spawn(async move {
+                if let Ok(response) = reqwest::get(&callback).await {
+                    let _ = page.send(response.status());
+                }
+            });
+            Ok(())
+        }
     }
 
     #[tokio::test]
-    async fn a_token_exchange_that_stalls_hits_the_same_deadline() {
-        let issuer = stalling_idp().await;
-        let started = Instant::now();
-        let result = login_within(
-            &opts(issuer),
-            |authorize| {
-                let params: HashMap<String, String> = authorize
-                    .query_pairs()
-                    .map(|(key, value)| (key.into_owned(), value.into_owned()))
-                    .collect();
-                // The browser answers at once with a code and the right state; the token endpoint
-                // then stalls.
-                let callback = format!(
-                    "{}?code=abc&state={}",
-                    params["redirect_uri"], params["state"]
-                );
-                tokio::spawn(async move {
-                    let _ = reqwest::get(&callback).await;
-                });
-                Ok(())
-            },
-            StdDuration::from_millis(500),
-        )
-        .await;
+    async fn a_discovery_that_stalls_hits_the_deadline_before_the_browser_opens() {
+        let idp = idp(Stall::Discovery).await;
+        let browser_opened = Arc::new(AtomicBool::new(false));
+        let opened = browser_opened.clone();
+        let (fire, deadline) = oneshot::channel::<()>();
+        let options = opts(idp.url.clone());
+        let sign_in = tokio::spawn(async move {
+            login_until(
+                &options,
+                move |_: &Url| {
+                    opened.store(true, Ordering::SeqCst);
+                    Ok(())
+                },
+                async {
+                    let _ = deadline.await;
+                },
+            )
+            .await
+        });
+
+        // Discovery has the request and has not answered it. Only now does the deadline fire.
+        idp.arrived.notified().await;
+        fire.send(()).expect("the sign-in is still waiting");
+        let result = sign_in.await.expect("the sign-in task finishes");
         assert!(matches!(result, Err(ClientError::Timeout)), "{result:?}");
-        assert!(started.elapsed() < StdDuration::from_secs(10));
+        assert!(
+            !browser_opened.load(Ordering::SeqCst),
+            "the browser never opened"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_browser_that_never_calls_back_hits_the_deadline() {
+        let idp = idp(Stall::Nothing).await;
+        let (opened, opened_seen) = oneshot::channel::<()>();
+        let (fire, deadline) = oneshot::channel::<()>();
+        let options = opts(idp.url.clone());
+        let sign_in = tokio::spawn(async move {
+            login_until(
+                &options,
+                move |_: &Url| {
+                    let _ = opened.send(());
+                    Ok(())
+                },
+                async {
+                    let _ = deadline.await;
+                },
+            )
+            .await
+        });
+
+        // The browser has been opened, so the sign-in is waiting for its callback. Nothing calls
+        // back; only now does the deadline fire.
+        opened_seen.await.expect("the browser was opened");
+        fire.send(()).expect("the sign-in is still waiting");
+        let result = sign_in.await.expect("the sign-in task finishes");
+        assert!(matches!(result, Err(ClientError::Timeout)), "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn a_token_exchange_that_stalls_hits_the_deadline_after_the_page_is_served() {
+        let idp = idp(Stall::TokenExchange).await;
+        let (page, served) = oneshot::channel();
+        let (fire, deadline) = oneshot::channel::<()>();
+        let options = opts(idp.url.clone());
+        let sign_in = tokio::spawn(async move {
+            login_until(&options, answering_browser(page), async {
+                let _ = deadline.await;
+            })
+            .await
+        });
+
+        // The token request has arrived and stalls. Before it, the callback was accepted and its
+        // success page was served to the browser.
+        idp.arrived.notified().await;
+        let status = served
+            .await
+            .expect("the browser received the callback page");
+        assert_eq!(status, reqwest::StatusCode::OK);
+        fire.send(()).expect("the sign-in is still waiting");
+        let result = sign_in.await.expect("the sign-in task finishes");
+        assert!(matches!(result, Err(ClientError::Timeout)), "{result:?}");
     }
 }
