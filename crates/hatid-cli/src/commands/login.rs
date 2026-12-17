@@ -59,7 +59,8 @@ pub async fn run(ctx: &Context, server: &str) -> Result<(), Failure> {
         &ctx.profile,
         &tokens,
         &issuer,
-        ctx.store_kind,
+        ctx.env_file,
+        ctx.probe,
     )?;
 
     if ctx.json {
@@ -73,11 +74,15 @@ pub async fn run(ctx: &Context, server: &str) -> Result<(), Failure> {
     }
 }
 
-/// Stores a sign-in in the store of `kind`, and the server and store kind it belongs to in the
-/// configuration, as one change under the state lock.
+/// Stores a sign-in, and the server and store kind it belongs to in the configuration, as one
+/// change under the state lock.
 ///
-/// Everything that depends on the profile's recorded store is decided here, under the lock, from
-/// the configuration as it is now: a login that overlapped this one may have changed it since the
+/// The destination store is chosen here, under the lock, by [`choose_store_kind`]: the explicit
+/// `HATID_TOKEN_STORE=file` override (`env_file`), else the store the profile records now, else the
+/// OS credential store if `keyring_works` says it works at this moment, else files. Nothing
+/// is probed or decided before the lock, so the choice matches the state at commit time. Everything
+/// else that depends on the profile's recorded store is decided here too, from the configuration
+/// as it is now: a login that overlapped this one may have changed it since the
 /// command started. A profile that recorded another store has that store cleared, and a store that
 /// cannot be cleared fails the login before anything is recorded. A legacy profile that recorded
 /// none has the other store cleared when it can be reached. If a later step fails, the previous
@@ -89,12 +94,14 @@ pub fn commit_sign_in(
     profile_name: &str,
     tokens: &TokenSet,
     server: &Url,
-    kind: StoreKind,
+    env_file: bool,
+    keyring_works: fn() -> bool,
 ) -> Result<(), Failure> {
     let _lock = StateLock::acquire(hatid_dir)?;
     let config_file = profile::config_file(hatid_dir);
     let config = profile::load(&config_file)?;
     let recorded = profile::store_for(&config, profile_name);
+    let kind = crate::choose_store_kind(env_file, recorded, keyring_works);
     let store = open(kind, hatid_dir);
 
     let (stale_kind, required) = match recorded {
@@ -310,11 +317,26 @@ mod tests {
         profile::store_for(&config, "default")
     }
 
+    /// Commits a login that wants `kind`: files by the explicit override, the keyring by a probe
+    /// that finds it working. A recorded store still governs when there is no override.
     fn commit(
         open: StoreOpener,
         hatid_dir: &Path,
         access: &str,
         kind: StoreKind,
+    ) -> Result<(), Failure> {
+        match kind {
+            StoreKind::File => commit_probing(open, hatid_dir, access, true, || true),
+            StoreKind::Keyring => commit_probing(open, hatid_dir, access, false, || true),
+        }
+    }
+
+    fn commit_probing(
+        open: StoreOpener,
+        hatid_dir: &Path,
+        access: &str,
+        env_file: bool,
+        keyring_works: fn() -> bool,
     ) -> Result<(), Failure> {
         commit_sign_in(
             open,
@@ -322,7 +344,8 @@ mod tests {
             "default",
             &tokens(access),
             &url("http://localhost:8080"),
-            kind,
+            env_file,
+            keyring_works,
         )
     }
 
@@ -371,27 +394,67 @@ mod tests {
         assert_eq!(recorded(&hatid_dir), Some(StoreKind::File));
     }
 
-    /// The recorded store is read under the lock, at commit time. A login that overlapped this one
-    /// and recorded the file store is seen as it is now, so its tokens are cleared, not skipped.
+    /// The destination is chosen at commit time. A new profile whose keyring worked when the
+    /// command launched but not at commit records files, and one whose keyring came back records
+    /// the keyring: nothing chosen before the lock is used.
     #[test]
-    fn the_store_to_clear_is_the_one_recorded_when_the_commit_runs() {
+    fn a_new_profile_follows_the_keyring_as_it_is_at_commit_time() {
         let (_root, hatid_dir) = setup();
-        // The command started when the profile recorded the keyring. Another login then switched
-        // it to files.
-        record(&hatid_dir, StoreKind::Keyring);
-        commit(open_working, &hatid_dir, "other-login", StoreKind::File).expect("other login");
+        commit_probing(open_working, &hatid_dir, "a", false, || false).expect("commits");
+        assert_eq!(recorded(&hatid_dir), Some(StoreKind::File));
         assert!(files(&hatid_dir).load("default").expect("read").is_some());
+        assert_eq!(keyring(&hatid_dir).load("default").expect("read"), None);
 
-        // This login, which chose the keyring, finishes second.
-        commit(open_working, &hatid_dir, "this-login", StoreKind::Keyring).expect("commits");
-
-        assert_eq!(
-            files(&hatid_dir).load("default").expect("read"),
-            None,
-            "the file tokens of the login that recorded files are cleared"
-        );
-        assert!(keyring(&hatid_dir).load("default").expect("read").is_some());
+        let (_root, hatid_dir) = setup();
+        commit_probing(open_working, &hatid_dir, "a", false, || true).expect("commits");
         assert_eq!(recorded(&hatid_dir), Some(StoreKind::Keyring));
+        assert!(keyring(&hatid_dir).load("default").expect("read").is_some());
+        assert_eq!(files(&hatid_dir).load("default").expect("read"), None);
+    }
+
+    /// A profile that recorded files stays on files even though the keyring became available
+    /// during the interactive login, and a keyring profile stays on the keyring when it is not.
+    #[test]
+    fn a_recorded_store_is_kept_whatever_the_keyring_does_at_commit() {
+        let (_root, hatid_dir) = setup();
+        record(&hatid_dir, StoreKind::File);
+        commit_probing(open_working, &hatid_dir, "a", false, || {
+            panic!("a recorded store is not probed")
+        })
+        .expect("commits");
+        assert_eq!(recorded(&hatid_dir), Some(StoreKind::File));
+        assert!(files(&hatid_dir).load("default").expect("read").is_some());
+        assert_eq!(keyring(&hatid_dir).load("default").expect("read"), None);
+
+        let (_root, hatid_dir) = setup();
+        record(&hatid_dir, StoreKind::Keyring);
+        commit_probing(open_working, &hatid_dir, "a", false, || false).expect("commits");
+        assert_eq!(recorded(&hatid_dir), Some(StoreKind::Keyring));
+        assert!(keyring(&hatid_dir).load("default").expect("read").is_some());
+    }
+
+    /// The recorded store is read under the lock, at commit time. A login that overlapped this one
+    /// and recorded files is followed, not overwritten from a stale view of the keyring.
+    #[test]
+    fn a_login_follows_the_store_another_login_recorded_meanwhile() {
+        let (_root, hatid_dir) = setup();
+        // This login started when the profile recorded the keyring. Another login then switched it
+        // to files.
+        commit(open_working, &hatid_dir, "first", StoreKind::Keyring).expect("first login");
+        commit(open_working, &hatid_dir, "other-login", StoreKind::File).expect("other login");
+
+        // This login has no override and finishes second.
+        commit_probing(open_working, &hatid_dir, "this-login", false, || true).expect("commits");
+
+        assert_eq!(recorded(&hatid_dir), Some(StoreKind::File));
+        assert_eq!(
+            files(&hatid_dir)
+                .load("default")
+                .expect("read")
+                .map(|t| t.access_token),
+            Some("this-login".to_owned())
+        );
+        assert_eq!(keyring(&hatid_dir).load("default").expect("read"), None);
     }
 
     /// An old store that cannot be cleared fails the login before anything is recorded.

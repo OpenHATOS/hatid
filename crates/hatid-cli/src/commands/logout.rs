@@ -116,12 +116,12 @@ mod tests {
             json: false,
             config_file: hatid_dir.join("config.toml"),
             hatid_dir,
-            store_kind: StoreKind::Keyring,
             env_file: false,
             open: |kind, dir| match kind {
                 StoreKind::Keyring => Box::new(UnavailableKeyring),
                 StoreKind::File => Box::new(FileStore::new(dir.join("tokens"))),
             },
+            probe: || false,
             store: Box::new(UnavailableKeyring),
         };
 
@@ -152,9 +152,9 @@ mod tests {
             json: true,
             config_file: hatid_dir.join("config.toml"),
             hatid_dir,
-            store_kind: StoreKind::File,
             env_file: false,
             open: |_, dir| Box::new(FileStore::new(dir.join("tokens"))),
+            probe: || false,
             store: Box::new(FileStore::new(root.path().join("hatid").join("tokens"))),
         };
 
@@ -206,9 +206,9 @@ mod tests {
             profile: "default".to_owned(),
             json: true,
             config_file: hatid_dir.join("config.toml"),
-            store_kind: StoreKind::File,
             env_file,
             open,
+            probe: || false,
             store: open(StoreKind::File, &hatid_dir),
             hatid_dir,
         };

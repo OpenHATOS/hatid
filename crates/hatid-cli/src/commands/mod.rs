@@ -103,7 +103,6 @@ mod tests {
     use time::OffsetDateTime;
 
     use super::*;
-    use crate::profile::StoreKind;
 
     const SERVER: &str = "http://localhost:8080/";
 
@@ -137,9 +136,9 @@ mod tests {
             json: false,
             hatid_dir: hatid_dir.to_owned(),
             config_file: hatid_dir.join("config.toml"),
-            store_kind: StoreKind::File,
             env_file: false,
             open: |_, dir| Box::new(FileStore::new(dir.join("tokens"))),
+            probe: || false,
             store: Box::new(FileStore::new(hatid_dir.join("tokens"))),
         }
     }
