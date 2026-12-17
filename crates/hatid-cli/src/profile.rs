@@ -34,6 +34,17 @@ pub enum StoreKind {
     File,
 }
 
+impl StoreKind {
+    /// The name shown in messages.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Keyring => "keyring",
+            Self::File => "file",
+        }
+    }
+}
+
 /// One profile's settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

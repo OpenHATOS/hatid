@@ -96,7 +96,17 @@ pub struct Context {
     /// Which store `store` is. A login records it in the configuration.
     pub store_kind: StoreKind,
     pub store: Box<dyn TokenStore>,
+    /// The store the profile's configuration recorded, if any. `None` is a legacy profile.
+    pub recorded: Option<StoreKind>,
+    /// Whether `HATID_TOKEN_STORE=file` is set.
+    pub env_file: bool,
+    /// Opens a store of a given kind. Logout and login use it to reach stores other than `store`.
+    /// A function pointer, so tests can supply fakes.
+    pub open: StoreOpener,
 }
+
+/// Opens the token store of a kind, with `hatid_dir` as the `hatid` directory.
+pub type StoreOpener = fn(StoreKind, &std::path::Path) -> Box<dyn TokenStore>;
 
 /// Which token store a run uses.
 ///
@@ -140,10 +150,12 @@ impl Context {
         let hatid_dir = config_dir.join("hatid");
         let config_file = profile::config_file(&hatid_dir);
         let config = profile::load(&config_file)?;
+        let env_file = std::env::var("HATID_TOKEN_STORE").is_ok_and(|v| v == "file");
+        let recorded = profile::store_for(&config, &cli.profile);
         let kind = choose_store_kind(
             matches!(cli.command, Command::Login { .. }),
-            std::env::var("HATID_TOKEN_STORE").is_ok_and(|v| v == "file"),
-            profile::store_for(&config, &cli.profile),
+            env_file,
+            recorded,
             keyring_available,
         );
         Ok(Self {
@@ -152,6 +164,9 @@ impl Context {
             config_file,
             store: open_store(kind, &hatid_dir),
             store_kind: kind,
+            recorded,
+            env_file,
+            open: open_store,
             hatid_dir,
         })
     }

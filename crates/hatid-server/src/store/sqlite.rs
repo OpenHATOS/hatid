@@ -832,8 +832,8 @@ impl Store for SqliteStore {
         limit: u32,
     ) -> Result<u64, StoreError> {
         let result = sqlx::query(
-            "DELETE FROM webauthn_ceremonies WHERE tenant_id = ?1 AND id IN (\
-             SELECT id FROM webauthn_ceremonies WHERE tenant_id = ?1 AND expires_at <= ?2 LIMIT ?3)",
+            "DELETE FROM webauthn_ceremonies WHERE rowid IN (\
+             SELECT rowid FROM webauthn_ceremonies WHERE tenant_id = ?1 AND expires_at <= ?2 LIMIT ?3)",
         )
         .bind(tenant.0.to_string())
         .bind(encode_ts(at))
@@ -1224,5 +1224,46 @@ impl Store for SqliteStore {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The query plan, one line per step, for a static `EXPLAIN QUERY PLAN` statement with three
+    /// bound parameters.
+    async fn plan(store: &SqliteStore, explain: &'static str) -> String {
+        let rows = sqlx::query(explain)
+            .bind("tenant")
+            .bind("2026-01-01T00:00:00.000000000Z")
+            .bind(100_i64)
+            .fetch_all(&store.pool)
+            .await
+            .expect("explain");
+        rows.iter()
+            .map(|row| row.get::<String, _>("detail"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[tokio::test]
+    async fn ceremony_cleanup_searches_the_expiry_index() {
+        let store = SqliteStore::in_memory().await.expect("open");
+        let plan = plan(
+            &store,
+            "EXPLAIN QUERY PLAN DELETE FROM webauthn_ceremonies WHERE rowid IN (\
+             SELECT rowid FROM webauthn_ceremonies WHERE tenant_id = ?1 AND expires_at <= ?2 LIMIT ?3)",
+        )
+        .await;
+        eprintln!("cleanup plan:\n{plan}");
+        assert!(
+            plan.contains(
+                "SEARCH webauthn_ceremonies USING COVERING INDEX idx_ceremonies_tenant_expires"
+            ) || plan
+                .contains("SEARCH webauthn_ceremonies USING INDEX idx_ceremonies_tenant_expires"),
+            "{plan}"
+        );
+        assert!(!plan.contains("SCAN webauthn_ceremonies"), "{plan}");
     }
 }

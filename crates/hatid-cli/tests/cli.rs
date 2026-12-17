@@ -56,7 +56,7 @@ impl Sandbox {
         std::fs::create_dir_all(self.hatid_dir()).expect("create the configuration directory");
         std::fs::write(
             self.config_file(),
-            format!("[profiles.default]\nserver = \"{server}\"\n"),
+            format!("[profiles.default]\nserver = \"{server}\"\nstore = \"file\"\n"),
         )
         .expect("write the configuration");
     }
@@ -170,6 +170,84 @@ fn a_profile_that_recorded_the_keyring_never_uses_file_tokens() {
         Some(decoy),
         "the file store was not touched"
     );
+}
+
+/// A profile recorded as keyring, with the file override set: logout must not claim success by
+/// clearing the file store alone. It succeeds only if the keyring was cleared too (on a host where
+/// it works), and otherwise fails without `Signed out.`.
+#[test]
+fn a_keyring_profile_with_the_file_override_only_signs_out_when_the_keyring_is_cleared() {
+    let sandbox = Sandbox::new();
+    let profile = format!("keyring-override-{}", std::process::id());
+    write_config_with_store(&sandbox, &profile, "http://localhost:8080", "keyring");
+    sandbox
+        .token_store()
+        .save(
+            &profile,
+            &synthetic_tokens(OffsetDateTime::now_utc() + TimeDuration::hours(1)),
+        )
+        .expect("store a file token");
+
+    let output = sandbox
+        .command(&["--profile", &profile, "logout"])
+        .output()
+        .expect("run hatid");
+
+    if output.status.success() {
+        assert_eq!(
+            stdout_text(&output),
+            "Signed out.\n",
+            "the keyring answered"
+        );
+    } else {
+        assert_eq!(output.status.code(), Some(1), "{}", stderr_text(&output));
+        assert_eq!(stdout_text(&output), "", "no Signed out. on failure");
+        assert!(
+            stderr_text(&output).contains("keyring"),
+            "{}",
+            stderr_text(&output)
+        );
+    }
+}
+
+/// A legacy profile with a file token and no override: logout must reach the keyring too, so it
+/// either clears both and succeeds, or fails without claiming success.
+#[test]
+fn a_legacy_profile_logout_requires_the_keyring_as_well() {
+    let sandbox = Sandbox::new();
+    let profile = format!("legacy-both-{}", std::process::id());
+    std::fs::create_dir_all(sandbox.hatid_dir()).expect("create the configuration directory");
+    std::fs::write(
+        sandbox.config_file(),
+        format!("[profiles.{profile}]\nserver = \"http://localhost:8080\"\n"),
+    )
+    .expect("write a legacy configuration");
+    sandbox
+        .token_store()
+        .save(
+            &profile,
+            &synthetic_tokens(OffsetDateTime::now_utc() + TimeDuration::hours(1)),
+        )
+        .expect("store a file token");
+
+    let output = command_without_store_override(&sandbox, &["--profile", &profile, "logout"])
+        .output()
+        .expect("run hatid");
+
+    if output.status.success() {
+        assert_eq!(stdout_text(&output), "Signed out.\n");
+        assert!(
+            sandbox
+                .token_store()
+                .load(&profile)
+                .expect("read")
+                .is_none(),
+            "a success clears the file store too"
+        );
+    } else {
+        assert_eq!(output.status.code(), Some(1), "{}", stderr_text(&output));
+        assert_eq!(stdout_text(&output), "", "no Signed out. on failure");
+    }
 }
 
 /// Runs a command on a blocking thread, so the server in this process keeps serving meanwhile.
