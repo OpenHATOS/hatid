@@ -24,8 +24,10 @@
 //! must be a real directory (not a symbolic link), owned by the current user, and not writable by
 //! group or others. Every later step (reading, the temporary file, the rename, removal) works
 //! through that handle and never through the path again, so a directory replaced after the check
-//! is not followed. A missing directory is created `0700`, and files are written `0600`. Parents
-//! of the token directory are opened by path and not checked. Other platforms have no equivalent
+//! is not followed. A missing directory is created `0700` (whatever the umask) inside a parent that
+//! is owned by the current user and closed to group and others, and is refused otherwise. Files are
+//! written `0600`. An existing parent is opened by path and not checked unless something must be
+//! created in it. Other platforms have no equivalent
 //! that this crate can set, so [`FileStore::save`] returns [`ClientError::PermissionsUnavailable`]
 //! there, rather than writing a file that inherits the directory's access list. Loading and
 //! deleting still work.
@@ -299,39 +301,21 @@ impl TokenDir {
         let Some(parent) = open_parent(parent, create)? else {
             return Ok(None);
         };
-        let Some((fd, created)) = open_leaf(&parent, leaf, path, create)? else {
+        let Some(fd) = open_leaf(&parent, leaf, path, create)? else {
             return Ok(None);
         };
         let dir = Self {
             fd,
             path: path.display().to_string(),
         };
-        dir.check(created)?;
+        dir.check()?;
         Ok(Some(dir))
     }
 
     /// Checks the open directory: a directory, owned by the effective user, and not writable by
-    /// group or others. A directory this call created is then set to `0700` on the open handle,
-    /// which the umask cannot widen.
-    fn check(&self, created: bool) -> Result<(), ClientError> {
-        use rustix::fs::{FileType, Mode, fchmod, fstat};
-        let stat = fstat(&self.fd).map_err(std::io::Error::from)?;
-        let problem = if !FileType::from_raw_mode(stat.st_mode).is_dir() {
-            "it is not a directory"
-        } else if stat.st_uid != rustix::process::geteuid().as_raw() {
-            "it is not owned by the current user"
-        } else if stat.st_mode & 0o022 != 0 {
-            "group or others can write to it"
-        } else {
-            if created {
-                fchmod(&self.fd, Mode::RWXU).map_err(std::io::Error::from)?;
-            }
-            return Ok(());
-        };
-        Err(ClientError::UntrustedTokenDirectory {
-            path: self.path.clone(),
-            reason: problem,
-        })
+    /// group or others.
+    fn check(&self) -> Result<(), ClientError> {
+        check_trusted(&self.fd, Path::new(&self.path))
     }
 
     /// The contents of the file `name`, or `None` when there is none. A symbolic link is an error.
@@ -414,49 +398,191 @@ fn split_leaf(path: &Path) -> Result<(&Path, &std::ffi::OsStr), ClientError> {
     Ok((parent, leaf))
 }
 
-/// Opens the directory that holds the token directory. With `create`, it is made first, with the
-/// ordinary mode. Without it, a missing parent gives `None`.
+/// Checks an open directory: a directory, owned by the effective user, and not writable by group or
+/// others. `shown` names it in the error.
 #[cfg(unix)]
-fn open_parent(parent: &Path, create: bool) -> Result<Option<rustix::fd::OwnedFd>, ClientError> {
+fn check_trusted(fd: &rustix::fd::OwnedFd, shown: &Path) -> Result<(), ClientError> {
+    use rustix::fs::{FileType, fstat};
+    let stat = fstat(fd).map_err(std::io::Error::from)?;
+    let reason = if !FileType::from_raw_mode(stat.st_mode).is_dir() {
+        "it is not a directory"
+    } else if stat.st_uid != rustix::process::geteuid().as_raw() {
+        "it is not owned by the current user"
+    } else if stat.st_mode & 0o022 != 0 {
+        "group or others can write to it"
+    } else {
+        return Ok(());
+    };
+    Err(ClientError::UntrustedTokenDirectory {
+        path: shown.display().to_string(),
+        reason,
+    })
+}
+
+/// Opens an existing directory by path, following links in the path. A missing one gives `None`.
+#[cfg(unix)]
+fn open_dir_by_path(path: &Path) -> Result<Option<rustix::fd::OwnedFd>, ClientError> {
     use rustix::fs::{Mode, OFlags};
-    if create {
-        fs::create_dir_all(parent)?;
-    }
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
-    match rustix::fs::open(parent, flags, Mode::empty()) {
+    match rustix::fs::open(path, flags, Mode::empty()) {
         Ok(fd) => Ok(Some(fd)),
         Err(err) if err == rustix::io::Errno::NOENT => Ok(None),
         Err(err) => Err(std::io::Error::from(err).into()),
     }
 }
 
+/// Opens the directory that holds the token directory. Without `create`, a missing parent gives
+/// `None`. With `create`, missing directories are made one at a time, each inside a directory that
+/// has been checked as trusted (see [`make_child`]), never by path.
+#[cfg(unix)]
+fn open_parent(parent: &Path, create: bool) -> Result<Option<rustix::fd::OwnedFd>, ClientError> {
+    if create {
+        open_dir_creating(parent).map(Some)
+    } else {
+        open_dir_by_path(parent)
+    }
+}
+
+/// Opens `path`, making it and any missing ancestors. An existing directory is opened by path, and
+/// is not judged here. A missing one is made inside its parent, which must be trusted.
+#[cfg(unix)]
+fn open_dir_creating(path: &Path) -> Result<rustix::fd::OwnedFd, ClientError> {
+    if let Some(fd) = open_dir_by_path(path)? {
+        return Ok(fd);
+    }
+    let untrusted = |reason: &'static str| ClientError::UntrustedTokenDirectory {
+        path: path.display().to_string(),
+        reason,
+    };
+    let Some(Component::Normal(name)) = path.components().next_back() else {
+        return Err(untrusted("it cannot be created"));
+    };
+    let above = match path.parent() {
+        Some(above) if !above.as_os_str().is_empty() => above,
+        _ => Path::new("."),
+    };
+    let above_fd = open_dir_creating(above)?;
+    check_trusted(&above_fd, above)?;
+    Ok(make_child(&above_fd, name, path)?.0)
+}
+
+/// Makes the directory `name` inside `parent`, which the caller has checked as trusted: owned by the
+/// current user and closed to group and others, so nobody else can replace the new entry. The new
+/// directory is set to `0700` by name at once, because a restrictive umask may have left it
+/// unreadable even to its owner, and the umask can never widen it. It is then opened without
+/// following a link, and the open handle must be the entry that is there. Returns the handle and
+/// `true` when this call made it. If the name already exists, it is opened as it stands and `false`
+/// is returned, for the caller to judge.
+#[cfg(unix)]
+fn make_child(
+    parent: &rustix::fd::OwnedFd,
+    name: &std::ffi::OsStr,
+    shown: &Path,
+) -> Result<(rustix::fd::OwnedFd, bool), ClientError> {
+    use rustix::fs::{AtFlags, Mode, OFlags, chmodat, mkdirat, openat};
+    let created = match mkdirat(parent, name, Mode::RWXU) {
+        Ok(()) => true,
+        Err(err) if err == rustix::io::Errno::EXIST => false,
+        Err(err) => return Err(std::io::Error::from(err).into()),
+    };
+    if created {
+        chmodat(parent, name, Mode::RWXU, AtFlags::empty()).map_err(std::io::Error::from)?;
+    }
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let fd = openat(parent, name, flags, Mode::empty())
+        .map_err(|err| leaf_error(parent, name, shown, err))?;
+    check_same_entry(parent, name, &fd, shown)?;
+    Ok((fd, created))
+}
+
+/// Checks that the open handle `fd` is the entry `name` in `parent` now: the same device and inode.
+#[cfg(unix)]
+fn check_same_entry(
+    parent: &rustix::fd::OwnedFd,
+    name: &std::ffi::OsStr,
+    fd: &rustix::fd::OwnedFd,
+    shown: &Path,
+) -> Result<(), ClientError> {
+    use rustix::fs::{AtFlags, fstat, statat};
+    let opened = fstat(fd).map_err(std::io::Error::from)?;
+    let named = statat(parent, name, AtFlags::SYMLINK_NOFOLLOW).map_err(std::io::Error::from)?;
+    if (opened.st_dev, opened.st_ino) == (named.st_dev, named.st_ino) {
+        Ok(())
+    } else {
+        Err(ClientError::UntrustedTokenDirectory {
+            path: shown.display().to_string(),
+            reason: "it was replaced while it was being opened",
+        })
+    }
+}
+
 /// Opens the token directory's final component relative to its parent, without following a link.
-/// With `create`, a missing one is made owner-only first. Returns the handle and whether this call
-/// made the directory. A missing directory without `create` gives `None`.
+/// With `create`, a missing one is made in a trusted parent, and an existing one that its owner
+/// cannot enter (left so by a restrictive umask) is set to `0700` first. A missing directory
+/// without `create` gives `None`.
 #[cfg(unix)]
 fn open_leaf(
     parent: &rustix::fd::OwnedFd,
     leaf: &std::ffi::OsStr,
     shown: &Path,
     create: bool,
-) -> Result<Option<(rustix::fd::OwnedFd, bool)>, ClientError> {
-    use rustix::fs::{Mode, OFlags, mkdirat, openat};
+) -> Result<Option<rustix::fd::OwnedFd>, ClientError> {
+    use rustix::fs::{Mode, OFlags, openat};
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     match openat(parent, leaf, flags, Mode::empty()) {
-        Ok(fd) => return Ok(Some((fd, false))),
-        Err(err) if err == rustix::io::Errno::NOENT && !create => return Ok(None),
-        Err(err) if err == rustix::io::Errno::NOENT => {}
-        Err(err) => return Err(leaf_error(parent, leaf, shown, err)),
+        Ok(fd) => Ok(Some(fd)),
+        Err(err) if err == rustix::io::Errno::NOENT && !create => Ok(None),
+        Err(err) if err == rustix::io::Errno::NOENT => {
+            let above = shown.parent().unwrap_or_else(|| Path::new("."));
+            check_trusted(parent, above)?;
+            make_child(parent, leaf, shown).map(|(fd, _)| Some(fd))
+        }
+        Err(err) if err == rustix::io::Errno::ACCESS && create => {
+            repair_unreadable(parent, leaf, shown).map(Some)
+        }
+        Err(err) => Err(leaf_error(parent, leaf, shown, err)),
     }
-    let created = match mkdirat(parent, leaf, Mode::RWXU) {
-        Ok(()) => true,
-        // Another writer created it first, so judge what is there now.
-        Err(err) if err == rustix::io::Errno::EXIST => false,
-        Err(err) => return Err(std::io::Error::from(err).into()),
+}
+
+/// Opens an existing token directory that its owner cannot enter, which a restrictive umask can
+/// leave behind. The parent must be trusted. The entry must be a real directory owned by the
+/// current user and closed to group and others. It is set to `0700` by name, then opened without
+/// following a link, and the handle must be that entry.
+#[cfg(unix)]
+fn repair_unreadable(
+    parent: &rustix::fd::OwnedFd,
+    leaf: &std::ffi::OsStr,
+    shown: &Path,
+) -> Result<rustix::fd::OwnedFd, ClientError> {
+    use rustix::fs::{AtFlags, FileType, Mode, OFlags, chmodat, openat, statat};
+    let above = shown.parent().unwrap_or_else(|| Path::new("."));
+    check_trusted(parent, above)?;
+    let stat = statat(parent, leaf, AtFlags::SYMLINK_NOFOLLOW).map_err(std::io::Error::from)?;
+    let reason = if !FileType::from_raw_mode(stat.st_mode).is_dir() {
+        "it is not a directory"
+    } else if stat.st_uid != rustix::process::geteuid().as_raw() {
+        "it is not owned by the current user"
+    } else if stat.st_mode & 0o022 != 0 {
+        "group or others can write to it"
+    } else {
+        chmodat(parent, leaf, Mode::RWXU, AtFlags::empty()).map_err(std::io::Error::from)?;
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let fd = openat(parent, leaf, flags, Mode::empty())
+            .map_err(|err| leaf_error(parent, leaf, shown, err))?;
+        check_same_entry(parent, leaf, &fd, shown)?;
+        let opened = rustix::fs::fstat(&fd).map_err(std::io::Error::from)?;
+        if (opened.st_dev, opened.st_ino) != (stat.st_dev, stat.st_ino) {
+            return Err(ClientError::UntrustedTokenDirectory {
+                path: shown.display().to_string(),
+                reason: "it was replaced while it was being opened",
+            });
+        }
+        return Ok(fd);
     };
-    let fd = openat(parent, leaf, flags, Mode::empty())
-        .map_err(|err| leaf_error(parent, leaf, shown, err))?;
-    Ok(Some((fd, created)))
+    Err(ClientError::UntrustedTokenDirectory {
+        path: shown.display().to_string(),
+        reason,
+    })
 }
 
 /// The error for a token directory that could not be opened as a directory without following a
@@ -1071,5 +1197,52 @@ mod tests {
         // Each emoji is two UTF-16 units, so 640 of them fill the limit exactly.
         assert!(check_windows_payload(&"😀".repeat(640)).is_ok());
         assert!(check_windows_payload(&"😀".repeat(641)).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_leaf_is_not_created_in_a_parent_others_can_write_to() {
+        use std::os::unix::fs::PermissionsExt as _;
+        for mode in [0o770, 0o707, 0o777] {
+            let root = tempfile::tempdir().expect("a temporary directory");
+            let parent = root.path().join("parent");
+            owner_only_dir(&parent);
+            fs::set_permissions(&parent, fs::Permissions::from_mode(mode)).expect("chmod");
+            let store = FileStore::new(parent.join("tokens"));
+            let err = store.save("work", &sample()).expect_err("untrusted parent");
+            assert!(
+                matches!(err, ClientError::UntrustedTokenDirectory { .. }),
+                "{mode:o}: {err}"
+            );
+            assert!(!parent.join("tokens").exists(), "{mode:o}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_ancestors_are_not_created_below_an_untrusted_directory() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let parent = root.path().join("parent");
+        owner_only_dir(&parent);
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o777)).expect("chmod");
+        let store = FileStore::new(parent.join("a").join("tokens"));
+        let err = store.save("work", &sample()).expect_err("untrusted parent");
+        assert!(matches!(err, ClientError::UntrustedTokenDirectory { .. }));
+        assert!(!parent.join("a").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_leaf_in_a_trusted_parent_is_owned_by_us_with_mode_0700() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let parent = root.path().join("parent");
+        owner_only_dir(&parent);
+        let store = FileStore::new(parent.join("tokens"));
+        store.save("work", &sample()).expect("save");
+        let meta = fs::metadata(parent.join("tokens")).expect("metadata");
+        assert_eq!(meta.permissions().mode() & 0o777, 0o700);
+        assert_eq!(meta.uid(), rustix::process::geteuid().as_raw());
     }
 }
