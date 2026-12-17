@@ -739,17 +739,28 @@ async fn postgres_first_key_insert_ignores_a_repeatable_read_default() {
             ("search_path", schema.as_str()),
             ("default_transaction_isolation", "repeatable read"),
         ]);
+    // The store owns its pool, so the racing insert's backend is found by this application name,
+    // which only the store's connections carry in this test.
+    let racer_app = format!("hatid-racer-{}", Uuid::new_v4().simple());
     let store: DynStore = Arc::new(
-        super::postgres::PgStore::connect_with(options.clone())
+        super::postgres::PgStore::connect_with(options.clone().application_name(&racer_app))
             .await
             .expect("open PostgreSQL store"),
     );
     let tenant = new_tenant(&store, "default").await;
 
-    // A rival holds the tenant's first-key lock, has inserted its key, and has not committed.
+    // A rival holds the tenant's first-key lock, has inserted its key, and has not committed. An
+    // observer on its own autocommit connection watches the racing insert from outside.
     let mut rival = PgConnection::connect_with(&options)
         .await
         .expect("rival connection");
+    let rival_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut rival)
+        .await
+        .expect("rival backend pid");
+    let mut observer = PgConnection::connect_with(&options)
+        .await
+        .expect("observer connection");
     let mut rival_tx = rival.begin().await.expect("begin rival transaction");
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
         .bind(tenant.id.0.to_string())
@@ -777,23 +788,26 @@ async fn postgres_first_key_insert_ignores_a_repeatable_read_default() {
         let ours = signing_key(&tenant.id, "kid-ours");
         tokio::spawn(async move { store.add_signing_key_if_none(ours).await })
     };
-    // Commit only once the store's insert is queued behind the rival's lock.
+    // Commit only once the racing insert's backend is blocked by the rival's backend.
     let mut queued = false;
     for _ in 0..5_000 {
-        let waiting: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' \
-             AND query LIKE '%pg_advisory_xact_lock%'",
+        let blocked: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pg_stat_activity \
+             WHERE application_name = $1 AND wait_event_type = 'Lock' \
+             AND $2 = ANY(pg_blocking_pids(pid))",
         )
-        .fetch_one(&mut *rival_tx)
+        .bind(&racer_app)
+        .bind(rival_pid)
+        .fetch_one(&mut observer)
         .await
         .expect("read activity");
-        if waiting > 0 {
+        if blocked > 0 {
             queued = true;
             break;
         }
         tokio::task::yield_now().await;
     }
-    assert!(queued, "the store's insert never queued behind the lock");
+    assert!(queued, "the racing insert never waited on the rival's lock");
     rival_tx.commit().await.expect("commit rival");
 
     let inserted = racer.await.expect("racer task").expect("store insert");

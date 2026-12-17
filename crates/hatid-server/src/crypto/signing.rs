@@ -103,8 +103,8 @@ impl Keyring {
     }
 
     /// Verifies an ES256 JWT against the key its `kid` names. The library checks the signature and
-    /// the algorithm. `exp` must be a whole number of seconds strictly after the current time, with
-    /// no leeway. `iss` must be a string equal to `issuer`. `aud`, when present, must be a string or
+    /// the algorithm. `exp` must be a number of seconds strictly after the current time, fractions
+    /// allowed, with no leeway. `iss` must be a string equal to `issuer`. `aud`, when present, must be a string or
     /// an array of strings, and when `audience` is given it must be among them.
     ///
     /// `exp`, `iss` and `aud` are checked here on the decoded object. The library accepts `exp`
@@ -152,11 +152,11 @@ impl Keyring {
 
         let exp = claims
             .get("exp")
-            .and_then(Value::as_i64)
+            .and_then(Value::as_f64)
             .ok_or(SigningError::InvalidClaims(
-                "exp must be a whole number of seconds",
+                "exp must be a number of seconds",
             ))?;
-        if exp <= now {
+        if exp <= seconds_as_f64(now) {
             return Err(SigningError::InvalidClaims("token has expired"));
         }
         if claims.get("iss").and_then(Value::as_str) != Some(issuer) {
@@ -181,6 +181,16 @@ impl Keyring {
             self.keys.iter().map(|key| key.public_jwk.clone()).collect();
         json!({ "keys": keys })
     }
+}
+
+/// Unix seconds as the `f64` that a JSON number decodes to, so `exp` can be compared with a whole
+/// second and still keep a fraction.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "Unix times stay far below 2^53 seconds, so the conversion is exact"
+)]
+fn seconds_as_f64(now: i64) -> f64 {
+    now as f64
 }
 
 /// The audiences in an `aud` claim. A string is one audience. An array must hold only strings, so a
@@ -545,6 +555,46 @@ mod tests {
             ring.verify_at::<Loose>(&token_expiring_at(now - 1), issuer, Some("hatid-cli"), now)
                 .is_err(),
             "exp one second in the past is expired"
+        );
+    }
+
+    #[tokio::test]
+    async fn fractional_exp_follows_the_same_rule() {
+        // RFC 7519 allows a NumericDate with a fraction. The same boundary applies to it.
+        let (_dir, _store, _master, _tenant, ring) = ring_with_one_key().await;
+        let issuer = "https://id.example";
+        let now = 1_900_000_000_i64;
+        let token_expiring_at = |exp: f64| {
+            ring.sign(&json!({"iss": issuer, "aud": "hatid-cli", "sub": "u", "exp": exp}))
+                .expect("sign")
+        };
+
+        ring.verify_at::<Loose>(
+            &token_expiring_at(1_900_000_000.5),
+            issuer,
+            Some("hatid-cli"),
+            now,
+        )
+        .expect("half a second of life left is valid");
+        assert!(
+            ring.verify_at::<Loose>(
+                &token_expiring_at(1_900_000_000.0),
+                issuer,
+                Some("hatid-cli"),
+                now
+            )
+            .is_err(),
+            "exp equal to now is expired, fraction or not"
+        );
+        assert!(
+            ring.verify_at::<Loose>(
+                &token_expiring_at(1_899_999_999.5),
+                issuer,
+                Some("hatid-cli"),
+                now
+            )
+            .is_err(),
+            "a fractional exp in the past is expired"
         );
     }
 

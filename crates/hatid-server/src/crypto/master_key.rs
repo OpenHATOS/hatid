@@ -119,16 +119,17 @@ impl MasterKey {
             Err(err) if err.kind() == io::ErrorKind::NotFound => Self::publish_new_file(path)?,
             Err(err) => return Err(err.into()),
         };
-        // The key is used only once its directory entry is durable. Otherwise a crash could keep
-        // sealed data whose key file was lost.
-        sync_dir(parent_dir(path))?;
+        // Every caller returns only after the directories on the way to the key are durable. A
+        // racing caller can see the key's link before its creator has synced anything, so each
+        // caller syncs the whole chain, including directories that this call did not create.
+        sync_dir_chain(parent_dir(path))?;
         Ok(key)
     }
 
     /// Creates the key file and returns the key it holds. If a racing creator published first,
     /// returns that key instead.
     fn publish_new_file(path: &Path) -> Result<Self, MasterKeyError> {
-        create_data_dir(parent_dir(path))?;
+        std::fs::create_dir_all(parent_dir(path))?;
 
         // The key goes to a private temporary file first, is synced, and is then published with
         // a hard link. The link fails if the final path already exists, so a reader never sees a
@@ -161,18 +162,15 @@ fn parent_dir(path: &Path) -> &Path {
     }
 }
 
-/// Creates `dir` with any missing parents. If this call creates the outermost of them, that
-/// directory's entry in its own parent is synced too, so the new directories survive a crash.
-fn create_data_dir(dir: &Path) -> io::Result<()> {
-    let outermost_created = dir
-        .ancestors()
-        .filter(|ancestor| !ancestor.as_os_str().is_empty())
-        .take_while(|ancestor| !ancestor.exists())
-        .last()
-        .map(Path::to_path_buf);
-    std::fs::create_dir_all(dir)?;
-    if let Some(created) = outermost_created {
-        sync_dir(parent_dir(&created))?;
+/// Syncs `dir`, then each of its ancestors up to the filesystem root, so every directory entry on
+/// the way to `dir` is durable. An ancestor that cannot be opened for lack of permission is
+/// skipped. Any other error is returned.
+fn sync_dir_chain(dir: &Path) -> io::Result<()> {
+    for ancestor in std::path::absolute(dir)?.ancestors() {
+        match sync_dir(ancestor) {
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {}
+            other => other?,
+        }
     }
     Ok(())
 }
@@ -219,7 +217,15 @@ mod tests {
     use base64::engine::general_purpose::STANDARD;
     use tempfile::tempdir;
 
-    use super::{KEY_FILE, MasterKey, MasterKeyError};
+    use super::{KEY_FILE, MasterKey, MasterKeyError, sync_dir_chain};
+
+    #[test]
+    fn sync_dir_chain_accepts_a_nested_path() {
+        let root = tempdir().expect("temp dir");
+        let nested = root.path().join("a").join("b").join("c");
+        std::fs::create_dir_all(&nested).expect("nested dirs");
+        sync_dir_chain(&nested).expect("sync the directory and its ancestors");
+    }
 
     #[test]
     fn load_or_create_makes_missing_data_dirs() {
