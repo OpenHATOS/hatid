@@ -114,14 +114,21 @@ impl MasterKey {
     }
 
     fn load_or_create_file(path: &Path) -> Result<Self, MasterKeyError> {
-        match std::fs::read_to_string(path) {
-            Ok(text) => return Self::decode(&text),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        let key = match std::fs::read_to_string(path) {
+            Ok(text) => Self::decode(&text)?,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Self::publish_new_file(path)?,
             Err(err) => return Err(err.into()),
-        }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
+        };
+        // The key is used only once its directory entry is durable. Otherwise a crash could keep
+        // sealed data whose key file was lost.
+        sync_dir(parent_dir(path))?;
+        Ok(key)
+    }
+
+    /// Creates the key file and returns the key it holds. If a racing creator published first,
+    /// returns that key instead.
+    fn publish_new_file(path: &Path) -> Result<Self, MasterKeyError> {
+        create_data_dir(parent_dir(path))?;
 
         // The key goes to a private temporary file first, is synced, and is then published with
         // a hard link. The link fails if the final path already exists, so a reader never sees a
@@ -143,6 +150,44 @@ impl MasterKey {
             }
             Err(err) => Err(err.into()),
         }
+    }
+}
+
+/// The directory that holds `path`. A bare file name means the current directory.
+fn parent_dir(path: &Path) -> &Path {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    }
+}
+
+/// Creates `dir` with any missing parents. If this call creates the outermost of them, that
+/// directory's entry in its own parent is synced too, so the new directories survive a crash.
+fn create_data_dir(dir: &Path) -> io::Result<()> {
+    let outermost_created = dir
+        .ancestors()
+        .filter(|ancestor| !ancestor.as_os_str().is_empty())
+        .take_while(|ancestor| !ancestor.exists())
+        .last()
+        .map(Path::to_path_buf);
+    std::fs::create_dir_all(dir)?;
+    if let Some(created) = outermost_created {
+        sync_dir(parent_dir(&created))?;
+    }
+    Ok(())
+}
+
+/// Syncs a directory, so the entries created or linked in it survive a crash. Only Unix lets a
+/// directory be synced, so elsewhere this does nothing.
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::fs::File::open(dir)?.sync_all()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        Ok(())
     }
 }
 
@@ -175,6 +220,18 @@ mod tests {
     use tempfile::tempdir;
 
     use super::{KEY_FILE, MasterKey, MasterKeyError};
+
+    #[test]
+    fn load_or_create_makes_missing_data_dirs() {
+        let root = tempdir().expect("temp dir");
+        let data_dir = root.path().join("nested").join("data");
+        let created = MasterKey::load_or_create(&data_dir, None).expect("create under new dirs");
+        assert!(data_dir.join(KEY_FILE).is_file());
+
+        let loaded = MasterKey::load_or_create(&data_dir, None).expect("load the new key");
+        let sealed = created.seal(b"x");
+        assert_eq!(loaded.open(&sealed).expect("open"), b"x".to_vec());
+    }
 
     #[test]
     fn concurrent_creators_agree_on_one_key() {

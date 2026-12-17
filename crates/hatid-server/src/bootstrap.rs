@@ -1,9 +1,9 @@
 //! First-run bootstrap: makes sure the default tenant, its signing key, the admin group and the CLI
 //! client exist, and mints a one-hour setup link while no administrator exists.
 //!
-//! Every step checks before it writes, so a restart changes nothing that already exists. Startup
-//! refusals come before any write: a locked issuer, and stored keys that the master key cannot
-//! open. Two bootstraps may run at once against one database. The conditional writes in the store
+//! Every step checks before it writes, so a restart changes nothing that already exists. A locked
+//! issuer refuses first. The stored keys must open with the master key before the issuer can
+//! move. Two bootstraps may run at once against one database. The conditional writes in the store
 //! make the racing steps converge on one tenant and one initial key.
 
 use std::fmt;
@@ -106,22 +106,19 @@ pub async fn run(
         None => create_default_tenant(store, issuer).await?,
     };
 
-    // Refusals come first, so a failed startup leaves the issuer as it was. Stored keys must open
-    // with this master key, and a locked issuer must not change.
+    // A locked issuer refuses first. Then the keys must be in place and must open with this master
+    // key. Only after that may the issuer move, so a failed startup leaves the issuer as it was.
     refuse_locked_change(&tenant, issuer)?;
-    if !store.active_signing_keys(&tenant.id).await?.is_empty() {
-        Keyring::load(store, master, tenant.id.clone()).await?;
-    }
-    let tenant = reconcile_issuer(store, tenant, issuer).await?;
-
     if store.active_signing_keys(&tenant.id).await?.is_empty() {
-        // Atomic in the store, so a racing bootstrap cannot add a second initial key.
+        // Atomic in the store, so a racing bootstrap cannot add a second initial key. Whichever
+        // key ends up stored, the load below checks it.
         store
             .add_signing_key_if_none(generate_es256(master, tenant.id.clone()))
             .await?;
     }
     // Loading proves every active key opens with this master key and matches its public half.
     Keyring::load(store, master, tenant.id.clone()).await?;
+    let tenant = reconcile_issuer(store, tenant, issuer).await?;
 
     store.ensure_group(&tenant.id, ADMINS_GROUP).await?;
     ensure_cli_client(store, &tenant.id).await?;
@@ -256,6 +253,7 @@ fn json_array(items: &[&str]) -> String {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::fmt::Write as _;
     use std::path::Path;
 
     use base64::Engine as _;
@@ -268,8 +266,8 @@ mod tests {
 
     use crate::config::Config;
     use crate::crypto::master_key::MasterKey;
-    use crate::crypto::signing::Keyring;
-    use crate::store::{DynStore, NewUser, SecretHash, connect};
+    use crate::crypto::signing::{Keyring, generate_es256};
+    use crate::store::{DynStore, NewUser, SecretHash, SigningKeyRow, connect};
 
     use super::{Bootstrap, BootstrapError, mint_setup_link, run};
 
@@ -596,6 +594,68 @@ mod tests {
             link.as_str()
                 .starts_with("https://other.example/setup?token="),
             "{link}"
+        );
+    }
+
+    /// Makes every insert into `signing_keys` first store `rival` and then skip the insert itself,
+    /// as if a racing bootstrap had won the first-key insert. The trigger's own insert does not
+    /// fire the trigger again, so the rival row lands and the outer insert reports no new row.
+    async fn install_rival_key_trigger(database_url: &str, rival: &SigningKeyRow) {
+        let mut sealed = String::new();
+        for byte in &rival.sealed_private_key {
+            write!(sealed, "{byte:02X}").expect("writing to a String cannot fail");
+        }
+        let jwk = rival.public_jwk_json.replace('\'', "''");
+        let sql = format!(
+            "CREATE TRIGGER rival_key_wins BEFORE INSERT ON signing_keys BEGIN \
+             INSERT INTO signing_keys (kid, tenant_id, alg, sealed_private_key, public_jwk_json, \
+             created_at, retired_at) \
+             SELECT '{kid}', NEW.tenant_id, NEW.alg, X'{sealed}', '{jwk}', NEW.created_at, NULL; \
+             SELECT RAISE(IGNORE); \
+             END",
+            kid = rival.kid,
+        );
+        let pool = SqlitePool::connect(database_url)
+            .await
+            .expect("second connection");
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .execute(&pool)
+            .await
+            .expect("install the rival trigger");
+    }
+
+    #[tokio::test]
+    async fn racing_first_key_from_another_master_key_leaves_the_issuer_alone() {
+        // The tenant exists with no keys. A rival bootstrap stores its key, sealed with a different
+        // master key, between this bootstrap's check and its insert. The issuer change must not
+        // happen, because the stored keys cannot be opened.
+        let dir = tempdir().expect("temp dir");
+        let cfg = config(dir.path(), None);
+        let (store, master) = open(&cfg).await;
+        let tenant = store
+            .create_tenant("default", "http://localhost:8080")
+            .await
+            .expect("tenant without keys");
+
+        let other =
+            MasterKey::load_or_create(dir.path(), Some(STANDARD.encode([9u8; 32]).as_str()))
+                .expect("another master key");
+        let rival = generate_es256(&other, tenant.id.clone());
+        install_rival_key_trigger(&cfg.database_url, &rival).await;
+
+        let moved = config(dir.path(), Some("https://other.example"));
+        let err = run(&store, &master, &moved)
+            .await
+            .expect_err("a key the master key cannot open must fail startup");
+        assert!(matches!(err, BootstrapError::Signing(_)), "{err:?}");
+        assert_eq!(
+            store
+                .default_tenant()
+                .await
+                .expect("query")
+                .expect("tenant")
+                .issuer,
+            "http://localhost:8080"
         );
     }
 

@@ -700,10 +700,16 @@ impl Store for PgStore {
     }
 
     async fn add_signing_key_if_none(&self, key: SigningKeyRow) -> Result<bool, StoreError> {
+        // The session may default to a stricter level, such as REPEATABLE READ, whose snapshot
+        // would predate a commit made while this statement waits. So READ COMMITTED is set first,
+        // before any query in the transaction takes a snapshot.
         // Concurrent inserts for one tenant wait on this transaction-scoped advisory lock, so
         // each sees the other's committed key. Under READ COMMITTED the bare statement alone
         // would not be enough.
         let mut tx = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .execute(&mut *tx)
+            .await?;
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
             .bind(key.tenant_id.0.to_string())
             .execute(&mut *tx)

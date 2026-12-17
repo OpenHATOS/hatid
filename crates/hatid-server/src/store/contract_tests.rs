@@ -573,14 +573,10 @@ async fn sqlite_store() -> Option<DynStore> {
     Some(Arc::new(store))
 }
 
-/// A fresh PostgreSQL schema for one test, or `None` when no test server is configured.
-async fn postgres_store() -> Option<DynStore> {
-    let Ok(url) = std::env::var("HATID_TEST_POSTGRES_URL") else {
-        eprintln!("skipping PostgreSQL contract tests: HATID_TEST_POSTGRES_URL is not set");
-        return None;
-    };
+/// Creates a fresh PostgreSQL schema for one test and returns its name.
+async fn create_postgres_schema(url: &str) -> String {
     let schema = format!("t_{}", Uuid::new_v4().simple());
-    let mut admin = PgConnection::connect(&url)
+    let mut admin = PgConnection::connect(url)
         .await
         .expect("connect to test PostgreSQL");
     // `schema` is `t_` plus a UUID generated just above, so it cannot carry SQL.
@@ -588,6 +584,16 @@ async fn postgres_store() -> Option<DynStore> {
         .execute(&mut admin)
         .await
         .expect("create test schema");
+    schema
+}
+
+/// A fresh PostgreSQL schema for one test, or `None` when no test server is configured.
+async fn postgres_store() -> Option<DynStore> {
+    let Ok(url) = std::env::var("HATID_TEST_POSTGRES_URL") else {
+        eprintln!("skipping PostgreSQL contract tests: HATID_TEST_POSTGRES_URL is not set");
+        return None;
+    };
+    let schema = create_postgres_schema(&url).await;
 
     let options = PgConnectOptions::from_str(&url)
         .expect("valid test PostgreSQL URL")
@@ -716,6 +722,88 @@ macro_rules! contract_cases {
             }
         )+
     };
+}
+
+/// The first-key insert must not inherit a REPEATABLE READ default from the session. Under that
+/// level its snapshot can predate a rival's commit, and it would then add a second initial key.
+#[tokio::test]
+async fn postgres_first_key_insert_ignores_a_repeatable_read_default() {
+    let Ok(url) = std::env::var("HATID_TEST_POSTGRES_URL") else {
+        eprintln!("skipping PostgreSQL isolation test: HATID_TEST_POSTGRES_URL is not set");
+        return;
+    };
+    let schema = create_postgres_schema(&url).await;
+    let options = PgConnectOptions::from_str(&url)
+        .expect("valid test PostgreSQL URL")
+        .options([
+            ("search_path", schema.as_str()),
+            ("default_transaction_isolation", "repeatable read"),
+        ]);
+    let store: DynStore = Arc::new(
+        super::postgres::PgStore::connect_with(options.clone())
+            .await
+            .expect("open PostgreSQL store"),
+    );
+    let tenant = new_tenant(&store, "default").await;
+
+    // A rival holds the tenant's first-key lock, has inserted its key, and has not committed.
+    let mut rival = PgConnection::connect_with(&options)
+        .await
+        .expect("rival connection");
+    let mut rival_tx = rival.begin().await.expect("begin rival transaction");
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(tenant.id.0.to_string())
+        .execute(&mut *rival_tx)
+        .await
+        .expect("rival takes the lock");
+    let rival_key = signing_key(&tenant.id, "kid-rival");
+    sqlx::query(
+        "INSERT INTO signing_keys (kid, tenant_id, alg, sealed_private_key, public_jwk_json, \
+         created_at, retired_at) VALUES ($1, $2, $3, $4, $5, $6, $7)",
+    )
+    .bind(rival_key.kid)
+    .bind(rival_key.tenant_id.0)
+    .bind(rival_key.alg)
+    .bind(rival_key.sealed_private_key)
+    .bind(rival_key.public_jwk_json)
+    .bind(rival_key.created_at)
+    .bind(rival_key.retired_at)
+    .execute(&mut *rival_tx)
+    .await
+    .expect("rival inserts its key");
+
+    let racer = {
+        let store = store.clone();
+        let ours = signing_key(&tenant.id, "kid-ours");
+        tokio::spawn(async move { store.add_signing_key_if_none(ours).await })
+    };
+    // Commit only once the store's insert is queued behind the rival's lock.
+    let mut queued = false;
+    for _ in 0..5_000 {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' \
+             AND query LIKE '%pg_advisory_xact_lock%'",
+        )
+        .fetch_one(&mut *rival_tx)
+        .await
+        .expect("read activity");
+        if waiting > 0 {
+            queued = true;
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(queued, "the store's insert never queued behind the lock");
+    rival_tx.commit().await.expect("commit rival");
+
+    let inserted = racer.await.expect("racer task").expect("store insert");
+    assert!(!inserted, "a key already exists, so no second initial key");
+    let keys = store
+        .active_signing_keys(&tenant.id)
+        .await
+        .expect("list keys");
+    let kids: Vec<&str> = keys.iter().map(|key| key.kid.as_str()).collect();
+    assert_eq!(kids, ["kid-rival"]);
 }
 
 mod sqlite {

@@ -102,23 +102,37 @@ impl Keyring {
         Ok(jsonwebtoken::encode(&header, claims, &key.encoding)?)
     }
 
-    /// Verifies an ES256 JWT against the key its `kid` names. The signature, the algorithm and
-    /// `exp` are checked with no clock leeway. `iss` must be a string equal to `issuer`. When
-    /// `audience` is given, `aud` must be present and, as a string or an array, include it.
+    /// Verifies an ES256 JWT against the key its `kid` names. The library checks the signature and
+    /// the algorithm. `exp` must be a whole number of seconds strictly after the current time, with
+    /// no leeway. `iss` must be a string equal to `issuer`. `aud`, when present, must be a string or
+    /// an array of strings, and when `audience` is given it must be among them.
     ///
-    /// The issuer and audience checks are made here on the decoded object. The library's own
-    /// checks accept missing or null claims and arrays, so they are not relied on for these.
+    /// `exp`, `iss` and `aud` are checked here on the decoded object. The library accepts `exp`
+    /// equal to the current second, and it accepts missing or null claims and arrays for `iss`, so
+    /// those checks are not relied on.
     ///
     /// # Errors
     ///
     /// Returns [`SigningError::UnknownKey`] if the `kid` is absent or unknown,
-    /// [`SigningError::InvalidClaims`] if `iss` or `aud` fails, and [`SigningError::Jwt`] if
-    /// the signature, `exp`, or the claims' shape fails.
+    /// [`SigningError::InvalidClaims`] if `exp`, `iss` or `aud` fails, and [`SigningError::Jwt`] if
+    /// the signature, the algorithm, a required claim or the claims' shape fails.
     pub fn verify<C: DeserializeOwned>(
         &self,
         token: &str,
         issuer: &str,
         audience: Option<&str>,
+    ) -> Result<C, SigningError> {
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        self.verify_at(token, issuer, audience, now)
+    }
+
+    /// [`Keyring::verify`] with the current time given as `now`, in Unix seconds.
+    fn verify_at<C: DeserializeOwned>(
+        &self,
+        token: &str,
+        issuer: &str,
+        audience: Option<&str>,
+        now: i64,
     ) -> Result<C, SigningError> {
         let header = jsonwebtoken::decode_header(token)?;
         let kid = header.kid.ok_or(SigningError::UnknownKey)?;
@@ -130,28 +144,31 @@ impl Keyring {
 
         let mut validation = Validation::new(Algorithm::ES256);
         validation.leeway = 0;
+        // Expiry is checked below, because the library refuses only once `exp` is in the past.
+        validation.validate_exp = false;
         validation.set_required_spec_claims(&["exp"]);
         validation.validate_aud = false;
         let claims = jsonwebtoken::decode::<Value>(token, &key.decoding, &validation)?.claims;
 
+        let exp = claims
+            .get("exp")
+            .and_then(Value::as_i64)
+            .ok_or(SigningError::InvalidClaims(
+                "exp must be a whole number of seconds",
+            ))?;
+        if exp <= now {
+            return Err(SigningError::InvalidClaims("token has expired"));
+        }
         if claims.get("iss").and_then(Value::as_str) != Some(issuer) {
             return Err(SigningError::InvalidClaims(
                 "iss must be a string equal to the issuer",
             ));
         }
-        if let Some(audience) = audience {
-            let included = match claims.get("aud") {
-                Some(Value::String(aud)) => aud == audience,
-                Some(Value::Array(items)) => {
-                    items.iter().any(|item| item.as_str() == Some(audience))
-                }
-                _ => false,
-            };
-            if !included {
-                return Err(SigningError::InvalidClaims(
-                    "aud must include the expected audience",
-                ));
-            }
+        let audiences = audiences(claims.get("aud"))?;
+        if audience.is_some_and(|expected| !audiences.contains(&expected)) {
+            return Err(SigningError::InvalidClaims(
+                "aud must include the expected audience",
+            ));
         }
         serde_json::from_value(claims)
             .map_err(|_| SigningError::InvalidClaims("claims do not match the expected type"))
@@ -163,6 +180,21 @@ impl Keyring {
         let keys: Vec<serde_json::Value> =
             self.keys.iter().map(|key| key.public_jwk.clone()).collect();
         json!({ "keys": keys })
+    }
+}
+
+/// The audiences in an `aud` claim. A string is one audience. An array must hold only strings, so a
+/// mixed-type array is refused whether or not an audience is expected.
+fn audiences(aud: Option<&Value>) -> Result<Vec<&str>, SigningError> {
+    const SHAPE: &str = "aud must be a string or an array of strings";
+    match aud {
+        None => Ok(Vec::new()),
+        Some(Value::String(one)) => Ok(vec![one.as_str()]),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|item| item.as_str().ok_or(SigningError::InvalidClaims(SHAPE)))
+            .collect(),
+        Some(_) => Err(SigningError::InvalidClaims(SHAPE)),
     }
 }
 
@@ -258,7 +290,7 @@ pub fn generate_es256(master: &MasterKey, tenant: TenantId) -> SigningKeyRow {
 #[cfg(test)]
 mod tests {
     use serde::{Deserialize, Serialize};
-    use serde_json::json;
+    use serde_json::{Value, json};
     use tempfile::{TempDir, tempdir};
 
     use crate::crypto::master_key::MasterKey;
@@ -388,11 +420,13 @@ mod tests {
         assert_eq!(header.kid.as_deref(), Some(kid.as_str()));
     }
 
-    /// A claims type with every field optional, so the verifier alone must enforce presence.
+    /// A claims type with every field optional, so the verifier alone must enforce presence. `iss`
+    /// and `aud` are raw values, so an array or a mixed-type list reaches the verifier instead of
+    /// failing to decode.
     #[derive(Debug, Deserialize)]
     struct Loose {
-        iss: Option<String>,
-        aud: Option<String>,
+        iss: Option<Value>,
+        aud: Option<Value>,
         sub: Option<String>,
     }
 
@@ -419,8 +453,8 @@ mod tests {
         let claims: Loose = ring
             .verify(&token, "https://id.example", Some("hatid-cli"))
             .expect("complete token verifies");
-        assert_eq!(claims.iss.as_deref(), Some("https://id.example"));
-        assert_eq!(claims.aud.as_deref(), Some("hatid-cli"));
+        assert_eq!(claims.iss, Some(json!("https://id.example")));
+        assert_eq!(claims.aud, Some(json!("hatid-cli")));
         assert_eq!(claims.sub.as_deref(), Some("u"));
 
         let no_aud = ring
@@ -445,10 +479,6 @@ mod tests {
                 json!({"iss": null, "aud": "hatid-cli", "sub": "u", "exp": now + 600}),
             ),
             (
-                "iss as an array containing the issuer",
-                json!({"iss": [issuer], "aud": "hatid-cli", "sub": "u", "exp": now + 600}),
-            ),
-            (
                 "wrong aud",
                 json!({"iss": issuer, "aud": "other-client", "sub": "u", "exp": now + 600}),
             ),
@@ -470,6 +500,86 @@ mod tests {
             let result = ring.verify::<Loose>(&token, issuer, Some("hatid-cli"));
             assert!(result.is_err(), "{name} must be rejected");
         }
+    }
+
+    #[tokio::test]
+    async fn verifier_refuses_an_issuer_array_itself() {
+        let (_dir, _store, _master, _tenant, ring) = ring_with_one_key().await;
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        let token = ring
+            .sign(&json!({"iss": ["https://id.example"], "aud": "hatid-cli", "sub": "u", "exp": now + 600}))
+            .expect("sign");
+
+        let err = ring
+            .verify::<Loose>(&token, "https://id.example", Some("hatid-cli"))
+            .expect_err("an issuer array is not the issuer");
+        assert!(
+            matches!(
+                err,
+                SigningError::InvalidClaims("iss must be a string equal to the issuer")
+            ),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn exp_equal_to_now_is_already_expired() {
+        let (_dir, _store, _master, _tenant, ring) = ring_with_one_key().await;
+        let issuer = "https://id.example";
+        let now = 1_900_000_000_i64;
+        let token_expiring_at = |exp: i64| {
+            ring.sign(&json!({"iss": issuer, "aud": "hatid-cli", "sub": "u", "exp": exp}))
+                .expect("sign")
+        };
+
+        let err = ring
+            .verify_at::<Loose>(&token_expiring_at(now), issuer, Some("hatid-cli"), now)
+            .expect_err("exp equal to the current second is expired");
+        assert!(
+            matches!(err, SigningError::InvalidClaims("token has expired")),
+            "{err:?}"
+        );
+        ring.verify_at::<Loose>(&token_expiring_at(now + 1), issuer, Some("hatid-cli"), now)
+            .expect("one second of life left is still valid");
+        assert!(
+            ring.verify_at::<Loose>(&token_expiring_at(now - 1), issuer, Some("hatid-cli"), now)
+                .is_err(),
+            "exp one second in the past is expired"
+        );
+    }
+
+    #[tokio::test]
+    async fn audience_array_must_hold_only_strings() {
+        let (_dir, _store, _master, _tenant, ring) = ring_with_one_key().await;
+        let issuer = "https://id.example";
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        let with_aud = |aud: Value| {
+            ring.sign(&json!({"iss": issuer, "aud": aud, "sub": "u", "exp": now + 600}))
+                .expect("sign")
+        };
+
+        ring.verify::<Loose>(
+            &with_aud(json!(["other-client", "hatid-cli"])),
+            issuer,
+            Some("hatid-cli"),
+        )
+        .expect("a multi-audience token verifies for each listed audience");
+
+        let mixed = with_aud(json!(["hatid-cli", 7]));
+        assert!(
+            matches!(
+                ring.verify::<Loose>(&mixed, issuer, Some("hatid-cli")),
+                Err(SigningError::InvalidClaims(_))
+            ),
+            "a mixed-type audience array is malformed"
+        );
+        assert!(
+            matches!(
+                ring.verify::<Loose>(&mixed, issuer, None),
+                Err(SigningError::InvalidClaims(_))
+            ),
+            "a mixed-type audience array is malformed even when no audience is expected"
+        );
     }
 
     #[tokio::test]
