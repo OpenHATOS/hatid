@@ -24,6 +24,8 @@ undocumented_unsafe_blocks = "warn"
 [workspace.dependencies]
 # CLI
 clap = { version = "4", features = ["derive", "env"] }
+comfy-table = "8"
+open = "5"
 # Shared types
 serde = { version = "1", features = ["derive"] }
 time = { version = "0.3", features = ["serde", "formatting", "parsing"] }
@@ -56,6 +58,7 @@ rand = "0.10"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
 # Test fixtures and async test runtime
+assert_cmd = "2"
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "net", "rt", "io-util", "time"] }
 # HTTP: the test server's client (test-only) and the client library's token and admin calls
