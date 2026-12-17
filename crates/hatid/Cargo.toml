@@ -45,7 +45,7 @@ url = { workspace = true, optional = true }
 
 # Owner checks on token directories: the effective user ID, through a safe API.
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["process"], optional = true }
+rustix = { version = "1", features = ["fs", "process"], optional = true }
 
 [dev-dependencies]
 serde_json.workspace = true

@@ -20,12 +20,15 @@
 //!
 //! # Platforms
 //!
-//! On Unix, files are written `0600`, and a missing token directory is created `0700`. An existing
-//! token directory must be a real directory (not a symbolic link) owned by the current user and not
-//! writable by group or others; [`FileStore::save`] refuses anything else before writing. Parents
-//! of the token directory are not checked. Other platforms have no equivalent that this crate can
-//! set, so [`FileStore::save`] returns [`ClientError::PermissionsUnavailable`] there, rather than
-//! writing a file that inherits the directory's access list. Loading and deleting still work.
+//! On Unix, each file store operation opens the token directory once and checks that handle: it
+//! must be a real directory (not a symbolic link), owned by the current user, and not writable by
+//! group or others. Every later step (reading, the temporary file, the rename, removal) works
+//! through that handle and never through the path again, so a directory replaced after the check
+//! is not followed. A missing directory is created `0700`, and files are written `0600`. Parents
+//! of the token directory are opened by path and not checked. Other platforms have no equivalent
+//! that this crate can set, so [`FileStore::save`] returns [`ClientError::PermissionsUnavailable`]
+//! there, rather than writing a file that inherits the directory's access list. Loading and
+//! deleting still work.
 //!
 //! The keyring is used only where the `keyring` crate has a native store (Linux, the BSDs, macOS,
 //! iOS and Windows). Elsewhere it would fall back to an in-memory mock, so every keyring operation
@@ -35,7 +38,6 @@
 //! from an async task that other work depends on.
 
 use std::fs;
-use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -196,150 +198,294 @@ impl FileStore {
         Self { dir: dir.into() }
     }
 
-    /// The file for `profile`. The name is one normal path component, checked after joining.
-    fn path(&self, profile: &str) -> Result<PathBuf, ClientError> {
+    /// The file name for `profile`, checked to be one normal path component.
+    fn file_name(profile: &str) -> Result<String, ClientError> {
         validate_profile(profile)?;
         let name = format!("{profile}.json");
         let mut parts = Path::new(&name).components();
         match (parts.next(), parts.next()) {
-            (Some(Component::Normal(_)), None) => Ok(self.dir.join(name)),
+            (Some(Component::Normal(_)), None) => Ok(name),
             _ => Err(ClientError::InvalidProfile(profile.to_owned())),
         }
     }
 }
 
 impl TokenStore for FileStore {
+    #[cfg(unix)]
     fn load(&self, profile: &str) -> Result<Option<TokenSet>, ClientError> {
-        match fs::read(self.path(profile)?) {
+        let name = Self::file_name(profile)?;
+        let Some(dir) = TokenDir::open(&self.dir, false)? else {
+            return Ok(None);
+        };
+        match dir.read(std::ffi::OsStr::new(&name))? {
+            Some(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+            None => Ok(None),
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn load(&self, profile: &str) -> Result<Option<TokenSet>, ClientError> {
+        match fs::read(self.dir.join(Self::file_name(profile)?)) {
             Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
-            Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(err) => Err(err.into()),
         }
     }
 
+    #[cfg(unix)]
     fn save(&self, profile: &str, ts: &TokenSet) -> Result<(), ClientError> {
-        let target = self.path(profile)?;
+        let name = Self::file_name(profile)?;
         let json = serde_json::to_vec(ts)?;
-        save_private(&self.dir, &target, &json)
+        let dir = TokenDir::open(&self.dir, true)?
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
+        // The temporary name is random, and `write_atomic` never reuses a name that exists.
+        let temp = format!(".save-{}.tmp", random_token());
+        dir.write_atomic(
+            std::ffi::OsStr::new(&temp),
+            std::ffi::OsStr::new(&name),
+            &json,
+        )
     }
 
+    #[cfg(not(unix))]
+    fn save(&self, profile: &str, _ts: &TokenSet) -> Result<(), ClientError> {
+        // Validate first, so an invalid name is reported as such on every platform.
+        Self::file_name(profile)?;
+        Err(ClientError::PermissionsUnavailable)
+    }
+
+    #[cfg(unix)]
     fn delete(&self, profile: &str) -> Result<(), ClientError> {
-        match fs::remove_file(self.path(profile)?) {
+        let name = Self::file_name(profile)?;
+        let Some(dir) = TokenDir::open(&self.dir, false)? else {
+            return Ok(());
+        };
+        dir.remove(std::ffi::OsStr::new(&name))
+    }
+
+    #[cfg(not(unix))]
+    fn delete(&self, profile: &str) -> Result<(), ClientError> {
+        match fs::remove_file(self.dir.join(Self::file_name(profile)?)) {
             Ok(()) => Ok(()),
-            Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(err) => Err(err.into()),
         }
     }
 }
 
-/// Replaces `target` with `json`, owner-only, through a temporary file in the same directory.
+/// A token directory, opened and checked through a handle.
 ///
-/// The directory must pass [`prepare_token_dir`]. The temporary name is random, so no predictable
-/// name is ever followed or truncated.
+/// Each operation opens the directory afresh with [`TokenDir::open`], and then does everything
+/// through that handle. The leaf is opened with `O_NOFOLLOW`, and temporary files, renames and
+/// removals are relative to the handle. A directory replaced by a link after an earlier call is
+/// refused by the next call, and a replacement between the check and the use cannot redirect the
+/// use, because the use never resolves the path again.
 #[cfg(unix)]
-fn save_private(dir: &Path, target: &Path, json: &[u8]) -> Result<(), ClientError> {
-    prepare_token_dir(dir)?;
-    let temp = dir.join(format!(".save-{}.tmp", random_token()));
-    save_via(&temp, target, json)
+struct TokenDir {
+    fd: rustix::fd::OwnedFd,
+    /// The path as the caller gave it, for error messages.
+    path: String,
 }
 
-/// Writes `json` to `temp`, then renames `temp` over `target`.
-///
-/// `temp` is created with `create_new`. If that fails, nothing is removed, because the path was
-/// not created by this call and belongs to someone else. Once this call has created it, every
-/// later failure removes it again.
 #[cfg(unix)]
-fn save_via(temp: &Path, target: &Path, json: &[u8]) -> Result<(), ClientError> {
-    let mut file = create_new_private(temp)?;
-    let written = write_and_sync(&mut file, json).and_then(|()| fs::rename(temp, target));
-    drop(file);
-    if written.is_err() {
-        let _ = fs::remove_file(temp);
+impl TokenDir {
+    /// Opens and checks the token directory at `path`. With `create`, a missing directory is made
+    /// owner-only. Without it, a missing directory gives `None`.
+    ///
+    /// Only the final component is held to the owner-only rule. Its parent is opened by path, so
+    /// the parent may be a link or a directory another user owns.
+    fn open(path: &Path, create: bool) -> Result<Option<Self>, ClientError> {
+        let (parent, leaf) = split_leaf(path)?;
+        let Some(parent) = open_parent(parent, create)? else {
+            return Ok(None);
+        };
+        let Some((fd, created)) = open_leaf(&parent, leaf, path, create)? else {
+            return Ok(None);
+        };
+        let dir = Self {
+            fd,
+            path: path.display().to_string(),
+        };
+        dir.check(created)?;
+        Ok(Some(dir))
     }
-    written.map_err(ClientError::from)
-}
 
-/// Creates a file that did not exist, and sets its mode to `0600` on the open handle.
-///
-/// The umask can only remove bits from the creation mode, so a restrictive umask could leave the
-/// owner without read or write. Setting the mode explicitly prevents that.
-#[cfg(unix)]
-fn create_new_private(path: &Path) -> std::io::Result<fs::File> {
-    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
-    let file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)?;
-    if let Err(err) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
-        // This call created the file, so it may remove it.
-        drop(file);
-        let _ = fs::remove_file(path);
-        return Err(err);
+    /// Checks the open directory: a directory, owned by the effective user, and not writable by
+    /// group or others. A directory this call created is then set to `0700` on the open handle,
+    /// which the umask cannot widen.
+    fn check(&self, created: bool) -> Result<(), ClientError> {
+        use rustix::fs::{FileType, Mode, fchmod, fstat};
+        let stat = fstat(&self.fd).map_err(std::io::Error::from)?;
+        let problem = if !FileType::from_raw_mode(stat.st_mode).is_dir() {
+            "it is not a directory"
+        } else if stat.st_uid != rustix::process::geteuid().as_raw() {
+            "it is not owned by the current user"
+        } else if stat.st_mode & 0o022 != 0 {
+            "group or others can write to it"
+        } else {
+            if created {
+                fchmod(&self.fd, Mode::RWXU).map_err(std::io::Error::from)?;
+            }
+            return Ok(());
+        };
+        Err(ClientError::UntrustedTokenDirectory {
+            path: self.path.clone(),
+            reason: problem,
+        })
     }
-    Ok(file)
-}
 
-#[cfg(unix)]
-fn write_and_sync(file: &mut fs::File, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write as _;
-    file.write_all(bytes)?;
-    file.sync_all()
-}
+    /// The contents of the file `name`, or `None` when there is none. A symbolic link is an error.
+    fn read(&self, name: &std::ffi::OsStr) -> Result<Option<Vec<u8>>, ClientError> {
+        use rustix::fs::{Mode, OFlags, openat};
+        use std::io::Read as _;
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let fd = match openat(&self.fd, name, flags, Mode::empty()) {
+            Ok(fd) => fd,
+            Err(err) if err == rustix::io::Errno::NOENT => return Ok(None),
+            Err(err) => return Err(std::io::Error::from(err).into()),
+        };
+        let mut bytes = Vec::new();
+        fs::File::from(fd).read_to_end(&mut bytes)?;
+        Ok(Some(bytes))
+    }
 
-/// Makes sure `dir` can hold token files. A missing directory is created owner-only (`0700`); an
-/// existing one must pass [`trusted_dir`]. Missing parents are created with the ordinary mode and
-/// are not checked: only the token directory itself is held to the owner-only rule.
-#[cfg(unix)]
-fn prepare_token_dir(dir: &Path) -> Result<(), ClientError> {
-    use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
-    match fs::symlink_metadata(dir) {
-        Ok(meta) => trusted_dir(dir, &meta),
-        Err(err) if err.kind() == ErrorKind::NotFound => {
-            if let Some(parent) = dir.parent().filter(|parent| !parent.as_os_str().is_empty()) {
-                fs::create_dir_all(parent)?;
-            }
-            match fs::DirBuilder::new().mode(0o700).create(dir) {
-                Ok(()) => {}
-                // Another writer created it first, so judge what is there now.
-                Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
-                Err(err) => return Err(err.into()),
-            }
-            trusted_dir(dir, &fs::symlink_metadata(dir)?)?;
-            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
-            Ok(())
+    /// Removes the file `name`. A missing file is not an error.
+    fn remove(&self, name: &std::ffi::OsStr) -> Result<(), ClientError> {
+        use rustix::fs::{AtFlags, unlinkat};
+        match unlinkat(&self.fd, name, AtFlags::empty()) {
+            Ok(()) => Ok(()),
+            Err(err) if err == rustix::io::Errno::NOENT => Ok(()),
+            Err(err) => Err(std::io::Error::from(err).into()),
         }
-        Err(err) => Err(err.into()),
+    }
+
+    /// Writes `bytes` as the file `target`, owner-only and atomically. The bytes go first to
+    /// `temp`, which must not exist: it is created exclusively and never follows a link. The file
+    /// is then renamed over `target`. If `temp` already exists, nothing is removed or changed.
+    /// Once this call has created `temp`, any later failure removes it.
+    fn write_atomic(
+        &self,
+        temp: &std::ffi::OsStr,
+        target: &std::ffi::OsStr,
+        bytes: &[u8],
+    ) -> Result<(), ClientError> {
+        use rustix::fs::{AtFlags, Mode, OFlags, fchmod, openat, renameat, unlinkat};
+        use std::io::Write as _;
+        let owner_only = Mode::RUSR | Mode::WUSR;
+        let flags =
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let fd = openat(&self.fd, temp, flags, owner_only).map_err(std::io::Error::from)?;
+
+        // This call created `temp`, so it is the only one that may remove it.
+        let mut file = fs::File::from(fd);
+        let written: std::io::Result<()> = (|| {
+            fchmod(&file, owner_only).map_err(std::io::Error::from)?;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            renameat(&self.fd, temp, &self.fd, target).map_err(std::io::Error::from)
+        })();
+        drop(file);
+        if let Err(err) = written {
+            let _ = unlinkat(&self.fd, temp, AtFlags::empty());
+            return Err(err.into());
+        }
+        Ok(())
     }
 }
 
-/// Refuses a directory that is not a real directory owned by the effective user, or that group or
-/// others can write to. A symbolic link is refused even when it points at a good directory.
+/// Splits a token directory path into the directory to open by path and the final name to open
+/// relative to it. Trailing separators and `.` components are normalized away, so `link`, `link/`
+/// and `link/.` all name `link`. A final `..`, or no final name at all, is refused.
 #[cfg(unix)]
-fn trusted_dir(dir: &Path, meta: &fs::Metadata) -> Result<(), ClientError> {
-    use std::os::unix::fs::MetadataExt as _;
-    let problem = if meta.file_type().is_symlink() {
-        "it is a symbolic link"
-    } else if !meta.is_dir() {
-        "it is not a directory"
-    } else if meta.uid() != rustix::process::geteuid().as_raw() {
-        "it is not owned by the current user"
-    } else if meta.mode() & 0o022 != 0 {
-        "group or others can write to it"
-    } else {
-        return Ok(());
+fn split_leaf(path: &Path) -> Result<(&Path, &std::ffi::OsStr), ClientError> {
+    let untrusted = |reason: &'static str| ClientError::UntrustedTokenDirectory {
+        path: path.display().to_string(),
+        reason,
     };
-    Err(ClientError::UntrustedTokenDirectory {
-        path: dir.display().to_string(),
-        reason: problem,
-    })
+    let leaf = match path.components().next_back() {
+        Some(Component::Normal(leaf)) => leaf,
+        Some(Component::ParentDir) => return Err(untrusted("its last component is '..'")),
+        _ => return Err(untrusted("it has no final name")),
+    };
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    Ok((parent, leaf))
 }
 
-/// Without owner-only permissions this platform cannot keep a token file private, so saving
-/// refuses before anything is written.
-#[cfg(not(unix))]
-fn save_private(_dir: &Path, _target: &Path, _json: &[u8]) -> Result<(), ClientError> {
-    Err(ClientError::PermissionsUnavailable)
+/// Opens the directory that holds the token directory. With `create`, it is made first, with the
+/// ordinary mode. Without it, a missing parent gives `None`.
+#[cfg(unix)]
+fn open_parent(parent: &Path, create: bool) -> Result<Option<rustix::fd::OwnedFd>, ClientError> {
+    use rustix::fs::{Mode, OFlags};
+    if create {
+        fs::create_dir_all(parent)?;
+    }
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    match rustix::fs::open(parent, flags, Mode::empty()) {
+        Ok(fd) => Ok(Some(fd)),
+        Err(err) if err == rustix::io::Errno::NOENT => Ok(None),
+        Err(err) => Err(std::io::Error::from(err).into()),
+    }
+}
+
+/// Opens the token directory's final component relative to its parent, without following a link.
+/// With `create`, a missing one is made owner-only first. Returns the handle and whether this call
+/// made the directory. A missing directory without `create` gives `None`.
+#[cfg(unix)]
+fn open_leaf(
+    parent: &rustix::fd::OwnedFd,
+    leaf: &std::ffi::OsStr,
+    shown: &Path,
+    create: bool,
+) -> Result<Option<(rustix::fd::OwnedFd, bool)>, ClientError> {
+    use rustix::fs::{Mode, OFlags, mkdirat, openat};
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    match openat(parent, leaf, flags, Mode::empty()) {
+        Ok(fd) => return Ok(Some((fd, false))),
+        Err(err) if err == rustix::io::Errno::NOENT && !create => return Ok(None),
+        Err(err) if err == rustix::io::Errno::NOENT => {}
+        Err(err) => return Err(leaf_error(parent, leaf, shown, err)),
+    }
+    let created = match mkdirat(parent, leaf, Mode::RWXU) {
+        Ok(()) => true,
+        // Another writer created it first, so judge what is there now.
+        Err(err) if err == rustix::io::Errno::EXIST => false,
+        Err(err) => return Err(std::io::Error::from(err).into()),
+    };
+    let fd = openat(parent, leaf, flags, Mode::empty())
+        .map_err(|err| leaf_error(parent, leaf, shown, err))?;
+    Ok(Some((fd, created)))
+}
+
+/// The error for a token directory that could not be opened as a directory without following a
+/// link. Linux reports a symbolic link as `ELOOP` for `O_NOFOLLOW` and as `ENOTDIR` when
+/// `O_DIRECTORY` is also set, so `ENOTDIR` is checked against the entry itself. Other failures are
+/// I/O errors.
+#[cfg(unix)]
+fn leaf_error(
+    parent: &rustix::fd::OwnedFd,
+    leaf: &std::ffi::OsStr,
+    shown: &Path,
+    err: rustix::io::Errno,
+) -> ClientError {
+    use rustix::fs::{AtFlags, FileType, statat};
+    let is_link = err == rustix::io::Errno::LOOP
+        || (err == rustix::io::Errno::NOTDIR
+            && statat(parent, leaf, AtFlags::SYMLINK_NOFOLLOW)
+                .is_ok_and(|stat| FileType::from_raw_mode(stat.st_mode).is_symlink()));
+    let reason = if is_link {
+        "it is a symbolic link"
+    } else if err == rustix::io::Errno::NOTDIR {
+        "it is not a directory"
+    } else {
+        return std::io::Error::from(err).into();
+    };
+    ClientError::UntrustedTokenDirectory {
+        path: shown.display().to_string(),
+        reason,
+    }
 }
 
 /// The store the chosen policy returns when a file store has no directory to live in.
@@ -661,6 +807,116 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_symlink_leaf_is_refused_in_every_path_form_and_by_every_operation() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let real = root.path().join("real");
+        owner_only_dir(&real);
+        let link = root.path().join("link");
+        symlink(&real, &link).expect("symlink");
+
+        let forms = [
+            link.clone(),
+            PathBuf::from(format!("{}/", link.display())),
+            PathBuf::from(format!("{}/.", link.display())),
+        ];
+        for form in forms {
+            let store = FileStore::new(&form);
+            let refusals = [
+                store.save("work", &sample()),
+                store.load("work").map(|_| ()),
+                store.delete("work"),
+            ];
+            for result in refusals {
+                let err = result.expect_err(&form.display().to_string());
+                assert!(
+                    matches!(
+                        err,
+                        ClientError::UntrustedTokenDirectory {
+                            reason: "it is a symbolic link",
+                            ..
+                        }
+                    ),
+                    "{}: {err:?}",
+                    form.display()
+                );
+            }
+        }
+        assert!(
+            fs::read_dir(&real).expect("list").next().is_none(),
+            "nothing was written through any form of the link"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_swapped_for_a_link_after_construction_is_refused_and_its_target_untouched() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let dir = root.path().join("tokens");
+        let store = FileStore::new(&dir);
+        store.save("work", &sample()).expect("the first save works");
+
+        // Another owner-only directory, which the swap will point at.
+        let victim = root.path().join("victim");
+        owner_only_dir(&victim);
+        fs::rename(&dir, root.path().join("tokens.moved")).expect("move the real directory");
+        symlink(&victim, &dir).expect("swap in a link");
+
+        let refusals = [
+            store.save("work", &sample()),
+            store.load("work").map(|_| ()),
+            store.delete("work"),
+        ];
+        for result in refusals {
+            let err = result.expect_err("the swapped directory is refused");
+            assert!(
+                matches!(
+                    err,
+                    ClientError::UntrustedTokenDirectory {
+                        reason: "it is a symbolic link",
+                        ..
+                    }
+                ),
+                "{err:?}"
+            );
+        }
+        assert!(
+            fs::read_dir(&victim).expect("list").next().is_none(),
+            "the link's target was not written"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_token_directory_path_must_end_in_a_name() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let parent = root.path().join("real");
+        owner_only_dir(&parent);
+        for (form, reason) in [
+            (
+                format!("{}/..", parent.display()),
+                "its last component is '..'",
+            ),
+            ("/".to_owned(), "it has no final name"),
+            (".".to_owned(), "it has no final name"),
+        ] {
+            let err = FileStore::new(&form)
+                .save("work", &sample())
+                .expect_err(&form);
+            assert!(
+                matches!(&err, ClientError::UntrustedTokenDirectory { reason: got, .. } if *got == reason),
+                "{form}: {err:?}"
+            );
+        }
+        assert!(
+            fs::read_dir(&parent).expect("list").next().is_none(),
+            "nothing was written"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_token_directory_that_others_can_write_to_is_refused() {
         use std::os::unix::fs::PermissionsExt as _;
         let root = tempfile::tempdir().expect("a temporary directory");
@@ -710,18 +966,26 @@ mod tests {
         owner_only_dir(&dir);
         let taken = dir.join(".save-taken.tmp");
         fs::write(&taken, "someone else's file").expect("a foreign file");
-        let target = dir.join("work.json");
 
-        let err = save_via(&taken, &target, b"{}").expect_err("the name is taken");
+        let handle = TokenDir::open(&dir, false)
+            .expect("the directory opens")
+            .expect("it exists");
+        let err = handle
+            .write_atomic(
+                std::ffi::OsStr::new(".save-taken.tmp"),
+                std::ffi::OsStr::new("work.json"),
+                b"{}",
+            )
+            .expect_err("the name is taken");
         assert!(
-            matches!(err, ClientError::Io(ref io) if io.kind() == ErrorKind::AlreadyExists),
+            matches!(err, ClientError::Io(ref io) if io.kind() == std::io::ErrorKind::AlreadyExists),
             "{err:?}"
         );
         assert_eq!(
             fs::read_to_string(&taken).expect("the foreign file is still there"),
             "someone else's file"
         );
-        assert!(!target.exists(), "nothing was saved");
+        assert!(!dir.join("work.json").exists(), "nothing was saved");
     }
 
     #[test]
