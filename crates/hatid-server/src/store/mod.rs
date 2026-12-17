@@ -415,6 +415,14 @@ pub trait Store: Send + Sync {
 
     /// Stores an in-flight WebAuthn ceremony.
     async fn put_ceremony(&self, ceremony: CeremonyRow) -> Result<(), StoreError>;
+    /// Deletes at most `limit` of the tenant's ceremonies that expired at or before `at`, and
+    /// returns how many it deleted. Live ceremonies are never touched.
+    async fn delete_expired_ceremonies(
+        &self,
+        tenant: &TenantId,
+        at: OffsetDateTime,
+        limit: u32,
+    ) -> Result<u64, StoreError>;
     /// Deletes the ceremony and returns it. Returns `None` if it is missing or expired.
     async fn take_ceremony(
         &self,
@@ -431,12 +439,16 @@ pub trait Store: Send + Sync {
         id_hash: &SecretHash,
     ) -> Result<Option<SessionRow>, StoreError>;
 
-    /// Stores a setup token by its hash.
+    /// Stores a setup token by its hash. An `automatic` token is one that startup minted while no
+    /// administrator existed. It completes setup only while the issuer is still unlocked. A
+    /// deliberate recovery token (`automatic` false) may also complete setup after the issuer is
+    /// locked.
     async fn create_setup_token(
         &self,
         tenant: &TenantId,
         token_hash: &SecretHash,
         expires_at: OffsetDateTime,
+        automatic: bool,
     ) -> Result<(), StoreError>;
     /// Marks the setup token used. Returns `true` only for the first valid use.
     async fn consume_setup_token(
@@ -455,7 +467,10 @@ pub trait Store: Send + Sync {
     /// unexpired, creates the user with the passkey's `user_id`, adds the user to the admin group,
     /// stores the passkey, locks the issuer, and appends the audit event. Any failure rolls back
     /// all of it, so the setup token stays usable. Returns `None` with nothing written when the
-    /// token is spent or expired.
+    /// token is spent or expired, when the tenant's stored issuer is not
+    /// [`BootstrapCompletion::expected_issuer`], or when the token is automatic and the issuer is
+    /// already locked. The conditional issuer lock is the serialization point for concurrent
+    /// completions and issuer changes.
     async fn complete_bootstrap(
         &self,
         tenant: &TenantId,
@@ -555,8 +570,9 @@ pub struct CodeBinding<'a> {
     pub client_id: &'a str,
     /// The redirect URI the request carries.
     pub redirect_uri: &'a str,
-    /// The S256 challenge the request's verifier produces. `None` matches only a code issued without
-    /// a challenge.
+    /// The S256 challenge the request's verifier produces. It must equal the code's stored
+    /// challenge exactly: `None` matches only a code issued without a challenge, and a challenge
+    /// never matches such a code.
     pub challenge: Option<&'a str>,
 }
 
@@ -591,6 +607,9 @@ pub struct AuditRow {
 /// Everything first-run setup writes, applied as one unit by [`Store::complete_bootstrap`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BootstrapCompletion {
+    /// The issuer the completing process verified the passkey against. Setup commits only while
+    /// the tenant still stores exactly this issuer.
+    pub expected_issuer: String,
     /// Login name for the administrator, unique within the tenant.
     pub username: String,
     /// Human-readable name, if one was given.

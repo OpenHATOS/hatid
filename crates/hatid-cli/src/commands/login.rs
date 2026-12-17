@@ -11,7 +11,7 @@ use url::Url;
 use super::print_json;
 use crate::binding;
 use crate::lock::StateLock;
-use crate::profile::{self, ConfigError};
+use crate::profile::{self, ConfigError, StoreKind};
 use crate::{Context, Failure};
 
 /// The scopes the command-line client asks for, the admin scope included.
@@ -53,7 +53,14 @@ pub async fn run(ctx: &Context, server: &str) -> Result<(), Failure> {
                 .to_owned(),
         ));
     }
-    commit_sign_in(&*ctx.store, &ctx.hatid_dir, &ctx.profile, &tokens, &issuer)?;
+    commit_sign_in(
+        &*ctx.store,
+        &ctx.hatid_dir,
+        &ctx.profile,
+        &tokens,
+        &issuer,
+        ctx.store_kind,
+    )?;
 
     if ctx.json {
         print_json(&SignedIn {
@@ -66,7 +73,8 @@ pub async fn run(ctx: &Context, server: &str) -> Result<(), Failure> {
     }
 }
 
-/// Stores a sign-in and the server it came from, as one change under the state lock.
+/// Stores a sign-in in `store`, and the server and store kind it belongs to in the configuration,
+/// as one change under the state lock.
 ///
 /// The configuration is read first, so a malformed file is refused before anything is written. If
 /// writing the configuration fails, the previous sign-in is put back, and the failure is reported.
@@ -77,6 +85,7 @@ pub fn commit_sign_in(
     profile_name: &str,
     tokens: &TokenSet,
     server: &Url,
+    kind: StoreKind,
 ) -> Result<(), Failure> {
     let _lock = StateLock::acquire(hatid_dir)?;
     let config_file = profile::config_file(hatid_dir);
@@ -84,7 +93,7 @@ pub fn commit_sign_in(
 
     let previous = store.load(profile_name)?;
     store.save(profile_name, tokens)?;
-    match profile::save_server(&config_file, profile_name, server) {
+    match profile::save_profile(&config_file, profile_name, server, kind) {
         Ok(()) => Ok(()),
         Err(cause) => Err(restore(store, profile_name, previous, &cause)),
     }
@@ -131,6 +140,31 @@ mod tests {
     }
 
     #[test]
+    fn a_login_records_the_store_kind_with_the_profile() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let hatid_dir = root.path().join("hatid");
+        let store = FileStore::new(hatid_dir.join("tokens"));
+
+        commit_sign_in(
+            &store,
+            &hatid_dir,
+            "default",
+            &tokens("new"),
+            &url("http://localhost:8080"),
+            StoreKind::File,
+        )
+        .expect("the sign-in is stored");
+
+        let config = profile::load(&profile::config_file(&hatid_dir)).expect("read the config");
+        assert_eq!(
+            profile::store_for(&config, "default"),
+            Some(StoreKind::File)
+        );
+        let text = std::fs::read_to_string(profile::config_file(&hatid_dir)).expect("read");
+        assert!(text.contains("store = \"file\""), "{text}");
+    }
+
+    #[test]
     fn a_malformed_configuration_is_refused_before_anything_is_written() {
         let root = tempfile::tempdir().expect("a temporary directory");
         let hatid_dir = root.path().join("hatid");
@@ -145,6 +179,7 @@ mod tests {
             "default",
             &tokens("new"),
             &url("http://localhost:8080"),
+            StoreKind::File,
         );
 
         assert!(result.is_err());
@@ -171,6 +206,7 @@ mod tests {
             "default",
             &old,
             &url("http://localhost:8080"),
+            StoreKind::File,
         )
         .expect("the first sign-in is stored");
 
@@ -184,6 +220,7 @@ mod tests {
             "default",
             &tokens("new"),
             &url("https://other.example"),
+            StoreKind::File,
         );
         std::fs::set_permissions(&hatid_dir, std::fs::Permissions::from_mode(0o700))
             .expect("restore the directory's permissions");

@@ -58,6 +58,13 @@ pub enum BuildError {
     /// The issuer cannot be used as a passkey relying party.
     #[error("the issuer cannot be used for passkeys: {0}")]
     Passkeys(#[from] WebauthnError),
+    /// The issuer URL has a path. The server serves its endpoints, forms and assets at the root,
+    /// so the issuer must be an origin with no path.
+    #[error(
+        "the issuer must be an origin with no path, such as https://id.example.org, because the \
+         server serves every endpoint at the root; remove the path from the issuer and restart"
+    )]
+    IssuerHasPath,
     /// The issuer host is an IP address. Browsers reject IP addresses as passkey hosts, even on
     /// loopback, so passkey sign-in needs a domain name or `localhost`.
     #[error(
@@ -70,8 +77,8 @@ pub enum BuildError {
 /// Opens the store, runs bootstrap, and loads the keys. Returns the shared state and the
 /// bootstrap report, which carries the setup link while no administrator exists.
 ///
-/// The passkey relying party is checked before the store is opened, so an issuer that cannot host
-/// passkeys fails without writing anything.
+/// The issuer is checked before the store is opened, so an issuer with a path, or one that cannot
+/// host passkeys, fails without writing anything.
 ///
 /// # Errors
 ///
@@ -124,9 +131,13 @@ pub async fn build_app_with_state(
     Ok((web::router(state.clone()), boot, state))
 }
 
-/// The passkey relying party for the configured issuer. Browsers accept only domain names, so an
-/// IP-literal issuer is refused here, with an error that says how to fix it.
+/// The passkey relying party for the configured issuer. The issuer must have no path, and browsers
+/// accept only domain names, so a path or an IP-literal issuer is refused here, with an error that
+/// says how to fix it.
 fn passkey_relying_party(config: &Config) -> Result<Webauthn, BuildError> {
+    if config.issuer.path() != "/" {
+        return Err(BuildError::IssuerHasPath);
+    }
     if config.issuer.domain().is_none() && config.issuer.host_str().is_some() {
         return Err(BuildError::IssuerIsIpAddress(
             config.issuer_str().to_owned(),

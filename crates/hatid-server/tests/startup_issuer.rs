@@ -47,6 +47,46 @@ async fn ip_literal_issuers_are_refused_before_anything_is_written() {
 }
 
 #[tokio::test]
+async fn issuer_paths_are_refused_before_anything_is_written() {
+    for issuer in [
+        "http://localhost:9000/base",
+        "http://localhost:9000/base/",
+        "http://localhost:9000/a/b",
+    ] {
+        let dir = tempfile::tempdir().expect("create a temporary data directory");
+        let config = config_for(dir.path(), issuer);
+        let master = MasterKey::load_or_create(&config.data_dir, None).expect("master key");
+
+        let Err(err) = build_app(config, master).await else {
+            panic!("{issuer} must not start: the server serves only at the root");
+        };
+        assert!(matches!(err, BuildError::IssuerHasPath), "{err}");
+        assert!(
+            err.to_string().contains("no path"),
+            "the error says how to fix the issuer: {err}"
+        );
+        assert!(
+            !err.to_string().contains("/base"),
+            "the error does not echo the issuer: {err}"
+        );
+        assert!(
+            !dir.path().join("hatid.db").exists(),
+            "the store was never opened, so no tenant, user or token rows exist"
+        );
+    }
+}
+
+#[tokio::test]
+async fn root_issuers_start_with_or_without_a_trailing_slash() {
+    for issuer in ["http://localhost:9000", "http://localhost:9000/"] {
+        let dir = tempfile::tempdir().expect("create a temporary data directory");
+        let config = config_for(dir.path(), issuer);
+        let master = MasterKey::load_or_create(&config.data_dir, None).expect("master key");
+        assert!(build_app(config, master).await.is_ok(), "{issuer} starts");
+    }
+}
+
+#[tokio::test]
 async fn localhost_issuer_starts() {
     let dir = tempfile::tempdir().expect("create a temporary data directory");
     let config = config_for(dir.path(), "http://localhost:9000");

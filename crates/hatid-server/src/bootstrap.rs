@@ -126,14 +126,15 @@ pub async fn run(
     let setup_link = if has_admin(store, &tenant.id).await? {
         None
     } else {
-        Some(issue_setup_link(store, &tenant.id, issuer).await?)
+        Some(issue_setup_link(store, &tenant.id, issuer, true).await?)
     };
     Ok(Bootstrap { tenant, setup_link })
 }
 
 /// Mints a fresh one-hour setup link on the default tenant's stored issuer, the same issuer its
 /// tokens carry. This is the local recovery path, so it works whether or not an administrator
-/// exists. It needs an existing default tenant, which [`run`] creates.
+/// exists. The token is a deliberate recovery token, not an automatic startup token, so it still
+/// completes setup after the issuer is locked. It needs an existing default tenant, which [`run`] creates.
 ///
 /// # Errors
 ///
@@ -144,7 +145,7 @@ pub async fn mint_setup_link(store: &DynStore) -> Result<Url, BootstrapError> {
         .default_tenant()
         .await?
         .ok_or(BootstrapError::NotBootstrapped)?;
-    issue_setup_link(store, &tenant.id, &tenant.issuer).await
+    issue_setup_link(store, &tenant.id, &tenant.issuer, false).await
 }
 
 /// Creates the default tenant with the configured issuer. If a racing bootstrap created it first,
@@ -232,6 +233,7 @@ async fn issue_setup_link(
     store: &DynStore,
     tenant: &TenantId,
     issuer: &str,
+    automatic: bool,
 ) -> Result<Url, BootstrapError> {
     let mut bytes = [0u8; 32];
     rand::fill(&mut bytes[..]);
@@ -241,6 +243,7 @@ async fn issue_setup_link(
             tenant,
             &SecretHash::of(&token),
             crate::store::now() + SETUP_TOKEN_TTL,
+            automatic,
         )
         .await?;
     Ok(Url::parse(&format!("{issuer}/setup?token={token}"))?)
@@ -721,6 +724,69 @@ mod tests {
                 .await
                 .expect("peek")
         );
+    }
+
+    /// A restart before enrollment mints a second automatic link. After the first link creates the
+    /// administrator, the earlier-printed second link is dead, and a deliberate recovery link still
+    /// completes setup. Startup links are automatic and `mint_setup_link` links are not.
+    #[tokio::test]
+    async fn automatic_links_die_with_the_first_admin_but_recovery_links_do_not() {
+        use crate::store::{BootstrapCompletion, PasskeyRow};
+        use hatid::UserId;
+        use uuid::Uuid;
+
+        let dir = tempdir().expect("temp dir");
+        let cfg = config(dir.path(), None);
+        let (store, master) = open(&cfg).await;
+        let first = run(&store, &master, &cfg).await.expect("first start");
+        let second = run(&store, &master, &cfg).await.expect("restart");
+        let tenant = first.tenant.id.clone();
+        let link_1 = first.setup_link.expect("first link");
+        let link_2 = second.setup_link.expect("second link");
+
+        let completion = |name: &str| BootstrapCompletion {
+            expected_issuer: cfg.issuer_str().to_owned(),
+            username: name.to_owned(),
+            display_name: None,
+            passkey: PasskeyRow {
+                id: Uuid::new_v4(),
+                user_id: UserId(Uuid::new_v4()),
+                credential_id: format!("cred-{name}"),
+                passkey_json: "{}".to_owned(),
+                name: "test".to_owned(),
+                created_at: crate::store::now(),
+                last_used_at: None,
+            },
+            admin_group: ADMINS_GROUP.to_owned(),
+            audit_action: "admin.bootstrap".to_owned(),
+            audit_detail: serde_json::json!({}),
+        };
+        let finish = |link: &url::Url, name: &str| {
+            let hash = SecretHash::of(&token_param(link));
+            let completion = completion(name);
+            let store = store.clone();
+            let tenant = tenant.clone();
+            async move {
+                store
+                    .complete_bootstrap(&tenant, &hash, completion)
+                    .await
+                    .expect("complete")
+            }
+        };
+
+        assert!(finish(&link_1, "alice").await.is_some());
+        assert!(
+            finish(&link_2, "mallory").await.is_none(),
+            "the earlier automatic link is dead once an administrator exists"
+        );
+        assert_eq!(store.count_users(&tenant).await.expect("count"), 1);
+
+        let recovery = mint_setup_link(&store).await.expect("recovery link");
+        assert!(
+            finish(&recovery, "bob").await.is_some(),
+            "a deliberate recovery link works after bootstrap"
+        );
+        assert_eq!(store.count_users(&tenant).await.expect("count"), 2);
     }
 
     #[tokio::test]

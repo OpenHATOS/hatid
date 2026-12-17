@@ -73,6 +73,105 @@ impl Sandbox {
     }
 }
 
+/// A `hatid` command under this home that leaves the token store to the profile's recorded choice:
+/// `HATID_TOKEN_STORE` is not set.
+fn command_without_store_override(sandbox: &Sandbox, args: &[&str]) -> Command {
+    let mut command = sandbox.command(args);
+    command.env_remove("HATID_TOKEN_STORE");
+    command
+}
+
+/// Writes a configuration whose `profile` names `server` and records `store`.
+fn write_config_with_store(sandbox: &Sandbox, profile: &str, server: &str, store: &str) {
+    std::fs::create_dir_all(sandbox.hatid_dir()).expect("create the configuration directory");
+    std::fs::write(
+        sandbox.config_file(),
+        format!("[profiles.{profile}]\nserver = \"{server}\"\nstore = \"{store}\"\n"),
+    )
+    .expect("write the configuration");
+}
+
+/// A profile that recorded the file store keeps using it when the environment no longer forces it,
+/// so the keyring's availability cannot hide its tokens or its logout.
+#[test]
+fn a_profile_that_recorded_the_file_store_logs_out_from_files() {
+    let sandbox = Sandbox::new();
+    write_config_with_store(&sandbox, "default", "http://localhost:8080", "file");
+    sandbox
+        .token_store()
+        .save(
+            "default",
+            &synthetic_tokens(OffsetDateTime::now_utc() + TimeDuration::hours(1)),
+        )
+        .expect("store a sign-in");
+
+    let output = command_without_store_override(&sandbox, &["logout"])
+        .output()
+        .expect("run hatid");
+
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_text(&output));
+    assert_eq!(stdout_text(&output), "Signed out.\n");
+    assert!(
+        sandbox
+            .token_store()
+            .load("default")
+            .expect("read the store")
+            .is_none(),
+        "the recorded file store's tokens are gone"
+    );
+}
+
+/// A profile that recorded the keyring never reads or deletes file tokens. Whether the keyring
+/// works on this host or not, the file decoy stays, and a failed logout does not claim success.
+#[test]
+fn a_profile_that_recorded_the_keyring_never_uses_file_tokens() {
+    let sandbox = Sandbox::new();
+    // A name no other run uses, so a working keyring on this host sees nothing of the user's.
+    let profile = format!("keyring-recorded-{}", std::process::id());
+    write_config_with_store(&sandbox, &profile, "http://localhost:8080", "keyring");
+    let decoy = synthetic_tokens(OffsetDateTime::now_utc() + TimeDuration::hours(1));
+    sandbox
+        .token_store()
+        .save(&profile, &decoy)
+        .expect("store a file decoy");
+
+    let whoami = command_without_store_override(&sandbox, &["--profile", &profile, "whoami"])
+        .output()
+        .expect("run hatid");
+    assert!(
+        !whoami.status.success(),
+        "the file decoy must not sign the profile in"
+    );
+    assert_eq!(stdout_text(&whoami), "");
+    assert_no_secrets(&whoami, &decoy);
+
+    let logout = command_without_store_override(&sandbox, &["--profile", &profile, "logout"])
+        .output()
+        .expect("run hatid");
+    if logout.status.success() {
+        assert_eq!(
+            stdout_text(&logout),
+            "Signed out.\n",
+            "the keyring answered"
+        );
+    } else {
+        assert_eq!(logout.status.code(), Some(1), "{}", stderr_text(&logout));
+        assert_eq!(
+            stdout_text(&logout),
+            "",
+            "a failed logout must not print Signed out."
+        );
+    }
+    assert_eq!(
+        sandbox
+            .token_store()
+            .load(&profile)
+            .expect("read the decoy"),
+        Some(decoy),
+        "the file store was not touched"
+    );
+}
+
 /// Runs a command on a blocking thread, so the server in this process keeps serving meanwhile.
 async fn run(mut command: Command) -> Output {
     tokio::task::spawn_blocking(move || command.output().expect("run the hatid binary"))

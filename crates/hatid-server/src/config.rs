@@ -91,8 +91,11 @@ impl Config {
 
     /// Builds the configuration from defaults, then the optional TOML `file`, then `env`.
     ///
-    /// `env` is the `HATID_*` map supplied by the caller. This function never reads the
-    /// process environment.
+    /// `env` is the `HATID_*` map supplied by the caller, and this function reads no `HATID_*`
+    /// setting from the process environment. The default data directory is the exception: when
+    /// neither `env` nor `file` names one, it comes from the platform's data directory
+    /// (`dirs::data_dir`), which reads the process environment (such as `XDG_DATA_HOME` or
+    /// `HOME`).
     ///
     /// # Errors
     ///

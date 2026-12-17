@@ -23,6 +23,7 @@ Notes for a real deployment:
 
 - The default stack serves plain HTTP on loopback only. It is for local use. To reach it from other machines, put a TLS-terminating reverse proxy in front of it and set `HATID_ISSUER` to the public `https://` address. Do not publish the plain HTTP port broadly.
 - `HATID_ISSUER` is the URL users type, and it must match what the browser sees. Set it to your public `https://` address. Passkeys need HTTPS everywhere except `localhost`.
+- The issuer must be an origin with no path, such as `https://id.example.org`. The server serves every endpoint at the root, so it refuses to start with an issuer like `https://example.org/auth`. A reverse proxy must serve hatid at the root of its own host.
 - The issuer is locked when the first passkey is registered, so set it before setup.
 - To use another host port, set `HATID_PORT` and `HATID_ISSUER` together, for example `HATID_PORT=18080 HATID_ISSUER=http://localhost:18080`.
 - `down` keeps the volumes. The `hatid-data` volume holds the master key that seals your data; back it up. `down -v` deletes it.
@@ -35,7 +36,7 @@ Notes for a real deployment:
 
 ## Development
 
-You need the Rust toolchain (pinned by `rust-toolchain.toml`), [just](https://github.com/casey/just), and podman or docker for the PostgreSQL tests.
+You need the Rust toolchain (development tracks the stable channel in `rust-toolchain.toml`; the container build uses the preinstalled Rust 1.100.x toolchain), [just](https://github.com/casey/just), and podman or docker for the PostgreSQL tests.
 
 ```sh
 just check     # format check, clippy with zero warnings, tests

@@ -66,6 +66,8 @@ pub fn reports_non_resident(credential: &RegisterPublicKeyCredential) -> bool {
 
 /// How long a passkey ceremony may run from its start request to its finish request.
 const CEREMONY_TTL: Duration = Duration::minutes(5);
+/// The most abandoned ceremonies one start request reaps, so cleanup cost stays bounded.
+const CEREMONY_CLEANUP_BATCH: u32 = 100;
 
 /// Shown when a setup link is unknown, used, or past its hour.
 pub(crate) const SETUP_LINK_INVALID: &str = "This setup link is invalid or expired. Run hatid-server setup-link on the server to get a new one.";
@@ -217,6 +219,19 @@ pub(crate) async fn put_ceremony(
 ) -> Result<Uuid, ApiError> {
     let id = Uuid::new_v4();
     let state_json = serde_json::to_string(value).map_err(ApiError::internal)?;
+    // Abandoned ceremonies are never taken, so each start reaps a bounded batch of expired ones.
+    // A cleanup failure is logged and does not stop the new ceremony.
+    if let Err(err) = state
+        .store
+        .delete_expired_ceremonies(
+            &state.tenant.id,
+            crate::store::now(),
+            CEREMONY_CLEANUP_BATCH,
+        )
+        .await
+    {
+        tracing::warn!(error = %err, "cannot reap expired WebAuthn ceremonies");
+    }
     state
         .store
         .put_ceremony(CeremonyRow {

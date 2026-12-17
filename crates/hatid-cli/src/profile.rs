@@ -1,5 +1,6 @@
-//! The command-line client's configuration: the server each profile signs in to. The file holds no
-//! secrets. Tokens live in the token store, under the same profile name.
+//! The command-line client's configuration: the server each profile signs in to, and which token
+//! store holds its tokens. The file holds no secrets. Tokens live in that token store, under the
+//! same profile name.
 //!
 //! A save replaces the whole file at once: the new contents are written to a temporary file in the
 //! same directory and renamed over the configuration. A crash leaves the old file or the new one,
@@ -22,11 +23,25 @@ pub struct Config {
     pub profiles: BTreeMap<String, Entry>,
 }
 
+/// Which token store holds a profile's tokens. A login records the choice, so a later command uses
+/// the same store whatever the keyring's availability is by then.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StoreKind {
+    /// The OS credential store.
+    Keyring,
+    /// Files under the `hatid` directory.
+    File,
+}
+
 /// One profile's settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Entry {
     pub server: Url,
+    /// The store the profile's tokens live in. A profile written before this was recorded has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store: Option<StoreKind>,
 }
 
 /// Why the configuration could not be read or written.
@@ -34,10 +49,14 @@ pub struct Entry {
 pub enum ConfigError {
     #[error("cannot read {}: {source}", path.display())]
     Read { path: PathBuf, source: io::Error },
-    #[error("cannot parse {}: {source}", path.display())]
+    /// The file is not a valid configuration. Only the position is kept, never the file's text,
+    /// because a hand-edited file may hold something secret. `line` and `column` are 1-based, and
+    /// both are 0 when the parser gave no position.
+    #[error("cannot parse {}: invalid configuration at line {line}, column {column}", path.display())]
     Parse {
         path: PathBuf,
-        source: toml::de::Error,
+        line: usize,
+        column: usize,
     },
     #[error("cannot write {}: {source}", path.display())]
     Write { path: PathBuf, source: io::Error },
@@ -59,10 +78,7 @@ pub fn config_file(hatid_dir: &Path) -> PathBuf {
 /// [`ConfigError::Parse`] when its contents are not a valid configuration.
 pub fn load(path: &Path) -> Result<Config, ConfigError> {
     match fs::read_to_string(path) {
-        Ok(text) => toml::from_str(&text).map_err(|source| ConfigError::Parse {
-            path: path.to_owned(),
-            source,
-        }),
+        Ok(text) => toml::from_str(&text).map_err(|err| parse_error(path, &text, &err)),
         Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(Config::default()),
         Err(source) => Err(ConfigError::Read {
             path: path.to_owned(),
@@ -71,18 +87,41 @@ pub fn load(path: &Path) -> Result<Config, ConfigError> {
     }
 }
 
-/// Saves `server` for `profile`, keeping every other profile in the file. The caller holds the
-/// state lock.
+/// Turns a TOML parse failure into a position-only error. The document text and the parser's
+/// message, which can quote it, are dropped.
+fn parse_error(path: &Path, text: &str, err: &toml::de::Error) -> ConfigError {
+    let (line, column) = err.span().map_or((0, 0), |span| {
+        let before = text.get(..span.start).unwrap_or(text);
+        (
+            before.matches('\n').count() + 1,
+            before.rsplit('\n').next().unwrap_or("").chars().count() + 1,
+        )
+    });
+    ConfigError::Parse {
+        path: path.to_owned(),
+        line,
+        column,
+    }
+}
+
+/// Saves `server` and the token store `store` for `profile`, keeping every other profile in the
+/// file. The caller holds the state lock.
 ///
 /// # Errors
 /// Returns the read error when the existing file is unreadable or malformed (so it is not
 /// overwritten), and [`ConfigError::Write`] when the new file cannot be written in place.
-pub fn save_server(path: &Path, profile: &str, server: &Url) -> Result<(), ConfigError> {
+pub fn save_profile(
+    path: &Path,
+    profile: &str,
+    server: &Url,
+    store: StoreKind,
+) -> Result<(), ConfigError> {
     let mut config = load(path)?;
     config.profiles.insert(
         profile.to_owned(),
         Entry {
             server: server.clone(),
+            store: Some(store),
         },
     );
     let text = toml::to_string(&config)?;
@@ -131,6 +170,12 @@ fn create_private_new(path: &Path) -> io::Result<File> {
     options.open(path)
 }
 
+/// The token store the configuration records for a profile, if it records one.
+#[must_use]
+pub fn store_for(config: &Config, profile: &str) -> Option<StoreKind> {
+    config.profiles.get(profile).and_then(|entry| entry.store)
+}
+
 /// The server a profile signs in to, if the configuration names one.
 #[must_use]
 pub fn server_for<'a>(config: &'a Config, profile: &str) -> Option<&'a Url> {
@@ -166,8 +211,20 @@ mod tests {
     #[test]
     fn saving_a_server_keeps_the_other_profiles() {
         let (_dir, path) = scratch_file("config.toml");
-        save_server(&path, "default", &url("http://localhost:8080")).expect("save default");
-        save_server(&path, "work", &url("https://id.example.test")).expect("save work");
+        save_profile(
+            &path,
+            "default",
+            &url("http://localhost:8080"),
+            StoreKind::File,
+        )
+        .expect("save default");
+        save_profile(
+            &path,
+            "work",
+            &url("https://id.example.test"),
+            StoreKind::Keyring,
+        )
+        .expect("save work");
 
         let config = load(&path).expect("read the configuration");
         assert_eq!(
@@ -179,12 +236,68 @@ mod tests {
             Some("https://id.example.test/")
         );
         assert!(server_for(&config, "missing").is_none());
+        assert_eq!(store_for(&config, "default"), Some(StoreKind::File));
+        assert_eq!(store_for(&config, "work"), Some(StoreKind::Keyring));
+        assert_eq!(store_for(&config, "missing"), None);
+    }
+
+    #[test]
+    fn a_profile_without_a_store_is_legacy_and_still_loads() {
+        let (_dir, path) = scratch_file("config.toml");
+        fs::create_dir_all(path.parent().expect("a parent")).expect("create the directory");
+        fs::write(
+            &path,
+            "[profiles.default]\nserver = \"http://localhost:8080\"\n",
+        )
+        .expect("write a legacy file");
+
+        let config = load(&path).expect("a legacy profile loads");
+        assert_eq!(store_for(&config, "default"), None);
+    }
+
+    #[test]
+    fn a_parse_error_names_the_position_and_never_the_text() {
+        let (_dir, path) = scratch_file("config.toml");
+        fs::create_dir_all(path.parent().expect("a parent")).expect("create the directory");
+        fs::write(
+            &path,
+            "[profiles.default]\nserver = \"https://user:s3cret@id.example.test\"\nstore = = \"s3cret\"\n",
+        )
+        .expect("write a malformed file");
+
+        let err = load(&path).expect_err("the file is malformed");
+        assert!(
+            matches!(&err, ConfigError::Parse { line: 3, .. }),
+            "{err:?}"
+        );
+        for text in [err.to_string(), format!("{err:?}")] {
+            assert!(
+                !text.contains("s3cret"),
+                "the error quotes the file: {text}"
+            );
+            assert!(!text.contains("id.example.test"), "{text}");
+        }
+        let shown = err.to_string();
+        assert!(shown.contains(&path.display().to_string()), "{shown}");
+        assert!(shown.contains("line 3, column"), "{shown}");
+
+        // An unknown key and a bad value are positioned the same way, without their text.
+        fs::write(&path, "[profiles.default]\nsecret_key_s3cret = 1\n").expect("write");
+        let shown = load(&path).expect_err("unknown key").to_string();
+        assert!(!shown.contains("s3cret"), "{shown}");
+        assert!(shown.contains("line 2"), "{shown}");
     }
 
     #[test]
     fn the_file_uses_the_profile_table_layout() {
         let (_dir, path) = scratch_file("config.toml");
-        save_server(&path, "default", &url("http://localhost:8080")).expect("save");
+        save_profile(
+            &path,
+            "default",
+            &url("http://localhost:8080"),
+            StoreKind::File,
+        )
+        .expect("save");
 
         let text = fs::read_to_string(&path).expect("read the file");
         assert!(text.contains("[profiles.default]"), "{text}");
@@ -202,7 +315,12 @@ mod tests {
 
         assert!(matches!(load(&path), Err(ConfigError::Parse { .. })));
         assert!(matches!(
-            save_server(&path, "default", &url("http://localhost:8080")),
+            save_profile(
+                &path,
+                "default",
+                &url("http://localhost:8080"),
+                StoreKind::File
+            ),
             Err(ConfigError::Parse { .. })
         ));
         assert_eq!(
@@ -239,10 +357,11 @@ mod tests {
                 scope.spawn(move || {
                     for n in 0..20 {
                         let _lock = StateLock::acquire(hatid_dir).expect("take the state lock");
-                        save_server(
+                        save_profile(
                             path,
                             &format!("p{writer}-{n}"),
                             &url("http://localhost:8080"),
+                            StoreKind::File,
                         )
                         .expect("save a profile");
                     }

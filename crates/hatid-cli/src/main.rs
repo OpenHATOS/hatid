@@ -12,7 +12,9 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use hatid::client::{ClientError, FileStore, TokenStore, default_store};
+use hatid::client::{ClientError, FileStore, KeyringStore, TokenStore, keyring_available};
+
+use crate::profile::StoreKind;
 
 /// Command-line client for hatid.
 #[derive(Parser)]
@@ -91,29 +93,66 @@ pub struct Context {
     pub json: bool,
     pub hatid_dir: PathBuf,
     pub config_file: PathBuf,
+    /// Which store `store` is. A login records it in the configuration.
+    pub store_kind: StoreKind,
     pub store: Box<dyn TokenStore>,
 }
 
+/// Which token store a run uses.
+///
+/// - `HATID_TOKEN_STORE=file` forces the file store.
+/// - A login chooses once: the OS credential store if it works right now, otherwise the file store.
+///   It records the choice with the profile.
+/// - Any other command uses the store the profile recorded, and nothing else. It never probes and
+///   never falls back, so a keyring that is unavailable is an error instead of a view of another
+///   store's tokens. A profile with no recorded store predates this and is chosen like a login.
+fn choose_store_kind(
+    is_login: bool,
+    env_file: bool,
+    recorded: Option<StoreKind>,
+    keyring_works: impl FnOnce() -> bool,
+) -> StoreKind {
+    if env_file {
+        return StoreKind::File;
+    }
+    match recorded {
+        Some(kind) if !is_login => kind,
+        _ if keyring_works() => StoreKind::Keyring,
+        _ => StoreKind::File,
+    }
+}
+
+fn open_store(kind: StoreKind, hatid_dir: &std::path::Path) -> Box<dyn TokenStore> {
+    match kind {
+        StoreKind::Keyring => Box::new(KeyringStore),
+        StoreKind::File => Box::new(FileStore::new(hatid_dir.join("tokens"))),
+    }
+}
+
 impl Context {
-    /// The context for this run. `HATID_TOKEN_STORE=file` keeps tokens in a file under the
-    /// `hatid` directory. Otherwise the OS credential store is used, with a file fallback.
+    /// The context for this run, with the token store chosen by [`choose_store_kind`]. The
+    /// configuration is read first, so a malformed file stops the command before any token is
+    /// touched.
     fn new(cli: &Cli) -> Result<Self, Failure> {
         let config_dir = dirs::config_dir().ok_or_else(|| {
             Failure::Error("cannot determine the configuration directory".to_owned())
         })?;
         let hatid_dir = config_dir.join("hatid");
-        let store: Box<dyn TokenStore> =
-            if std::env::var("HATID_TOKEN_STORE").is_ok_and(|v| v == "file") {
-                Box::new(FileStore::new(hatid_dir.join("tokens")))
-            } else {
-                default_store()
-            };
+        let config_file = profile::config_file(&hatid_dir);
+        let config = profile::load(&config_file)?;
+        let kind = choose_store_kind(
+            matches!(cli.command, Command::Login { .. }),
+            std::env::var("HATID_TOKEN_STORE").is_ok_and(|v| v == "file"),
+            profile::store_for(&config, &cli.profile),
+            keyring_available,
+        );
         Ok(Self {
             profile: cli.profile.clone(),
             json: cli.json,
-            config_file: profile::config_file(&hatid_dir),
+            config_file,
+            store: open_store(kind, &hatid_dir),
+            store_kind: kind,
             hatid_dir,
-            store,
         })
     }
 }
@@ -149,6 +188,66 @@ async fn main() -> ExitCode {
         Err(Failure::Error(message)) => {
             eprintln!("error: {}", display::escape_control(&message));
             ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn probe(works: bool) -> impl FnOnce() -> bool {
+        move || works
+    }
+
+    #[test]
+    fn the_environment_forces_the_file_store_without_probing() {
+        for recorded in [None, Some(StoreKind::Keyring), Some(StoreKind::File)] {
+            for is_login in [true, false] {
+                let kind = choose_store_kind(is_login, true, recorded, || {
+                    panic!("the keyring is not probed when the file store is forced")
+                });
+                assert_eq!(kind, StoreKind::File);
+            }
+        }
+    }
+
+    #[test]
+    fn a_recorded_store_is_used_whatever_the_keyring_does() {
+        for works in [true, false] {
+            assert_eq!(
+                choose_store_kind(false, false, Some(StoreKind::File), probe(works)),
+                StoreKind::File,
+                "a file profile is not hidden by a keyring that works"
+            );
+            assert_eq!(
+                choose_store_kind(false, false, Some(StoreKind::Keyring), probe(works)),
+                StoreKind::Keyring,
+                "a keyring profile never falls back to files"
+            );
+        }
+        let kind = choose_store_kind(false, false, Some(StoreKind::File), || {
+            panic!("a recorded store is not probed")
+        });
+        assert_eq!(kind, StoreKind::File);
+    }
+
+    #[test]
+    fn a_login_and_a_legacy_profile_choose_by_probing() {
+        for (is_login, recorded) in [
+            (true, None),
+            (true, Some(StoreKind::File)),
+            (true, Some(StoreKind::Keyring)),
+            (false, None),
+        ] {
+            assert_eq!(
+                choose_store_kind(is_login, false, recorded, probe(true)),
+                StoreKind::Keyring
+            );
+            assert_eq!(
+                choose_store_kind(is_login, false, recorded, probe(false)),
+                StoreKind::File
+            );
         }
     }
 }

@@ -7,7 +7,7 @@ use axum::response::{IntoResponse, Redirect, Response};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use hatid::UserId;
-use time::Duration;
+use time::{Duration, OffsetDateTime};
 
 use crate::AppState;
 use crate::config::Config;
@@ -30,6 +30,9 @@ pub struct SessionUser {
     pub user_id: UserId,
     /// The user's login name.
     pub username: String,
+    /// When the session began, which is when the user authenticated. ID tokens report it as
+    /// `auth_time`.
+    pub auth_time: OffsetDateTime,
 }
 
 /// The session cookie's name for this configuration.
@@ -125,6 +128,7 @@ pub(crate) async fn current_user(
     Ok(Some(SessionUser {
         user_id: user.id,
         username: user.username,
+        auth_time: session.created_at,
     }))
 }
 

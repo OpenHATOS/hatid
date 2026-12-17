@@ -306,6 +306,16 @@ async fn authorization_code(
             }
             Some(s256(verifier))
         }
+        // A code issued without a challenge was not bound to any verifier. A verifier sent with it
+        // is a downgrade, so it is refused here, before anything is spent. Without a verifier, the
+        // code still redeems.
+        None if form
+            .code_verifier
+            .as_deref()
+            .is_some_and(|value| !value.is_empty()) =>
+        {
+            return Err(Failure::invalid_grant());
+        }
         None => None,
     };
 

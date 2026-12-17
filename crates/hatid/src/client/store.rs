@@ -741,12 +741,19 @@ fn keyring_round_trip() -> bool {
     stored.is_ok() && echoed && deleted.is_ok() && gone
 }
 
+/// Whether the OS credential store works right now, by the same probe [`default_store`] uses. A
+/// client that records which store a profile uses calls this once, when it first chooses.
+#[must_use]
+pub fn keyring_available() -> bool {
+    probe_within(PROBE_LIMIT, keyring_round_trip)
+}
+
 /// The store a command-line client should use. See the module documentation for the policy.
 ///
 /// Calling this creates and removes one probe entry in the OS credential store, if there is one.
 #[must_use]
 pub fn default_store() -> Box<dyn TokenStore> {
-    let keyring_works = probe_within(PROBE_LIMIT, keyring_round_trip);
+    let keyring_works = keyring_available();
     match select(keyring_works, dirs::config_dir()) {
         Selection::Keyring => Box::new(KeyringStore),
         Selection::File(dir) => Box::new(FileStore::new(dir)),

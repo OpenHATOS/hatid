@@ -151,7 +151,7 @@ pub async fn authorize(
             scope: granted.join(" "),
             nonce: params.first("nonce").map(str::to_owned),
             code_challenge: params.first("code_challenge").map(str::to_owned),
-            auth_time: issued_at,
+            auth_time: user.auth_time,
             expires_at: issued_at + AUTH_CODE_TTL,
             used_at: None,
         })

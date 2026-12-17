@@ -9,12 +9,13 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use common::*;
 use hatid::CLI_CLIENT_ID;
 use hatid::oidc::Discovery;
-use hatid_server::store::{ClientRow, NewUser, SecretHash};
+use hatid_server::store::{ClientRow, NewUser, SecretHash, SessionRow};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 use reqwest::StatusCode;
 use reqwest::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, LOCATION, WWW_AUTHENTICATE};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
+use time::{Duration, OffsetDateTime};
 use url::Url;
 
 /// The loopback redirect the CLI registers. Any port matches.
@@ -1025,6 +1026,151 @@ async fn openid_only_token_names_the_user_without_groups(backend: Backend) {
     assert!(info.body.get("groups").is_none(), "{}", info.body);
 }
 
+/// A confidential grant issued without PKCE refuses a verifier without spending the code, and
+/// still redeems when no verifier is sent.
+async fn confidential_code_without_pkce_refuses_a_verifier(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (admin, _passkey) = register_admin_with_passkey(&server, "alice").await;
+    register_grafana(&server).await;
+    let basic = format!("Basic {}", STANDARD.encode("grafana:s3cret"));
+    let code = grafana_code(&server, &admin).await;
+    let form = |verifier: Option<&'static str>| {
+        let mut pairs = vec![
+            ("grant_type", "authorization_code"),
+            ("code", code.as_str()),
+            ("redirect_uri", "https://grafana.example/login"),
+        ];
+        if let Some(verifier) = verifier {
+            pairs.push(("code_verifier", verifier));
+        }
+        pairs
+    };
+
+    let refused = post_form(&server, "/token", Some(&basic), &form(Some(VERIFIER))).await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{}", refused.body);
+    assert_eq!(refused.body["error"], "invalid_grant");
+
+    let redeemed = post_form(&server, "/token", Some(&basic), &form(None)).await;
+    assert_eq!(
+        redeemed.status,
+        StatusCode::OK,
+        "the refused request spent nothing: {}",
+        redeemed.body
+    );
+}
+
+/// The current time at microsecond precision, which both databases store exactly.
+fn now() -> OffsetDateTime {
+    let current = OffsetDateTime::now_utc();
+    current
+        .replace_nanosecond(current.microsecond() * 1_000)
+        .expect("a whole microsecond is a valid nanosecond")
+}
+
+/// Starts a session whose `created_at` is three days ago and returns a client that presents it.
+async fn old_session_client(server: &TestServer) -> (reqwest::Client, OffsetDateTime) {
+    let state = &server.app_state;
+    let user = state
+        .store
+        .list_users(&state.tenant.id)
+        .await
+        .expect("list users")
+        .into_iter()
+        .next()
+        .expect("the admin exists");
+    let started = now() - Duration::days(3);
+    let raw = "old-session-cookie-value";
+    state
+        .store
+        .create_session(SessionRow {
+            id_hash: SecretHash::of(raw),
+            tenant_id: state.tenant.id.clone(),
+            user_id: user.id,
+            created_at: started,
+            expires_at: now() + Duration::days(10),
+        })
+        .await
+        .expect("store the old session");
+    let cookie = format!(
+        "{}={raw}",
+        hatid_server::session::cookie_name(&state.config)
+    );
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        reqwest::header::COOKIE,
+        cookie.parse().expect("a cookie header"),
+    );
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .default_headers(headers)
+        .build()
+        .expect("build a client");
+    (client, started)
+}
+
+/// ID tokens report when the session began, not when the code was issued, and refresh keeps it.
+async fn id_token_auth_time_is_session_time(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let before = now();
+    let (fresh, _passkey) = register_admin_with_passkey(&server, "alice").await;
+
+    // A session that just began: auth_time is its creation time.
+    let code = authorize_code(&server, &fresh, VERIFIER).await;
+    let issued = redeem(&server, &code, VERIFIER).await;
+    assert_eq!(issued.status, StatusCode::OK, "{}", issued.body);
+    let claims =
+        verified_id_claims(&server, issued.body["id_token"].as_str().expect("ID token")).await;
+    let auth_time = claims["auth_time"]
+        .as_i64()
+        .expect("auth_time is an integer");
+    assert!(
+        (before.unix_timestamp()..=now().unix_timestamp()).contains(&auth_time),
+        "a new session authenticated just now: {auth_time}"
+    );
+
+    // A session from three days ago: both the first ID token and the refreshed one say so.
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let (old, started) = old_session_client(&server).await;
+    let code = authorize_code(&server, &old, VERIFIER).await;
+    let issued = redeem(&server, &code, VERIFIER).await;
+    assert_eq!(issued.status, StatusCode::OK, "{}", issued.body);
+    let claims =
+        verified_id_claims(&server, issued.body["id_token"].as_str().expect("ID token")).await;
+    assert_eq!(claims["auth_time"], started.unix_timestamp());
+    assert!(
+        claims["iat"].as_i64().expect("iat") > started.unix_timestamp() + 86_400,
+        "the token was issued long after the authentication"
+    );
+
+    let refresh = issued.body["refresh_token"]
+        .as_str()
+        .expect("refresh token");
+    let refreshed = post_form(
+        &server,
+        "/token",
+        None,
+        &[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh),
+            ("client_id", CLI_CLIENT_ID),
+        ],
+    )
+    .await;
+    assert_eq!(refreshed.status, StatusCode::OK, "{}", refreshed.body);
+    let claims = verified_id_claims(
+        &server,
+        refreshed.body["id_token"]
+            .as_str()
+            .expect("refreshed ID token"),
+    )
+    .await;
+    assert_eq!(claims["auth_time"], started.unix_timestamp());
+}
+
 macro_rules! on_both_backends {
     ($($case:ident),+ $(,)?) => {
         mod sqlite {
@@ -1050,6 +1196,8 @@ macro_rules! on_both_backends {
 }
 
 on_both_backends!(
+    confidential_code_without_pkce_refuses_a_verifier,
+    id_token_auth_time_is_session_time,
     discovery_matches_issuer,
     auth_code_pkce_flow,
     code_reuse_and_bad_verifier,

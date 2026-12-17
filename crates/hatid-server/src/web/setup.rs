@@ -248,6 +248,7 @@ pub async fn finish(
             &state.tenant.id,
             &SecretHash::of(&request.token),
             BootstrapCompletion {
+                expected_issuer: state.config.issuer_str().to_owned(),
                 username: pending.username.clone(),
                 display_name: (!pending.display_name.is_empty())
                     .then(|| pending.display_name.clone()),

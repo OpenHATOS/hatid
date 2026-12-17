@@ -202,19 +202,42 @@ async fn audit_tx(
     Ok(())
 }
 
+/// Spends the setup token if it is unused and unexpired. Returns whether the token is an
+/// automatic startup token, or `None` when the token was not spendable.
 async fn consume_setup_token_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     tenant: Uuid,
     token_hash: &SecretHash,
     current: OffsetDateTime,
-) -> Result<bool, StoreError> {
-    let result = sqlx::query(
+) -> Result<Option<bool>, StoreError> {
+    let automatic: Option<bool> = sqlx::query_scalar(
         "UPDATE setup_tokens SET used_at = $1 WHERE tenant_id = $2 AND token_hash = $3 \
-         AND used_at IS NULL AND expires_at > $1",
+         AND used_at IS NULL AND expires_at > $1 RETURNING automatic",
     )
     .bind(current)
     .bind(tenant)
     .bind(token_hash.as_str())
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(automatic)
+}
+
+/// Locks the tenant's issuer, but only if it still equals `expected_issuer` and, for an automatic
+/// token, is still unlocked. The conditional update takes the tenant row lock, so it serializes
+/// concurrent setup completions and issuer changes. Returns `true` when this call locked the issuer.
+async fn lock_issuer_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tenant: Uuid,
+    expected_issuer: &str,
+    automatic: bool,
+) -> Result<bool, StoreError> {
+    let result = sqlx::query(
+        "UPDATE tenants SET issuer_locked = true WHERE id = $1 AND issuer = $2 \
+         AND (NOT issuer_locked OR NOT $3)",
+    )
+    .bind(tenant)
+    .bind(expected_issuer)
+    .bind(automatic)
     .execute(&mut **tx)
     .await?;
     Ok(result.rows_affected() == 1)
@@ -319,8 +342,8 @@ async fn insert_passkey_tx(
     Ok(())
 }
 
-/// Locks the issuer and appends the setup's audit event.
-async fn lock_and_audit_tx(
+/// Appends the setup's audit event.
+async fn setup_audit_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     tenant: Uuid,
     actor: Uuid,
@@ -328,10 +351,6 @@ async fn lock_and_audit_tx(
     detail: &serde_json::Value,
     current: OffsetDateTime,
 ) -> Result<(), StoreError> {
-    sqlx::query("UPDATE tenants SET issuer_locked = true WHERE id = $1")
-        .bind(tenant)
-        .execute(&mut **tx)
-        .await?;
     sqlx::query(
         "INSERT INTO audit_events (id, tenant_id, at, actor_principal_id, action, detail_json) \
          VALUES ($1, $2, $3, $4, $5, $6)",
@@ -465,13 +484,18 @@ impl Store for PgStore {
 
         // Every write runs on this transaction. Returning early drops it, which rolls back.
         let mut tx = self.pool.begin().await?;
-        if !consume_setup_token_tx(&mut tx, tenant.0, token_hash, current).await? {
+        let Some(automatic) =
+            consume_setup_token_tx(&mut tx, tenant.0, token_hash, current).await?
+        else {
+            return Ok(None);
+        };
+        if !lock_issuer_tx(&mut tx, tenant.0, &completion.expected_issuer, automatic).await? {
             return Ok(None);
         }
         insert_user_tx(&mut tx, &row).await?;
         join_admin_group_tx(&mut tx, tenant.0, user_id.0, &completion.admin_group).await?;
         insert_passkey_tx(&mut tx, tenant.0, user_id.0, &completion.passkey).await?;
-        lock_and_audit_tx(
+        setup_audit_tx(
             &mut tx,
             tenant.0,
             user_id.0,
@@ -727,6 +751,25 @@ impl Store for PgStore {
         Ok(())
     }
 
+    async fn delete_expired_ceremonies(
+        &self,
+        tenant: &TenantId,
+        at: OffsetDateTime,
+        limit: u32,
+    ) -> Result<u64, StoreError> {
+        let result = sqlx::query(
+            "DELETE FROM webauthn_ceremonies WHERE id IN (\
+             SELECT id FROM webauthn_ceremonies WHERE tenant_id = $1 AND expires_at <= $2 \
+             LIMIT $3 FOR UPDATE SKIP LOCKED)",
+        )
+        .bind(tenant.0)
+        .bind(at)
+        .bind(i64::from(limit))
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected())
+    }
+
     async fn take_ceremony(
         &self,
         tenant: &TenantId,
@@ -783,14 +826,16 @@ impl Store for PgStore {
         tenant: &TenantId,
         token_hash: &SecretHash,
         expires_at: OffsetDateTime,
+        automatic: bool,
     ) -> Result<(), StoreError> {
         sqlx::query(
-            "INSERT INTO setup_tokens (token_hash, tenant_id, expires_at, used_at) \
-             VALUES ($1, $2, $3, NULL)",
+            "INSERT INTO setup_tokens (token_hash, tenant_id, expires_at, used_at, automatic) \
+             VALUES ($1, $2, $3, NULL, $4)",
         )
         .bind(token_hash.as_str())
         .bind(tenant.0)
         .bind(expires_at)
+        .bind(automatic)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -942,7 +987,7 @@ impl Store for PgStore {
         let row = sqlx::query(
             "UPDATE auth_codes SET used_at = $1 WHERE tenant_id = $2 AND code_hash = $3 \
              AND used_at IS NULL AND expires_at > $1 AND client_id = $4 AND redirect_uri = $5 \
-             AND (code_challenge IS NULL OR code_challenge = $6) \
+             AND code_challenge IS NOT DISTINCT FROM $6 \
              RETURNING code_hash, tenant_id, client_id, user_id, redirect_uri, scope, nonce, \
              code_challenge, auth_time, expires_at, used_at",
         )

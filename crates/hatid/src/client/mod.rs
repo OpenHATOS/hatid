@@ -23,7 +23,7 @@ use url::Url;
 
 pub use admin::AdminClient;
 pub use login::{LoginOptions, login_loopback, refresh};
-pub use store::{FileStore, KeyringStore, TokenStore, default_store};
+pub use store::{FileStore, KeyringStore, TokenStore, default_store, keyring_available};
 
 /// A token set is refreshed when its access token expires within this many seconds.
 const REFRESH_MARGIN_SECS: i64 = 60;

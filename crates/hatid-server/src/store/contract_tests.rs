@@ -26,9 +26,11 @@ fn future() -> OffsetDateTime {
     now() + Duration::hours(1)
 }
 
+const ISSUER: &str = "https://issuer.example";
+
 async fn new_tenant(store: &DynStore, slug: &str) -> TenantRow {
     store
-        .create_tenant(slug, "https://issuer.example")
+        .create_tenant(slug, ISSUER)
         .await
         .expect("create tenant")
 }
@@ -424,7 +426,7 @@ async fn setup_token_single_use(store: DynStore) {
     let tenant = new_tenant(&store, "default").await;
     let hash = hash_secret("setup-1");
     store
-        .create_setup_token(&tenant.id, &hash, future())
+        .create_setup_token(&tenant.id, &hash, future(), true)
         .await
         .expect("create setup token");
 
@@ -458,7 +460,7 @@ async fn setup_token_expired(store: DynStore) {
     let tenant = new_tenant(&store, "default").await;
     let hash = hash_secret("setup-old");
     store
-        .create_setup_token(&tenant.id, &hash, past())
+        .create_setup_token(&tenant.id, &hash, past(), true)
         .await
         .expect("create setup token");
 
@@ -667,7 +669,7 @@ async fn secret_hash_rejects_malformed_digest(store: DynStore) {
     let parsed = SecretHash::from_hex(canonical.as_str()).expect("a canonical digest parses");
     assert_eq!(parsed, canonical);
     store
-        .create_setup_token(&tenant.id, &parsed, future())
+        .create_setup_token(&tenant.id, &parsed, future(), true)
         .await
         .expect("store a canonical digest");
 
@@ -871,6 +873,7 @@ fn passkey_for(user: &UserId, credential_id: &str) -> PasskeyRow {
 
 fn completion_for(user: &UserId, username: &str, credential_id: &str) -> BootstrapCompletion {
     BootstrapCompletion {
+        expected_issuer: ISSUER.to_owned(),
         username: username.to_owned(),
         display_name: None,
         passkey: passkey_for(user, credential_id),
@@ -884,7 +887,7 @@ async fn complete_bootstrap_commits_every_write(store: DynStore) {
     let tenant = new_tenant(&store, "default").await;
     let hash = hash_secret("setup-commit");
     store
-        .create_setup_token(&tenant.id, &hash, future())
+        .create_setup_token(&tenant.id, &hash, future(), true)
         .await
         .expect("create setup token");
     let admin = UserId(Uuid::new_v4());
@@ -933,7 +936,7 @@ async fn complete_bootstrap_rolls_back_on_duplicate_credential(store: DynStore) 
     let tenant = new_tenant(&store, "default").await;
     let hash = hash_secret("setup-duplicate");
     store
-        .create_setup_token(&tenant.id, &hash, future())
+        .create_setup_token(&tenant.id, &hash, future(), true)
         .await
         .expect("create setup token");
     // Another user already holds the credential ID the new administrator will register. The
@@ -999,7 +1002,7 @@ async fn complete_bootstrap_rolls_back_on_taken_username(store: DynStore) {
     let tenant = new_tenant(&store, "default").await;
     let hash = hash_secret("setup-taken");
     store
-        .create_setup_token(&tenant.id, &hash, future())
+        .create_setup_token(&tenant.id, &hash, future(), true)
         .await
         .expect("create setup token");
     new_user_in(&store, &tenant.id, "bob").await;
@@ -1030,7 +1033,7 @@ async fn complete_bootstrap_refuses_spent_token(store: DynStore) {
     let tenant = new_tenant(&store, "default").await;
     let hash = hash_secret("setup-spent");
     store
-        .create_setup_token(&tenant.id, &hash, future())
+        .create_setup_token(&tenant.id, &hash, future(), true)
         .await
         .expect("create setup token");
     assert!(
@@ -1173,40 +1176,47 @@ async fn redeem_binds_client_redirect_and_challenge(store: DynStore) {
     );
 }
 
-async fn unchallenged_code_ignores_a_verifier(store: DynStore) {
-    // A code issued without a challenge (a confidential client's) has nothing to match, so a
-    // verifier sent with it is ignored. A challenged code still needs its challenge, shown by
-    // `redeem_binds_client_redirect_and_challenge`.
+async fn unchallenged_code_refuses_a_verifier(store: DynStore) {
+    // A code issued without a challenge (a confidential client's) is bound to no verifier, so a
+    // redemption that carries one is refused and spends nothing. Without one, it redeems.
     let tenant = new_tenant(&store, "default").await;
     let user = new_user_in(&store, &tenant.id, "alice").await;
     new_client(&store, &tenant.id, "hatid-cli").await;
-    for (raw, challenge) in [("code-plain", Some("challenge-1")), ("code-none", None)] {
-        let mut code = auth_code(&tenant.id, &user.id, raw, future());
-        code.code_challenge = None;
-        store
-            .create_auth_code(code)
-            .await
-            .expect("create auth code");
-        let binding = CodeBinding {
-            client_id: "hatid-cli",
-            redirect_uri: REDIRECT,
-            challenge,
-        };
-        assert!(
+    let mut code = auth_code(&tenant.id, &user.id, "code-none", future());
+    code.code_challenge = None;
+    store
+        .create_auth_code(code)
+        .await
+        .expect("create auth code");
+    let redeem = |challenge| {
+        let store = store.clone();
+        let tenant = tenant.id.clone();
+        let audit = issued_audit(&user.id);
+        async move {
             store
                 .redeem_auth_code(
-                    &tenant.id,
-                    &hash_secret(raw),
-                    binding,
+                    &tenant,
+                    &hash_secret("code-none"),
+                    CodeBinding {
+                        client_id: "hatid-cli",
+                        redirect_uri: REDIRECT,
+                        challenge,
+                    },
                     None,
-                    issued_audit(&user.id)
+                    audit,
                 )
                 .await
                 .expect("redeem")
-                .is_some(),
-            "{raw} redeems with {challenge:?}"
-        );
-    }
+        }
+    };
+    assert!(
+        redeem(Some("challenge-1")).await.is_none(),
+        "a challenge never matches an unchallenged code"
+    );
+    assert!(
+        redeem(None).await.is_some(),
+        "the refusal spent nothing, so the code still redeems"
+    );
 }
 
 async fn redeem_failure_keeps_the_code(store: DynStore) {
@@ -1822,6 +1832,306 @@ async fn rotation_replay_has_one_winner(store: DynStore) {
     );
 }
 
+/// The audit action names recorded for the tenant, oldest first.
+async fn audit_actions(store: &DynStore, tenant: &TenantId) -> Vec<String> {
+    store
+        .list_audit(tenant)
+        .await
+        .expect("list audit")
+        .into_iter()
+        .map(|event| event.action)
+        .collect()
+}
+
+/// Asserts that a refused completion left nothing behind: no user, membership, passkey or audit
+/// event, and the issuer lock as given.
+async fn assert_nothing_written(
+    store: &DynStore,
+    tenant: &TenantId,
+    admin: &UserId,
+    locked: bool,
+    audit_before: usize,
+) {
+    assert!(
+        store
+            .get_user(tenant, admin)
+            .await
+            .expect("lookup")
+            .is_none(),
+        "no administrator was created"
+    );
+    assert!(
+        !store
+            .is_member(tenant, "hatid-admins", admin)
+            .await
+            .expect("membership"),
+        "no membership was written"
+    );
+    assert!(
+        store
+            .passkeys_for_user(tenant, admin)
+            .await
+            .expect("passkeys")
+            .is_empty(),
+        "no passkey was written"
+    );
+    assert_eq!(
+        audit_actions(store, tenant).await.len(),
+        audit_before,
+        "no audit event was written"
+    );
+    assert_eq!(
+        store
+            .default_tenant()
+            .await
+            .expect("read tenant")
+            .expect("the tenant exists")
+            .issuer_locked,
+        locked
+    );
+}
+
+async fn automatic_setup_token_is_dead_after_first_admin(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let first = hash_secret("setup-auto-1");
+    let second = hash_secret("setup-auto-2");
+    for hash in [&first, &second] {
+        store
+            .create_setup_token(&tenant.id, hash, future(), true)
+            .await
+            .expect("create automatic token");
+    }
+    let alice = UserId(Uuid::new_v4());
+    store
+        .complete_bootstrap(
+            &tenant.id,
+            &first,
+            completion_for(&alice, "alice", "cred-alice"),
+        )
+        .await
+        .expect("first completion")
+        .expect("the first automatic token completes setup");
+    let audit_before = audit_actions(&store, &tenant.id).await.len();
+
+    let bob = UserId(Uuid::new_v4());
+    let outcome = store
+        .complete_bootstrap(&tenant.id, &second, completion_for(&bob, "bob", "cred-bob"))
+        .await
+        .expect("a stale automatic token is not an error");
+    assert!(outcome.is_none(), "the second automatic link is dead");
+    assert_nothing_written(&store, &tenant.id, &bob, true, audit_before).await;
+    assert!(
+        store
+            .peek_setup_token(&tenant.id, &second)
+            .await
+            .expect("peek after rollback"),
+        "the refused completion did not consume the token"
+    );
+}
+
+async fn recovery_setup_token_works_after_bootstrap(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let first = hash_secret("setup-auto");
+    let recovery = hash_secret("setup-recovery");
+    store
+        .create_setup_token(&tenant.id, &first, future(), true)
+        .await
+        .expect("create automatic token");
+    let alice = UserId(Uuid::new_v4());
+    store
+        .complete_bootstrap(
+            &tenant.id,
+            &first,
+            completion_for(&alice, "alice", "cred-alice"),
+        )
+        .await
+        .expect("first completion")
+        .expect("the automatic token completes setup");
+
+    store
+        .create_setup_token(&tenant.id, &recovery, future(), false)
+        .await
+        .expect("create recovery token");
+    let bob = UserId(Uuid::new_v4());
+    let created = store
+        .complete_bootstrap(
+            &tenant.id,
+            &recovery,
+            completion_for(&bob, "bob", "cred-bob"),
+        )
+        .await
+        .expect("recovery completion")
+        .expect("a deliberate recovery token works on a locked issuer");
+    assert_eq!(created.id, bob);
+    assert!(
+        store
+            .is_member(&tenant.id, "hatid-admins", &bob)
+            .await
+            .expect("membership")
+    );
+}
+
+async fn stale_issuer_completion_rolls_back(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let stale = hash_secret("setup-stale");
+    store
+        .create_setup_token(&tenant.id, &stale, future(), true)
+        .await
+        .expect("create token");
+    // Another startup moved the still-unlocked issuer from the one this process verified.
+    let moved = "https://moved.example";
+    assert!(
+        store
+            .set_issuer_if_unlocked(&tenant.id, moved)
+            .await
+            .expect("move issuer")
+    );
+    let audit_before = audit_actions(&store, &tenant.id).await.len();
+    let admin = UserId(Uuid::new_v4());
+
+    let outcome = store
+        .complete_bootstrap(
+            &tenant.id,
+            &stale,
+            completion_for(&admin, "alice", "cred-alice"),
+        )
+        .await
+        .expect("a stale issuer is not an error");
+    assert!(outcome.is_none(), "a stale completion is refused");
+    assert_nothing_written(&store, &tenant.id, &admin, false, audit_before).await;
+    assert_eq!(
+        store
+            .default_tenant()
+            .await
+            .expect("read tenant")
+            .expect("the tenant exists")
+            .issuer,
+        moved,
+        "the stored issuer is untouched"
+    );
+    assert!(
+        store
+            .peek_setup_token(&tenant.id, &stale)
+            .await
+            .expect("peek after rollback"),
+        "the refused completion did not consume the token"
+    );
+
+    // A fresh setup under the current issuer still succeeds.
+    let fresh = hash_secret("setup-fresh");
+    store
+        .create_setup_token(&tenant.id, &fresh, future(), true)
+        .await
+        .expect("create fresh token");
+    let mut completion = completion_for(&admin, "alice", "cred-alice");
+    moved.clone_into(&mut completion.expected_issuer);
+    store
+        .complete_bootstrap(&tenant.id, &fresh, completion)
+        .await
+        .expect("fresh completion")
+        .expect("setup under the current issuer works");
+    let tenant_row = store
+        .default_tenant()
+        .await
+        .expect("read tenant")
+        .expect("the tenant exists");
+    assert!(tenant_row.issuer_locked);
+    assert_eq!(tenant_row.issuer, moved);
+}
+
+async fn recovery_token_with_wrong_issuer_is_refused(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let recovery = hash_secret("setup-recovery-stale");
+    store
+        .create_setup_token(&tenant.id, &recovery, future(), false)
+        .await
+        .expect("create token");
+    store.lock_issuer(&tenant.id).await.expect("lock issuer");
+    let admin = UserId(Uuid::new_v4());
+    let mut completion = completion_for(&admin, "alice", "cred-alice");
+    "https://other.example".clone_into(&mut completion.expected_issuer);
+    let audit_before = audit_actions(&store, &tenant.id).await.len();
+    let outcome = store
+        .complete_bootstrap(&tenant.id, &recovery, completion)
+        .await
+        .expect("a wrong issuer is not an error");
+    assert!(outcome.is_none());
+    assert_nothing_written(&store, &tenant.id, &admin, true, audit_before).await;
+}
+
+fn ceremony_expiring(tenant: &TenantId, expires_at: OffsetDateTime) -> CeremonyRow {
+    CeremonyRow {
+        id: Uuid::new_v4(),
+        tenant_id: tenant.clone(),
+        kind: "authenticate".to_owned(),
+        state_json: "{}".to_owned(),
+        user_id: None,
+        expires_at,
+    }
+}
+
+async fn expired_ceremonies_are_reaped_and_live_ones_kept(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let other = new_tenant(&store, "other").await;
+    let expired = ceremony_expiring(&tenant.id, past());
+    let live = ceremony_expiring(&tenant.id, future());
+    let foreign = ceremony_expiring(&other.id, past());
+    for row in [&expired, &live, &foreign] {
+        store.put_ceremony(row.clone()).await.expect("put ceremony");
+    }
+
+    let removed = store
+        .delete_expired_ceremonies(&tenant.id, now(), 100)
+        .await
+        .expect("reap");
+    assert_eq!(removed, 1, "only the expired ceremony is removed");
+    assert!(
+        store
+            .take_ceremony(&tenant.id, live.id)
+            .await
+            .expect("take live")
+            .is_some(),
+        "the live ceremony is kept"
+    );
+    // The other tenant's expired row is still stored: taking it deletes it but it is expired, so
+    // use a second reap on that tenant to prove it was untouched by the first.
+    let removed = store
+        .delete_expired_ceremonies(&other.id, now(), 100)
+        .await
+        .expect("reap other tenant");
+    assert_eq!(removed, 1, "cleanup is scoped to its tenant");
+    let removed = store
+        .delete_expired_ceremonies(&tenant.id, now(), 100)
+        .await
+        .expect("reap again");
+    assert_eq!(removed, 0);
+}
+
+async fn ceremony_cleanup_is_bounded(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    for _ in 0..5 {
+        store
+            .put_ceremony(ceremony_expiring(&tenant.id, past()))
+            .await
+            .expect("put ceremony");
+    }
+    let first = store
+        .delete_expired_ceremonies(&tenant.id, now(), 3)
+        .await
+        .expect("first reap");
+    assert_eq!(first, 3, "one call removes at most the limit");
+    let second = store
+        .delete_expired_ceremonies(&tenant.id, now(), 3)
+        .await
+        .expect("second reap");
+    assert_eq!(second, 2, "the next call removes the rest");
+    let third = store
+        .delete_expired_ceremonies(&tenant.id, now(), 3)
+        .await
+        .expect("third reap");
+    assert_eq!(third, 0);
+}
+
 macro_rules! contract_cases {
     ($fresh:ident) => {
         contract_cases!(@each $fresh;
@@ -1851,8 +2161,14 @@ macro_rules! contract_cases {
             complete_bootstrap_rolls_back_on_duplicate_credential,
             complete_bootstrap_rolls_back_on_taken_username,
             complete_bootstrap_refuses_spent_token,
+            automatic_setup_token_is_dead_after_first_admin,
+            recovery_setup_token_works_after_bootstrap,
+            stale_issuer_completion_rolls_back,
+            recovery_token_with_wrong_issuer_is_refused,
+            expired_ceremonies_are_reaped_and_live_ones_kept,
+            ceremony_cleanup_is_bounded,
             redeem_binds_client_redirect_and_challenge,
-            unchallenged_code_ignores_a_verifier,
+            unchallenged_code_refuses_a_verifier,
             redeem_failure_keeps_the_code,
             redeem_successor_must_continue_the_code,
             rotation_checks_client_and_keeps_old_token_on_failure,
