@@ -1,8 +1,12 @@
 //! First-run bootstrap: makes sure the default tenant, its signing key, the admin group and the CLI
 //! client exist, and mints a one-hour setup link while no administrator exists.
 //!
-//! Every step checks before it writes, so a restart changes nothing that already exists. The
-//! issuer is checked before any write, so a refused change leaves the store untouched.
+//! Every step checks before it writes, so a restart changes nothing that already exists. Startup
+//! refusals come before any write: a locked issuer, and stored keys that the master key cannot
+//! open. Two bootstraps may run at once against one database. The conditional writes in the store
+//! make the racing steps converge on one tenant and one initial key.
+
+use std::fmt;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -31,12 +35,25 @@ const CLI_SCOPES: [&str; 6] = [
 ];
 
 /// What bootstrap found or created.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Bootstrap {
     /// The default tenant, with its current issuer.
     pub tenant: TenantRow,
     /// A one-hour setup link, present only while no administrator exists.
     pub setup_link: Option<Url>,
+}
+
+// Manual `Debug`: the setup link carries a bearer token, so only its presence is shown.
+impl fmt::Debug for Bootstrap {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Bootstrap")
+            .field("tenant", &self.tenant)
+            .field(
+                "setup_link",
+                &self.setup_link.as_ref().map(|_| "[redacted]"),
+            )
+            .finish()
+    }
 }
 
 /// Why bootstrap could not finish. None of the messages contain a secret.
@@ -85,16 +102,25 @@ pub async fn run(
 ) -> Result<Bootstrap, BootstrapError> {
     let issuer = cfg.issuer_str();
     let tenant = match store.default_tenant().await? {
-        Some(tenant) => reconcile_issuer(store, tenant, issuer).await?,
-        None => store.create_tenant(DEFAULT_TENANT_SLUG, issuer).await?,
+        Some(tenant) => tenant,
+        None => create_default_tenant(store, issuer).await?,
     };
 
+    // Refusals come first, so a failed startup leaves the issuer as it was. Stored keys must open
+    // with this master key, and a locked issuer must not change.
+    refuse_locked_change(&tenant, issuer)?;
+    if !store.active_signing_keys(&tenant.id).await?.is_empty() {
+        Keyring::load(store, master, tenant.id.clone()).await?;
+    }
+    let tenant = reconcile_issuer(store, tenant, issuer).await?;
+
     if store.active_signing_keys(&tenant.id).await?.is_empty() {
+        // Atomic in the store, so a racing bootstrap cannot add a second initial key.
         store
-            .add_signing_key(generate_es256(master, tenant.id.clone()))
+            .add_signing_key_if_none(generate_es256(master, tenant.id.clone()))
             .await?;
     }
-    // Loading proves this master key opens the stored keys, so a wrong key fails here.
+    // Loading proves every active key opens with this master key and matches its public half.
     Keyring::load(store, master, tenant.id.clone()).await?;
 
     store.ensure_group(&tenant.id, ADMINS_GROUP).await?;
@@ -124,6 +150,35 @@ pub async fn mint_setup_link(store: &DynStore) -> Result<Url, BootstrapError> {
     issue_setup_link(store, &tenant.id, &tenant.issuer).await
 }
 
+/// Creates the default tenant with the configured issuer. If a racing bootstrap created it first,
+/// the existing row is returned, and the checks that follow apply to its issuer.
+async fn create_default_tenant(
+    store: &DynStore,
+    issuer: &str,
+) -> Result<TenantRow, BootstrapError> {
+    match store.create_tenant(DEFAULT_TENANT_SLUG, issuer).await {
+        Ok(tenant) => Ok(tenant),
+        Err(StoreError::Conflict(_)) => {
+            Ok(store.default_tenant().await?.ok_or(StoreError::NotFound)?)
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// The early diagnostic for a locked issuer. It reads only the row already loaded. The conditional
+/// update in [`reconcile_issuer`] still decides for a lock taken after this read.
+fn refuse_locked_change(tenant: &TenantRow, issuer: &str) -> Result<(), BootstrapError> {
+    if tenant.issuer != issuer && tenant.issuer_locked {
+        return Err(BootstrapError::IssuerLocked {
+            stored: tenant.issuer.clone(),
+            configured: issuer.to_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// Moves an unlocked issuer to `issuer`. The update succeeds only while the tenant is unlocked,
+/// so a lock taken by another process after the read cannot be overwritten.
 async fn reconcile_issuer(
     store: &DynStore,
     mut tenant: TenantRow,
@@ -132,15 +187,18 @@ async fn reconcile_issuer(
     if tenant.issuer == issuer {
         return Ok(tenant);
     }
-    if tenant.issuer_locked {
-        return Err(BootstrapError::IssuerLocked {
-            stored: tenant.issuer,
-            configured: issuer.to_owned(),
-        });
+    if store.set_issuer_if_unlocked(&tenant.id, issuer).await? {
+        issuer.clone_into(&mut tenant.issuer);
+        return Ok(tenant);
     }
-    store.set_issuer(&tenant.id, issuer).await?;
-    issuer.clone_into(&mut tenant.issuer);
-    Ok(tenant)
+    let current = store.default_tenant().await?.ok_or(StoreError::NotFound)?;
+    if current.issuer == issuer {
+        return Ok(current);
+    }
+    Err(BootstrapError::IssuerLocked {
+        stored: current.issuer,
+        configured: issuer.to_owned(),
+    })
 }
 
 async fn ensure_cli_client(store: &DynStore, tenant: &TenantId) -> Result<(), StoreError> {
@@ -201,7 +259,7 @@ mod tests {
     use std::path::Path;
 
     use base64::Engine as _;
-    use base64::engine::general_purpose::STANDARD;
+    use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
     use serde::{Deserialize, Serialize};
     use sqlx::sqlite::SqlitePool;
     use tempfile::tempdir;
@@ -213,7 +271,7 @@ mod tests {
     use crate::crypto::signing::Keyring;
     use crate::store::{DynStore, NewUser, SecretHash, connect};
 
-    use super::{BootstrapError, mint_setup_link, run};
+    use super::{Bootstrap, BootstrapError, mint_setup_link, run};
 
     #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
     struct Claims {
@@ -294,6 +352,14 @@ mod tests {
             r#"["http://127.0.0.1/callback","http://[::1]/callback"]"#
         );
         assert_eq!(
+            client.grant_types_json,
+            r#"["authorization_code","refresh_token"]"#
+        );
+        assert_eq!(
+            client.scopes_json,
+            r#"["openid","profile","email","groups","offline_access","hatid:admin"]"#
+        );
+        assert_eq!(
             store
                 .active_signing_keys(&tenant.id)
                 .await
@@ -326,6 +392,104 @@ mod tests {
                 .await
                 .expect("peek")
         );
+
+        let token = token_param(&link);
+        let decoded = URL_SAFE_NO_PAD.decode(&token).expect("token is base64url");
+        assert_eq!(decoded.len(), 32, "the token carries 32 random bytes");
+        let stored_deadline: String =
+            sqlx::query_scalar("SELECT expires_at FROM setup_tokens WHERE token_hash = ?")
+                .bind(SecretHash::of(&token).as_str())
+                .fetch_one(&pool)
+                .await
+                .expect("setup token row");
+        let deadline = time::OffsetDateTime::parse(
+            &stored_deadline,
+            &time::format_description::well_known::Rfc3339,
+        )
+        .expect("stored deadline is RFC 3339");
+        let expected = time::OffsetDateTime::now_utc() + time::Duration::HOUR;
+        assert!(
+            (deadline - expected).abs() < time::Duration::minutes(1),
+            "deadline {stored_deadline} is one hour out"
+        );
+    }
+
+    #[tokio::test]
+    async fn bootstrap_debug_hides_the_setup_token() {
+        let dir = tempdir().expect("temp dir");
+        let cfg = config(dir.path(), None);
+        let (store, master) = open(&cfg).await;
+        let boot = run(&store, &master, &cfg).await.expect("bootstrap");
+        let token = token_param(boot.setup_link.as_ref().expect("link"));
+
+        let debug = format!("{boot:?}");
+        assert!(!debug.contains(&token), "{debug}");
+        assert!(debug.contains("[redacted]"), "{debug}");
+    }
+
+    #[test]
+    fn concurrent_bootstraps_create_one_tenant_and_one_key() {
+        let dir = tempdir().expect("temp dir");
+        let cfg = config(dir.path(), None);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        // The first connect runs the migrations. Each racer then opens its own pool on the file.
+        let stores: Vec<DynStore> = rt.block_on(async {
+            let mut stores = Vec::new();
+            for _ in 0..2 {
+                stores.push(connect(&cfg.database_url).await.expect("open store"));
+            }
+            stores
+        });
+
+        let start = std::sync::Barrier::new(stores.len());
+        let results: Vec<Result<Bootstrap, BootstrapError>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = stores
+                .iter()
+                .map(|store| {
+                    let (cfg, start) = (&cfg, &start);
+                    scope.spawn(move || {
+                        tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                            .expect("runtime")
+                            .block_on(async {
+                                start.wait();
+                                let master = MasterKey::load_or_create(&cfg.data_dir, None)
+                                    .expect("master key");
+                                run(store, &master, cfg).await
+                            })
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().expect("bootstrap thread"))
+                .collect()
+        });
+
+        let boots: Vec<Bootstrap> = results
+            .into_iter()
+            .map(|result| result.expect("both racing bootstraps succeed"))
+            .collect();
+        assert_eq!(boots[0].tenant.id, boots[1].tenant.id);
+        let (tenants, keys) = rt.block_on(async {
+            let pool = SqlitePool::connect(&cfg.database_url)
+                .await
+                .expect("second connection");
+            let tenants: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tenants")
+                .fetch_one(&pool)
+                .await
+                .expect("count tenants");
+            let keys: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM signing_keys")
+                .fetch_one(&pool)
+                .await
+                .expect("count keys");
+            (tenants, keys)
+        });
+        assert_eq!((tenants, keys), (1, 1));
     }
 
     #[tokio::test]
@@ -445,7 +609,22 @@ mod tests {
         let encoded = STANDARD.encode([1u8; 32]);
         let wrong = MasterKey::load_or_create(dir.path(), Some(encoded.as_str()))
             .expect("a well-formed env key");
-        assert!(run(&store, &wrong, &cfg).await.is_err());
+        // A different configured issuer is attempted too. The key failure must come before the
+        // write, so the stored issuer stays as it was.
+        let moved = config(dir.path(), Some("https://other.example"));
+        let err = run(&store, &wrong, &moved)
+            .await
+            .expect_err("a wrong master key must fail startup");
+        assert!(matches!(err, BootstrapError::Signing(_)), "{err:?}");
+        assert_eq!(
+            store
+                .default_tenant()
+                .await
+                .expect("query")
+                .expect("tenant")
+                .issuer,
+            "http://localhost:8080"
+        );
     }
 
     #[tokio::test]

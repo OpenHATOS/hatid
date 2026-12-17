@@ -326,8 +326,16 @@ pub trait Store: Send + Sync {
     async fn default_tenant(&self) -> Result<Option<TenantRow>, StoreError>;
     /// Creates a tenant with a new ID and an unlocked issuer.
     async fn create_tenant(&self, slug: &str, issuer: &str) -> Result<TenantRow, StoreError>;
-    /// Replaces the tenant's issuer URL.
+    /// Replaces the tenant's issuer URL, whether or not it is locked. The explicit issuer-change
+    /// operation uses this.
     async fn set_issuer(&self, tenant: &TenantId, issuer: &str) -> Result<(), StoreError>;
+    /// Replaces the tenant's issuer URL only while it is unlocked. The check and the write are one
+    /// statement. Returns `true` if the tenant was updated, and `false` if it is locked or missing.
+    async fn set_issuer_if_unlocked(
+        &self,
+        tenant: &TenantId,
+        issuer: &str,
+    ) -> Result<bool, StoreError>;
     /// Marks the tenant's issuer as locked.
     async fn lock_issuer(&self, tenant: &TenantId) -> Result<(), StoreError>;
 
@@ -452,6 +460,10 @@ pub trait Store: Send + Sync {
 
     /// Stores a signing key.
     async fn add_signing_key(&self, key: SigningKeyRow) -> Result<(), StoreError>;
+    /// Stores the key only if its tenant has no active key. The check and the insert are atomic,
+    /// so two concurrent bootstraps cannot both insert. Returns `true` if the key was stored.
+    /// Rotation still adds keys with [`Store::add_signing_key`].
+    async fn add_signing_key_if_none(&self, key: SigningKeyRow) -> Result<bool, StoreError>;
     /// Lists the tenant's keys that have not been retired, ordered by creation time.
     async fn active_signing_keys(
         &self,

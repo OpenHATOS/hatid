@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use super::{
     AuthCodeRow, CeremonyRow, ClientRow, DynStore, NewUser, PasskeyRow, RefreshTokenRow,
-    SecretHash, SessionRow, StoreError, TenantRow, UserRow, hash_secret, now,
+    SecretHash, SessionRow, SigningKeyRow, StoreError, TenantRow, UserRow, hash_secret, now,
 };
 
 fn past() -> OffsetDateTime {
@@ -598,6 +598,88 @@ async fn postgres_store() -> Option<DynStore> {
     Some(Arc::new(store))
 }
 
+async fn duplicate_tenant_slug_is_conflict(store: DynStore) {
+    new_tenant(&store, "default").await;
+    let err = store
+        .create_tenant("default", "https://other.example")
+        .await
+        .expect_err("a second default tenant must be refused");
+    assert!(matches!(err, StoreError::Conflict(_)), "{err:?}");
+}
+
+async fn set_issuer_if_unlocked_respects_lock(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    assert!(
+        store
+            .set_issuer_if_unlocked(&tenant.id, "https://moved.example")
+            .await
+            .expect("unlocked update")
+    );
+
+    store.lock_issuer(&tenant.id).await.expect("lock issuer");
+    assert!(
+        !store
+            .set_issuer_if_unlocked(&tenant.id, "https://again.example")
+            .await
+            .expect("locked update")
+    );
+    let current = store
+        .default_tenant()
+        .await
+        .expect("read tenant")
+        .expect("tenant exists");
+    assert_eq!(current.issuer, "https://moved.example");
+    assert!(current.issuer_locked);
+}
+
+fn signing_key(tenant: &TenantId, kid: &str) -> SigningKeyRow {
+    SigningKeyRow {
+        kid: kid.to_owned(),
+        tenant_id: tenant.clone(),
+        alg: "ES256".to_owned(),
+        sealed_private_key: vec![1, 2, 3],
+        public_jwk_json: "{}".to_owned(),
+        created_at: now(),
+        retired_at: None,
+    }
+}
+
+async fn add_signing_key_if_none_inserts_once(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    assert!(
+        store
+            .add_signing_key_if_none(signing_key(&tenant.id, "kid-a"))
+            .await
+            .expect("first insert")
+    );
+    assert!(
+        !store
+            .add_signing_key_if_none(signing_key(&tenant.id, "kid-b"))
+            .await
+            .expect("second insert")
+    );
+    let keys = store
+        .active_signing_keys(&tenant.id)
+        .await
+        .expect("list keys");
+    assert_eq!(keys.len(), 1);
+    assert_eq!(keys[0].kid, "kid-a");
+
+    // Rotation still adds a key next to the active one.
+    store
+        .add_signing_key(signing_key(&tenant.id, "kid-c"))
+        .await
+        .expect("rotation insert");
+    assert_eq!(
+        store
+            .active_signing_keys(&tenant.id)
+            .await
+            .expect("list keys")
+            .len(),
+        2
+    );
+}
+
 /// Expands the contract case list as `#[tokio::test]` functions in the calling module. The list
 /// is written here once; each backend module invokes this macro with its own constructor.
 /// A case is skipped (passes with a notice) when the constructor returns `None`.
@@ -620,6 +702,9 @@ macro_rules! contract_cases {
             passkey_update_unknown_is_not_found,
             secret_hash_rejects_malformed_digest,
             refresh_token_rotates,
+            duplicate_tenant_slug_is_conflict,
+            set_issuer_if_unlocked_respects_lock,
+            add_signing_key_if_none_inserts_once,
         );
     };
     (@each $fresh:ident; $($case:ident),+ $(,)?) => {

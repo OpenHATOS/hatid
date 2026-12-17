@@ -7,9 +7,6 @@ all-features = true
 version = 2
 yanked = "deny"
 unmaintained = "workspace"
-ignore = [
-    { id = "RUSTSEC-2026-0543", reason = "sqlx 0.8 uses chrono feature; migrate to jiff once upstream sqlx supports jiff" },
-]
 
 [licenses]
 version = 2

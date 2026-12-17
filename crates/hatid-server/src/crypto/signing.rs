@@ -8,12 +8,12 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use hatid::TenantId;
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation};
-use p256::ecdsa::SigningKey;
+use p256::ecdsa::{SigningKey, VerifyingKey};
 use p256::elliptic_curve::Generate as _;
 use p256::pkcs8::{DecodePrivateKey as _, EncodePrivateKey as _};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde_json::json;
+use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 
@@ -52,6 +52,9 @@ pub enum SigningError {
     /// The token names a key this tenant does not hold.
     #[error("token was signed by an unknown key")]
     UnknownKey,
+    /// A required claim is missing, has the wrong type, or does not match. The reason is fixed.
+    #[error("token claims rejected: {0}")]
+    InvalidClaims(&'static str),
     /// The master key could not open a stored private key.
     #[error(transparent)]
     Seal(#[from] MasterKeyError),
@@ -99,13 +102,18 @@ impl Keyring {
         Ok(jsonwebtoken::encode(&header, claims, &key.encoding)?)
     }
 
-    /// Verifies an ES256 JWT against the key its `kid` names, then checks `exp`, `iss` equal to
-    /// `issuer`, and `aud` equal to `audience` when one is given.
+    /// Verifies an ES256 JWT against the key its `kid` names. The signature, the algorithm and
+    /// `exp` are checked with no clock leeway. `iss` must be a string equal to `issuer`. When
+    /// `audience` is given, `aud` must be present and, as a string or an array, include it.
+    ///
+    /// The issuer and audience checks are made here on the decoded object. The library's own
+    /// checks accept missing or null claims and arrays, so they are not relied on for these.
     ///
     /// # Errors
     ///
-    /// Returns [`SigningError::UnknownKey`] if the `kid` is absent or unknown, and
-    /// [`SigningError::Jwt`] if the signature or any claim check fails.
+    /// Returns [`SigningError::UnknownKey`] if the `kid` is absent or unknown,
+    /// [`SigningError::InvalidClaims`] if `iss` or `aud` fails, and [`SigningError::Jwt`] if
+    /// the signature, `exp`, or the claims' shape fails.
     pub fn verify<C: DeserializeOwned>(
         &self,
         token: &str,
@@ -121,12 +129,32 @@ impl Keyring {
             .ok_or(SigningError::UnknownKey)?;
 
         let mut validation = Validation::new(Algorithm::ES256);
-        validation.set_issuer(&[issuer]);
-        match audience {
-            Some(audience) => validation.set_audience(&[audience]),
-            None => validation.validate_aud = false,
+        validation.leeway = 0;
+        validation.set_required_spec_claims(&["exp"]);
+        validation.validate_aud = false;
+        let claims = jsonwebtoken::decode::<Value>(token, &key.decoding, &validation)?.claims;
+
+        if claims.get("iss").and_then(Value::as_str) != Some(issuer) {
+            return Err(SigningError::InvalidClaims(
+                "iss must be a string equal to the issuer",
+            ));
         }
-        Ok(jsonwebtoken::decode::<C>(token, &key.decoding, &validation)?.claims)
+        if let Some(audience) = audience {
+            let included = match claims.get("aud") {
+                Some(Value::String(aud)) => aud == audience,
+                Some(Value::Array(items)) => {
+                    items.iter().any(|item| item.as_str() == Some(audience))
+                }
+                _ => false,
+            };
+            if !included {
+                return Err(SigningError::InvalidClaims(
+                    "aud must include the expected audience",
+                ));
+            }
+        }
+        serde_json::from_value(claims)
+            .map_err(|_| SigningError::InvalidClaims("claims do not match the expected type"))
     }
 
     /// The public keys as a JSON Web Key Set, `{"keys": [...]}`. Private members are never included.
@@ -138,23 +166,66 @@ impl Keyring {
     }
 }
 
+/// The public coordinates of a P-256 key, its `kid`, and the JWK built from them.
+struct KeyIdentity {
+    x: String,
+    y: String,
+    kid: String,
+}
+
+impl KeyIdentity {
+    /// The public JWK. Only these members are ever published, whatever the stored JSON holds.
+    fn public_jwk(&self) -> Value {
+        json!({
+            "kty": "EC",
+            "crv": "P-256",
+            "alg": ALG,
+            "use": "sig",
+            "kid": self.kid,
+            "x": self.x,
+            "y": self.y,
+        })
+    }
+}
+
+/// Derives the coordinates and `kid` from a public key. The `kid` is the RFC 7638 thumbprint:
+/// required members only, in lexicographic order, with no whitespace.
+fn key_identity(verifying: &VerifyingKey) -> KeyIdentity {
+    let point = verifying.to_sec1_point(false);
+    let x = URL_SAFE_NO_PAD.encode(point.x().expect("uncompressed point has x"));
+    let y = URL_SAFE_NO_PAD.encode(point.y().expect("uncompressed point has y"));
+    let thumbprint_input = format!(r#"{{"crv":"P-256","kty":"EC","x":"{x}","y":"{y}"}}"#);
+    let digest = Sha256::digest(thumbprint_input.as_bytes());
+    let kid = URL_SAFE_NO_PAD.encode(digest)[..KID_LEN].to_owned();
+    KeyIdentity { x, y, kid }
+}
+
+/// Unseals a stored key and derives everything it is used for from the private key itself. The
+/// stored public JWK must agree with the derived coordinates and `kid`, or the row is rejected.
 fn load_key(row: &SigningKeyRow, master: &MasterKey) -> Result<LoadedKey, SigningError> {
     if row.alg != ALG {
         return Err(SigningError::CorruptKey);
     }
     let der = master.open(&row.sealed_private_key)?;
-    // Parsing proves the unsealed bytes are a P-256 PKCS#8 key before any token is signed.
-    SigningKey::from_pkcs8_der(&der).map_err(|_| SigningError::CorruptKey)?;
+    let signing = SigningKey::from_pkcs8_der(&der).map_err(|_| SigningError::CorruptKey)?;
+    let identity = key_identity(signing.verifying_key());
 
-    let public_jwk: serde_json::Value =
+    let stored: Value =
         serde_json::from_str(&row.public_jwk_json).map_err(|_| SigningError::CorruptKey)?;
-    let x = public_jwk["x"].as_str().ok_or(SigningError::CorruptKey)?;
-    let y = public_jwk["y"].as_str().ok_or(SigningError::CorruptKey)?;
+    let agrees =
+        |member: &str, expected: &str| stored.get(member).and_then(Value::as_str) == Some(expected);
+    if !(agrees("x", &identity.x) && agrees("y", &identity.y) && agrees("kid", &identity.kid))
+        || row.kid != identity.kid
+    {
+        return Err(SigningError::CorruptKey);
+    }
+
     Ok(LoadedKey {
-        kid: row.kid.clone(),
+        decoding: DecodingKey::from_ec_components(&identity.x, &identity.y)
+            .map_err(|_| SigningError::CorruptKey)?,
         encoding: EncodingKey::from_ec_der(&der),
-        decoding: DecodingKey::from_ec_components(x, y).map_err(|_| SigningError::CorruptKey)?,
-        public_jwk,
+        public_jwk: identity.public_jwk(),
+        kid: identity.kid,
     })
 }
 
@@ -168,34 +239,17 @@ fn load_key(row: &SigningKeyRow, master: &MasterKey) -> Result<LoadedKey, Signin
 #[must_use]
 pub fn generate_es256(master: &MasterKey, tenant: TenantId) -> SigningKeyRow {
     let signing = SigningKey::generate();
-    let point = signing.verifying_key().to_sec1_point(false);
-    let x = URL_SAFE_NO_PAD.encode(point.x().expect("uncompressed point has x"));
-    let y = URL_SAFE_NO_PAD.encode(point.y().expect("uncompressed point has y"));
-
-    // RFC 7638 thumbprint input: required members only, in lexicographic order, no whitespace.
-    let thumbprint_input = format!(r#"{{"crv":"P-256","kty":"EC","x":"{x}","y":"{y}"}}"#);
-    let digest = Sha256::digest(thumbprint_input.as_bytes());
-    let kid = URL_SAFE_NO_PAD.encode(digest)[..KID_LEN].to_owned();
-
-    let public_jwk = json!({
-        "kty": "EC",
-        "crv": "P-256",
-        "alg": ALG,
-        "use": "sig",
-        "kid": kid,
-        "x": x,
-        "y": y,
-    });
+    let identity = key_identity(signing.verifying_key());
     let der = signing
         .to_pkcs8_der()
         .expect("a P-256 key always encodes as PKCS#8");
 
     SigningKeyRow {
-        kid,
+        kid: identity.kid.clone(),
         tenant_id: tenant,
         alg: ALG.to_owned(),
         sealed_private_key: master.seal(der.as_bytes()),
-        public_jwk_json: public_jwk.to_string(),
+        public_jwk_json: identity.public_jwk().to_string(),
         created_at: crate::store::now(),
         retired_at: None,
     }
@@ -204,6 +258,7 @@ pub fn generate_es256(master: &MasterKey, tenant: TenantId) -> SigningKeyRow {
 #[cfg(test)]
 mod tests {
     use serde::{Deserialize, Serialize};
+    use serde_json::json;
     use tempfile::{TempDir, tempdir};
 
     use crate::crypto::master_key::MasterKey;
@@ -331,6 +386,156 @@ mod tests {
             .expect("sign");
         let header = jsonwebtoken::decode_header(&token).expect("header");
         assert_eq!(header.kid.as_deref(), Some(kid.as_str()));
+    }
+
+    /// A claims type with every field optional, so the verifier alone must enforce presence.
+    #[derive(Debug, Deserialize)]
+    struct Loose {
+        iss: Option<String>,
+        aud: Option<String>,
+        sub: Option<String>,
+    }
+
+    async fn ring_with_one_key() -> (TempDir, DynStore, MasterKey, TenantRow, Keyring) {
+        let (dir, store, master, tenant) = fixture().await;
+        store
+            .add_signing_key(generate_es256(&master, tenant.id.clone()))
+            .await
+            .expect("store key");
+        let ring = Keyring::load(&store, &master, tenant.id.clone())
+            .await
+            .expect("load keyring");
+        (dir, store, master, tenant, ring)
+    }
+
+    #[tokio::test]
+    async fn verify_accepts_a_complete_token_with_loose_claims() {
+        let (_dir, _store, _master, _tenant, ring) = ring_with_one_key().await;
+        let good_exp = time::OffsetDateTime::now_utc().unix_timestamp() + 600;
+
+        let token = ring
+            .sign(&json!({"iss": "https://id.example", "aud": "hatid-cli", "sub": "u", "exp": good_exp}))
+            .expect("sign");
+        let claims: Loose = ring
+            .verify(&token, "https://id.example", Some("hatid-cli"))
+            .expect("complete token verifies");
+        assert_eq!(claims.iss.as_deref(), Some("https://id.example"));
+        assert_eq!(claims.aud.as_deref(), Some("hatid-cli"));
+        assert_eq!(claims.sub.as_deref(), Some("u"));
+
+        let no_aud = ring
+            .sign(&json!({"iss": "https://id.example", "sub": "u", "exp": good_exp}))
+            .expect("sign");
+        ring.verify::<Loose>(&no_aud, "https://id.example", None)
+            .expect("aud is not required when no audience is expected");
+    }
+
+    #[tokio::test]
+    async fn verify_rejects_missing_null_wrong_and_expired_claims() {
+        let (_dir, _store, _master, _tenant, ring) = ring_with_one_key().await;
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        let issuer = "https://id.example";
+        let cases = [
+            (
+                "missing iss",
+                json!({"aud": "hatid-cli", "sub": "u", "exp": now + 600}),
+            ),
+            (
+                "null iss",
+                json!({"iss": null, "aud": "hatid-cli", "sub": "u", "exp": now + 600}),
+            ),
+            (
+                "iss as an array containing the issuer",
+                json!({"iss": [issuer], "aud": "hatid-cli", "sub": "u", "exp": now + 600}),
+            ),
+            (
+                "wrong aud",
+                json!({"iss": issuer, "aud": "other-client", "sub": "u", "exp": now + 600}),
+            ),
+            (
+                "missing aud when one is expected",
+                json!({"iss": issuer, "sub": "u", "exp": now + 600}),
+            ),
+            (
+                "exp one second in the past",
+                json!({"iss": issuer, "aud": "hatid-cli", "sub": "u", "exp": now - 1}),
+            ),
+            (
+                "missing exp",
+                json!({"iss": issuer, "aud": "hatid-cli", "sub": "u"}),
+            ),
+        ];
+        for (name, payload) in cases {
+            let token = ring.sign(&payload).expect("sign");
+            let result = ring.verify::<Loose>(&token, issuer, Some("hatid-cli"));
+            assert!(result.is_err(), "{name} must be rejected");
+        }
+    }
+
+    #[tokio::test]
+    async fn tampered_public_coordinates_fail_load() {
+        let (_dir, store, master, tenant) = fixture().await;
+        let mut row = generate_es256(&master, tenant.id.clone());
+        let other = generate_es256(&master, tenant.id.clone());
+        let other_jwk: serde_json::Value =
+            serde_json::from_str(&other.public_jwk_json).expect("other jwk");
+        let mut jwk: serde_json::Value = serde_json::from_str(&row.public_jwk_json).expect("jwk");
+        jwk["x"] = other_jwk["x"].clone();
+        row.public_jwk_json = jwk.to_string();
+        store
+            .add_signing_key(row)
+            .await
+            .expect("store tampered row");
+
+        let err = Keyring::load(&store, &master, tenant.id.clone())
+            .await
+            .err()
+            .expect("stored x that disagrees with the private key must fail");
+        assert!(matches!(err, SigningError::CorruptKey), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn tampered_kid_fails_load() {
+        let (_dir, store, master, tenant) = fixture().await;
+        let mut row = generate_es256(&master, tenant.id.clone());
+        row.kid = "AAAAAAAAAAAAAAAA".to_owned();
+        store
+            .add_signing_key(row)
+            .await
+            .expect("store tampered row");
+
+        let err = Keyring::load(&store, &master, tenant.id.clone())
+            .await
+            .err()
+            .expect("a kid that disagrees with the key must fail");
+        assert!(matches!(err, SigningError::CorruptKey), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn published_jwk_is_rebuilt_from_the_private_key() {
+        // Extra members in the stored JSON, such as a private scalar, must not be published.
+        let (_dir, store, master, tenant) = fixture().await;
+        let mut row = generate_es256(&master, tenant.id.clone());
+        let mut jwk: serde_json::Value = serde_json::from_str(&row.public_jwk_json).expect("jwk");
+        jwk["d"] = json!("c2VjcmV0LXNjYWxhcg");
+        row.public_jwk_json = jwk.to_string();
+        store.add_signing_key(row).await.expect("store row");
+
+        let ring = Keyring::load(&store, &master, tenant.id.clone())
+            .await
+            .expect("load keyring");
+        let published = ring.jwks()["keys"][0]
+            .as_object()
+            .expect("jwk object")
+            .keys()
+            .cloned()
+            .collect::<std::collections::BTreeSet<String>>();
+        let expected: std::collections::BTreeSet<String> =
+            ["alg", "crv", "kid", "kty", "use", "x", "y"]
+                .iter()
+                .map(|member| (*member).to_owned())
+                .collect();
+        assert_eq!(published, expected);
     }
 
     #[tokio::test]

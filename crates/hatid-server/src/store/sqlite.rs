@@ -251,6 +251,20 @@ impl Store for SqliteStore {
         Ok(())
     }
 
+    async fn set_issuer_if_unlocked(
+        &self,
+        tenant: &TenantId,
+        issuer: &str,
+    ) -> Result<bool, StoreError> {
+        let result =
+            sqlx::query("UPDATE tenants SET issuer = ?1 WHERE id = ?2 AND issuer_locked = 0")
+                .bind(issuer)
+                .bind(tenant.0.to_string())
+                .execute(&self.pool)
+                .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
     async fn lock_issuer(&self, tenant: &TenantId) -> Result<(), StoreError> {
         sqlx::query("UPDATE tenants SET issuer_locked = 1 WHERE id = ?1")
             .bind(tenant.0.to_string())
@@ -740,6 +754,27 @@ impl Store for SqliteStore {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    async fn add_signing_key_if_none(&self, key: SigningKeyRow) -> Result<bool, StoreError> {
+        // One INSERT ... SELECT statement. SQLite takes the write lock before it reads, so the
+        // existence check and the insert cannot interleave with another writer.
+        let result = sqlx::query(
+            "INSERT INTO signing_keys (kid, tenant_id, alg, sealed_private_key, public_jwk_json, \
+             created_at, retired_at) \
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7 \
+             WHERE NOT EXISTS (SELECT 1 FROM signing_keys WHERE tenant_id = ?2 AND retired_at IS NULL)",
+        )
+        .bind(key.kid)
+        .bind(key.tenant_id.0.to_string())
+        .bind(key.alg)
+        .bind(key.sealed_private_key)
+        .bind(key.public_jwk_json)
+        .bind(encode_ts(key.created_at))
+        .bind(key.retired_at.map(encode_ts))
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
     }
 
     async fn active_signing_keys(

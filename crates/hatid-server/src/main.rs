@@ -45,10 +45,19 @@ async fn main() -> ExitCode {
 async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     // Only the HATID_* variables are passed on, and only as a map. The library never reads the
     // process environment itself.
-    let env: HashMap<String, String> = std::env::vars_os()
-        .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
-        .filter(|(key, _)| key.starts_with("HATID_"))
-        .collect();
+    let mut env: HashMap<String, String> = HashMap::new();
+    for (key, value) in std::env::vars_os() {
+        // Names that are not UTF-8 cannot be HATID_ variables.
+        let Ok(key) = key.into_string() else { continue };
+        if !key.starts_with("HATID_") {
+            continue;
+        }
+        // Refuse rather than drop: a dropped HATID_MASTER_KEY would silently select the file key.
+        let value = value
+            .into_string()
+            .map_err(|_| format!("environment variable {key} is not valid UTF-8"))?;
+        env.insert(key, value);
+    }
 
     let config = Config::load(cli.config.as_deref(), &env)?;
     std::fs::create_dir_all(&config.data_dir)?;

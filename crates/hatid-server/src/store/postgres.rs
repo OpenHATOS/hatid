@@ -197,6 +197,20 @@ impl Store for PgStore {
         Ok(())
     }
 
+    async fn set_issuer_if_unlocked(
+        &self,
+        tenant: &TenantId,
+        issuer: &str,
+    ) -> Result<bool, StoreError> {
+        let result =
+            sqlx::query("UPDATE tenants SET issuer = $1 WHERE id = $2 AND issuer_locked = FALSE")
+                .bind(issuer)
+                .bind(tenant.0)
+                .execute(&self.pool)
+                .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
     async fn lock_issuer(&self, tenant: &TenantId) -> Result<(), StoreError> {
         sqlx::query("UPDATE tenants SET issuer_locked = TRUE WHERE id = $1")
             .bind(tenant.0)
@@ -683,6 +697,36 @@ impl Store for PgStore {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    async fn add_signing_key_if_none(&self, key: SigningKeyRow) -> Result<bool, StoreError> {
+        // Concurrent inserts for one tenant wait on this transaction-scoped advisory lock, so
+        // each sees the other's committed key. Under READ COMMITTED the bare statement alone
+        // would not be enough.
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(key.tenant_id.0.to_string())
+            .execute(&mut *tx)
+            .await?;
+        let result = sqlx::query(
+            "INSERT INTO signing_keys (kid, tenant_id, alg, sealed_private_key, public_jwk_json, \
+             created_at, retired_at) \
+             SELECT $1::text, $2::uuid, $3::text, $4::bytea, $5::text, $6::timestamptz, \
+             $7::timestamptz \
+             WHERE NOT EXISTS (SELECT 1 FROM signing_keys WHERE tenant_id = $2::uuid \
+             AND retired_at IS NULL)",
+        )
+        .bind(key.kid)
+        .bind(key.tenant_id.0)
+        .bind(key.alg)
+        .bind(key.sealed_private_key)
+        .bind(key.public_jwk_json)
+        .bind(key.created_at)
+        .bind(key.retired_at)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(result.rows_affected() == 1)
     }
 
     async fn active_signing_keys(

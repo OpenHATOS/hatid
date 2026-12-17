@@ -11,7 +11,7 @@ use std::path::Path;
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use thiserror::Error;
 
 const KEY_LEN: usize = 32;
@@ -114,32 +114,56 @@ impl MasterKey {
     }
 
     fn load_or_create_file(path: &Path) -> Result<Self, MasterKeyError> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => return Self::decode(&text),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            options.mode(0o600);
-        }
-        match options.open(path) {
-            Ok(mut file) => {
-                let mut key = [0u8; KEY_LEN];
-                rand::fill(&mut key[..]);
-                let encoded = STANDARD.encode(key);
-                file.write_all(encoded.as_bytes())?;
-                file.write_all(b"\n")?;
-                file.sync_all()?;
-                Ok(Self { key })
-            }
+
+        // The key goes to a private temporary file first, is synced, and is then published with
+        // a hard link. The link fails if the final path already exists, so a reader never sees a
+        // partial key, and a racing creator loads the key that won.
+        let mut key = [0u8; KEY_LEN];
+        rand::fill(&mut key[..]);
+        let mut suffix = [0u8; 9];
+        rand::fill(&mut suffix[..]);
+        let temp =
+            path.with_file_name(format!("{KEY_FILE}.tmp-{}", URL_SAFE_NO_PAD.encode(suffix)));
+        write_private_file(&temp, &format!("{}\n", STANDARD.encode(key)))?;
+
+        let published = std::fs::hard_link(&temp, path);
+        std::fs::remove_file(&temp)?;
+        match published {
+            Ok(()) => Ok(Self { key }),
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
                 Self::decode(&std::fs::read_to_string(path)?)
             }
             Err(err) => Err(err.into()),
         }
     }
+}
+
+/// Creates `path` exclusively with mode `0600`, writes `contents`, and syncs it. A failed write
+/// removes the partial file.
+fn write_private_file(path: &Path, contents: &str) -> io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    let result = file
+        .write_all(contents.as_bytes())
+        .and_then(|()| file.sync_all());
+    if result.is_err() {
+        let _ = std::fs::remove_file(path);
+    }
+    result
 }
 
 #[cfg(test)]
@@ -150,7 +174,43 @@ mod tests {
     use base64::engine::general_purpose::STANDARD;
     use tempfile::tempdir;
 
-    use super::{MasterKey, MasterKeyError};
+    use super::{KEY_FILE, MasterKey, MasterKeyError};
+
+    #[test]
+    fn concurrent_creators_agree_on_one_key() {
+        let dir = tempdir().expect("temp dir");
+        let racers = 8;
+        let start = std::sync::Barrier::new(racers);
+        let keys: Vec<MasterKey> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..racers)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        MasterKey::load_or_create(dir.path(), None).expect("load or create")
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().expect("racer thread"))
+                .collect()
+        });
+
+        let sealed = keys[0].seal(b"shared");
+        for key in &keys {
+            assert_eq!(
+                key.open(&sealed)
+                    .expect("every racer holds the published key"),
+                b"shared"
+            );
+        }
+        let leftovers = std::fs::read_dir(dir.path())
+            .expect("list temp dir")
+            .map(|entry| entry.expect("dir entry").file_name())
+            .filter(|name| name != KEY_FILE)
+            .count();
+        assert_eq!(leftovers, 0, "temporary key files are removed");
+    }
 
     #[test]
     fn master_key_persists() {
