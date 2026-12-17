@@ -1,6 +1,6 @@
-# Plan 1 status — paused 2026-12-16 after Task 5
+# Plan 1 status — tasks complete 2026-12-17 (final whole-branch review / PR next)
 
-Executed subagent-driven (Claude Haiku implementers, Codex gpt-6.2-sol task reviewers) on branch `sheepdog/plan1`, since fast-forwarded into `design/initial` and deleted.
+Executed subagent-driven (Claude Haiku implementers with Sonnet escalation after 3 fix rounds, Codex gpt-6.2-sol task reviewers) on branch `design/initial` (originally `sheepdog/plan1`, since fast-forwarded and deleted).
 
 | Task | State |
 |---|---|
@@ -9,7 +9,12 @@ Executed subagent-driven (Claude Haiku implementers, Codex gpt-6.2-sol task revi
 | 3 Server config | done, review clean |
 | 4 Storage (SQLite + Postgres) | done, review clean |
 | 5 Master key, signing keys, bootstrap | done, review clean after 4 fix rounds (round 4 escalated to Sonnet) |
-| 6–11 | not started |
+| 6 Web shell, sessions, setup, passkey sign-in | done, review clean after 1 fix round + controller browser check |
+| 7 OIDC discovery, authorize, token, userinfo | done, review clean after 3 fix rounds |
+| 8 Minimal admin API | done, review clean after 1 fix round |
+| 9 Client library | done, review clean after 5 fix rounds + controller adjudication |
+| 10 CLI | done, review clean after 2 fix rounds + controller manual E2E both backends |
+| 11 Container image + Compose + healthz | done, review clean after 1 fix round; container build and both Compose variants verified on 8080 (loopback), manual browser/CLI E2E done on both backends |
 
 ## Task 5 resolution
 All findings addressed: keys validated before any issuer write; Postgres `add_signing_key_if_none` forces READ COMMITTED before its advisory lock; `master.key` published via temp file + hard link with the data dir (required) and its ancestors fsynced; JWT `exp` (fractional allowed) rejected at or before a subsecond-precision now; `aud` arrays must be all strings.

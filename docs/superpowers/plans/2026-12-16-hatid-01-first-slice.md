@@ -342,7 +342,7 @@ All secrets (codes, refresh tokens, session ids, setup tokens) are stored as SHA
   - `pub struct AdminClient { .. }`: `AdminClient::new(server: Url, access_token: String)`, `whoami() -> Result<WhoAmI>`, `list_users() -> Result<Vec<User>>`, `create_user(&CreateUserRequest) -> Result<CreateUserResponse>`; non-2xx decode `ApiError` into `ClientError::Api { status, error, message }`.
 
 - [ ] **Step 1: Failing tests:**
-  - unit `pkce_rfc7636_vector`: verifier `dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk` → challenge `E9Melhoa2OwvFhEMTJGFdcuLHHk-Lo5xqZPEnMm6ZGo`.
+  - unit `pkce_rfc7636_vector`: verifier `dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk` → challenge `E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM`.
   - unit `file_store_roundtrip_and_mode_0600`.
   - server e2e (in `hatid-server/tests`, dev-dependency on `hatid` with `client`) `cli_loopback_login`: `login_loopback` with an `open` closure that GETs the URL using the signed-in admin's cookie client and follows the redirect to the loopback listener; result has a scope that contains `hatid:admin`; `AdminClient::whoami` returns `alice`.
   - e2e `loopback_state_mismatch_errors`: the `open` closure tampers with `state` → `ClientError::StateMismatch`.
