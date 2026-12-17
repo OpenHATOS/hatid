@@ -1,10 +1,99 @@
-use clap::Parser;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::{Parser, Subcommand};
+use hatid_server::bootstrap;
+use hatid_server::config::Config;
+use hatid_server::crypto::master_key::MasterKey;
+use hatid_server::store;
+use url::Url;
 
 /// Identity provider server for hatid.
 #[derive(Parser)]
 #[command(name = "hatid-server", version, about)]
-struct Cli {}
+struct Cli {
+    /// Optional TOML config file. `HATID_*` environment variables override it.
+    #[arg(long, value_name = "PATH", global = true)]
+    config: Option<PathBuf>,
+    #[command(subcommand)]
+    command: Option<Command>,
+}
 
-fn main() {
-    Cli::parse();
+#[derive(Subcommand)]
+enum Command {
+    /// Bootstrap the server and start it. This is the default.
+    Serve,
+    /// Print a fresh setup link without starting the server. Local recovery path.
+    SetupLink,
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> ExitCode {
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .init();
+    match run(Cli::parse()).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("hatid-server: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
+    // Only the HATID_* variables are passed on, and only as a map. The library never reads the
+    // process environment itself.
+    let env: HashMap<String, String> = std::env::vars_os()
+        .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
+        .filter(|(key, _)| key.starts_with("HATID_"))
+        .collect();
+
+    let config = Config::load(cli.config.as_deref(), &env)?;
+    std::fs::create_dir_all(&config.data_dir)?;
+    let store = store::connect(&config.database_url).await?;
+
+    match cli.command.unwrap_or(Command::Serve) {
+        Command::Serve => {
+            let master = MasterKey::load_or_create(
+                &config.data_dir,
+                env.get("HATID_MASTER_KEY").map(String::as_str),
+            )?;
+            let boot = bootstrap::run(&store, &master, &config).await?;
+            if let Some(link) = &boot.setup_link {
+                tracing::warn!(
+                    setup_link = %link,
+                    "no administrator exists; open the setup link to create one"
+                );
+                print_setup_banner(link);
+            }
+            tracing::info!("bootstrap complete");
+        }
+        Command::SetupLink => {
+            let link = bootstrap::mint_setup_link(&store, &config).await?;
+            println!("{link}");
+        }
+    }
+    Ok(())
+}
+
+/// Prints the setup link in a box on stdout.
+fn print_setup_banner(link: &Url) {
+    let lines = [
+        "First-run setup: open this link to create the administrator.".to_owned(),
+        link.to_string(),
+        "The link expires in one hour.".to_owned(),
+    ];
+    let width = lines
+        .iter()
+        .map(|line| line.chars().count())
+        .max()
+        .unwrap_or(0);
+    let border = format!("+{}+", "-".repeat(width + 2));
+    println!("{border}");
+    for line in &lines {
+        println!("| {line:<width$} |");
+    }
+    println!("{border}");
 }
