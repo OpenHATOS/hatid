@@ -96,8 +96,6 @@ pub struct Context {
     /// Which store `store` is. A login records it in the configuration.
     pub store_kind: StoreKind,
     pub store: Box<dyn TokenStore>,
-    /// The store the profile's configuration recorded, if any. `None` is a legacy profile.
-    pub recorded: Option<StoreKind>,
     /// Whether `HATID_TOKEN_STORE=file` is set.
     pub env_file: bool,
     /// Opens a store of a given kind. Logout and login use it to reach stores other than `store`.
@@ -164,7 +162,6 @@ impl Context {
             config_file,
             store: open_store(kind, &hatid_dir),
             store_kind: kind,
-            recorded,
             env_file,
             open: open_store,
             hatid_dir,

@@ -11,8 +11,8 @@ use url::Url;
 use super::print_json;
 use crate::binding;
 use crate::lock::StateLock;
-use crate::profile::{self, ConfigError, StoreKind};
-use crate::{Context, Failure};
+use crate::profile::{self, StoreKind};
+use crate::{Context, Failure, StoreOpener};
 
 /// The scopes the command-line client asks for, the admin scope included.
 const SCOPES: [&str; 5] = ["openid", "profile", "email", "groups", "offline_access"];
@@ -53,34 +53,13 @@ pub async fn run(ctx: &Context, server: &str) -> Result<(), Failure> {
                 .to_owned(),
         ));
     }
-    // A profile that recorded another store must have that store cleared, or its old tokens would
-    // be stranded there. A legacy profile that recorded none may have tokens in the other store,
-    // which is cleared when it can be reached.
-    let (stale_kind, required) = match ctx.recorded {
-        Some(old) if old != ctx.store_kind => (Some(old), true),
-        None => (
-            Some(match ctx.store_kind {
-                StoreKind::Keyring => StoreKind::File,
-                StoreKind::File => StoreKind::Keyring,
-            }),
-            false,
-        ),
-        Some(_) => (None, false),
-    };
-    let stale_store = stale_kind.map(|kind| (kind, (ctx.open)(kind, &ctx.hatid_dir)));
-    let stale = stale_store.as_ref().map(|(kind, store)| Stale {
-        kind: *kind,
-        store: &**store,
-        required,
-    });
     commit_sign_in(
-        &*ctx.store,
+        ctx.open,
         &ctx.hatid_dir,
         &ctx.profile,
         &tokens,
         &issuer,
         ctx.store_kind,
-        stale.as_ref(),
     )?;
 
     if ctx.json {
@@ -94,104 +73,147 @@ pub async fn run(ctx: &Context, server: &str) -> Result<(), Failure> {
     }
 }
 
-/// A store other than the new one that may hold the profile's old tokens.
-pub struct Stale<'a> {
-    pub kind: StoreKind,
-    pub store: &'a dyn TokenStore,
-    /// Whether a failure to clear it fails the login. A store the profile recorded is required.
-    /// The other store of a legacy profile is cleared only when it can be reached.
-    pub required: bool,
-}
-
-/// Stores a sign-in in `store`, and the server and store kind it belongs to in the configuration,
-/// as one change under the state lock.
+/// Stores a sign-in in the store of `kind`, and the server and store kind it belongs to in the
+/// configuration, as one change under the state lock.
 ///
-/// The configuration is read first, so a malformed file is refused before anything is written. The
-/// `stale` store is cleared next, so a required store that cannot be cleared fails the login before
-/// anything is recorded. If a later step fails, the previous sign-in is put back where it was, and
-/// the failure is reported. A token is never left paired with another server's configuration.
+/// Everything that depends on the profile's recorded store is decided here, under the lock, from
+/// the configuration as it is now: a login that overlapped this one may have changed it since the
+/// command started. A profile that recorded another store has that store cleared, and a store that
+/// cannot be cleared fails the login before anything is recorded. A legacy profile that recorded
+/// none has the other store cleared when it can be reached. If a later step fails, the previous
+/// sign-in is put back in every store this change touched, and the failure says whether that
+/// worked. A token is never left paired with another server's configuration.
 pub fn commit_sign_in(
-    store: &dyn TokenStore,
+    open: StoreOpener,
     hatid_dir: &Path,
     profile_name: &str,
     tokens: &TokenSet,
     server: &Url,
     kind: StoreKind,
-    stale: Option<&Stale<'_>>,
 ) -> Result<(), Failure> {
     let _lock = StateLock::acquire(hatid_dir)?;
     let config_file = profile::config_file(hatid_dir);
-    profile::load(&config_file)?;
+    let config = profile::load(&config_file)?;
+    let recorded = profile::store_for(&config, profile_name);
+    let store = open(kind, hatid_dir);
 
-    let mut cleared: Option<(&dyn TokenStore, TokenSet)> = None;
-    if let Some(stale) = stale {
-        let outcome = stale.store.load(profile_name).and_then(|old| {
+    let (stale_kind, required) = match recorded {
+        Some(old) if old != kind => (Some(old), true),
+        None => (
+            Some(match kind {
+                StoreKind::Keyring => StoreKind::File,
+                StoreKind::File => StoreKind::Keyring,
+            }),
+            false,
+        ),
+        Some(_) => (None, false),
+    };
+    let mut cleared: Option<Cleared> = None;
+    if let Some(stale_kind) = stale_kind {
+        let stale = open(stale_kind, hatid_dir);
+        let outcome = stale.load(profile_name).and_then(|old| {
             if old.is_some() {
-                stale.store.delete(profile_name)?;
+                stale.delete(profile_name)?;
             }
             Ok(old)
         });
         match outcome {
-            Ok(Some(old)) => cleared = Some((stale.store, old)),
-            Err(err) if stale.required => {
+            Ok(Some(old)) => {
+                cleared = Some(Cleared {
+                    kind: stale_kind,
+                    store: stale,
+                    tokens: old,
+                });
+            }
+            Err(err) if required => {
                 return Err(Failure::Error(format!(
                     "cannot remove the previous sign-in from the {} store ({err}); nothing was changed",
-                    stale.kind.label()
+                    stale_kind.label()
                 )));
             }
             Ok(None) | Err(_) => {}
         }
     }
-    let put_back = |cleared: Option<(&dyn TokenStore, TokenSet)>| {
-        if let Some((old_store, old)) = cleared {
-            let _ = old_store.save(profile_name, &old);
-        }
-    };
 
     let previous = match store.load(profile_name) {
         Ok(previous) => previous,
         Err(err) => {
-            put_back(cleared);
-            return Err(err.into());
+            let failed = roll_back(profile_name, kind, &*store, Before::Untouched, cleared);
+            return Err(Failure::Error(with_outcome(&err.to_string(), &failed)));
         }
     };
     if let Err(err) = store.save(profile_name, tokens) {
-        put_back(cleared);
-        return Err(err.into());
+        let failed = roll_back(profile_name, kind, &*store, Before::Held(previous), cleared);
+        return Err(Failure::Error(with_outcome(&err.to_string(), &failed)));
     }
     match profile::save_profile(&config_file, profile_name, server, kind) {
         Ok(()) => Ok(()),
         Err(cause) => {
-            put_back(cleared);
-            Err(restore(store, profile_name, previous, &cause))
+            let failed = roll_back(profile_name, kind, &*store, Before::Held(previous), cleared);
+            Err(Failure::Error(with_outcome(&cause.to_string(), &failed)))
         }
     }
 }
 
-/// Puts the previous sign-in back after a failed configuration write. `cause` is the error that
-/// stopped the change, and it is kept in the message.
-fn restore(
-    store: &dyn TokenStore,
+/// The old sign-in a switch removed from the store it recorded.
+struct Cleared {
+    kind: StoreKind,
+    store: Box<dyn TokenStore>,
+    tokens: TokenSet,
+}
+
+/// What the destination store held before this change wrote to it.
+enum Before {
+    /// The change never reached the destination.
+    Untouched,
+    /// The destination held this sign-in, or none.
+    Held(Option<TokenSet>),
+}
+
+/// Undoes a failed commit. `before` is what the destination held before this change wrote to it. Returns the kinds of the stores that could not be restored.
+fn roll_back(
     profile_name: &str,
-    previous: Option<TokenSet>,
-    cause: &ConfigError,
-) -> Failure {
-    let restored = match previous {
-        Some(tokens) => store.save(profile_name, &tokens),
-        None => store.delete(profile_name),
-    };
-    match restored {
-        Ok(()) => Failure::Error(format!("{cause}; the previous sign-in was kept")),
-        Err(err) => Failure::Error(format!(
-            "{cause}; restoring the previous sign-in also failed: {err}"
-        )),
+    kind: StoreKind,
+    destination: &dyn TokenStore,
+    before: Before,
+    cleared: Option<Cleared>,
+) -> Vec<StoreKind> {
+    let mut failed = Vec::new();
+    if let Before::Held(previous) = before {
+        let restored = match previous {
+            Some(tokens) => destination.save(profile_name, &tokens),
+            None => destination.delete(profile_name),
+        };
+        if restored.is_err() {
+            failed.push(kind);
+        }
+    }
+    if let Some(cleared) = cleared
+        && cleared.store.save(profile_name, &cleared.tokens).is_err()
+    {
+        failed.push(cleared.kind);
+    }
+    failed
+}
+
+/// The failure text: `cause`, then whether the previous sign-in was kept. Only store kinds are
+/// named, never tokens or paths.
+fn with_outcome(cause: &str, failed: &[StoreKind]) -> String {
+    if failed.is_empty() {
+        format!("{cause}; the previous sign-in was kept")
+    } else {
+        let names: Vec<&str> = failed.iter().map(|kind| kind.label()).collect();
+        format!(
+            "{cause}; the previous sign-in could NOT be fully restored (the {} store); run: hatid login --server <url>",
+            names.join(" and the ")
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hatid::client::FileStore;
+    use hatid::client::{ClientError, FileStore};
     use time::OffsetDateTime;
 
     fn url(text: &str) -> Url {
@@ -208,202 +230,182 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_login_records_the_store_kind_with_the_profile() {
+    fn files(dir: &Path) -> FileStore {
+        FileStore::new(dir.join("tokens"))
+    }
+
+    fn keyring(dir: &Path) -> FileStore {
+        FileStore::new(dir.join("fake-keyring"))
+    }
+
+    /// A keyring that works, kept in a directory of its own beside the file store.
+    fn open_working(kind: StoreKind, dir: &Path) -> Box<dyn TokenStore> {
+        match kind {
+            StoreKind::Keyring => Box::new(keyring(dir)),
+            StoreKind::File => Box::new(files(dir)),
+        }
+    }
+
+    struct Unavailable;
+
+    impl TokenStore for Unavailable {
+        fn load(&self, _profile: &str) -> Result<Option<TokenSet>, ClientError> {
+            Err(ClientError::KeyringUnsupported)
+        }
+        fn save(&self, _p: &str, _t: &TokenSet) -> Result<(), ClientError> {
+            Err(ClientError::KeyringUnsupported)
+        }
+        fn delete(&self, _p: &str) -> Result<(), ClientError> {
+            Err(ClientError::KeyringUnsupported)
+        }
+    }
+
+    /// A keyring that reads and deletes but cannot be written to.
+    struct SaveFails(FileStore);
+
+    impl TokenStore for SaveFails {
+        fn load(&self, profile: &str) -> Result<Option<TokenSet>, ClientError> {
+            self.0.load(profile)
+        }
+        fn save(&self, _p: &str, _t: &TokenSet) -> Result<(), ClientError> {
+            Err(ClientError::KeyringUnsupported)
+        }
+        fn delete(&self, profile: &str) -> Result<(), ClientError> {
+            self.0.delete(profile)
+        }
+    }
+
+    fn open_unavailable_keyring(kind: StoreKind, dir: &Path) -> Box<dyn TokenStore> {
+        match kind {
+            StoreKind::Keyring => Box::new(Unavailable),
+            StoreKind::File => Box::new(files(dir)),
+        }
+    }
+
+    fn open_keyring_save_fails(kind: StoreKind, dir: &Path) -> Box<dyn TokenStore> {
+        match kind {
+            StoreKind::Keyring => Box::new(SaveFails(keyring(dir))),
+            StoreKind::File => Box::new(files(dir)),
+        }
+    }
+
+    fn setup() -> (tempfile::TempDir, std::path::PathBuf) {
         let root = tempfile::tempdir().expect("a temporary directory");
         let hatid_dir = root.path().join("hatid");
-        let store = FileStore::new(hatid_dir.join("tokens"));
+        (root, hatid_dir)
+    }
 
-        commit_sign_in(
-            &store,
-            &hatid_dir,
+    fn record(hatid_dir: &Path, kind: StoreKind) {
+        profile::save_profile(
+            &profile::config_file(hatid_dir),
             "default",
-            &tokens("new"),
             &url("http://localhost:8080"),
-            StoreKind::File,
-            None,
+            kind,
         )
-        .expect("the sign-in is stored");
+        .expect("record the store");
+    }
 
-        let config = profile::load(&profile::config_file(&hatid_dir)).expect("read the config");
-        assert_eq!(
-            profile::store_for(&config, "default"),
-            Some(StoreKind::File)
-        );
+    fn recorded(hatid_dir: &Path) -> Option<StoreKind> {
+        let config = profile::load(&profile::config_file(hatid_dir)).expect("read the config");
+        profile::store_for(&config, "default")
+    }
+
+    fn commit(
+        open: StoreOpener,
+        hatid_dir: &Path,
+        access: &str,
+        kind: StoreKind,
+    ) -> Result<(), Failure> {
+        commit_sign_in(
+            open,
+            hatid_dir,
+            "default",
+            &tokens(access),
+            &url("http://localhost:8080"),
+            kind,
+        )
+    }
+
+    fn message(result: Result<(), Failure>) -> String {
+        match result {
+            Err(Failure::Error(text)) => text,
+            other => panic!("expected an error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_login_records_the_store_kind_with_the_profile() {
+        let (_root, hatid_dir) = setup();
+        commit(open_working, &hatid_dir, "new", StoreKind::File).expect("stored");
+
+        assert_eq!(recorded(&hatid_dir), Some(StoreKind::File));
         let text = std::fs::read_to_string(profile::config_file(&hatid_dir)).expect("read");
         assert!(text.contains("store = \"file\""), "{text}");
     }
 
     #[test]
     fn a_malformed_configuration_is_refused_before_anything_is_written() {
-        let root = tempfile::tempdir().expect("a temporary directory");
-        let hatid_dir = root.path().join("hatid");
+        let (_root, hatid_dir) = setup();
         std::fs::create_dir_all(&hatid_dir).expect("create the directory");
         let config = profile::config_file(&hatid_dir);
         std::fs::write(&config, "[profiles.default\n").expect("write a broken file");
-        let store = FileStore::new(hatid_dir.join("tokens"));
 
-        let result = commit_sign_in(
-            &store,
-            &hatid_dir,
-            "default",
-            &tokens("new"),
-            &url("http://localhost:8080"),
-            StoreKind::File,
-            None,
-        );
-
-        assert!(result.is_err());
+        assert!(commit(open_working, &hatid_dir, "new", StoreKind::File).is_err());
         assert_eq!(
             std::fs::read_to_string(&config).expect("read the file"),
             "[profiles.default\n"
         );
-        assert!(store.load("default").expect("read the store").is_none());
+        assert!(files(&hatid_dir).load("default").expect("read").is_none());
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn a_failed_configuration_write_puts_the_previous_sign_in_back() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let root = tempfile::tempdir().expect("a temporary directory");
-        let hatid_dir = root.path().join("hatid");
-        let store = FileStore::new(hatid_dir.join("tokens"));
-        let old = tokens("old");
-        let config = profile::config_file(&hatid_dir);
-        commit_sign_in(
-            &store,
-            &hatid_dir,
-            "default",
-            &old,
-            &url("http://localhost:8080"),
-            StoreKind::File,
-            None,
-        )
-        .expect("the first sign-in is stored");
-
-        // With the directory read-only, the configuration cannot be replaced, but the token store's
-        // own directory still accepts the new token. The change must then undo the token.
-        std::fs::set_permissions(&hatid_dir, std::fs::Permissions::from_mode(0o500))
-            .expect("make the directory read-only");
-        let result = commit_sign_in(
-            &store,
-            &hatid_dir,
-            "default",
-            &tokens("new"),
-            &url("https://other.example"),
-            StoreKind::File,
-            None,
-        );
-        std::fs::set_permissions(&hatid_dir, std::fs::Permissions::from_mode(0o700))
-            .expect("restore the directory's permissions");
-
-        assert!(result.is_err(), "the configuration write must fail");
-        assert_eq!(
-            store.load("default").expect("read the store"),
-            Some(old),
-            "the previous sign-in is back"
-        );
-        let saved = profile::load(&config).expect("read the configuration");
-        assert_eq!(
-            profile::server_for(&saved, "default").map(Url::as_str),
-            Some("http://localhost:8080/"),
-            "the configuration still names the previous server"
-        );
-    }
-
-    struct UnavailableKeyring;
-
-    impl TokenStore for UnavailableKeyring {
-        fn load(&self, _profile: &str) -> Result<Option<TokenSet>, hatid::client::ClientError> {
-            Err(hatid::client::ClientError::KeyringUnsupported)
-        }
-        fn save(&self, _p: &str, _t: &TokenSet) -> Result<(), hatid::client::ClientError> {
-            Err(hatid::client::ClientError::KeyringUnsupported)
-        }
-        fn delete(&self, _p: &str) -> Result<(), hatid::client::ClientError> {
-            Err(hatid::client::ClientError::KeyringUnsupported)
-        }
-    }
-
-    /// A profile recorded as keyring logs in again to files: the old keyring token is removed and
-    /// the new kind is recorded.
     #[test]
     fn switching_the_store_kind_clears_the_old_store_and_records_the_new_one() {
-        let root = tempfile::tempdir().expect("a temporary directory");
-        let hatid_dir = root.path().join("hatid");
-        let files = FileStore::new(hatid_dir.join("tokens"));
-        let old_keyring = FileStore::new(hatid_dir.join("fake-keyring"));
-        old_keyring
-            .save("default", &tokens("old"))
-            .expect("old token");
-        let server = url("http://localhost:8080");
-        profile::save_profile(
-            &profile::config_file(&hatid_dir),
-            "default",
-            &server,
-            StoreKind::Keyring,
-        )
-        .expect("record keyring");
+        let (_root, hatid_dir) = setup();
+        commit(open_working, &hatid_dir, "old", StoreKind::Keyring).expect("first login");
+        assert!(keyring(&hatid_dir).load("default").expect("read").is_some());
 
-        commit_sign_in(
-            &files,
-            &hatid_dir,
-            "default",
-            &tokens("new"),
-            &server,
-            StoreKind::File,
-            Some(&Stale {
-                kind: StoreKind::Keyring,
-                store: &old_keyring,
-                required: true,
-            }),
-        )
-        .expect("the switch commits");
+        commit(open_working, &hatid_dir, "new", StoreKind::File).expect("the switch commits");
 
-        assert_eq!(old_keyring.load("default").expect("read"), None);
-        assert!(files.load("default").expect("read").is_some());
-        let config = profile::load(&profile::config_file(&hatid_dir)).expect("config");
+        assert_eq!(keyring(&hatid_dir).load("default").expect("read"), None);
+        assert!(files(&hatid_dir).load("default").expect("read").is_some());
+        assert_eq!(recorded(&hatid_dir), Some(StoreKind::File));
+    }
+
+    /// The recorded store is read under the lock, at commit time. A login that overlapped this one
+    /// and recorded the file store is seen as it is now, so its tokens are cleared, not skipped.
+    #[test]
+    fn the_store_to_clear_is_the_one_recorded_when_the_commit_runs() {
+        let (_root, hatid_dir) = setup();
+        // The command started when the profile recorded the keyring. Another login then switched
+        // it to files.
+        record(&hatid_dir, StoreKind::Keyring);
+        commit(open_working, &hatid_dir, "other-login", StoreKind::File).expect("other login");
+        assert!(files(&hatid_dir).load("default").expect("read").is_some());
+
+        // This login, which chose the keyring, finishes second.
+        commit(open_working, &hatid_dir, "this-login", StoreKind::Keyring).expect("commits");
+
         assert_eq!(
-            profile::store_for(&config, "default"),
-            Some(StoreKind::File)
+            files(&hatid_dir).load("default").expect("read"),
+            None,
+            "the file tokens of the login that recorded files are cleared"
         );
+        assert!(keyring(&hatid_dir).load("default").expect("read").is_some());
+        assert_eq!(recorded(&hatid_dir), Some(StoreKind::Keyring));
     }
 
     /// An old store that cannot be cleared fails the login before anything is recorded.
     #[test]
     fn a_required_store_that_cannot_be_cleared_fails_the_login_unrecorded() {
-        let root = tempfile::tempdir().expect("a temporary directory");
-        let hatid_dir = root.path().join("hatid");
-        let files = FileStore::new(hatid_dir.join("tokens"));
-        let server = url("http://localhost:8080");
-        profile::save_profile(
-            &profile::config_file(&hatid_dir),
-            "default",
-            &server,
-            StoreKind::Keyring,
-        )
-        .expect("record keyring");
+        let (_root, hatid_dir) = setup();
+        record(&hatid_dir, StoreKind::Keyring);
 
-        let result = commit_sign_in(
-            &files,
-            &hatid_dir,
-            "default",
-            &tokens("new"),
-            &server,
-            StoreKind::File,
-            Some(&Stale {
-                kind: StoreKind::Keyring,
-                store: &UnavailableKeyring,
-                required: true,
-            }),
-        );
+        let result = commit(open_unavailable_keyring, &hatid_dir, "new", StoreKind::File);
 
         assert!(result.is_err());
-        assert!(files.load("default").expect("read").is_none());
-        let config = profile::load(&profile::config_file(&hatid_dir)).expect("config");
+        assert!(files(&hatid_dir).load("default").expect("read").is_none());
         assert_eq!(
-            profile::store_for(&config, "default"),
+            recorded(&hatid_dir),
             Some(StoreKind::Keyring),
             "the switch was not recorded"
         );
@@ -412,24 +414,115 @@ mod tests {
     /// A legacy profile's other store is cleared only when it can be reached.
     #[test]
     fn an_unreachable_store_does_not_fail_a_legacy_login() {
-        let root = tempfile::tempdir().expect("a temporary directory");
-        let hatid_dir = root.path().join("hatid");
-        let files = FileStore::new(hatid_dir.join("tokens"));
+        let (_root, hatid_dir) = setup();
+        commit(open_unavailable_keyring, &hatid_dir, "new", StoreKind::File)
+            .expect("a best-effort cleanup does not fail the login");
+        assert!(files(&hatid_dir).load("default").expect("read").is_some());
+    }
 
-        commit_sign_in(
-            &files,
-            &hatid_dir,
-            "default",
-            &tokens("new"),
-            &url("http://localhost:8080"),
-            StoreKind::File,
-            Some(&Stale {
-                kind: StoreKind::Keyring,
-                store: &UnavailableKeyring,
-                required: false,
-            }),
-        )
-        .expect("a best-effort cleanup does not fail the login");
-        assert!(files.load("default").expect("read").is_some());
+    /// Makes `hatid_dir` read-only, so the configuration cannot be replaced, and restores it when
+    /// dropped. The token stores' own directories still accept writes.
+    #[cfg(unix)]
+    struct ReadOnly<'a>(&'a Path);
+
+    #[cfg(unix)]
+    impl<'a> ReadOnly<'a> {
+        fn new(dir: &'a Path) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o500))
+                .expect("make the directory read-only");
+            Self(dir)
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for ReadOnly<'_> {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(self.0, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    /// Prepares a profile recorded as keyring with an old token there, and with every directory a
+    /// later commit needs already in place.
+    #[cfg(unix)]
+    fn keyring_profile(hatid_dir: &Path) -> TokenSet {
+        let old = tokens("old");
+        commit(open_working, hatid_dir, "old", StoreKind::Keyring).expect("first login");
+        let old_stored = keyring(hatid_dir)
+            .load("default")
+            .expect("read")
+            .expect("old token");
+        files(hatid_dir)
+            .save("scratch", &old)
+            .expect("create the token directory");
+        old_stored
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_configuration_write_puts_the_previous_sign_in_back() {
+        let (_root, hatid_dir) = setup();
+        let old = tokens("old");
+        commit(open_working, &hatid_dir, "old", StoreKind::File).expect("first login");
+        let stored = files(&hatid_dir).load("default").expect("read");
+
+        let result = {
+            let _read_only = ReadOnly::new(&hatid_dir);
+            commit(open_working, &hatid_dir, "new", StoreKind::File)
+        };
+
+        let text = message(result);
+        assert!(text.ends_with("the previous sign-in was kept"), "{text}");
+        assert_eq!(files(&hatid_dir).load("default").expect("read"), stored);
+        assert_eq!(stored.map(|t| t.access_token), Some(old.access_token));
+    }
+
+    /// A switch that fails after clearing the old store restores it, and says the previous sign-in
+    /// was kept only because both restorations worked.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_switch_restores_both_stores_and_says_so() {
+        let (_root, hatid_dir) = setup();
+        let old = keyring_profile(&hatid_dir);
+
+        let result = {
+            let _read_only = ReadOnly::new(&hatid_dir);
+            commit(open_working, &hatid_dir, "new", StoreKind::File)
+        };
+
+        let text = message(result);
+        assert!(text.ends_with("the previous sign-in was kept"), "{text}");
+        assert_eq!(
+            keyring(&hatid_dir).load("default").expect("read"),
+            Some(old),
+            "the old keyring token is back"
+        );
+        assert_eq!(files(&hatid_dir).load("default").expect("read"), None);
+        assert_eq!(recorded(&hatid_dir), Some(StoreKind::Keyring));
+    }
+
+    /// If the old store cannot take its token back, the failure must not claim the previous
+    /// sign-in was kept, and it names the store without any token or path.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_switch_that_cannot_restore_the_old_store_says_so() {
+        let (_root, hatid_dir) = setup();
+        keyring_profile(&hatid_dir);
+
+        let result = {
+            let _read_only = ReadOnly::new(&hatid_dir);
+            commit(open_keyring_save_fails, &hatid_dir, "new", StoreKind::File)
+        };
+
+        let text = message(result);
+        assert!(!text.contains("was kept"), "{text}");
+        assert!(text.contains("could NOT be fully restored"), "{text}");
+        assert!(text.contains("keyring"), "{text}");
+        assert!(
+            !text.contains("old-refresh") && !text.contains("new-refresh"),
+            "{text}"
+        );
+        assert_eq!(files(&hatid_dir).load("default").expect("read"), None);
     }
 }

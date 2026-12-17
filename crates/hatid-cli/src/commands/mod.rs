@@ -138,7 +138,6 @@ mod tests {
             hatid_dir: hatid_dir.to_owned(),
             config_file: hatid_dir.join("config.toml"),
             store_kind: StoreKind::File,
-            recorded: Some(StoreKind::File),
             env_file: false,
             open: |_, dir| Box::new(FileStore::new(dir.join("tokens"))),
             store: Box::new(FileStore::new(hatid_dir.join("tokens"))),
