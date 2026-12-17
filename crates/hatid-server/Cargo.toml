@@ -10,7 +10,7 @@ authors.workspace = true
 
 [features]
 # Test helpers in `test_support`: a loopback server and a software passkey for its ceremonies.
-test-support = ["dep:reqwest", "dep:tempfile"]
+test-support = ["dep:reqwest", "dep:tempfile", "hatid/client"]
 
 [dependencies]
 aes-gcm.workspace = true

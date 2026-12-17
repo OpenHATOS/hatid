@@ -583,3 +583,88 @@ fn cbor_text(out: &mut Vec<u8>, text: &str) {
     cbor_head(out, 3, text.len() as u64);
     out.extend(text.as_bytes());
 }
+
+/// The options a command-line sign-in on `server` asks for: the `hatid-cli` client, with every
+/// scope it may be granted, the admin scope included.
+pub fn cli_login_options(server: &TestServer) -> hatid::client::LoginOptions {
+    hatid::client::LoginOptions {
+        issuer: server.base.clone(),
+        client_id: hatid::CLI_CLIENT_ID.to_owned(),
+        scopes: [
+            "openid",
+            "profile",
+            "email",
+            "groups",
+            "offline_access",
+            hatid::ADMIN_SCOPE,
+        ]
+        .map(str::to_owned)
+        .into(),
+    }
+}
+
+/// Runs the browser half of a loopback sign-in in a spawned task: it sends `authorize` with
+/// `browser`, follows the redirect to the callback, and delivers the callback to the loopback
+/// listener. `state` replaces the `state` parameter of the authorization request when it is set.
+pub fn spawn_loopback_browser(
+    browser: reqwest::Client,
+    mut authorize: Url,
+    state: Option<&str>,
+) -> JoinHandle<()> {
+    if let Some(state) = state {
+        let pairs: Vec<(String, String)> = authorize
+            .query_pairs()
+            .map(|(key, value)| {
+                let value = if key == "state" {
+                    state.to_owned()
+                } else {
+                    value.into_owned()
+                };
+                (key.into_owned(), value)
+            })
+            .collect();
+        authorize.query_pairs_mut().clear().extend_pairs(pairs);
+    }
+    tokio::spawn(async move {
+        let response = browser
+            .get(authorize)
+            .send()
+            .await
+            .expect("send the authorization request");
+        assert_eq!(
+            response.status(),
+            StatusCode::FOUND,
+            "the signed-in browser is redirected to the loopback callback"
+        );
+        let location = response
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .expect("the redirect names the callback");
+        let callback = Url::parse(location).expect("the callback is an absolute URL");
+        // The listener answers with its page; the sign-in result is what the caller checks.
+        browser
+            .get(callback)
+            .send()
+            .await
+            .expect("deliver the callback to the loopback listener");
+    })
+}
+
+/// Signs in as the command-line client through the loopback flow, with `browser` holding the
+/// signed-in session, and returns the tokens. The browser runs in a spawned task.
+///
+/// # Panics
+/// Panics if the sign-in does not finish within a minute, or fails.
+pub async fn cli_login(server: &TestServer, browser: &reqwest::Client) -> hatid::client::TokenSet {
+    let options = cli_login_options(server);
+    let browser = browser.clone();
+    let login = hatid::client::login_loopback(&options, move |authorize| {
+        spawn_loopback_browser(browser, authorize.clone(), None);
+        Ok(())
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(60), login)
+        .await
+        .expect("the loopback sign-in finishes within a minute")
+        .expect("the loopback sign-in succeeds")
+}

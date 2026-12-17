@@ -57,6 +57,8 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
 # Test fixtures and async test runtime
 tempfile = "3"
-tokio = { version = "1", features = ["macros", "net", "rt"] }
-# Test-only: HTTP client for the test server (behind the test-support feature)
+tokio = { version = "1", features = ["macros", "net", "rt", "io-util", "time"] }
+# HTTP: the test server's client (test-only) and the client library's token and admin calls
 reqwest = { version = "0.13", default-features = false, features = ["cookies", "json"] }
+# Client library: the OS credential store (service `hatid`, account = profile)
+keyring = "3"

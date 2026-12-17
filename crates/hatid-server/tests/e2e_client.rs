@@ -1,0 +1,189 @@
+//! End-to-end checks for the client library against a live server: the loopback sign-in, refresh,
+//! and the admin client. Each case runs on SQLite, and on PostgreSQL when `HATID_TEST_POSTGRES_URL`
+//! is set.
+
+mod common;
+
+use std::time::Duration;
+
+use common::*;
+use hatid::admin::CreateUserRequest;
+use hatid::client::{AdminClient, ClientError, login_loopback, refresh};
+use hatid::{ADMIN_SCOPE, CLI_CLIENT_ID};
+
+async fn cli_loopback_login(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (browser, _passkey) = register_admin_with_passkey(&server, "alice").await;
+
+    let tokens = cli_login(&server, &browser).await;
+
+    let scopes: Vec<&str> = tokens.scope.split_whitespace().collect();
+    assert!(scopes.contains(&ADMIN_SCOPE), "scope: {}", tokens.scope);
+    assert!(tokens.id_token.is_some(), "openid grants an ID token");
+    assert!(
+        tokens.refresh_token.is_some(),
+        "offline_access grants a refresh token"
+    );
+    assert!(
+        !tokens.needs_refresh(),
+        "a token just issued needs no refresh"
+    );
+
+    let who = AdminClient::new(server.base.clone(), tokens.access_token.clone())
+        .whoami()
+        .await
+        .expect("whoami with the signed-in token");
+    assert_eq!(who.user.username, "alice");
+}
+
+async fn cli_refresh_returns_a_working_token(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (browser, _passkey) = register_admin_with_passkey(&server, "alice").await;
+    let tokens = cli_login(&server, &browser).await;
+
+    let renewed = refresh(&server.base, CLI_CLIENT_ID, &tokens)
+        .await
+        .expect("refresh the token set");
+
+    assert_eq!(
+        renewed.scope, tokens.scope,
+        "a refresh keeps the granted scope"
+    );
+    assert!(
+        renewed.refresh_token.is_some(),
+        "the refresh rotates the refresh token"
+    );
+    assert_ne!(renewed.refresh_token, tokens.refresh_token);
+    let who = AdminClient::new(server.base.clone(), renewed.access_token.clone())
+        .whoami()
+        .await
+        .expect("whoami with the refreshed token");
+    assert_eq!(who.user.username, "alice");
+}
+
+async fn loopback_state_mismatch_errors(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (browser, _passkey) = register_admin_with_passkey(&server, "alice").await;
+
+    // The browser answers with a different `state` than the one the CLI sent.
+    let options = cli_login_options(&server);
+    let login = login_loopback(&options, |authorize| {
+        spawn_loopback_browser(browser.clone(), authorize.clone(), Some("tampered"));
+        Ok(())
+    });
+    let result = tokio::time::timeout(Duration::from_secs(60), login)
+        .await
+        .expect("the mismatch is reported without waiting for the five-minute limit");
+
+    assert!(
+        matches!(result, Err(ClientError::StateMismatch)),
+        "expected a state mismatch, got {result:?}"
+    );
+}
+
+async fn admin_client_lists_and_creates_users(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (browser, _passkey) = register_admin_with_passkey(&server, "alice").await;
+    let tokens = cli_login(&server, &browser).await;
+    let admin = AdminClient::new(server.base.clone(), tokens.access_token.clone());
+
+    let created = admin
+        .create_user(&CreateUserRequest {
+            username: "bob".to_owned(),
+            email: None,
+            display_name: Some("Bob".to_owned()),
+        })
+        .await
+        .expect("create bob");
+    assert_eq!(created.user.username, "bob");
+    assert_eq!(created.enrollment_url, None);
+
+    let names: Vec<String> = admin
+        .list_users()
+        .await
+        .expect("list the users")
+        .into_iter()
+        .map(|user| user.username)
+        .collect();
+    assert_eq!(names, ["alice", "bob"]);
+}
+
+async fn admin_client_maps_api_errors(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (browser, _passkey) = register_admin_with_passkey(&server, "alice").await;
+    let tokens = cli_login(&server, &browser).await;
+
+    let refused = AdminClient::new(server.base.clone(), "not-an-access-token".to_owned())
+        .whoami()
+        .await;
+    match refused {
+        Err(ClientError::Api {
+            status,
+            error,
+            message,
+        }) => {
+            assert_eq!(status, 401);
+            assert_eq!(error, "unauthorized");
+            assert!(!message.is_empty(), "the server explains the refusal");
+        }
+        other => panic!("expected an API error, got {other:?}"),
+    }
+
+    let admin = AdminClient::new(server.base.clone(), tokens.access_token.clone());
+    let duplicate = admin
+        .create_user(&CreateUserRequest {
+            username: "alice".to_owned(),
+            email: None,
+            display_name: None,
+        })
+        .await;
+    match duplicate {
+        Err(ClientError::Api { status, error, .. }) => {
+            assert_eq!(status, 409);
+            assert_eq!(error, "conflict");
+        }
+        other => panic!("expected a conflict, got {other:?}"),
+    }
+}
+
+macro_rules! on_both_backends {
+    ($($case:ident),+ $(,)?) => {
+        mod sqlite {
+            use super::*;
+            $(
+                #[tokio::test]
+                async fn $case() {
+                    super::$case(Backend::Sqlite).await;
+                }
+            )+
+        }
+
+        mod postgres {
+            use super::*;
+            $(
+                #[tokio::test]
+                async fn $case() {
+                    super::$case(Backend::Postgres).await;
+                }
+            )+
+        }
+    };
+}
+
+on_both_backends!(
+    cli_loopback_login,
+    cli_refresh_returns_a_working_token,
+    loopback_state_mismatch_errors,
+    admin_client_lists_and_creates_users,
+    admin_client_maps_api_errors,
+);

@@ -1,6 +1,8 @@
 //! Shared types and client library for hatid.
 
 pub mod admin;
+#[cfg(feature = "client")]
+pub mod client;
 pub mod ids;
 pub mod oidc;
 
