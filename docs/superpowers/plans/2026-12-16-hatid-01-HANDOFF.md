@@ -30,7 +30,7 @@ Decisions the user made in brainstorming (don't reopen them):
   - `main`: initial commit only.
   - **`design/initial`**: everything: spec, Plan 1, Tasks 1–5, the status file and this handoff. HEAD is `2daece9` or later. It is checked out in the main checkout, so **work there**, or in a new worktree branched from it.
   - `sheepdog/plan1` was fast-forwarded into `design/initial`. Its branch, worktree and GitHub copy were deleted on 2026-12-16.
-- Local `design/initial` is ahead of `origin/design/initial`. Push only when the user asks.
+- `design/initial` was pushed to `origin` at `ff30f25` on 2026-12-16. Push again only when the user asks.
 - Nothing is merged and no PR is open. Don't merge or open PRs unless the user asks.
 
 ## 3. Progress on Plan 1
@@ -49,7 +49,7 @@ Decisions the user made in brainstorming (don't reopen them):
 | 10 `hatid` CLI | todo |
 | 11 Container + Compose | todo |
 
-At `06a3d7f`, the last implementer reported 5 `hatid` and 92 `hatid-server` tests passing on both SQLite and Postgres, with fmt, `clippy -D warnings` and `cargo deny check` clean. The reviewer read the code but did not re-run the tests. **Re-run them before you build on this.** No CI run on GitHub has been checked yet, so check the Actions tab for `sheepdog/plan1`. The action SHA pins have never run there.
+At `06a3d7f`, the last implementer reported 5 `hatid` and 92 `hatid-server` tests passing on both SQLite and Postgres, with fmt, `clippy -D warnings` and `cargo deny check` clean. The reviewer read the code but did not re-run the tests. **Re-run them before you build on this.** **CI has never run.** `.github/workflows/ci.yml` triggers only on pushes to `main` and on pull requests, so pushes to `design/initial` start nothing. The action SHA pins have never run on GitHub.
 
 ## 4. How the code actually looks now (differences from the plan's Interfaces)
 
@@ -144,7 +144,7 @@ The user chose **subagent-driven execution with Claude Haiku implementers runnin
 
 1. In `/mnt/storage/projects/OpenHATOS/hatid`, run `git status` and `git log`. Confirm you're on `design/initial`, HEAD is `2daece9` or later, and the tree is clean.
 2. Start Postgres (§7) and run `just check` plus the Postgres tests to confirm a green baseline.
-3. Once `design/initial` is pushed, check its GitHub Actions result and fix CI if it's red. The run on the old `sheepdog/plan1` branch was never checked. That is a small task of its own.
+3. CI first runs when a PR from `design/initial` to `main` is opened. Opening one is outward-facing, so ask the user before you do. Alternatively, run the same steps locally: `just check`, the Postgres tests, and `cargo deny check`. Fix CI if it's red. That is a small task of its own.
 4. Dispatch **Task 6** with the rulings from §4 and §5, then Tasks 7–11. Keep one implementer at a time, because tasks depend on each other.
 5. After Task 11, run the final whole-branch review, passing it §6 and the ledger's deferred list, then ask the user how to integrate: PR to `main`, merge, or something else.
 6. Plans 2–7 still need writing, one per subsystem. The roadmap is at the top of Plan 1.
