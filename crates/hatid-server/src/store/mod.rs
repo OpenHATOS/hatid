@@ -341,6 +341,16 @@ pub trait Store: Send + Sync {
 
     /// Creates a user and its principal together.
     async fn create_user(&self, tenant: &TenantId, user: NewUser) -> Result<UserRow, StoreError>;
+    /// Creates the user `id` and its principal, and appends `audit`, all in one transaction. A
+    /// duplicate username, an audit actor that is not a principal, or any other failure rolls the
+    /// whole write back, so no user, principal or audit event is left behind.
+    async fn create_user_audited(
+        &self,
+        tenant: &TenantId,
+        id: UserId,
+        user: NewUser,
+        audit: AuditEvent,
+    ) -> Result<UserRow, StoreError>;
     /// Returns the user with this ID in this tenant.
     async fn get_user(
         &self,
@@ -349,6 +359,8 @@ pub trait Store: Send + Sync {
     ) -> Result<Option<UserRow>, StoreError>;
     /// Lists the tenant's users, ordered by username.
     async fn list_users(&self, tenant: &TenantId) -> Result<Vec<UserRow>, StoreError>;
+    /// Lists the tenant's audit events, oldest first.
+    async fn list_audit(&self, tenant: &TenantId) -> Result<Vec<AuditRow>, StoreError>;
     /// Counts the tenant's users.
     async fn count_users(&self, tenant: &TenantId) -> Result<u64, StoreError>;
 
@@ -559,6 +571,23 @@ pub struct AuditEvent {
     pub detail: serde_json::Value,
 }
 
+/// A stored audit event, as [`Store::list_audit`] returns it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AuditRow {
+    /// Event identifier.
+    pub id: Uuid,
+    /// Tenant the event belongs to.
+    pub tenant_id: TenantId,
+    /// When the event was recorded, in UTC.
+    pub at: OffsetDateTime,
+    /// The principal the event concerns, if any.
+    pub actor: Option<UserId>,
+    /// The event name, such as `user.create`.
+    pub action: String,
+    /// The event's details.
+    pub detail: serde_json::Value,
+}
+
 /// Everything first-run setup writes, applied as one unit by [`Store::complete_bootstrap`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BootstrapCompletion {
@@ -613,6 +642,19 @@ pub(super) fn continues_code(
         && successor.auth_time == origin.auth_time
         && successor.revoked_at.is_none()
         && successor.expires_at > at
+}
+
+/// The row a new user is stored as, with `id` as both the user and principal ID.
+pub(super) fn new_user_row(tenant: &TenantId, id: UserId, user: NewUser) -> UserRow {
+    UserRow {
+        id,
+        tenant_id: tenant.clone(),
+        username: user.username,
+        email: user.email,
+        email_verified: user.email_verified,
+        display_name: user.display_name,
+        created_at: now(),
+    }
 }
 
 pub(super) fn now() -> OffsetDateTime {

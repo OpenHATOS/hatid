@@ -8,6 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use common::*;
 use hatid::{CLI_CLIENT_ID, UserId};
+use hatid_server::store::AuditRow;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, LOCATION, WWW_AUTHENTICATE};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
@@ -22,14 +23,6 @@ const CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
 const ADMIN_REQUEST: &str = "openid profile groups hatid:admin";
 /// Asks for the same identity without the admin scope.
 const PLAIN_REQUEST: &str = "openid profile groups";
-
-async fn start_or_skip(backend: Backend) -> Option<TestServer> {
-    let server = TestServer::try_start(backend).await;
-    if server.is_none() {
-        eprintln!("skipping {backend:?}: HATID_TEST_POSTGRES_URL is not set");
-    }
-    server
-}
 
 /// The issuer as tokens name it: no trailing slash.
 fn issuer(server: &TestServer) -> String {
@@ -183,6 +176,19 @@ async fn create_user(server: &TestServer, auth: &str, body: Value) -> Reply {
     .await
 }
 
+/// The `user.create` audit events the server holds for its tenant, oldest first.
+async fn user_create_events(server: &TestServer) -> Vec<AuditRow> {
+    server
+        .app_state
+        .store
+        .list_audit(&server.app_state.tenant.id)
+        .await
+        .expect("list audit events")
+        .into_iter()
+        .filter(|event| event.action == "user.create")
+        .collect()
+}
+
 async fn admin_creates_and_lists_users(backend: Backend) {
     let Some(server) = start_or_skip(backend).await else {
         return;
@@ -212,7 +218,23 @@ async fn admin_creates_and_lists_users(backend: Backend) {
     );
     assert_eq!(carol.body["user"]["display_name"], "Carol");
     assert_eq!(carol.body["user"]["is_admin"], false);
-    assert!(carol.body["enrollment_url"].is_null());
+    assert_eq!(
+        carol.body.get("enrollment_url"),
+        Some(&Value::Null),
+        "enrollment_url is present and explicitly null"
+    );
+
+    // The creation is audited in the same write: the administrator is the actor, and the detail
+    // names the new user.
+    let alice_id: UserId =
+        serde_json::from_value(whoami.body["user"]["id"].clone()).expect("alice's user ID");
+    let carol_id: UserId =
+        serde_json::from_value(carol.body["user"]["id"].clone()).expect("carol's user ID");
+    let events = user_create_events(&server).await;
+    assert_eq!(events.len(), 1, "one user.create event: {events:?}");
+    assert_eq!(events[0].actor, Some(alice_id));
+    assert_eq!(events[0].detail["user_id"], json!(carol_id.to_string()));
+    assert_eq!(events[0].detail["username"], "carol");
 
     let dave = create_user(&server, &auth, json!({"username": "dave"})).await;
     assert_eq!(dave.status, StatusCode::CREATED, "{}", dave.body);
@@ -245,6 +267,11 @@ async fn duplicate_user_conflict(backend: Backend) {
     let again = create_user(&server, &auth, json!({"username": "carol"})).await;
     assert_eq!(again.status, StatusCode::CONFLICT, "{}", again.body);
     assert_eq!(again.body["error"], "conflict");
+    assert_eq!(
+        user_create_events(&server).await.len(),
+        1,
+        "the refused create writes no audit event"
+    );
     assert!(
         again.body["message"]
             .as_str()
@@ -286,6 +313,55 @@ async fn bad_username(backend: Backend) {
         Some(1),
         "a rejected user is not created"
     );
+}
+
+async fn email_verification_follows_the_supplied_address(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (admin, _passkey) = register_admin_with_passkey(&server, "alice").await;
+    let tokens = token_response(&server, &admin, ADMIN_REQUEST).await;
+    let auth = bearer_header(&tokens);
+
+    // A null address is no address: stored absent, and unverified.
+    let null = create_user(&server, &auth, json!({"username": "erin", "email": null})).await;
+    assert_eq!(null.status, StatusCode::CREATED, "{}", null.body);
+    assert_eq!(null.body["user"]["email"], Value::Null);
+    assert_eq!(null.body["user"]["email_verified"], false);
+
+    // A supplied address is stored as given, and verified.
+    let present = create_user(
+        &server,
+        &auth,
+        json!({"username": "gina", "email": "gina@example.test"}),
+    )
+    .await;
+    assert_eq!(present.status, StatusCode::CREATED, "{}", present.body);
+    assert_eq!(present.body["user"]["email"], "gina@example.test");
+    assert_eq!(present.body["user"]["email_verified"], true);
+
+    // A blank or whitespace-only address is refused, not quietly dropped, and creates nothing.
+    for blank in ["", "   ", "\t"] {
+        let refused =
+            create_user(&server, &auth, json!({"username": "fred", "email": blank})).await;
+        assert_eq!(
+            refused.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{blank:?}: {}",
+            refused.body
+        );
+        assert_eq!(refused.body["error"], "validation");
+    }
+
+    let listed = api(&server, Method::GET, "/api/v1/users", Some(&auth), None).await;
+    let names: Vec<&str> = listed
+        .body
+        .as_array()
+        .expect("the list is a JSON array")
+        .iter()
+        .map(|user| user["username"].as_str().expect("a username"))
+        .collect();
+    assert_eq!(names, ["alice", "erin", "gina"]);
 }
 
 async fn malformed_user_requests_are_bad_requests(backend: Backend) {
@@ -546,6 +622,7 @@ on_both_backends!(
     admin_creates_and_lists_users,
     duplicate_user_conflict,
     bad_username,
+    email_verification_follows_the_supplied_address,
     malformed_user_requests_are_bad_requests,
     admin_api_authz,
 );

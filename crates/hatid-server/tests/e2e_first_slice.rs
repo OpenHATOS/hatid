@@ -13,14 +13,6 @@ use serde_json::json;
 /// The strict policy every HTML response must carry, byte for byte.
 const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 
-async fn start_or_skip(backend: Backend) -> Option<TestServer> {
-    let server = TestServer::try_start(backend).await;
-    if server.is_none() {
-        eprintln!("skipping {backend:?}: HATID_TEST_POSTGRES_URL is not set");
-    }
-    server
-}
-
 async fn setup_page_rejects_bad_token(backend: Backend) {
     let Some(server) = start_or_skip(backend).await else {
         return;

@@ -24,14 +24,6 @@ const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
 const CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
 const CLI_SCOPE: &str = "openid profile groups offline_access hatid:admin";
 
-async fn start_or_skip(backend: Backend) -> Option<TestServer> {
-    let server = TestServer::try_start(backend).await;
-    if server.is_none() {
-        eprintln!("skipping {backend:?}: HATID_TEST_POSTGRES_URL is not set");
-    }
-    server
-}
-
 /// The S256 challenge for a verifier: base64url without padding of its SHA-256.
 fn challenge_for(verifier: &str) -> String {
     URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))

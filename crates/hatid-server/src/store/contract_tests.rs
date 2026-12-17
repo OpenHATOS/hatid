@@ -13,8 +13,8 @@ use uuid::Uuid;
 use serde_json::json;
 
 use super::{
-    AuditEvent, AuthCodeRow, BootstrapCompletion, CREDENTIAL_REGISTERED, CeremonyRow, ClientRow,
-    CodeBinding, DynStore, NewUser, PasskeyRow, RefreshTokenRow, SecretHash, SessionRow,
+    AuditEvent, AuditRow, AuthCodeRow, BootstrapCompletion, CREDENTIAL_REGISTERED, CeremonyRow,
+    ClientRow, CodeBinding, DynStore, NewUser, PasskeyRow, RefreshTokenRow, SecretHash, SessionRow,
     SigningKeyRow, StoreError, TenantRow, USERNAME_TAKEN, UserRow, hash_secret, now,
 };
 
@@ -124,6 +124,171 @@ async fn duplicate_username_is_conflict(store: DynStore) {
 
     // Usernames are unique per tenant, so tenant B may use the same name.
     new_user_in(&store, &b.id, "alice").await;
+}
+
+/// The `user.create` event the admin API writes when `actor` creates `username` as `user`.
+fn user_create_audit(actor: UserId, user: &UserId, username: &str) -> AuditEvent {
+    AuditEvent {
+        actor: Some(actor),
+        action: "user.create".to_owned(),
+        detail: json!({ "user_id": user.to_string(), "username": username }),
+    }
+}
+
+/// The `user.create` events the store holds for `tenant`, oldest first.
+async fn user_create_events(store: &DynStore, tenant: &TenantId) -> Vec<AuditRow> {
+    store
+        .list_audit(tenant)
+        .await
+        .expect("list audit events")
+        .into_iter()
+        .filter(|event| event.action == "user.create")
+        .collect()
+}
+
+async fn create_user_audited_writes_user_and_event(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let other = new_tenant(&store, "other").await;
+    let admin = new_user_in(&store, &tenant.id, "alice").await;
+    let bob = UserId(Uuid::new_v4());
+
+    let row = store
+        .create_user_audited(
+            &tenant.id,
+            bob.clone(),
+            new_user("bob"),
+            user_create_audit(admin.id.clone(), &bob, "bob"),
+        )
+        .await
+        .expect("create bob with his audit event");
+    assert_eq!(row.id, bob);
+    assert!(
+        store
+            .get_user(&tenant.id, &bob)
+            .await
+            .expect("read bob")
+            .is_some(),
+        "bob is stored"
+    );
+
+    let events = user_create_events(&store, &tenant.id).await;
+    assert_eq!(events.len(), 1, "one user.create event: {events:?}");
+    assert_eq!(
+        events[0].actor,
+        Some(admin.id.clone()),
+        "the admin is the actor"
+    );
+    assert_eq!(events[0].tenant_id, tenant.id);
+    assert_eq!(events[0].detail["user_id"], json!(bob.to_string()));
+    assert_eq!(events[0].detail["username"], json!("bob"));
+    assert_eq!(
+        user_create_events(&store, &other.id).await,
+        Vec::<AuditRow>::new(),
+        "audit events are tenant-scoped"
+    );
+}
+
+/// An audit event whose actor is no principal makes the audited create fail on its foreign key.
+/// Nothing the create wrote may survive: not the user row, not the principal (so the same ID is
+/// still free), not the username, and not any event.
+async fn create_user_audited_rolls_back_when_audit_fails(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let admin = new_user_in(&store, &tenant.id, "alice").await;
+    let carol = UserId(Uuid::new_v4());
+
+    let unknown_actor = UserId(Uuid::new_v4());
+    let failed = store
+        .create_user_audited(
+            &tenant.id,
+            carol.clone(),
+            new_user("carol"),
+            user_create_audit(unknown_actor, &carol, "carol"),
+        )
+        .await;
+    assert!(
+        matches!(failed, Err(StoreError::Db(_))),
+        "an actor that is no principal fails the audit insert, got {failed:?}"
+    );
+    assert!(
+        store
+            .get_user(&tenant.id, &carol)
+            .await
+            .expect("read carol")
+            .is_none(),
+        "the user row rolled back"
+    );
+    let usernames: Vec<String> = store
+        .list_users(&tenant.id)
+        .await
+        .expect("list users")
+        .into_iter()
+        .map(|user| user.username)
+        .collect();
+    assert_eq!(usernames, ["alice"], "carol's username is not taken");
+    assert_eq!(
+        user_create_events(&store, &tenant.id).await,
+        Vec::<AuditRow>::new(),
+        "a failed create writes no event"
+    );
+
+    // The same ID and username are free again, so the principal rolled back as well.
+    let retried = store
+        .create_user_audited(
+            &tenant.id,
+            carol.clone(),
+            new_user("carol"),
+            user_create_audit(admin.id.clone(), &carol, "carol"),
+        )
+        .await
+        .expect("retry with a real actor");
+    assert_eq!(retried.id, carol);
+    assert_eq!(user_create_events(&store, &tenant.id).await.len(), 1);
+}
+
+/// A username that already exists is a conflict, and the refused create writes no audit event.
+async fn create_user_audited_duplicate_writes_no_event(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let admin = new_user_in(&store, &tenant.id, "alice").await;
+    let first = UserId(Uuid::new_v4());
+    store
+        .create_user_audited(
+            &tenant.id,
+            first.clone(),
+            new_user("bob"),
+            user_create_audit(admin.id.clone(), &first, "bob"),
+        )
+        .await
+        .expect("create bob");
+
+    let second = UserId(Uuid::new_v4());
+    let again = store
+        .create_user_audited(
+            &tenant.id,
+            second.clone(),
+            new_user("bob"),
+            user_create_audit(admin.id.clone(), &second, "bob"),
+        )
+        .await;
+    assert!(
+        matches!(again, Err(StoreError::Conflict(_))),
+        "a duplicate username conflicts, got {again:?}"
+    );
+
+    let events = user_create_events(&store, &tenant.id).await;
+    assert_eq!(
+        events.len(),
+        1,
+        "only the first create is audited: {events:?}"
+    );
+    assert_eq!(events[0].detail["user_id"], json!(first.to_string()));
+    assert!(
+        store
+            .get_user(&tenant.id, &second)
+            .await
+            .expect("read the refused user")
+            .is_none(),
+        "the refused user was not stored"
+    );
 }
 
 async fn membership_rejects_cross_tenant_principal(store: DynStore) {
@@ -1662,6 +1827,9 @@ macro_rules! contract_cases {
         contract_cases!(@each $fresh;
             users_are_tenant_scoped,
             duplicate_username_is_conflict,
+            create_user_audited_writes_user_and_event,
+            create_user_audited_rolls_back_when_audit_fails,
+            create_user_audited_duplicate_writes_no_event,
             membership_rejects_cross_tenant_principal,
             session_rejects_cross_tenant_user,
             token_rejects_client_from_other_tenant,

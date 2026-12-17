@@ -5,17 +5,21 @@ use axum::Json;
 use axum::extract::State;
 use axum::extract::rejection::JsonRejection;
 use axum::http::StatusCode;
-use hatid::ADMINS_GROUP;
 use hatid::admin::{CreateUserRequest, CreateUserResponse, User};
+use hatid::{ADMINS_GROUP, UserId};
 use serde_json::json;
+use uuid::Uuid;
 
 use super::Failure;
 use super::auth::AdminPrincipal;
 use crate::AppState;
-use crate::store::{NewUser, StoreError, USERNAME_TAKEN, UserRow};
+use crate::store::{AuditEvent, NewUser, StoreError, USERNAME_TAKEN, UserRow};
 
 /// The longest username the server accepts.
 const USERNAME_MAX_LEN: usize = 64;
+
+/// Shown when a supplied email is blank or only whitespace.
+const EMAIL_BLANK: &str = "email must be omitted or a non-blank address";
 
 /// Shown when a username breaks the rule.
 const USERNAME_RULE: &str = "username must be 1 to 64 characters: a lowercase letter or digit, then lowercase letters, digits, '.', '_' or '-'";
@@ -51,29 +55,35 @@ pub(crate) async fn create(
         return Err(Failure::validation(USERNAME_RULE));
     }
 
-    let email = optional_text(request.email);
+    // Verification follows the request. A missing or null address stores none, unverified. A
+    // supplied address is verified, so a blank one is refused rather than quietly dropped.
+    let (email, email_verified) = match request.email {
+        None => (None, false),
+        Some(address) if address.trim().is_empty() => {
+            return Err(Failure::validation(EMAIL_BLANK));
+        }
+        Some(address) => (Some(address), true),
+    };
     let new_user = NewUser {
         username: request.username,
-        email_verified: email.is_some(),
         email,
-        display_name: optional_text(request.display_name),
+        email_verified,
+        display_name: request.display_name,
+    };
+    // The ID is chosen here so the audit detail can name the new user. The store writes the user,
+    // its principal and the audit event in one transaction, or none of them.
+    let id = UserId(Uuid::new_v4());
+    let audit = AuditEvent {
+        actor: Some(admin.user_id),
+        action: "user.create".to_owned(),
+        detail: json!({ "user_id": id.to_string(), "username": new_user.username }),
     };
     let tenant = &state.tenant.id;
     let row = state
         .store
-        .create_user(tenant, new_user)
+        .create_user_audited(tenant, id, new_user, audit)
         .await
         .map_err(create_failure)?;
-    state
-        .store
-        .append_audit(
-            tenant,
-            Some(admin.user_id),
-            "user.create",
-            json!({ "user_id": row.id.to_string(), "username": row.username }),
-        )
-        .await
-        .map_err(Failure::internal)?;
 
     let response = CreateUserResponse {
         user: to_api(row, false),
@@ -130,11 +140,6 @@ fn is_lower_or_digit(byte: u8) -> bool {
     byte.is_ascii_lowercase() || byte.is_ascii_digit()
 }
 
-/// Empty and blank text is no value, so an empty form field does not store an empty address.
-fn optional_text(value: Option<String>) -> Option<String> {
-    value.filter(|text| !text.trim().is_empty())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -162,16 +167,5 @@ mod tests {
         assert!(!is_valid_username("Bob Smith"), "spaces are refused");
         assert!(!is_valid_username("bob\n"), "a trailing newline is refused");
         assert!(!is_valid_username("bób"), "non-ASCII is refused");
-    }
-
-    #[test]
-    fn blank_optional_text_is_no_value() {
-        assert_eq!(optional_text(Some("  ".to_owned())), None);
-        assert_eq!(optional_text(Some(String::new())), None);
-        assert_eq!(
-            optional_text(Some("kerry@example.test".to_owned())),
-            Some("kerry@example.test".to_owned())
-        );
-        assert_eq!(optional_text(None), None);
     }
 }
