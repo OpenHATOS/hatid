@@ -59,8 +59,13 @@ const PROBE_LIMIT: Duration = Duration::from_secs(5);
 #[cfg(any(windows, test))]
 const WINDOWS_CREDENTIAL_LIMIT_UNITS: usize = 1280;
 
-/// Whether `profile` may name a token set. See the module documentation for the rules.
-fn validate_profile(profile: &str) -> Result<(), ClientError> {
+/// Whether `profile` may name a token set. See the module documentation for the rules. The check
+/// is lexical: it opens no store and does no I/O.
+///
+/// # Errors
+///
+/// Returns [`ClientError::InvalidProfile`] for a name that breaks the rules.
+pub fn validate_profile(profile: &str) -> Result<(), ClientError> {
     if profile_is_valid(profile) {
         Ok(())
     } else {

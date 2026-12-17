@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use hatid::client::{LoginOptions, TokenSet, TokenStore, login_loopback};
+use hatid::client::{LoginOptions, TokenSet, TokenStore, login_loopback, validate_profile};
 use hatid::{ADMIN_SCOPE, CLI_CLIENT_ID};
 use serde::Serialize;
 use url::Url;
@@ -26,8 +26,9 @@ struct SignedIn<'a> {
 pub async fn run(ctx: &Context, server: &str) -> Result<(), Failure> {
     let issuer =
         Url::parse(server).map_err(|err| Failure::Error(format!("invalid server URL: {err}")))?;
-    // The store checks the profile name. Reading it here fails a bad name before the browser opens.
-    ctx.store.load(&ctx.profile)?;
+    // A bad profile name fails before the browser opens. The check is lexical: it opens no store,
+    // so a broken token directory cannot stop a login whose profile does not use it.
+    validate_profile(&ctx.profile)?;
 
     let mut scopes: Vec<String> = SCOPES.iter().map(|scope| (*scope).to_owned()).collect();
     scopes.push(ADMIN_SCOPE.to_owned());
@@ -392,6 +393,39 @@ mod tests {
         assert_eq!(keyring(&hatid_dir).load("default").expect("read"), None);
         assert!(files(&hatid_dir).load("default").expect("read").is_some());
         assert_eq!(recorded(&hatid_dir), Some(StoreKind::File));
+    }
+
+    /// A profile that recorded the keyring logs in with a broken file token directory: nothing
+    /// touches the file store, so the login commits to the keyring.
+    #[test]
+    fn a_keyring_profile_ignores_a_broken_file_token_directory() {
+        let (_root, hatid_dir) = setup();
+        record(&hatid_dir, StoreKind::Keyring);
+        // Where the file store expects a directory there is a regular file, with malformed content.
+        std::fs::write(hatid_dir.join("tokens"), "{ not json").expect("break the directory");
+
+        commit_probing(open_working, &hatid_dir, "new", false, || {
+            panic!("a recorded store is not probed")
+        })
+        .expect("the keyring login commits");
+
+        assert_eq!(recorded(&hatid_dir), Some(StoreKind::Keyring));
+        assert_eq!(
+            keyring(&hatid_dir)
+                .load("default")
+                .expect("read")
+                .map(|t| t.access_token),
+            Some("new".to_owned())
+        );
+    }
+
+    #[test]
+    fn invalid_profile_names_are_refused_without_any_store() {
+        for name in ["", "../escape", "a/b", ".", "..", "CON", "name.", "x y"] {
+            assert!(validate_profile(name).is_err(), "{name:?}");
+        }
+        assert!(validate_profile("default").is_ok());
+        assert!(validate_profile("work-1.test_2").is_ok());
     }
 
     /// The destination is chosen at commit time. A new profile whose keyring worked when the

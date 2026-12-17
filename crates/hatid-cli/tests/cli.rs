@@ -424,6 +424,28 @@ fn login_refuses_a_plain_http_server_before_opening_a_browser() {
     );
 }
 
+/// A profile recorded as keyring with a broken file token directory still gets as far as the
+/// sign-in itself: the login preflight touches no store, so the failure here is the unsafe server,
+/// not the token directory.
+#[test]
+fn login_preflight_does_not_open_the_file_store() {
+    let sandbox = Sandbox::new();
+    write_config_with_store(&sandbox, "default", "http://localhost:8080", "keyring");
+    std::fs::write(sandbox.hatid_dir().join("tokens"), "{ not json").expect("break the tokens");
+
+    let output =
+        command_without_store_override(&sandbox, &["login", "--server", "http://id.example.test"])
+            .output()
+            .expect("run hatid");
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr_text(&output).starts_with("error: refused unsafe"),
+        "{}",
+        stderr_text(&output)
+    );
+}
+
 #[test]
 fn a_failed_login_keeps_the_prior_sign_in() {
     let sandbox = Sandbox::new();
