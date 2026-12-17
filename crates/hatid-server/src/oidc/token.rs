@@ -426,8 +426,8 @@ async fn build_tokens(
     let issued_at = now();
     let issuer = state.config.issuer_str();
     let subject = user.id.to_string();
-    // Groups are read only when a claim will carry them.
-    let groups = if has_scope(scope, "groups") {
+    // Groups are read only when the ID token will carry them. The access token has no groups claim.
+    let groups = if has_scope(scope, "openid") && has_scope(scope, "groups") {
         state
             .store
             .user_groups(&state.tenant.id, &user.id)

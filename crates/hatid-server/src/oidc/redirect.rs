@@ -41,9 +41,9 @@ fn loopback_matches(registered: &str, requested: &str) -> bool {
     else {
         return false;
     };
-    // The registration names no port: what follows the host is a path, or nothing.
+    // The registration names no port: what follows the host is a path, a query, or nothing.
     let registered_rest = &registered_tail[host.len()..];
-    if !(registered_rest.is_empty() || registered_rest.starts_with('/')) {
+    if !(registered_rest.is_empty() || registered_rest.starts_with(['/', '?'])) {
         return false;
     }
 
@@ -153,6 +153,43 @@ mod tests {
         assert!(!matches(&loopback, "http://[::2]:9000/callback"));
         assert!(!matches(&loopback, "http://[0::1]:9000/callback"));
         assert!(!matches(&loopback, "http://[::0001]:9000/callback"));
+    }
+
+    #[test]
+    fn portless_loopback_with_only_a_query_accepts_any_port() {
+        // An empty path followed by a query is a valid registration. The query is the unchanged
+        // suffix, and the port is the only part that varies.
+        for host in ["127.0.0.1", "[::1]"] {
+            let loopback = registered(&format!("http://{host}?x=1"));
+            assert!(
+                matches(&loopback, &format!("http://{host}?x=1")),
+                "{host} without a port"
+            );
+            assert!(
+                matches(&loopback, &format!("http://{host}:53817?x=1")),
+                "{host} with a port"
+            );
+            assert!(
+                !matches(&loopback, &format!("http://{host}:53817?x=2")),
+                "{host} other query"
+            );
+            assert!(
+                !matches(&loopback, &format!("http://{host}:53817")),
+                "{host} no query"
+            );
+            assert!(
+                !matches(&loopback, &format!("http://{host}:53817/?x=1")),
+                "{host} with a path"
+            );
+            assert!(
+                !matches(&loopback, &format!("http://{host}:53817?x=1#f")),
+                "{host} fragment"
+            );
+            assert!(
+                !matches(&loopback, &format!("http://{host}:?x=1")),
+                "{host} empty port"
+            );
+        }
     }
 
     #[test]

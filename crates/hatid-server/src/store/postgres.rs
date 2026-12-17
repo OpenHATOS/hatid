@@ -12,7 +12,7 @@ use uuid::Uuid;
 use super::{
     AuditEvent, AuthCodeRow, BootstrapCompletion, CREDENTIAL_REGISTERED, CeremonyRow, ClientRow,
     CodeBinding, NewUser, PasskeyRow, RefreshTokenRow, SecretHash, SessionRow, SigningKeyRow,
-    Store, StoreError, TenantRow, USERNAME_TAKEN, UserRow, now, unique_violation,
+    Store, StoreError, TenantRow, USERNAME_TAKEN, UserRow, continues, now, unique_violation,
 };
 
 pub(super) struct PgStore {
@@ -1010,6 +1010,11 @@ impl Store for PgStore {
         };
         let rotated = refresh_token_from_row(&row)?;
         if let Some(successor) = &successor {
+            if !continues(&rotated, successor, at) {
+                // Rolling back revokes nothing: the old token stays usable and no successor is stored.
+                tx.rollback().await?;
+                return Ok(None);
+            }
             insert_refresh_tx(&mut tx, successor).await?;
         }
         audit_tx(&mut tx, tenant.0, &audit, at).await?;

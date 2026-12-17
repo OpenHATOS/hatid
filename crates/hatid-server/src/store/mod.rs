@@ -579,6 +579,24 @@ pub struct BootstrapCompletion {
 
 /// The current UTC time at microsecond precision, the finest either backend stores. Rows the
 /// store creates therefore read back exactly as they were written.
+/// Whether `successor` continues the refresh token `origin` that it replaces: the same tenant,
+/// client, user, scope and auth time, not revoked, and unexpired at `at`. A rotation whose successor
+/// does not continue the token is refused, so the successor can never grant anything the old token
+/// did not.
+pub(super) fn continues(
+    origin: &RefreshTokenRow,
+    successor: &RefreshTokenRow,
+    at: OffsetDateTime,
+) -> bool {
+    successor.tenant_id == origin.tenant_id
+        && successor.client_id == origin.client_id
+        && successor.user_id == origin.user_id
+        && successor.scope == origin.scope
+        && successor.auth_time == origin.auth_time
+        && successor.revoked_at.is_none()
+        && successor.expires_at > at
+}
+
 pub(super) fn now() -> OffsetDateTime {
     let current = OffsetDateTime::now_utc();
     current

@@ -1139,6 +1139,80 @@ async fn redeem_failure_keeps_the_code(store: DynStore) {
     );
 }
 
+/// The successor that continues `origin`: the same tenant, client, user, scope and auth time, with
+/// a fresh token value and expiry.
+fn continuation(origin: &RefreshTokenRow, raw: &str) -> RefreshTokenRow {
+    RefreshTokenRow {
+        token_hash: hash_secret(raw),
+        tenant_id: origin.tenant_id.clone(),
+        client_id: origin.client_id.clone(),
+        user_id: origin.user_id.clone(),
+        scope: origin.scope.clone(),
+        auth_time: origin.auth_time,
+        expires_at: future(),
+        revoked_at: None,
+    }
+}
+
+/// Reads a stored refresh token back, so a successor can be built from the row the store holds.
+async fn stored_refresh(store: &DynStore, tenant: &TenantId, raw: &str) -> RefreshTokenRow {
+    store
+        .peek_refresh_token(tenant, &hash_secret(raw))
+        .await
+        .expect("peek")
+        .expect("the token is current")
+}
+
+/// After the rolled-back attempts, a retry succeeds. The old token is then spent, a replay of it
+/// fails, and the retry's successor is the current token.
+async fn retry_after_rollback_then_replay(
+    store: &DynStore,
+    tenant: &TenantId,
+    user: &UserId,
+    origin: &RefreshTokenRow,
+    old: &SecretHash,
+) {
+    let retry = store
+        .rotate_refresh_token(
+            tenant,
+            old,
+            "hatid-cli",
+            Some(continuation(origin, "refresh-retry")),
+            issued_audit(user),
+        )
+        .await
+        .expect("retry the rotation")
+        .expect("the retry rotates the token");
+    assert_eq!(retry.user_id, *user);
+    assert!(
+        store
+            .peek_refresh_token(tenant, old)
+            .await
+            .expect("peek")
+            .is_none(),
+        "the rotated token is spent"
+    );
+    let replay = store
+        .rotate_refresh_token(
+            tenant,
+            old,
+            "hatid-cli",
+            Some(continuation(origin, "refresh-replay")),
+            issued_audit(user),
+        )
+        .await
+        .expect("replay the old token");
+    assert!(replay.is_none(), "reusing the old token fails");
+    assert!(
+        store
+            .peek_refresh_token(tenant, &hash_secret("refresh-retry"))
+            .await
+            .expect("peek")
+            .is_some(),
+        "the retry's successor is the current token"
+    );
+}
+
 async fn rotation_checks_client_and_keeps_old_token_on_failure(store: DynStore) {
     let tenant = new_tenant(&store, "default").await;
     let user = new_user_in(&store, &tenant.id, "alice").await;
@@ -1148,13 +1222,14 @@ async fn rotation_checks_client_and_keeps_old_token_on_failure(store: DynStore) 
         .await
         .expect("create refresh token");
     let old = hash_secret("refresh-old");
+    let origin = stored_refresh(&store, &tenant.id, "refresh-old").await;
 
     let wrong_client = store
         .rotate_refresh_token(
             &tenant.id,
             &old,
             "other-client",
-            Some(refresh_token(&tenant.id, &user.id, "refresh-wrong")),
+            Some(continuation(&origin, "refresh-wrong")),
             issued_audit(&user.id),
         )
         .await
@@ -1181,7 +1256,7 @@ async fn rotation_checks_client_and_keeps_old_token_on_failure(store: DynStore) 
             &tenant.id,
             &old,
             "hatid-cli",
-            Some(refresh_token(&tenant.id, &user.id, "refresh-taken")),
+            Some(continuation(&origin, "refresh-taken")),
             issued_audit(&user.id),
         )
         .await;
@@ -1203,7 +1278,7 @@ async fn rotation_checks_client_and_keeps_old_token_on_failure(store: DynStore) 
             &tenant.id,
             &old,
             "hatid-cli",
-            Some(refresh_token(&tenant.id, &user.id, "refresh-unwritten")),
+            Some(continuation(&origin, "refresh-unwritten")),
             unknown_actor_audit(),
         )
         .await;
@@ -1227,10 +1302,139 @@ async fn rotation_checks_client_and_keeps_old_token_on_failure(store: DynStore) 
             .is_none(),
         "a failed audit rolls back the successor"
     );
+
+    retry_after_rollback_then_replay(&store, &tenant.id, &user.id, &origin, &old).await;
 }
 
-/// Two requests read the same token before either rotates. Only the first may succeed.
-async fn rotation_race_has_one_winner(store: DynStore) {
+/// One successor per field a rotation must keep, each differing from `origin` in exactly that field.
+fn mismatched_successors(origin: &RefreshTokenRow) -> Vec<(&'static str, RefreshTokenRow)> {
+    vec![
+        (
+            "tenant",
+            RefreshTokenRow {
+                tenant_id: TenantId(Uuid::new_v4()),
+                ..continuation(origin, "s-tenant")
+            },
+        ),
+        (
+            "client",
+            RefreshTokenRow {
+                client_id: "other-client".to_owned(),
+                ..continuation(origin, "s-client")
+            },
+        ),
+        (
+            "user",
+            RefreshTokenRow {
+                user_id: UserId(Uuid::new_v4()),
+                ..continuation(origin, "s-user")
+            },
+        ),
+        (
+            "scope",
+            RefreshTokenRow {
+                scope: "openid".to_owned(),
+                ..continuation(origin, "s-scope")
+            },
+        ),
+        (
+            "auth_time",
+            RefreshTokenRow {
+                auth_time: origin.auth_time - Duration::seconds(1),
+                ..continuation(origin, "s-auth")
+            },
+        ),
+        (
+            "revoked",
+            RefreshTokenRow {
+                revoked_at: Some(now()),
+                ..continuation(origin, "s-revoked")
+            },
+        ),
+        (
+            "expired",
+            RefreshTokenRow {
+                expires_at: past(),
+                ..continuation(origin, "s-expired")
+            },
+        ),
+    ]
+}
+
+/// A successor must continue the token it replaces. A mismatch in any bound field, a revoked or
+/// expired successor, or a successor for another tenant is refused without spending the old token
+/// or storing anything.
+async fn rotation_successor_must_continue_the_token(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let user = new_user_in(&store, &tenant.id, "alice").await;
+    new_client(&store, &tenant.id, "hatid-cli").await;
+    store
+        .create_refresh_token(refresh_token(&tenant.id, &user.id, "refresh-bound"))
+        .await
+        .expect("create refresh token");
+    let old = hash_secret("refresh-bound");
+    let origin = stored_refresh(&store, &tenant.id, "refresh-bound").await;
+
+    let mismatches = mismatched_successors(&origin);
+    for (field, successor) in mismatches {
+        let successor_hash = successor.token_hash.clone();
+        let refused = store
+            .rotate_refresh_token(
+                &tenant.id,
+                &old,
+                "hatid-cli",
+                Some(successor),
+                issued_audit(&user.id),
+            )
+            .await
+            .expect("a mismatched successor is refused, not a database error");
+        assert!(
+            refused.is_none(),
+            "a successor with a different {field} must not rotate"
+        );
+        assert!(
+            store
+                .peek_refresh_token(&tenant.id, &old)
+                .await
+                .expect("peek")
+                .is_some(),
+            "a refused {field} leaves the old token usable"
+        );
+        assert!(
+            store
+                .peek_refresh_token(&tenant.id, &successor_hash)
+                .await
+                .expect("peek")
+                .is_none(),
+            "a refused {field} stores no successor"
+        );
+    }
+
+    let rotated = store
+        .rotate_refresh_token(
+            &tenant.id,
+            &old,
+            "hatid-cli",
+            Some(continuation(&origin, "s-valid")),
+            issued_audit(&user.id),
+        )
+        .await
+        .expect("a valid successor")
+        .expect("a continuing successor rotates the token");
+    assert_eq!(rotated.client_id, "hatid-cli");
+    assert!(
+        store
+            .peek_refresh_token(&tenant.id, &hash_secret("s-valid"))
+            .await
+            .expect("peek")
+            .is_some(),
+        "the continuing successor is current"
+    );
+}
+
+/// Two requests peek the same token before either rotates. The rotations run one after the other,
+/// so the second finds the token already revoked, and only the first may succeed.
+async fn rotation_replay_has_one_winner(store: DynStore) {
     let tenant = new_tenant(&store, "default").await;
     let user = new_user_in(&store, &tenant.id, "alice").await;
     new_client(&store, &tenant.id, "hatid-cli").await;
@@ -1239,6 +1443,15 @@ async fn rotation_race_has_one_winner(store: DynStore) {
         .await
         .expect("create refresh token");
     let old = hash_secret("refresh-old");
+    let origin = stored_refresh(&store, &tenant.id, "refresh-old").await;
+
+    assert!(
+        store
+            .peek_refresh_token(&tenant.id, &old)
+            .await
+            .expect("peek")
+            .is_some()
+    );
     assert!(
         store
             .peek_refresh_token(&tenant.id, &old)
@@ -1251,7 +1464,7 @@ async fn rotation_race_has_one_winner(store: DynStore) {
             &tenant.id,
             &old,
             "hatid-cli",
-            Some(refresh_token(&tenant.id, &user.id, "refresh-next")),
+            Some(continuation(&origin, "refresh-next")),
             issued_audit(&user.id),
         )
         .await
@@ -1263,7 +1476,7 @@ async fn rotation_race_has_one_winner(store: DynStore) {
             &tenant.id,
             &old,
             "hatid-cli",
-            Some(refresh_token(&tenant.id, &user.id, "refresh-loser")),
+            Some(continuation(&origin, "refresh-loser")),
             issued_audit(&user.id),
         )
         .await
@@ -1320,7 +1533,8 @@ macro_rules! contract_cases {
             unchallenged_code_ignores_a_verifier,
             redeem_failure_keeps_the_code,
             rotation_checks_client_and_keeps_old_token_on_failure,
-            rotation_race_has_one_winner,
+            rotation_replay_has_one_winner,
+            rotation_successor_must_continue_the_token,
         );
     };
     (@each $fresh:ident; $($case:ident),+ $(,)?) => {

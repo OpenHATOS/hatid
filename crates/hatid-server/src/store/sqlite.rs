@@ -15,7 +15,7 @@ use uuid::Uuid;
 use super::{
     AuditEvent, AuthCodeRow, BootstrapCompletion, CREDENTIAL_REGISTERED, CeremonyRow, ClientRow,
     CodeBinding, NewUser, PasskeyRow, RefreshTokenRow, SecretHash, SessionRow, SigningKeyRow,
-    Store, StoreError, TenantRow, USERNAME_TAKEN, UserRow, now, unique_violation,
+    Store, StoreError, TenantRow, USERNAME_TAKEN, UserRow, continues, now, unique_violation,
 };
 
 /// Fixed-width UTC timestamp with nanoseconds, so text order matches time order.
@@ -1072,6 +1072,11 @@ impl Store for SqliteStore {
         };
         let rotated = refresh_token_from_row(&row)?;
         if let Some(successor) = &successor {
+            if !continues(&rotated, successor, now()) {
+                // Rolling back revokes nothing: the old token stays usable and no successor is stored.
+                tx.rollback().await?;
+                return Ok(None);
+            }
             insert_refresh_tx(&mut tx, successor).await?;
         }
         audit_tx(&mut tx, &tenant_text, &audit, &at).await?;

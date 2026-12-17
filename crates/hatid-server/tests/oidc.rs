@@ -543,6 +543,57 @@ async fn refresh_rotates(backend: Backend) {
     assert_eq!(chained.status, StatusCode::OK, "{}", chained.body);
 }
 
+/// Registers the confidential `grafana` client, which authenticates with the secret `s3cret`.
+async fn register_grafana(server: &TestServer) {
+    let tenant = server.app_state.tenant.id.clone();
+    server
+        .app_state
+        .store
+        .upsert_client(
+            &tenant,
+            ClientRow {
+                id: "grafana".to_owned(),
+                name: "Grafana".to_owned(),
+                client_type: "confidential".to_owned(),
+                secret_hash: Some(SecretHash::of("s3cret").as_str().to_owned()),
+                redirect_uris_json: json!(["https://grafana.example/login"]).to_string(),
+                grant_types_json: json!(["authorization_code"]).to_string(),
+                scopes_json: json!(["openid", "profile"]).to_string(),
+                skip_consent: true,
+            },
+        )
+        .await
+        .expect("register the confidential client");
+}
+
+/// A confidential client may send no PKCE, but partial PKCE is refused for it too.
+async fn confidential_client_partial_pkce_is_refused(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (admin, _passkey) = register_admin_with_passkey(&server, "alice").await;
+    register_grafana(&server).await;
+
+    let base = [
+        ("response_type", "code"),
+        ("client_id", "grafana"),
+        ("redirect_uri", "https://grafana.example/login"),
+        ("scope", "openid profile"),
+        ("state", "xyz"),
+    ];
+    let method_only = [base.as_slice(), &[("code_challenge_method", "S256")]].concat();
+    let challenge_only = [base.as_slice(), &[("code_challenge", CHALLENGE)]].concat();
+    for pairs in [method_only, challenge_only] {
+        let target = authorize_target(&server, &admin, &authorize_path(&pairs)).await;
+        assert_eq!(
+            param(&target, "error").as_deref(),
+            Some("invalid_request"),
+            "{pairs:?}"
+        );
+        assert_eq!(param(&target, "state").as_deref(), Some("xyz"));
+    }
+}
+
 /// Runs `/authorize` for the confidential `grafana` client, which may omit PKCE, and returns the
 /// code from the redirect.
 async fn grafana_code(server: &TestServer, client: &reqwest::Client) -> String {
@@ -567,25 +618,7 @@ async fn confidential_client_authenticates_with_its_secret(backend: Backend) {
         return;
     };
     let (admin, _passkey) = register_admin_with_passkey(&server, "alice").await;
-    let tenant = server.app_state.tenant.id.clone();
-    server
-        .app_state
-        .store
-        .upsert_client(
-            &tenant,
-            ClientRow {
-                id: "grafana".to_owned(),
-                name: "Grafana".to_owned(),
-                client_type: "confidential".to_owned(),
-                secret_hash: Some(SecretHash::of("s3cret").as_str().to_owned()),
-                redirect_uris_json: json!(["https://grafana.example/login"]).to_string(),
-                grant_types_json: json!(["authorization_code"]).to_string(),
-                scopes_json: json!(["openid", "profile"]).to_string(),
-                skip_consent: true,
-            },
-        )
-        .await
-        .expect("register the confidential client");
+    register_grafana(&server).await;
 
     let basic =
         |id: &str, secret: &str| format!("Basic {}", STANDARD.encode(format!("{id}:{secret}")));
@@ -1041,4 +1074,5 @@ on_both_backends!(
     authorize_store_failure_redirects_as_server_error,
     token_server_failure_is_a_json_500,
     openid_only_token_names_the_user_without_groups,
+    confidential_client_partial_pkce_is_refused,
 );
