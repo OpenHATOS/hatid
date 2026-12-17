@@ -108,19 +108,20 @@ pub async fn run(
     Ok(Bootstrap { tenant, setup_link })
 }
 
-/// Mints a fresh one-hour setup link. This is the local recovery path, so it works whether or not
-/// an administrator exists. It needs an existing default tenant, which [`run`] creates.
+/// Mints a fresh one-hour setup link on the default tenant's stored issuer, the same issuer its
+/// tokens carry. This is the local recovery path, so it works whether or not an administrator
+/// exists. It needs an existing default tenant, which [`run`] creates.
 ///
 /// # Errors
 ///
 /// Returns [`BootstrapError::NotBootstrapped`] if no default tenant exists, and
 /// [`BootstrapError::Store`] or [`BootstrapError::Link`] for other failures.
-pub async fn mint_setup_link(store: &DynStore, cfg: &Config) -> Result<Url, BootstrapError> {
+pub async fn mint_setup_link(store: &DynStore) -> Result<Url, BootstrapError> {
     let tenant = store
         .default_tenant()
         .await?
         .ok_or(BootstrapError::NotBootstrapped)?;
-    issue_setup_link(store, &tenant.id, cfg.issuer_str()).await
+    issue_setup_link(store, &tenant.id, &tenant.issuer).await
 }
 
 async fn reconcile_issuer(
@@ -452,10 +453,35 @@ mod tests {
         let dir = tempdir().expect("temp dir");
         let cfg = config(dir.path(), None);
         let (store, _master) = open(&cfg).await;
-        let err = mint_setup_link(&store, &cfg)
-            .await
-            .expect_err("no tenant yet");
+        let err = mint_setup_link(&store).await.expect_err("no tenant yet");
         assert!(matches!(err, BootstrapError::NotBootstrapped), "{err:?}");
+        assert!(err.to_string().contains("hatid-server serve"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn setup_link_uses_the_stored_issuer() {
+        let dir = tempdir().expect("temp dir");
+        let cfg = config(dir.path(), None);
+        let (store, master) = open(&cfg).await;
+        let boot = run(&store, &master, &cfg).await.expect("bootstrap");
+
+        // The stored issuer is what tokens carry, so the link must follow it, not the config.
+        store
+            .set_issuer(&boot.tenant.id, "https://stored.example")
+            .await
+            .expect("change stored issuer");
+        let link = mint_setup_link(&store).await.expect("link");
+        assert!(
+            link.as_str()
+                .starts_with("https://stored.example/setup?token="),
+            "{link}"
+        );
+        assert!(
+            store
+                .peek_setup_token(&boot.tenant.id, &SecretHash::of(&token_param(&link)))
+                .await
+                .expect("peek")
+        );
     }
 
     #[tokio::test]
@@ -466,7 +492,7 @@ mod tests {
         let boot = run(&store, &master, &cfg).await.expect("bootstrap");
         make_admin(&store, &boot.tenant).await;
 
-        let link = mint_setup_link(&store, &cfg).await.expect("recovery link");
+        let link = mint_setup_link(&store).await.expect("recovery link");
         assert!(
             link.as_str()
                 .starts_with("http://localhost:8080/setup?token="),

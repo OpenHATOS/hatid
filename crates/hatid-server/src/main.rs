@@ -71,7 +71,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             tracing::info!("bootstrap complete");
         }
         Command::SetupLink => {
-            let link = bootstrap::mint_setup_link(&store, &config).await?;
+            let link = bootstrap::mint_setup_link(&store).await?;
             println!("{link}");
         }
     }

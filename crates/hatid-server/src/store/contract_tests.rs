@@ -583,7 +583,8 @@ async fn postgres_store() -> Option<DynStore> {
     let mut admin = PgConnection::connect(&url)
         .await
         .expect("connect to test PostgreSQL");
-    sqlx::query(&format!("CREATE SCHEMA {schema}"))
+    // `schema` is `t_` plus a UUID generated just above, so it cannot carry SQL.
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
         .execute(&mut admin)
         .await
         .expect("create test schema");

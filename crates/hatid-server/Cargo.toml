@@ -14,7 +14,7 @@ async-trait.workspace = true
 base64.workspace = true
 clap.workspace = true
 dirs.workspace = true
-hatid = { path = "../hatid" }
+hatid = { version = "0.1.0", path = "../hatid" }
 jsonwebtoken.workspace = true
 p256.workspace = true
 rand.workspace = true
