@@ -64,6 +64,27 @@ fn refresh_check(client_id: &str) -> ClientCheck<'_> {
     }
 }
 
+/// Registers the client `app`, whose codes `auth_code_row` makes: the redirect URI, grant and scope those
+/// codes carry, with consent skipped. A code issue or redemption against it is admitted by its policy.
+async fn new_app_client(store: &DynStore, tenant: &TenantId) {
+    store
+        .upsert_client(
+            tenant,
+            ClientRow {
+                id: "app".to_owned(),
+                name: "App".to_owned(),
+                client_type: "public".to_owned(),
+                secret_hash: None,
+                redirect_uris_json: json!(["https://app.example/cb"]).to_string(),
+                grant_types_json: json!(["authorization_code", "refresh_token"]).to_string(),
+                scopes_json: json!(["openid", "offline_access"]).to_string(),
+                skip_consent: true,
+            },
+        )
+        .await
+        .expect("register the app client");
+}
+
 async fn new_client(store: &DynStore, tenant: &TenantId, client_id: &str) {
     store
         .upsert_client(
@@ -1103,6 +1124,7 @@ async fn redeem_binds_client_redirect_and_challenge(store: DynStore) {
     let hash = hash_secret("code-bound");
     let good = CodeBinding {
         client_id: "hatid-cli",
+        grant: "authorization_code",
         secret_hash: None,
         redirect_uri: REDIRECT,
         challenge: Some("challenge-1"),
@@ -1112,6 +1134,7 @@ async fn redeem_binds_client_redirect_and_challenge(store: DynStore) {
     let mismatches = [
         CodeBinding {
             client_id: "other",
+            grant: "authorization_code",
             secret_hash: None,
             ..good
         },
@@ -1191,6 +1214,7 @@ async fn unchallenged_code_refuses_a_verifier(store: DynStore) {
                     &hash_secret("code-none"),
                     CodeBinding {
                         client_id: "hatid-cli",
+                        grant: "authorization_code",
                         secret_hash: None,
                         redirect_uri: REDIRECT,
                         challenge,
@@ -1228,6 +1252,7 @@ async fn redeem_failure_keeps_the_code(store: DynStore) {
         .expect("the code is redeemable");
     let binding = CodeBinding {
         client_id: "hatid-cli",
+        grant: "authorization_code",
         secret_hash: None,
         redirect_uri: REDIRECT,
         challenge: Some("challenge-1"),
@@ -1403,6 +1428,7 @@ async fn redeem_successor_must_continue_the_code(store: DynStore) {
         .expect("the code is redeemable");
     let binding = CodeBinding {
         client_id: "hatid-cli",
+        grant: "authorization_code",
         secret_hash: None,
         redirect_uri: REDIRECT,
         challenge: Some("challenge-1"),
@@ -1882,7 +1908,11 @@ async fn rotated_replay_revokes_the_family(store: DynStore) {
     let successor = rotate_to(&store, &tenant.id, &user.id, "chain-2", "chain-3").await;
 
     let revoked = store
-        .replay_refresh_token(&tenant.id, &hash_secret("chain-1"), "hatid-cli")
+        .replay_refresh_token(
+            &tenant.id,
+            &hash_secret("chain-1"),
+            refresh_check("hatid-cli"),
+        )
         .await
         .expect("replay the first token");
     assert!(revoked, "replaying a rotated token revokes its family");
@@ -1966,7 +1996,11 @@ async fn replay_is_scoped_to_the_token_family(store: DynStore) {
         .expect("same family, other tenant");
 
     let by_other_client = store
-        .replay_refresh_token(&tenant.id, &hash_secret("a1"), "other-client")
+        .replay_refresh_token(
+            &tenant.id,
+            &hash_secret("a1"),
+            refresh_check("other-client"),
+        )
         .await
         .expect("a wrong client's replay");
     assert!(!by_other_client, "another client's replay revokes nothing");
@@ -1980,7 +2014,7 @@ async fn replay_is_scoped_to_the_token_family(store: DynStore) {
     );
 
     let revoked = store
-        .replay_refresh_token(&tenant.id, &hash_secret("a1"), "hatid-cli")
+        .replay_refresh_token(&tenant.id, &hash_secret("a1"), refresh_check("hatid-cli"))
         .await
         .expect("replay");
     assert!(revoked, "the owning client's replay revokes the family");
@@ -2035,7 +2069,7 @@ async fn replay_of_unrotated_or_expired_token_changes_nothing(store: DynStore) {
         .expect("revoke m1 by hand")
         .expect("m1 was current");
     let manual = store
-        .replay_refresh_token(&tenant.id, &hash_secret("m1"), "hatid-cli")
+        .replay_refresh_token(&tenant.id, &hash_secret("m1"), refresh_check("hatid-cli"))
         .await
         .expect("replay a manually revoked token");
     assert!(!manual, "a manually revoked token is not a replay");
@@ -2072,7 +2106,7 @@ async fn replay_of_unrotated_or_expired_token_changes_nothing(store: DynStore) {
     .await
     .expect("e1 passed its expiry within 10 seconds");
     let expired = store
-        .replay_refresh_token(&tenant.id, &hash_secret("e1"), "hatid-cli")
+        .replay_refresh_token(&tenant.id, &hash_secret("e1"), refresh_check("hatid-cli"))
         .await
         .expect("replay an expired token");
     assert!(!expired, "an expired token is not a replay");
@@ -2086,7 +2120,11 @@ async fn replay_of_unrotated_or_expired_token_changes_nothing(store: DynStore) {
     );
 
     let unknown = store
-        .replay_refresh_token(&tenant.id, &hash_secret("never-issued"), "hatid-cli")
+        .replay_refresh_token(
+            &tenant.id,
+            &hash_secret("never-issued"),
+            refresh_check("hatid-cli"),
+        )
         .await
         .expect("replay an unknown token");
     assert!(!unknown, "an unknown token revokes nothing");
@@ -3707,7 +3745,7 @@ async fn enrolled_with_live_tokens(
         })
         .await
         .expect("create session");
-    new_client(store, tenant, "app").await;
+    new_app_client(store, tenant).await;
     store
         .create_refresh_token(RefreshTokenRow {
             token_hash: hash_secret(&format!("refresh-{name}")),
@@ -4702,6 +4740,7 @@ async fn setup_session_keeps_a_newer_passkey_state(store: DynStore) {
 
 async fn auth_code_needs_a_live_session_of_its_user(store: DynStore) {
     let tenant = new_tenant(&store, "default").await;
+    new_app_client(&store, &tenant.id).await;
     let (carol, admin) = reset_fixture(&store, &tenant.id).await;
     let live = hash_secret("session-carol");
     assert!(
@@ -4833,6 +4872,7 @@ fn client_refresh(
 fn public_binding(client_id: &str) -> CodeBinding<'_> {
     CodeBinding {
         client_id,
+        grant: "authorization_code",
         secret_hash: None,
         redirect_uri: APP_REDIRECT,
         challenge: None,
@@ -5246,6 +5286,7 @@ async fn redeem_requires_the_secret_the_client_authenticated_with(store: DynStor
 
     let with_old = CodeBinding {
         client_id: "app-s",
+        grant: "authorization_code",
         secret_hash: Some(old.as_str()),
         redirect_uri: APP_REDIRECT,
         challenge: None,
@@ -5272,6 +5313,7 @@ async fn redeem_requires_the_secret_the_client_authenticated_with(store: DynStor
 
     let with_fresh = CodeBinding {
         client_id: "app-s",
+        grant: "authorization_code",
         secret_hash: Some(fresh.as_str()),
         redirect_uri: APP_REDIRECT,
         challenge: None,
@@ -5560,6 +5602,135 @@ async fn delete_racing_redeem_leaves_no_grant_behind(store: DynStore) {
     );
 }
 
+/// A public client with a stored secret, or a confidential client without one, is refused at registration
+/// and never written. A malformed row written directly admits no request: a public row with a hash refuses
+/// a request that presents no secret, and a confidential row refuses a request that presents none.
+async fn client_type_and_secret_must_agree(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let admin = new_user_in(&store, &tenant.id, "admin").await;
+    let mut public_with_secret = public_client("app-m", "Malformed");
+    public_with_secret.secret_hash = Some(hash_secret("stray").as_str().to_owned());
+    let refused = store
+        .create_client_audited(
+            &tenant.id,
+            public_with_secret.clone(),
+            client_audit(&admin.id, "client.create", "app-m"),
+        )
+        .await;
+    assert!(
+        matches!(refused, Err(StoreError::Conflict(_))),
+        "a public client with a secret is refused"
+    );
+    let mut confidential_without = confidential_client("app-n", "unused");
+    confidential_without.secret_hash = None;
+    assert!(
+        matches!(
+            store
+                .create_client_audited(
+                    &tenant.id,
+                    confidential_without,
+                    client_audit(&admin.id, "client.create", "app-n"),
+                )
+                .await,
+            Err(StoreError::Conflict(_))
+        ),
+        "a confidential client without a secret is refused"
+    );
+    assert!(
+        store
+            .get_client(&tenant.id, "app-m")
+            .await
+            .expect("get")
+            .is_none(),
+        "a refused registration writes no row"
+    );
+
+    // Written directly, the malformed row must still admit nothing that presents no secret.
+    store
+        .upsert_client(&tenant.id, public_with_secret)
+        .await
+        .expect("bootstrap-style write");
+    store
+        .create_auth_code(client_code(&tenant.id, &admin.id, "app-m", "code-m"))
+        .await
+        .expect("code");
+    let redeemed = store
+        .redeem_auth_code(
+            &tenant.id,
+            &hash_secret("code-m"),
+            public_binding("app-m"),
+            None,
+            issued_audit(&admin.id),
+        )
+        .await
+        .expect("a malformed row is not a database error");
+    assert!(
+        redeemed.is_none(),
+        "a public row with a stored secret admits no redemption"
+    );
+}
+
+/// The built-in `hatid-cli` client cannot be created, updated, rotated or deleted through the lifecycle, even
+/// in a tenant where it was never bootstrapped, and a refused change leaves no trace.
+async fn built_in_client_is_immutable_through_the_lifecycle(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let admin = new_user_in(&store, &tenant.id, "admin").await;
+    let built_in = public_client(hatid::CLI_CLIENT_ID, "Built in");
+    assert!(matches!(
+        store
+            .create_client_audited(
+                &tenant.id,
+                built_in.clone(),
+                client_audit(&admin.id, "client.create", hatid::CLI_CLIENT_ID),
+            )
+            .await,
+        Err(StoreError::Conflict(_))
+    ));
+    assert!(
+        store
+            .get_client(&tenant.id, hatid::CLI_CLIENT_ID)
+            .await
+            .expect("get")
+            .is_none(),
+        "a refused create writes no row"
+    );
+    store
+        .upsert_client(&tenant.id, built_in)
+        .await
+        .expect("bootstrap writes the built-in client");
+    let before = client_of(&store, &tenant.id, hatid::CLI_CLIENT_ID).await;
+    let renamed = ClientPatch {
+        name: Some("Renamed".to_owned()),
+        ..ClientPatch::default()
+    };
+    assert!(matches!(
+        store
+            .update_client_audited(
+                &tenant.id,
+                hatid::CLI_CLIENT_ID,
+                renamed,
+                client_audit(&admin.id, "client.update", hatid::CLI_CLIENT_ID),
+            )
+            .await,
+        Err(StoreError::Conflict(_))
+    ));
+    assert!(matches!(
+        store
+            .delete_client_audited(
+                &tenant.id,
+                hatid::CLI_CLIENT_ID,
+                client_audit(&admin.id, "client.delete", hatid::CLI_CLIENT_ID),
+            )
+            .await,
+        Err(StoreError::Conflict(_))
+    ));
+    assert_eq!(
+        client_of(&store, &tenant.id, hatid::CLI_CLIENT_ID).await,
+        before,
+        "the refused update and delete leave the built-in client unchanged"
+    );
+}
+
 async fn client_lifecycle_is_tenant_scoped(store: DynStore) {
     let one = new_tenant(&store, "default").await;
     let two = new_tenant(&store, "other").await;
@@ -5652,6 +5823,8 @@ macro_rules! contract_cases {
             rotation_refuses_a_scope_the_client_no_longer_allows,
             delete_racing_redeem_leaves_no_grant_behind,
             client_lifecycle_is_tenant_scoped,
+            client_type_and_secret_must_agree,
+            built_in_client_is_immutable_through_the_lifecycle,
             setup_token_single_use,
             setup_token_expired,
             session_expired_is_none,
@@ -5924,7 +6097,11 @@ async fn postgres_replay_and_rotation_serialize_on_the_family() {
         let tenant_id = tenant.id.clone();
         tokio::spawn(async move {
             store
-                .replay_refresh_token(&tenant_id, &hash_secret("race-a"), "hatid-cli")
+                .replay_refresh_token(
+                    &tenant_id,
+                    &hash_secret("race-a"),
+                    refresh_check("hatid-cli"),
+                )
                 .await
         })
     };
@@ -6011,6 +6188,7 @@ async fn postgres_code_expiry_is_rechecked_after_waiting_for_the_row_lock() {
                     &hash,
                     CodeBinding {
                         client_id: "hatid-cli",
+                        grant: "authorization_code",
                         secret_hash: None,
                         redirect_uri: REDIRECT,
                         challenge: None,
@@ -6283,6 +6461,7 @@ async fn postgres_reset_revokes_a_successor_redeemed_during_the_reset() {
         return;
     };
     let tenant = new_tenant(&store, "default").await;
+    new_app_client(&store, &tenant.id).await;
     let admin = new_user_in(&store, &tenant.id, "admin").await;
     let carol = enrolled_with_live_tokens(&store, &tenant.id, "carol", "cred-carol-old").await;
     assert!(matches!(
@@ -6321,6 +6500,7 @@ async fn postgres_reset_revokes_a_successor_redeemed_during_the_reset() {
                     &hash_secret("race-code"),
                     CodeBinding {
                         client_id: "app",
+                        grant: "authorization_code",
                         secret_hash: None,
                         redirect_uri: "https://app.example/cb",
                         challenge: None,
@@ -7334,7 +7514,7 @@ async fn failed_account_changes_append_no_audit(store: DynStore) {
 async fn account_sessions_must_be_live_and_in_scope(store: DynStore) {
     let tenant = new_tenant(&store, "default").await;
     let other = new_tenant(&store, "other").await;
-    new_client(&store, &tenant.id, "app").await;
+    new_app_client(&store, &tenant.id).await;
     let carol = new_user_in(&store, &tenant.id, "carol").await;
     store
         .add_passkey(&tenant.id, passkey_for(&carol.id, "cred-live"))
@@ -7799,6 +7979,7 @@ async fn reset_racing_sign_in_leaves_no_session_of_the_replaced_passkey(store: D
 /// no unspent code survives the reset.
 async fn reset_racing_code_issuance_spends_the_code(store: DynStore) {
     let tenant = new_tenant(&store, "default").await;
+    new_app_client(&store, &tenant.id).await;
     let (carol, admin) = reset_fixture(&store, &tenant.id).await;
     reset_issue_outcome(&store, &tenant.id, &admin, &carol.id, "code-link").await;
     let code = auth_code_row(&tenant.id, &carol.id, "raced-code");
