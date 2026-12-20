@@ -2289,6 +2289,23 @@ on_both_backends!(
     a_legacy_access_token_is_revoked_by_its_jti_only,
     the_grant_claim_names_the_family_without_exposing_it,
     a_malformed_grant_claim_is_refused_at_userinfo,
+    revocation_endpoint_is_advertised,
+    revoke_of_a_rotated_refresh_token_ends_its_family,
+    revoke_of_the_live_refresh_token_ends_its_family,
+    revoke_leaves_an_unrelated_family_working,
+    revoke_of_an_access_token_ends_only_that_token,
+    revoke_of_a_legacy_access_token_is_by_its_jti_only,
+    a_token_of_another_client_changes_nothing,
+    revoke_authenticates_a_confidential_client_by_basic_or_form,
+    revoke_refuses_a_stale_or_unknown_client_secret,
+    revoke_works_after_the_grant_is_removed,
+    revoke_hints_are_advisory_in_both_orders,
+    revoke_answers_uniformly_for_unknown_forged_and_ended_tokens,
+    revoke_refuses_malformed_and_oversize_bodies,
+    revoke_is_post_only,
+    revoke_request_purges_an_expired_tombstone,
+    revoke_authenticates_before_it_checks_the_request,
+    a_malformed_grant_revokes_nothing_else,
 );
 
 // ---- issue #16 stage 2: `sid` on tokens and explicit session revocation at the bearer ----------------
@@ -2860,4 +2877,1157 @@ async fn a_malformed_grant_claim_is_refused_at_userinfo(backend: Backend) {
         "a well-formed reference that names no family revokes nothing: {}",
         accepted.body
     );
+}
+
+// ---- issue #16 RFC 7009: the revocation endpoint, POST /revoke ----------------------------------------
+
+/// One raw answer of the revocation endpoint: the status, the headers the checks read, and the body
+/// text exactly as it was sent.
+struct Raw {
+    status: StatusCode,
+    cache_control: Option<String>,
+    www_authenticate: Option<String>,
+    allow: Option<String>,
+    text: String,
+}
+
+impl Raw {
+    /// The body parsed as JSON, or `Null` when it is empty or is not JSON.
+    fn json(&self) -> Value {
+        serde_json::from_str(&self.text).unwrap_or(Value::Null)
+    }
+}
+
+async fn raw(response: reqwest::Response) -> Raw {
+    Raw {
+        status: response.status(),
+        cache_control: header_text(&response, CACHE_CONTROL),
+        www_authenticate: header_text(&response, WWW_AUTHENTICATE),
+        allow: header_text(&response, reqwest::header::ALLOW),
+        text: response.text().await.expect("read the body"),
+    }
+}
+
+/// Posts a form to `/revoke`, with an `Authorization` value when one is given.
+async fn revoke(server: &TestServer, authorization: Option<&str>, form: &[(&str, &str)]) -> Raw {
+    let mut request = plain_client()
+        .post(server.base.join("/revoke").expect("revoke path"))
+        .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(encode_pairs(form));
+    if let Some(value) = authorization {
+        request = request.header(AUTHORIZATION, value);
+    }
+    raw(request.send().await.expect("send the revocation")).await
+}
+
+/// Sends a raw body to `/revoke` with the given `Content-Type`, or none.
+async fn revoke_body(server: &TestServer, content_type: Option<&str>, body: String) -> Raw {
+    let mut request = plain_client()
+        .post(server.base.join("/revoke").expect("revoke path"))
+        .body(body);
+    if let Some(value) = content_type {
+        request = request.header(CONTENT_TYPE, value);
+    }
+    raw(request.send().await.expect("send the revocation")).await
+}
+
+/// The uniform success: 200, an empty body, and no store. Every token outcome that is not a refusal
+/// has this answer, whether the token was ended, unknown, forged, expired or another client's.
+fn assert_uniform_success(answer: &Raw, what: &str) {
+    assert_eq!(answer.status, StatusCode::OK, "{what}: {}", answer.text);
+    assert!(answer.text.is_empty(), "{what}: the 200 body is empty");
+    assert_eq!(answer.cache_control.as_deref(), Some("no-store"), "{what}");
+}
+
+/// An error answer: its status, its OAuth error code, and no store.
+fn assert_refusal(answer: &Raw, status: StatusCode, code: &str, what: &str) {
+    assert_eq!(answer.status, status, "{what}: {}", answer.text);
+    assert_eq!(answer.cache_control.as_deref(), Some("no-store"), "{what}");
+    assert_eq!(answer.json()["error"], code, "{what}: {}", answer.text);
+}
+
+/// Asserts that a refresh with `token` is refused as an invalid grant.
+async fn assert_refresh_refused(
+    server: &TestServer,
+    client_id: &str,
+    basic: Option<&str>,
+    token: &str,
+    what: &str,
+) {
+    let refused = refresh_as(server, client_id, basic, token).await;
+    assert_eq!(
+        refused.status,
+        StatusCode::BAD_REQUEST,
+        "{what}: {}",
+        refused.body
+    );
+    assert_eq!(refused.body["error"], "invalid_grant", "{what}");
+}
+
+/// A confidential client with the secret `secret`, which may use both grants and offline access.
+async fn register_vault(server: &TestServer, secret: &str) {
+    register_client(
+        server,
+        confidential_app(
+            "vault",
+            secret,
+            APP_REDIRECT,
+            BOTH_GRANTS,
+            r#"["openid","offline_access"]"#,
+        ),
+    )
+    .await;
+}
+
+/// One sign-in of `session` as the vault client with offline access, redeemed for its token response.
+async fn vault_tokens(server: &TestServer, session: &reqwest::Client, secret: &str) -> Value {
+    let code = code_without_pkce(
+        server,
+        session,
+        "vault",
+        APP_REDIRECT,
+        "openid offline_access",
+    )
+    .await;
+    let issued = post_form(
+        server,
+        "/token",
+        Some(&basic("vault", secret)),
+        &[
+            ("grant_type", "authorization_code"),
+            ("code", &code),
+            ("redirect_uri", APP_REDIRECT),
+        ],
+    )
+    .await;
+    assert_eq!(issued.status, StatusCode::OK, "{}", issued.body);
+    issued.body
+}
+
+/// The same JWT with its JTI replaced in the payload and the original signature kept, so it is a forgery.
+fn with_tampered_jti(token: &str, jti: &str) -> String {
+    let mut parts: Vec<String> = token.split('.').map(str::to_owned).collect();
+    let payload = URL_SAFE_NO_PAD
+        .decode(&parts[1])
+        .expect("the payload is base64url");
+    let mut claims: Value = serde_json::from_slice(&payload).expect("the payload is JSON");
+    claims["jti"] = json!(jti);
+    parts[1] = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).expect("serialize the claims"));
+    parts.join(".")
+}
+
+/// A rotated refresh token names its family: presenting it ends the live successor and every access token of the family.
+async fn revoke_of_a_rotated_refresh_token_ends_its_family(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (admin, _passkey) = register_admin_with_passkey(&server, "alice").await;
+    let first = sign_in_tokens(&server, &admin).await;
+    let rotated = refresh_as(&server, CLI_CLIENT_ID, None, &refresh_token_of(&first)).await;
+    assert_eq!(rotated.status, StatusCode::OK, "{}", rotated.body);
+    let live_access = access_token_of(&rotated.body);
+    let live_refresh = refresh_token_of(&rotated.body);
+    let rotated_away = refresh_token_of(&first);
+
+    let answer = revoke(
+        &server,
+        None,
+        &[("client_id", CLI_CLIENT_ID), ("token", &rotated_away)],
+    )
+    .await;
+    assert_uniform_success(&answer, "a rotated refresh token");
+    assert_access_refused(
+        &userinfo(&server, Some(&bearer_of(&live_access))).await,
+        "the live successor's access",
+    );
+    assert_access_refused(
+        &userinfo(&server, Some(&bearer_of(&access_token_of(&first)))).await,
+        "the earlier access",
+    );
+    assert_refresh_refused(
+        &server,
+        CLI_CLIENT_ID,
+        None,
+        &live_refresh,
+        "the live successor refresh",
+    )
+    .await;
+}
+
+/// The live refresh token names its family too: presenting it ends the family the same way.
+async fn revoke_of_the_live_refresh_token_ends_its_family(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (admin, _passkey) = register_admin_with_passkey(&server, "alice").await;
+    let first = sign_in_tokens(&server, &admin).await;
+    let rotated = refresh_as(&server, CLI_CLIENT_ID, None, &refresh_token_of(&first)).await;
+    assert_eq!(rotated.status, StatusCode::OK, "{}", rotated.body);
+    let live_refresh = refresh_token_of(&rotated.body);
+
+    let answer = revoke(
+        &server,
+        None,
+        &[
+            ("client_id", CLI_CLIENT_ID),
+            ("token", &live_refresh),
+            ("token_type_hint", "refresh_token"),
+        ],
+    )
+    .await;
+    assert_uniform_success(&answer, "the live refresh token");
+    assert_access_refused(
+        &userinfo(&server, Some(&bearer_of(&access_token_of(&rotated.body)))).await,
+        "the live access",
+    );
+    assert_access_refused(
+        &userinfo(&server, Some(&bearer_of(&access_token_of(&first)))).await,
+        "the earlier access",
+    );
+    assert_refresh_refused(
+        &server,
+        CLI_CLIENT_ID,
+        None,
+        &live_refresh,
+        "the live refresh token",
+    )
+    .await;
+}
+
+/// Ending one family through `/revoke` leaves another sign-in of the same user working.
+async fn revoke_leaves_an_unrelated_family_working(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (first, mut passkey) = register_admin_with_passkey(&server, "alice").await;
+    let ended = sign_in_tokens(&server, &first).await;
+    let second = signin(&server, &mut passkey).await;
+    let kept = sign_in_tokens(&server, &second).await;
+
+    let answer = revoke(
+        &server,
+        None,
+        &[
+            ("client_id", CLI_CLIENT_ID),
+            ("token", &refresh_token_of(&ended)),
+        ],
+    )
+    .await;
+    assert_uniform_success(&answer, "the ended family");
+    assert_access_refused(
+        &userinfo(&server, Some(&bearer_of(&access_token_of(&ended)))).await,
+        "the ended family",
+    );
+    let kept_access = userinfo(&server, Some(&bearer_of(&access_token_of(&kept)))).await;
+    assert_eq!(kept_access.status, StatusCode::OK, "{}", kept_access.body);
+    let rotated = refresh_as(&server, CLI_CLIENT_ID, None, &refresh_token_of(&kept)).await;
+    assert_eq!(rotated.status, StatusCode::OK, "{}", rotated.body);
+}
+
+/// An access token presented with the `access_token` hint ends that one token. Its family keeps working.
+async fn revoke_of_an_access_token_ends_only_that_token(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (admin, _passkey) = register_admin_with_passkey(&server, "alice").await;
+    let first = sign_in_tokens(&server, &admin).await;
+    let rotated = refresh_as(&server, CLI_CLIENT_ID, None, &refresh_token_of(&first)).await;
+    assert_eq!(rotated.status, StatusCode::OK, "{}", rotated.body);
+    let one = access_token_of(&first);
+
+    let answer = revoke(
+        &server,
+        None,
+        &[
+            ("client_id", CLI_CLIENT_ID),
+            ("token", &one),
+            ("token_type_hint", "access_token"),
+        ],
+    )
+    .await;
+    assert_uniform_success(&answer, "one access token");
+    assert_access_refused(
+        &userinfo(&server, Some(&bearer_of(&one))).await,
+        "the revoked access token",
+    );
+    let live = userinfo(&server, Some(&bearer_of(&access_token_of(&rotated.body)))).await;
+    assert_eq!(live.status, StatusCode::OK, "{}", live.body);
+    assert_refresh_still_works(&server, &refresh_token_of(&rotated.body)).await;
+}
+
+/// Asserts that a CLI refresh token still refreshes, so its family was not ended.
+async fn assert_refresh_still_works(server: &TestServer, token: &str) {
+    let refreshed = refresh_as(server, CLI_CLIENT_ID, None, token).await;
+    assert_eq!(refreshed.status, StatusCode::OK, "{}", refreshed.body);
+}
+
+/// An access token without a `grant` claim (no `offline_access`) is revoked by its JTI alone, and another
+/// token of the same user is untouched.
+async fn revoke_of_a_legacy_access_token_is_by_its_jti_only(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (admin, _passkey) = register_admin_with_passkey(&server, "alice").await;
+    let code = code_for(&server, &admin, CLI_CLIENT_ID, REDIRECT, "openid", VERIFIER).await;
+    let legacy = redeem_as(&server, CLI_CLIENT_ID, REDIRECT, &code, VERIFIER).await;
+    assert_eq!(legacy.status, StatusCode::OK, "{}", legacy.body);
+    assert!(
+        access_claims_of(&server, &legacy.body).await["grant"].is_null(),
+        "no offline_access, so no grant claim"
+    );
+    let kept = sign_in_tokens(&server, &admin).await;
+
+    let answer = revoke(
+        &server,
+        None,
+        &[
+            ("client_id", CLI_CLIENT_ID),
+            ("token", &access_token_of(&legacy.body)),
+        ],
+    )
+    .await;
+    assert_uniform_success(&answer, "a legacy access token");
+    assert_access_refused(
+        &userinfo(&server, Some(&bearer_of(&access_token_of(&legacy.body)))).await,
+        "the legacy access token",
+    );
+    let kept_access = userinfo(&server, Some(&bearer_of(&access_token_of(&kept)))).await;
+    assert_eq!(kept_access.status, StatusCode::OK, "{}", kept_access.body);
+}
+
+/// A token that belongs to another client changes nothing, whichever client presents it. The owner keeps working.
+async fn a_token_of_another_client_changes_nothing(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (admin, _passkey) = register_admin_with_passkey(&server, "alice").await;
+    let cli = sign_in_tokens(&server, &admin).await;
+    register_vault(&server, "vault-secret").await;
+    let vault = vault_tokens(&server, &admin, "vault-secret").await;
+
+    // The vault presents the CLI's refresh token and access token.
+    let by_vault = revoke(
+        &server,
+        Some(&basic("vault", "vault-secret")),
+        &[("token", &refresh_token_of(&cli))],
+    )
+    .await;
+    assert_uniform_success(&by_vault, "the vault presents the CLI refresh token");
+    let by_vault = revoke(
+        &server,
+        Some(&basic("vault", "vault-secret")),
+        &[("token", &access_token_of(&cli))],
+    )
+    .await;
+    assert_uniform_success(&by_vault, "the vault presents the CLI access token");
+    let cli_access = userinfo(&server, Some(&bearer_of(&access_token_of(&cli)))).await;
+    assert_eq!(cli_access.status, StatusCode::OK, "{}", cli_access.body);
+    assert_refresh_still_works(&server, &refresh_token_of(&cli)).await;
+
+    // The CLI presents the vault's access token, with its own client ID and no secret.
+    let by_cli = revoke(
+        &server,
+        None,
+        &[
+            ("client_id", CLI_CLIENT_ID),
+            ("token", &access_token_of(&vault)),
+        ],
+    )
+    .await;
+    assert_uniform_success(&by_cli, "the CLI presents the vault access token");
+    let vault_access = userinfo(&server, Some(&bearer_of(&access_token_of(&vault)))).await;
+    assert_eq!(vault_access.status, StatusCode::OK, "{}", vault_access.body);
+}
+
+/// A confidential client authenticates with its secret by HTTP Basic or in the form. Both at once is refused.
+async fn revoke_authenticates_a_confidential_client_by_basic_or_form(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (admin, _passkey) = register_admin_with_passkey(&server, "alice").await;
+    register_vault(&server, "vault-secret").await;
+
+    let by_basic = vault_tokens(&server, &admin, "vault-secret").await;
+    let answer = revoke(
+        &server,
+        Some(&basic("vault", "vault-secret")),
+        &[("token", &refresh_token_of(&by_basic))],
+    )
+    .await;
+    assert_uniform_success(&answer, "client_secret_basic");
+    assert_refresh_refused(
+        &server,
+        "vault",
+        Some(&basic("vault", "vault-secret")),
+        &refresh_token_of(&by_basic),
+        "the family ended by Basic",
+    )
+    .await;
+
+    let by_form = vault_tokens(&server, &admin, "vault-secret").await;
+    let answer = revoke(
+        &server,
+        None,
+        &[
+            ("client_id", "vault"),
+            ("client_secret", "vault-secret"),
+            ("token", &refresh_token_of(&by_form)),
+        ],
+    )
+    .await;
+    assert_uniform_success(&answer, "client_secret_post");
+    assert_refresh_refused(
+        &server,
+        "vault",
+        Some(&basic("vault", "vault-secret")),
+        &refresh_token_of(&by_form),
+        "the family ended by the form",
+    )
+    .await;
+
+    let both = vault_tokens(&server, &admin, "vault-secret").await;
+    let answer = revoke(
+        &server,
+        Some(&basic("vault", "vault-secret")),
+        &[
+            ("client_secret", "vault-secret"),
+            ("token", &refresh_token_of(&both)),
+        ],
+    )
+    .await;
+    assert_refusal(
+        &answer,
+        StatusCode::BAD_REQUEST,
+        "invalid_request",
+        "Basic and a form secret together",
+    );
+    let untouched = refresh_as(
+        &server,
+        "vault",
+        Some(&basic("vault", "vault-secret")),
+        &refresh_token_of(&both),
+    )
+    .await;
+    assert_eq!(untouched.status, StatusCode::OK, "{}", untouched.body);
+}
+
+/// A stale secret, an unknown client, and a secret sent by a public client are 401 `invalid_client`, with
+/// the Basic challenge only when the request used Basic. Nothing is revoked.
+async fn revoke_refuses_a_stale_or_unknown_client_secret(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (admin, _passkey) = register_admin_with_passkey(&server, "alice").await;
+    register_vault(&server, "old-secret").await;
+    let tokens = vault_tokens(&server, &admin, "old-secret").await;
+    let refresh = refresh_token_of(&tokens);
+    edit_client(&server, "vault", |row| {
+        row.secret_hash = Some(SecretHash::of("new-secret").as_str().to_owned());
+    })
+    .await;
+
+    let stale_basic = revoke(
+        &server,
+        Some(&basic("vault", "old-secret")),
+        &[("token", &refresh)],
+    )
+    .await;
+    assert_refusal(
+        &stale_basic,
+        StatusCode::UNAUTHORIZED,
+        "invalid_client",
+        "a stale secret by Basic",
+    );
+    assert_eq!(
+        stale_basic.www_authenticate.as_deref(),
+        Some("Basic"),
+        "a Basic attempt carries the Basic challenge"
+    );
+    assert!(
+        !stale_basic.text.contains(&refresh),
+        "the 401 does not echo the token"
+    );
+
+    let stale_form = revoke(
+        &server,
+        None,
+        &[
+            ("client_id", "vault"),
+            ("client_secret", "old-secret"),
+            ("token", &refresh),
+        ],
+    )
+    .await;
+    assert_refusal(
+        &stale_form,
+        StatusCode::UNAUTHORIZED,
+        "invalid_client",
+        "a stale secret in the form",
+    );
+    assert!(
+        stale_form.www_authenticate.is_none(),
+        "a form attempt carries no Basic challenge"
+    );
+
+    let unknown = revoke(
+        &server,
+        None,
+        &[
+            ("client_id", "nobody"),
+            ("client_secret", "old-secret"),
+            ("token", &refresh),
+        ],
+    )
+    .await;
+    assert_refusal(
+        &unknown,
+        StatusCode::UNAUTHORIZED,
+        "invalid_client",
+        "an unknown client",
+    );
+
+    let public_with_secret = revoke(
+        &server,
+        None,
+        &[
+            ("client_id", CLI_CLIENT_ID),
+            ("client_secret", "anything"),
+            ("token", &refresh),
+        ],
+    )
+    .await;
+    assert_refusal(
+        &public_with_secret,
+        StatusCode::UNAUTHORIZED,
+        "invalid_client",
+        "a secret sent by a public client",
+    );
+
+    // Nothing was revoked: the family still refreshes with the current secret.
+    let refreshed = refresh_as(
+        &server,
+        "vault",
+        Some(&basic("vault", "new-secret")),
+        &refresh,
+    )
+    .await;
+    assert_eq!(refreshed.status, StatusCode::OK, "{}", refreshed.body);
+}
+
+/// The grant can be removed after the token was issued. The client may still revoke, and its family ends.
+async fn revoke_works_after_the_grant_is_removed(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (admin, _passkey) = register_admin_with_passkey(&server, "alice").await;
+    register_vault(&server, "vault-secret").await;
+    let tokens = vault_tokens(&server, &admin, "vault-secret").await;
+    edit_client(&server, "vault", |row| {
+        row.grant_types_json = json!(["authorization_code"]).to_string();
+    })
+    .await;
+
+    let answer = revoke(
+        &server,
+        Some(&basic("vault", "vault-secret")),
+        &[("token", &refresh_token_of(&tokens))],
+    )
+    .await;
+    assert_uniform_success(&answer, "a client that lost the refresh grant");
+    assert_access_refused(
+        &userinfo(&server, Some(&bearer_of(&access_token_of(&tokens)))).await,
+        "the access of the ended family",
+    );
+    // The token endpoint refuses a client that no longer holds the grant before it looks the token up, so the
+    // refresh fails as `unauthorized_client`. That is the refusal, not `invalid_grant`.
+    let refreshed = refresh_as(
+        &server,
+        "vault",
+        Some(&basic("vault", "vault-secret")),
+        &refresh_token_of(&tokens),
+    )
+    .await;
+    assert_eq!(
+        refreshed.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        refreshed.body
+    );
+    assert_eq!(
+        refreshed.body["error"], "unauthorized_client",
+        "{}",
+        refreshed.body
+    );
+}
+
+/// The hint only sets the search order. A wrong or unknown hint still revokes the token, in either order.
+async fn revoke_hints_are_advisory_in_both_orders(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (admin, mut passkey) = register_admin_with_passkey(&server, "alice").await;
+
+    let access_with_refresh_hint = sign_in_tokens(&server, &admin).await;
+    let answer = revoke(
+        &server,
+        None,
+        &[
+            ("client_id", CLI_CLIENT_ID),
+            ("token", &access_token_of(&access_with_refresh_hint)),
+            ("token_type_hint", "refresh_token"),
+        ],
+    )
+    .await;
+    assert_uniform_success(&answer, "an access token with the refresh hint");
+    assert_access_refused(
+        &userinfo(
+            &server,
+            Some(&bearer_of(&access_token_of(&access_with_refresh_hint))),
+        )
+        .await,
+        "the access token with the refresh hint",
+    );
+
+    let other_session = signin(&server, &mut passkey).await;
+    let refresh_with_access_hint = sign_in_tokens(&server, &other_session).await;
+    let answer = revoke(
+        &server,
+        None,
+        &[
+            ("client_id", CLI_CLIENT_ID),
+            ("token", &refresh_token_of(&refresh_with_access_hint)),
+            ("token_type_hint", "access_token"),
+        ],
+    )
+    .await;
+    assert_uniform_success(&answer, "a refresh token with the access hint");
+    assert_refresh_refused(
+        &server,
+        CLI_CLIENT_ID,
+        None,
+        &refresh_token_of(&refresh_with_access_hint),
+        "the refresh token with the access hint",
+    )
+    .await;
+
+    let unknown_hint = sign_in_tokens(&server, &admin).await;
+    let answer = revoke(
+        &server,
+        None,
+        &[
+            ("client_id", CLI_CLIENT_ID),
+            ("token", &access_token_of(&unknown_hint)),
+            ("token_type_hint", "id_token"),
+        ],
+    )
+    .await;
+    assert_uniform_success(&answer, "an access token with an unknown hint");
+    assert_access_refused(
+        &userinfo(&server, Some(&bearer_of(&access_token_of(&unknown_hint)))).await,
+        "the access token with an unknown hint",
+    );
+
+    let no_hint_session = signin(&server, &mut passkey).await;
+    let refresh_no_hint = sign_in_tokens(&server, &no_hint_session).await;
+    let answer = revoke(
+        &server,
+        None,
+        &[
+            ("client_id", CLI_CLIENT_ID),
+            ("token", &refresh_token_of(&refresh_no_hint)),
+        ],
+    )
+    .await;
+    assert_uniform_success(&answer, "a refresh token with no hint");
+    assert_refresh_refused(
+        &server,
+        CLI_CLIENT_ID,
+        None,
+        &refresh_token_of(&refresh_no_hint),
+        "the refresh token with no hint",
+    )
+    .await;
+}
+
+/// Unknown, forged, expired, ID, and already ended tokens all get the same 200 and change nothing else.
+async fn revoke_answers_uniformly_for_unknown_forged_and_ended_tokens(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (admin, _passkey) = register_admin_with_passkey(&server, "alice").await;
+    let first = sign_in_tokens(&server, &admin).await;
+    let access = access_token_of(&first);
+
+    let unknown = revoke(
+        &server,
+        None,
+        &[
+            ("client_id", CLI_CLIENT_ID),
+            ("token", "opaque-unknown-value"),
+        ],
+    )
+    .await;
+    assert_uniform_success(&unknown, "an unknown token");
+
+    // The payload's JTI is changed under the original signature. It is not an access token, so nothing ends.
+    let forged = with_tampered_jti(&access, &Uuid::new_v4().to_string());
+    let forged_answer = revoke(
+        &server,
+        None,
+        &[
+            ("client_id", CLI_CLIENT_ID),
+            ("token", &forged),
+            ("token_type_hint", "access_token"),
+        ],
+    )
+    .await;
+    assert_uniform_success(&forged_answer, "a forged access token");
+    let still = userinfo(&server, Some(&bearer_of(&access))).await;
+    assert_eq!(still.status, StatusCode::OK, "{}", still.body);
+
+    let mut claims = access_claims_of(&server, &first).await;
+    claims["exp"] = json!(now().unix_timestamp() - 60);
+    let expired = server
+        .app_state
+        .keyring
+        .sign(&claims)
+        .expect("sign the expired token");
+    let expired_answer = revoke(
+        &server,
+        None,
+        &[("client_id", CLI_CLIENT_ID), ("token", &expired)],
+    )
+    .await;
+    assert_uniform_success(&expired_answer, "an expired access token");
+    assert_access_refused(
+        &userinfo(&server, Some(&bearer_of(&expired))).await,
+        "the expired access token",
+    );
+
+    let id_token = first["id_token"].as_str().expect("an ID token");
+    let id_answer = revoke(
+        &server,
+        None,
+        &[("client_id", CLI_CLIENT_ID), ("token", id_token)],
+    )
+    .await;
+    assert_uniform_success(&id_answer, "an ID token");
+    let still = userinfo(&server, Some(&bearer_of(&access))).await;
+    assert_eq!(still.status, StatusCode::OK, "{}", still.body);
+
+    for round in ["first", "second"] {
+        let ended = revoke(
+            &server,
+            None,
+            &[("client_id", CLI_CLIENT_ID), ("token", &access)],
+        )
+        .await;
+        assert_uniform_success(
+            &ended,
+            &format!("{round} revocation of the same access token"),
+        );
+    }
+    assert_access_refused(
+        &userinfo(&server, Some(&bearer_of(&access))).await,
+        "the access token after two revocations",
+    );
+    assert_refresh_still_works(&server, &refresh_token_of(&first)).await;
+}
+
+/// Malformed bodies are 400 and oversize bodies are 413. Every answer is `no-store`, and no answer echoes a value.
+async fn revoke_refuses_malformed_and_oversize_bodies(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (admin, _passkey) = register_admin_with_passkey(&server, "alice").await;
+    let first = sign_in_tokens(&server, &admin).await;
+
+    // A public client with no token: the request's own parameter is refused, after the client authenticates.
+    let missing = revoke(&server, None, &[("client_id", CLI_CLIENT_ID)]).await;
+    assert_refusal(
+        &missing,
+        StatusCode::BAD_REQUEST,
+        "invalid_request",
+        "no token",
+    );
+
+    let empty = revoke(
+        &server,
+        None,
+        &[("client_id", CLI_CLIENT_ID), ("token", "")],
+    )
+    .await;
+    assert_refusal(
+        &empty,
+        StatusCode::BAD_REQUEST,
+        "invalid_request",
+        "an empty token",
+    );
+
+    let duplicated = revoke(
+        &server,
+        None,
+        &[
+            ("client_id", CLI_CLIENT_ID),
+            ("token", "one"),
+            ("token", "two"),
+        ],
+    )
+    .await;
+    assert_refusal(
+        &duplicated,
+        StatusCode::BAD_REQUEST,
+        "invalid_request",
+        "a duplicated token",
+    );
+
+    let as_json = revoke_body(
+        &server,
+        Some("application/json"),
+        r#"{"token":"x","client_id":"hatid-cli"}"#.to_owned(),
+    )
+    .await;
+    assert_refusal(
+        &as_json,
+        StatusCode::BAD_REQUEST,
+        "invalid_request",
+        "a JSON body",
+    );
+
+    let untyped = revoke_body(&server, None, format!("client_id={CLI_CLIENT_ID}&token=x")).await;
+    assert_refusal(
+        &untyped,
+        StatusCode::BAD_REQUEST,
+        "invalid_request",
+        "no content type",
+    );
+
+    let oversize = revoke_body(
+        &server,
+        Some("application/x-www-form-urlencoded"),
+        format!("client_id={CLI_CLIENT_ID}&token={}", "a".repeat(20_000)),
+    )
+    .await;
+    assert_refusal(
+        &oversize,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "invalid_request",
+        "an oversize body",
+    );
+
+    // Refusing a bad request changes nothing: the token still works, and so does its family.
+    let still = userinfo(&server, Some(&bearer_of(&access_token_of(&first)))).await;
+    assert_eq!(still.status, StatusCode::OK, "{}", still.body);
+    assert_refresh_still_works(&server, &refresh_token_of(&first)).await;
+}
+
+/// `/revoke` is POST only. A GET is refused with no store, and it ends nothing even with a live token in its query.
+async fn revoke_is_post_only(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (admin, _passkey) = register_admin_with_passkey(&server, "alice").await;
+    let first = sign_in_tokens(&server, &admin).await;
+    let access = access_token_of(&first);
+
+    let url = server
+        .base
+        .join(&format!(
+            "/revoke?{}",
+            encode_pairs(&[("client_id", CLI_CLIENT_ID), ("token", &access)])
+        ))
+        .expect("revoke path with a query");
+    let get = raw(plain_client().get(url).send().await.expect("send the GET")).await;
+    assert_eq!(get.status, StatusCode::METHOD_NOT_ALLOWED, "{}", get.text);
+    assert_eq!(get.cache_control.as_deref(), Some("no-store"));
+    assert_eq!(
+        get.allow.as_deref(),
+        Some("POST"),
+        "a 405 names the accepted method"
+    );
+
+    let still = userinfo(&server, Some(&bearer_of(&access))).await;
+    assert_eq!(still.status, StatusCode::OK, "{}", still.body);
+}
+
+/// Discovery names the revocation endpoint and the client authentication methods it accepts.
+async fn revocation_endpoint_is_advertised(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let doc: Value = plain_client()
+        .get(
+            server
+                .base
+                .join("/.well-known/openid-configuration")
+                .expect("discovery path"),
+        )
+        .send()
+        .await
+        .expect("request discovery")
+        .json()
+        .await
+        .expect("a discovery document");
+    let issuer = server.base.as_str().trim_end_matches('/');
+    assert_eq!(
+        doc["revocation_endpoint"],
+        json!(format!("{issuer}/revoke")),
+        "{doc}"
+    );
+    assert_eq!(
+        doc["revocation_endpoint_auth_methods_supported"],
+        json!(["none", "client_secret_basic", "client_secret_post"]),
+        "{doc}"
+    );
+}
+
+/// A request to `/revoke` runs the bounded purge after it answers. An expired tombstone from an earlier
+/// revocation is gone once a later request has run.
+async fn revoke_request_purges_an_expired_tombstone(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (admin, _passkey) = register_admin_with_passkey(&server, "alice").await;
+    let first = sign_in_tokens(&server, &admin).await;
+    let mut claims = access_claims_of(&server, &first).await;
+    // Five seconds of life: long enough that the revocation below is judged live on any run, and the
+    // tombstone it records expires at the token's own expiry, which is at most five seconds away.
+    let jti = claims["jti"]
+        .as_str()
+        .expect("the token has a JTI")
+        .to_owned();
+    let user = subject_of(&claims);
+    claims["exp"] = json!(now().unix_timestamp() + 5);
+    let short_lived = server
+        .app_state
+        .keyring
+        .sign(&claims)
+        .expect("sign a five-second token");
+
+    let answer = revoke(
+        &server,
+        None,
+        &[("client_id", CLI_CLIENT_ID), ("token", &short_lived)],
+    )
+    .await;
+    assert_uniform_success(&answer, "a short-lived access token");
+
+    // The tombstone exists before expiry: the store judges the JTI revoked now. Only then is the expiry
+    // path under test, so a purge that ran too early or never ran is distinguishable from no tombstone.
+    let state = &server.app_state;
+    assert!(
+        state
+            .store
+            .access_token_revoked(&state.tenant.id, &user, CLI_CLIENT_ID, &jti, None, now())
+            .await
+            .expect("read the tombstone"),
+        "the revocation recorded a live tombstone before expiry"
+    );
+
+    // Sleep well past the expiry, so the tombstone is expired and nothing but the purge can remove it.
+    tokio::time::sleep(std::time::Duration::from_secs(7)).await;
+    assert!(
+        !state
+            .store
+            .access_token_revoked(&state.tenant.id, &user, CLI_CLIENT_ID, &jti, None, now())
+            .await
+            .expect("read the tombstone after expiry"),
+        "the expired tombstone no longer revokes anything"
+    );
+
+    let later = revoke(
+        &server,
+        None,
+        &[
+            ("client_id", CLI_CLIENT_ID),
+            ("token", "opaque-unknown-value"),
+        ],
+    )
+    .await;
+    assert_uniform_success(&later, "a later request that runs the purge");
+    // Zero left means the request path deleted the expired row. Had it survived, this call would delete it and
+    // return one.
+    let left = state
+        .store
+        .purge_revocation_tombstones(now(), 100)
+        .await
+        .expect("count what is left to purge");
+    assert_eq!(
+        left, 0,
+        "the request path already deleted the expired tombstone"
+    );
+}
+
+/// Client authentication comes before the request's own parameters are checked, as at `/token`. Every refusal
+/// here revokes nothing: the vault family and the CLI family both keep working afterwards.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one sequential walk through the authentication cases, in order"
+)]
+async fn revoke_authenticates_before_it_checks_the_request(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (admin, _passkey) = register_admin_with_passkey(&server, "alice").await;
+    let cli = sign_in_tokens(&server, &admin).await;
+    register_vault(&server, "vault-secret").await;
+    let vault = vault_tokens(&server, &admin, "vault-secret").await;
+    let secret_text = "do-not-echo-this-value";
+
+    // A public client that sends a secret is refused as a client, before the token is looked at. The secret
+    // is not echoed.
+    let public_secret = revoke(
+        &server,
+        None,
+        &[
+            ("client_id", CLI_CLIENT_ID),
+            ("client_secret", secret_text),
+            ("token", &refresh_token_of(&cli)),
+        ],
+    )
+    .await;
+    assert_refusal(
+        &public_secret,
+        StatusCode::UNAUTHORIZED,
+        "invalid_client",
+        "a secret sent by a public client",
+    );
+    assert!(
+        !public_secret.text.contains(secret_text),
+        "the 401 echoes nothing"
+    );
+
+    // No client is identified and no token is sent: the client is refused first, not the missing token.
+    let unidentified = revoke(&server, None, &[]).await;
+    assert_refusal(
+        &unidentified,
+        StatusCode::UNAUTHORIZED,
+        "invalid_client",
+        "no client and no token",
+    );
+    assert!(
+        unidentified.www_authenticate.is_none(),
+        "no Basic attempt, so no Basic challenge"
+    );
+
+    // Authentication before validation, both ways round. A bad confidential secret with no token is a client
+    // refusal (401), not a missing-token error. A valid public client with no token is the 400.
+    let bad_secret_no_token = revoke(
+        &server,
+        None,
+        &[("client_id", "vault"), ("client_secret", "wrong-secret")],
+    )
+    .await;
+    assert_refusal(
+        &bad_secret_no_token,
+        StatusCode::UNAUTHORIZED,
+        "invalid_client",
+        "a bad confidential secret with no token",
+    );
+    let valid_public_no_token = revoke(&server, None, &[("client_id", CLI_CLIENT_ID)]).await;
+    assert_refusal(
+        &valid_public_no_token,
+        StatusCode::BAD_REQUEST,
+        "invalid_request",
+        "a valid public client with no token",
+    );
+
+    // No client is identified, with a token: still a client refusal.
+    let no_client = revoke(&server, None, &[("token", &refresh_token_of(&cli))]).await;
+    assert_refusal(
+        &no_client,
+        StatusCode::UNAUTHORIZED,
+        "invalid_client",
+        "a token with no client",
+    );
+
+    // A repeated client_id is a malformed request, refused while the form is read.
+    let repeated_client = revoke(
+        &server,
+        None,
+        &[
+            ("client_id", CLI_CLIENT_ID),
+            ("client_id", CLI_CLIENT_ID),
+            ("token", &refresh_token_of(&cli)),
+        ],
+    )
+    .await;
+    assert_refusal(
+        &repeated_client,
+        StatusCode::BAD_REQUEST,
+        "invalid_request",
+        "a repeated client_id",
+    );
+
+    // Basic names the vault, but the form names the CLI: a mismatch is a client refusal with the Basic challenge.
+    let mismatch = revoke(
+        &server,
+        Some(&basic("vault", "vault-secret")),
+        &[
+            ("client_id", CLI_CLIENT_ID),
+            ("token", &refresh_token_of(&vault)),
+        ],
+    )
+    .await;
+    assert_refusal(
+        &mismatch,
+        StatusCode::UNAUTHORIZED,
+        "invalid_client",
+        "a Basic client that the form contradicts",
+    );
+    assert_eq!(
+        mismatch.www_authenticate.as_deref(),
+        Some("Basic"),
+        "a Basic attempt carries the Basic challenge"
+    );
+
+    // None of the refusals revoked anything.
+    assert_refresh_still_works(&server, &refresh_token_of(&cli)).await;
+    let vault_refresh = refresh_as(
+        &server,
+        "vault",
+        Some(&basic("vault", "vault-secret")),
+        &refresh_token_of(&vault),
+    )
+    .await;
+    assert_eq!(
+        vault_refresh.status,
+        StatusCode::OK,
+        "{}",
+        vault_refresh.body
+    );
+    let vault_access = userinfo(&server, Some(&bearer_of(&access_token_of(&vault)))).await;
+    assert_eq!(vault_access.status, StatusCode::OK, "{}", vault_access.body);
+}
+
+/// A verified access JWT whose `grant` claim is malformed is refused, and revokes nothing else. Its
+/// siblings, the access tokens and the refresh family, keep working.
+async fn a_malformed_grant_revokes_nothing_else(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (admin, _passkey) = register_admin_with_passkey(&server, "alice").await;
+    let first = sign_in_tokens(&server, &admin).await;
+    let mut claims = access_claims_of(&server, &first).await;
+    claims["grant"] = json!("not-a-grant-reference");
+    let malformed = server
+        .app_state
+        .keyring
+        .sign(&claims)
+        .expect("sign the malformed-grant token");
+
+    let answer = revoke(
+        &server,
+        None,
+        &[("client_id", CLI_CLIENT_ID), ("token", &malformed)],
+    )
+    .await;
+    assert_uniform_success(&answer, "a malformed-grant access token");
+    assert_access_refused(
+        &userinfo(&server, Some(&bearer_of(&malformed))).await,
+        "the malformed-grant token itself",
+    );
+    let sibling = userinfo(&server, Some(&bearer_of(&access_token_of(&first)))).await;
+    assert_eq!(sibling.status, StatusCode::OK, "{}", sibling.body);
+    assert_refresh_still_works(&server, &refresh_token_of(&first)).await;
 }

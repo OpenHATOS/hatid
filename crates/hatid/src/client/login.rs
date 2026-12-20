@@ -538,6 +538,8 @@ mod tests {
             id_token_signing_alg_values_supported: Vec::new(),
             token_endpoint_auth_methods_supported: Vec::new(),
             subject_types_supported: Vec::new(),
+            revocation_endpoint: format!("{issuer}/revoke"),
+            revocation_endpoint_auth_methods_supported: Vec::new(),
         }
     }
 

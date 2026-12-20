@@ -19,6 +19,12 @@ pub struct Discovery {
     pub id_token_signing_alg_values_supported: Vec<String>,
     pub token_endpoint_auth_methods_supported: Vec<String>,
     pub subject_types_supported: Vec<String>,
+    /// RFC 7009 revocation endpoint. Absent from a document a server published before it existed.
+    #[serde(default)]
+    pub revocation_endpoint: String,
+    /// The client authentication methods the revocation endpoint accepts. Absent from an older document.
+    #[serde(default)]
+    pub revocation_endpoint_auth_methods_supported: Vec<String>,
 }
 
 /// Successful response from the token endpoint.

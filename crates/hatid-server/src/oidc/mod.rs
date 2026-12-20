@@ -6,6 +6,7 @@
 pub mod authorize;
 pub mod discovery;
 pub mod redirect;
+pub mod revoke;
 pub mod token;
 pub mod userinfo;
 
@@ -52,6 +53,10 @@ pub fn router() -> Router<AppState> {
         .route("/jwks", get(discovery::jwks))
         .route("/authorize", get(authorize::authorize))
         .route("/token", post(token::token))
+        .route(
+            "/revoke",
+            post(revoke::revoke).fallback(revoke::method_not_allowed),
+        )
         .route("/userinfo", get(userinfo::userinfo))
 }
 
