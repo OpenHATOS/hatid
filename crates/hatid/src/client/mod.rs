@@ -7,6 +7,9 @@
 //! and the admin server) must be `https`, or `http` to `localhost`, `127.0.0.1` or `[::1]`. No
 //! URL may carry user information, a query or a fragment. Paths are built from components, so a
 //! route can never be absorbed by a query or fragment on the base.
+//!
+//! Proxy rule: a loopback URL (`localhost` or a loopback address) is never sent through a forward
+//! proxy from the environment. Every other URL keeps reqwest's proxy handling.
 
 pub mod admin;
 pub mod login;
@@ -36,13 +39,62 @@ const HTTP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 /// Hosts that may be reached over plain `http`, as RFC 8252 allows for native applications.
 const LOOPBACK_HOSTS: [&str; 3] = ["localhost", "127.0.0.1", "[::1]"];
 
-/// The HTTP client for token and admin calls. Redirects are not followed: a redirect is an error,
+/// The HTTP clients for token and admin calls. Redirects are not followed: a redirect is an error,
 /// never a second request that could carry the tokens somewhere else.
-fn http_client() -> Result<reqwest::Client, reqwest::Error> {
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(HTTP_TIMEOUT)
-        .build()
+///
+/// Two clients are kept because reqwest's `no_proxy()` removes proxies for every destination, and
+/// remote HTTPS must keep honoring the environment's proxy settings. Each request uses the client
+/// for its own URL, so a loopback request is never handed to a forward proxy.
+#[derive(Clone)]
+pub(crate) struct HttpClients {
+    /// Honors `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY`, as reqwest reads them.
+    proxied: reqwest::Client,
+    /// Uses no proxy at all. Only for loopback destinations.
+    direct: reqwest::Client,
+}
+
+impl HttpClients {
+    /// The client for a request to `url`.
+    pub(crate) fn for_url(&self, url: &Url) -> &reqwest::Client {
+        if is_loopback(url) {
+            &self.direct
+        } else {
+            &self.proxied
+        }
+    }
+}
+
+fn http_client() -> Result<HttpClients, reqwest::Error> {
+    let builder = || {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(HTTP_TIMEOUT)
+    };
+    Ok(HttpClients {
+        proxied: builder().build()?,
+        direct: builder().no_proxy().build()?,
+    })
+}
+
+/// Whether `url` names this machine: `localhost` (with or without one trailing dot), an IPv4
+/// address in `127.0.0.0/8`, `::1`, or an IPv4-mapped form of one of those such as
+/// `::ffff:127.0.0.1`. Such a URL is reached directly. A forward proxy cannot reach it, and must
+/// not see the credentials it carries. Other names, including ones that merely contain
+/// `localhost`, are not loopback.
+pub(crate) fn is_loopback(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(domain)) => {
+            domain.strip_suffix('.').unwrap_or(domain) == "localhost"
+        }
+        Some(url::Host::Ipv4(address)) => address.is_loopback(),
+        Some(url::Host::Ipv6(address)) => {
+            address.is_loopback()
+                || address
+                    .to_ipv4_mapped()
+                    .is_some_and(|mapped| mapped.is_loopback())
+        }
+        None => false,
+    }
 }
 
 /// 32 random bytes as unpadded base64url: a PKCE verifier, a `state`, or any token-sized secret.
@@ -222,6 +274,9 @@ pub enum ClientError {
 }
 
 #[cfg(test)]
+mod proxy_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -321,6 +376,53 @@ mod tests {
         )
         .expect("a joined URL");
         assert_eq!(without.as_str(), "http://localhost:8080/api/v1/whoami");
+    }
+
+    #[test]
+    fn loopback_classification_covers_localhost_forms_and_mapped_addresses() {
+        for loopback in [
+            "https://localhost/",
+            "https://localhost./",
+            "http://localhost:8080/",
+            "https://127.0.0.1/",
+            "https://127.5.6.7/",
+            "https://[::1]/",
+            "https://[::ffff:127.0.0.1]/",
+            "http://[::ffff:127.0.0.1]:8080/",
+        ] {
+            assert!(is_loopback(&url(loopback)), "{loopback}");
+        }
+        for remote in [
+            "https://localhost.example.test/",
+            "https://evil-localhost/",
+            "https://localhost..example.test/",
+            "https://localhost../",
+            "https://id.example.test/",
+            "https://10.0.0.1/",
+            "https://[::ffff:10.0.0.1]/",
+            "https://[::ffff:8.8.8.8]/",
+            "https://[2001:db8::1]/",
+        ] {
+            assert!(!is_loopback(&url(remote)), "{remote}");
+        }
+    }
+
+    #[test]
+    fn accepted_plain_http_hosts_are_unchanged_by_the_loopback_classification() {
+        // The plain-http set stays exact: a trailing dot or a mapped address is refused as before.
+        for refused in [
+            "http://localhost./",
+            "http://[::ffff:127.0.0.1]/",
+            "http://127.0.0.2/",
+        ] {
+            assert!(
+                matches!(
+                    check_base(&url(refused), "test URL"),
+                    Err(ClientError::UnsafeUrl { .. })
+                ),
+                "{refused}"
+            );
+        }
     }
 
     #[test]

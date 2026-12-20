@@ -14,8 +14,8 @@ use url::Url;
 
 use super::pkce::Pkce;
 use super::{
-    ClientError, TokenSet, check_base, http_client, issuer_text, join_path, random_token,
-    unsafe_url,
+    ClientError, HttpClients, TokenSet, check_base, http_client, is_loopback, issuer_text,
+    join_path, random_token, unsafe_url,
 };
 use crate::oidc::{Discovery, OAuthError, TokenResponse};
 
@@ -188,13 +188,21 @@ struct Endpoints {
 
 /// Fetches the discovery document and validates it. Nothing is sent to an advertised endpoint
 /// until this returns.
-async fn discover(http: &reqwest::Client, issuer: &Url) -> Result<Endpoints, ClientError> {
+async fn discover(http: &HttpClients, issuer: &Url) -> Result<Endpoints, ClientError> {
     let url = join_path(
         issuer,
         "issuer URL",
         &[".well-known", "openid-configuration"],
     )?;
-    let response = http.get(url).send().await?;
+    // Sends only to https, or to plain http on a loopback host. `join_path` already applied the
+    // same rule to the issuer; this repeats it at the request so the send is guarded in place.
+    if url.scheme() != "https" && !(url.scheme() == "http" && is_loopback(&url)) {
+        return Err(unsafe_url(
+            "discovery URL",
+            "the scheme must be https, or http on a loopback host",
+        ));
+    }
+    let response = http.for_url(&url).get(url).send().await?;
     let status = response.status();
     if !status.is_success() {
         return Err(ClientError::Discovery(format!("HTTP {status}")));
@@ -434,7 +442,7 @@ fn token_set_from(
 
 /// POSTs a form to a token endpoint and decodes the token response.
 async fn token_request(
-    http: &reqwest::Client,
+    http: &HttpClients,
     endpoint: &Url,
     pairs: &[(&str, &str)],
 ) -> Result<TokenResponse, ClientError> {
@@ -445,7 +453,14 @@ async fn token_request(
         form.extend_pairs(pairs);
         form.finish()
     };
+    if endpoint.scheme() != "https" && !(endpoint.scheme() == "http" && is_loopback(endpoint)) {
+        return Err(unsafe_url(
+            "token endpoint",
+            "the scheme must be https, or http on a loopback host",
+        ));
+    }
     let response = http
+        .for_url(endpoint)
         .post(endpoint.clone())
         .header(CONTENT_TYPE, FORM)
         .body(body)

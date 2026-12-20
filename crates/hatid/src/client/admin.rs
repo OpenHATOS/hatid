@@ -9,7 +9,7 @@ use url::Url;
 
 use crate::admin::{ApiError, CreateUserRequest, CreateUserResponse, User, WhoAmI};
 
-use super::{ClientError, http_client, join_path};
+use super::{ClientError, HttpClients, http_client, is_loopback, join_path, unsafe_url};
 
 /// Calls the admin API at `server` with one bearer access token.
 ///
@@ -20,7 +20,7 @@ pub struct AdminClient {
     server: Url,
     access_token: String,
     /// Built on the first request, and reused by later ones.
-    http: OnceLock<reqwest::Client>,
+    http: OnceLock<HttpClients>,
 }
 
 impl AdminClient {
@@ -79,24 +79,30 @@ impl AdminClient {
         decode(response).await
     }
 
-    /// The HTTP client, built on first use. A failure to build it is an error from the request.
-    fn client(&self) -> Result<&reqwest::Client, ClientError> {
-        if let Some(client) = self.http.get() {
-            return Ok(client);
+    /// The HTTP clients, built on first use. A failure to build them is an error from the request.
+    fn clients(&self) -> Result<&HttpClients, ClientError> {
+        if let Some(clients) = self.http.get() {
+            return Ok(clients);
         }
         let built = http_client()?;
         Ok(self.http.get_or_init(|| built))
     }
 
     /// A request to `segments` under the server's path, with the bearer token. The URL is built
-    /// from components, after the server URL is checked.
+    /// from components, after the server URL is checked, and the client is chosen for that URL.
     fn request(
         &self,
         method: Method,
         segments: &[&str],
     ) -> Result<reqwest::RequestBuilder, ClientError> {
         let url = join_path(&self.server, "server URL", segments)?;
-        let http = self.client()?;
+        if url.scheme() != "https" && !(url.scheme() == "http" && is_loopback(&url)) {
+            return Err(unsafe_url(
+                "server URL",
+                "the scheme must be https, or http on a loopback host",
+            ));
+        }
+        let http = self.clients()?.for_url(&url);
         Ok(http.request(method, url).bearer_auth(&self.access_token))
     }
 }
