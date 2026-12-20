@@ -349,6 +349,51 @@ mod tests {
         );
     }
 
+    /// An opener that must never be reached: a login whose state directory cannot be synced stops
+    /// before any store is opened.
+    fn open_must_not_be_called(_kind: StoreKind, _dir: &Path) -> Result<Box<dyn TokenStore>, Failure> {
+        panic!("a store was opened before the state directory was synced")
+    }
+
+    /// A first login whose state directory cannot be synced fails in the state lock, before any
+    /// store is opened or the journal or configuration is written. The directory is made unreadable
+    /// after it exists, so the sync is a real failure. Root can read any directory, so the case is
+    /// skipped for root.
+    #[cfg(unix)]
+    #[test]
+    fn a_login_whose_state_directory_cannot_be_synced_stores_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        if rustix::process::geteuid().is_root() {
+            eprintln!("skipped: root can read a directory without read permission");
+            return;
+        }
+        let (root, _) = setup();
+        let unreadable = root.path().join("unreadable");
+        std::fs::create_dir(&unreadable).expect("create the directory");
+        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o300))
+            .expect("chmod");
+        let hatid_dir = unreadable.join("hatid");
+
+        let result = commit_sign_in(
+            open_must_not_be_called,
+            &hatid_dir,
+            "default",
+            &tokens("new"),
+            &url("http://localhost:8080"),
+            true,
+            keyring_unused,
+        );
+        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod");
+
+        let Err(Failure::Error(text)) = result else {
+            panic!("the login fails before it stores anything")
+        };
+        assert!(text.contains("cannot sync"), "{text}");
+        assert!(!profile::config_file(&hatid_dir).exists(), "no configuration is written");
+        assert!(!crate::transaction::journal_path(&hatid_dir).exists(), "no journal is written");
+    }
+
     /// A failed change before the commit point keeps the previous sign-in in force and says so.
     #[test]
     fn a_failed_login_before_the_commit_keeps_the_previous_sign_in() {
