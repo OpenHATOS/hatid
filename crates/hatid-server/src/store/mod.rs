@@ -199,9 +199,51 @@ pub struct UserPatch {
     pub display_name: Option<Option<String>>,
     /// A new contact address, or `Some(None)` to clear it.
     pub email: Option<Option<String>>,
-    /// Whether the address is verified. Clearing the address clears this too. Verifying requires an
-    /// address.
+    /// Whether the address is verified. `None` leaves an unchanged address as it is and verifies a new
+    /// one, since an administrator's address is vouched for. `Some(false)` unverifies. Clearing the
+    /// address clears verification too, and verifying requires a non-blank address.
     pub email_verified: Option<bool>,
+}
+
+impl UserPatch {
+    /// Applies the patch to `current` and returns the row it leaves. Both backends call this, so the
+    /// email rule is one contract:
+    ///
+    /// - A new, non-blank address is verified unless `email_verified` says otherwise.
+    /// - An unchanged address keeps its verification unless `email_verified` says otherwise.
+    /// - A cleared or blank address is unverified. Verifying one is refused.
+    ///
+    /// Returns `None` when the patch verifies a cleared or blank address, which the caller reports as
+    /// [`UserWrite::VerifiedWithoutEmail`].
+    pub(crate) fn apply(&self, current: &UserRow) -> Option<UserRow> {
+        let mut next = current.clone();
+        if let Some(name) = &self.username {
+            next.username.clone_from(name);
+        }
+        if let Some(name) = &self.display_name {
+            next.display_name.clone_from(name);
+        }
+        if let Some(address) = &self.email {
+            // A blank or whitespace-only address is no address. It is stored as a clear, so it is never
+            // verified.
+            next.email = address.clone().filter(|text| !text.trim().is_empty());
+        }
+        let address_changed = self.email.is_some() && next.email != current.email;
+        let has_address = next.email.is_some();
+        if has_address {
+            next.email_verified = match self.email_verified {
+                Some(verified) => verified,
+                None if address_changed => true,
+                None => current.email_verified,
+            };
+        } else {
+            if self.email_verified == Some(true) {
+                return None;
+            }
+            next.email_verified = false;
+        }
+        Some(next)
+    }
 }
 
 /// The outcome of [`Store::update_user_audited`].
@@ -638,7 +680,8 @@ pub trait Store: Send + Sync {
     /// of the user at once: sessions are deleted; unused authorization codes, live refresh tokens, and
     /// unspent enrollment and reset links are spent or revoked; user-bound ceremonies are deleted; the
     /// access generation is bumped. Passkeys and group memberships are kept. Enabling restores sign-in,
-    /// but restores no ended credential. Disabling the last usable administrator is refused.
+    /// restores no ended credential, and ends any live row a disabled user still holds, so nothing that
+    /// was ended can be used again. Disabling the last usable administrator is refused.
     #[expect(
         unused_variables,
         reason = "the PostgreSQL store implements this; the trait default only panics"
@@ -815,7 +858,9 @@ pub trait Store: Send + Sync {
         client_id: &str,
     ) -> Result<Option<ClientRow>, StoreError>;
 
-    /// Stores a newly registered passkey.
+    /// Stores a newly registered passkey. Refused for a disabled or missing user, as
+    /// [`Store::create_session`] is, so a disabled account gains no credential. The SQLite store enforces
+    /// this; the PostgreSQL store does not yet.
     async fn add_passkey(&self, tenant: &TenantId, passkey: PasskeyRow) -> Result<(), StoreError>;
     /// Lists one user's passkeys, ordered by registration time.
     async fn passkeys_for_user(
@@ -854,7 +899,10 @@ pub trait Store: Send + Sync {
         id: Uuid,
     ) -> Result<Option<CeremonyRow>, StoreError>;
 
-    /// Stores a new session.
+    /// Stores a new session. A disabled user gets no session: the write fails with
+    /// [`StoreError::Conflict`] carrying [`USER_DISABLED`], and a missing user fails with
+    /// [`StoreError::NotFound`]. Nothing is stored in either case. The SQLite store enforces this; the
+    /// PostgreSQL store does not yet (issue #15, PostgreSQL checkpoint).
     async fn create_session(&self, session: SessionRow) -> Result<(), StoreError>;
     /// Starts a session for a passkey sign-in, in one transaction under the user's lock. The row
     /// `verified.id` must still belong to the session's user and must still hold exactly
@@ -924,7 +972,8 @@ pub trait Store: Send + Sync {
         completion: BootstrapCompletion,
     ) -> Result<Option<UserRow>, StoreError>;
 
-    /// Stores a new authorization code.
+    /// Stores a new authorization code. Refused for a disabled or missing user, as [`Store::create_session`]
+    /// is. The SQLite store enforces this; the PostgreSQL store does not yet.
     async fn create_auth_code(&self, code: AuthCodeRow) -> Result<(), StoreError>;
     /// Stores a new authorization code only if `session` is still a live session of the code's user. The user
     /// is locked first, then the code's client under its row lock, and the session is checked after both
@@ -946,7 +995,8 @@ pub trait Store: Send + Sync {
         code_hash: &SecretHash,
     ) -> Result<Option<AuthCodeRow>, StoreError>;
 
-    /// Stores a new refresh token.
+    /// Stores a new refresh token. Refused for a disabled or missing user, as [`Store::create_session`]
+    /// is. The SQLite store enforces this; the PostgreSQL store does not yet.
     async fn create_refresh_token(&self, token: RefreshTokenRow) -> Result<(), StoreError>;
     /// Revokes the refresh token (rotation) and returns it. Returns `None` if it is missing,
     /// revoked or expired. It is not a rotation with a successor, so it leaves the family alone.
@@ -1054,6 +1104,8 @@ pub const INCONSISTENT_CLIENT: &str =
 /// Conflict message for a code issue whose client registration no longer allows it, or whose client is
 /// gone. Nothing is stored and no event is written.
 pub const CLIENT_CHANGED: &str = "the client's registration changed; start the request again";
+/// Conflict message for a write that would give a disabled user a live row. Nothing is stored.
+pub const USER_DISABLED: &str = "the user is disabled";
 
 /// Refuses a mutation that names the built-in CLI client. The check runs before any lock is taken.
 pub(super) fn refuse_built_in(client_id: &str) -> Result<(), StoreError> {

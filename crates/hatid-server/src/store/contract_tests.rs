@@ -6727,7 +6727,17 @@ macro_rules! contract_cases {
             lifecycle_is_tenant_scoped,
             lifecycle_writes_roll_back_when_audit_fails,
             delete_user_removes_dependents_and_keeps_audit,
-            disabled_user_refresh_session_and_link_paths_are_refused,
+            user_update_verifies_a_new_address_unless_the_patch_says_otherwise,
+            user_update_keeps_verification_while_the_address_is_unchanged,
+            user_update_never_verifies_a_blank_address,
+            disabled_user_is_given_no_new_live_rows,
+            reenable_does_not_revive_rows_refused_while_disabled,
+            disabled_user_refresh_token_cannot_rotate_replay_or_be_consumed,
+            disabled_user_reset_link_cannot_peek_or_finish,
+            disabled_user_enrollment_link_cannot_peek_or_finish,
+            disabled_user_passkey_changes_need_a_live_session,
+            delete_user_removes_links_and_ceremonies_and_keeps_the_audit_actor,
+            reenable_does_not_revive_a_refresh_token_or_enrollment_link,
             membership_roundtrip,
             passkey_update_sets_last_used,
             passkey_update_unknown_is_not_found,
@@ -7834,11 +7844,14 @@ async fn disabled_user_cannot_sign_in_enroll_reset_or_redeem(store: DynStore) {
         "a disabled user gets no session for a passkey"
     );
 
-    // A session row that a racing sign-in left behind is still refused at code issue.
-    store
-        .create_session(session_row(&tenant.id, &alice.id, "session-racing"))
-        .await
-        .expect("racing session row");
+    // A racing sign-in cannot store a session for a disabled user. Code issue for the session it tried to
+    // make therefore finds nothing and gives no code.
+    assert_refused_as_disabled(
+        store
+            .create_session(session_row(&tenant.id, &alice.id, "session-racing"))
+            .await,
+        "a session",
+    );
     let issued = store
         .create_auth_code_for_session(
             auth_code_row(&tenant.id, &alice.id, "code-disabled"),
@@ -7873,16 +7886,17 @@ async fn disabled_user_cannot_sign_in_enroll_reset_or_redeem(store: DynStore) {
         ResetIssue::Disabled
     );
 
-    // A link or code written directly, as a racing request could, is refused when used.
-    // Bound to the same client, redirect and challenge as the redeem below, so only the disabled
-    // account can make it refuse.
-    store
-        .create_auth_code(AuthCodeRow {
-            code_challenge: Some("challenge-1".to_owned()),
-            ..auth_code_row(&tenant.id, &alice.id, "code-direct")
-        })
-        .await
-        .expect("code row");
+    // A code a racing request tries to write is refused, so the redeem below finds nothing to spend.
+    // The code is bound to the same client, redirect and challenge as that redeem.
+    assert_refused_as_disabled(
+        store
+            .create_auth_code(AuthCodeRow {
+                code_challenge: Some("challenge-1".to_owned()),
+                ..auth_code_row(&tenant.id, &alice.id, "code-direct")
+            })
+            .await,
+        "an authorization code",
+    );
     let binding = CodeBinding {
         client_id: "app",
         grant: "authorization_code",
@@ -8745,51 +8759,366 @@ async fn delete_user_removes_dependents_and_keeps_audit(store: DynStore) {
     );
 }
 
-/// A disabled user's refresh token, session, account change and enrollment link are refused even when a
-/// row for them was written just before the disable's lock was taken, and a refused call writes no event.
-#[expect(
-    clippy::too_many_lines,
-    reason = "a lifecycle case states each step of one race or sequence in order"
-)]
-async fn disabled_user_refresh_session_and_link_paths_are_refused(store: DynStore) {
-    let tenant = new_tenant(&store, "default").await;
-    let root = new_user_in(&store, &tenant.id, "root").await;
-    make_enrolled_admin(&store, &tenant.id, &root.id, "cred-root").await;
-    new_client(&store, &tenant.id, "hatid-cli").await;
-    let alice = new_user_in(&store, &tenant.id, "alice").await;
+/// Applies `patch` as an audited update by `actor` and returns the outcome.
+async fn patch_user(
+    store: &DynStore,
+    tenant: &TenantId,
+    actor: &UserId,
+    user: &UserId,
+    patch: UserPatch,
+) -> UserWrite {
+    let audit = lifecycle_audit(
+        actor,
+        "user.update",
+        json!({ "user_id": user.0.to_string() }),
+    );
     store
-        .add_passkey(&tenant.id, passkey_for(&alice.id, "cred-alice"))
+        .update_user_audited(tenant, user, patch, audit)
+        .await
+        .expect("update")
+}
+
+/// The row an accepted update leaves behind.
+fn updated(outcome: UserWrite) -> UserRow {
+    let UserWrite::Updated(row) = outcome else {
+        panic!("the update is accepted: {outcome:?}");
+    };
+    row
+}
+
+/// A patch that sets the address and, when given, the verification flag.
+fn with_email(address: &str, verified: Option<bool>) -> UserPatch {
+    UserPatch {
+        email: Some(Some(address.to_owned())),
+        email_verified: verified,
+        ..UserPatch::default()
+    }
+}
+
+/// A tenant with an enrolled administrator, the built-in CLI client, and an enrolled user `name` with one
+/// passkey. Returns the tenant ID, the administrator's ID and the user's ID.
+async fn admin_and_enrolled_user(store: &DynStore, name: &str) -> (TenantId, UserId, UserId) {
+    let tenant = new_tenant(store, "default").await.id;
+    let root = new_user_in(store, &tenant, "root").await;
+    make_enrolled_admin(store, &tenant, &root.id, "cred-root").await;
+    new_client(store, &tenant, "hatid-cli").await;
+    let user = new_user_in(store, &tenant, name).await;
+    store
+        .add_passkey(&tenant, passkey_for(&user.id, &format!("cred-{name}")))
         .await
         .expect("passkey");
-    store
+    (tenant, root.id, user.id)
+}
+
+/// Disables `user` with an audited write by `actor`.
+async fn disable_user(store: &DynStore, tenant: &TenantId, actor: &UserId, user: &UserId) {
+    let outcome = store
         .set_user_enabled_audited(
-            &tenant.id,
-            &alice.id,
+            tenant,
+            user,
             false,
-            lifecycle_audit(&root.id, "user.disable", json!({})),
+            lifecycle_audit(actor, "user.disable", json!({})),
         )
         .await
         .expect("disable");
+    assert!(
+        matches!(outcome, UserState::Changed(_)),
+        "the user is disabled: {outcome:?}"
+    );
+}
 
-    store
-        .create_session(session_row(&tenant.id, &alice.id, "session-racing"))
+/// Enables `user` with an audited write by `actor`.
+async fn enable_user(store: &DynStore, tenant: &TenantId, actor: &UserId, user: &UserId) {
+    let outcome = store
+        .set_user_enabled_audited(
+            tenant,
+            user,
+            true,
+            lifecycle_audit(actor, "user.enable", json!({})),
+        )
         .await
-        .expect("racing session");
-    store
-        .create_refresh_token(refresh_token(&tenant.id, &alice.id, "refresh-racing"))
+        .expect("enable");
+    assert!(
+        matches!(outcome, UserState::Changed(_)),
+        "the user is enabled: {outcome:?}"
+    );
+}
+
+/// Asserts that a write for a disabled user is refused with [`super::USER_DISABLED`].
+fn assert_refused_as_disabled<T: std::fmt::Debug>(outcome: Result<T, StoreError>, write: &str) {
+    match outcome {
+        Err(StoreError::Conflict(message)) => assert_eq!(message, super::USER_DISABLED, "{write}"),
+        other => panic!("{write} for a disabled user is refused: {other:?}"),
+    }
+}
+
+/// Attempts each raw write for the disabled `user`. Every one must be refused.
+async fn refuse_every_raw_live_row(store: &DynStore, tenant: &TenantId, user: &UserId) {
+    assert_refused_as_disabled(
+        store
+            .create_session(session_row(tenant, user, "session-late"))
+            .await,
+        "a session",
+    );
+    assert_refused_as_disabled(
+        store
+            .create_refresh_token(refresh_token(tenant, user, "refresh-late"))
+            .await,
+        "a refresh token",
+    );
+    assert_refused_as_disabled(
+        store
+            .create_auth_code(auth_code(tenant, user, "code-late", future()))
+            .await,
+        "an authorization code",
+    );
+    assert_refused_as_disabled(
+        store
+            .add_passkey(tenant, passkey_for(user, "cred-late"))
+            .await,
+        "a passkey",
+    );
+}
+
+/// A ceremony that `user` owns, or one with no user when `user` is `None`.
+fn ceremony(tenant: &TenantId, id: Uuid, user: Option<&UserId>) -> CeremonyRow {
+    CeremonyRow {
+        id,
+        tenant_id: tenant.clone(),
+        kind: "authenticate".to_owned(),
+        state_json: "{}".to_owned(),
+        user_id: user.cloned(),
+        expires_at: future(),
+    }
+}
+
+async fn user_update_verifies_a_new_address_unless_the_patch_says_otherwise(store: DynStore) {
+    let (tenant, root, alice) = admin_and_enrolled_user(&store, "alice").await;
+    let row = updated(
+        patch_user(
+            &store,
+            &tenant,
+            &root,
+            &alice,
+            with_email("alice@example.test", None),
+        )
+        .await,
+    );
+    assert!(
+        row.email_verified,
+        "an address the administrator enters is verified by default"
+    );
+    let row = updated(
+        patch_user(
+            &store,
+            &tenant,
+            &root,
+            &alice,
+            with_email("alice@example.org", None),
+        )
+        .await,
+    );
+    assert!(
+        row.email_verified,
+        "a changed address is verified by default"
+    );
+    let row = updated(
+        patch_user(
+            &store,
+            &tenant,
+            &root,
+            &alice,
+            with_email("alice@example.net", Some(false)),
+        )
+        .await,
+    );
+    assert!(
+        !row.email_verified,
+        "an explicit false wins over the default"
+    );
+}
+
+async fn user_update_keeps_verification_while_the_address_is_unchanged(store: DynStore) {
+    let (tenant, root, alice) = admin_and_enrolled_user(&store, "alice").await;
+    updated(
+        patch_user(
+            &store,
+            &tenant,
+            &root,
+            &alice,
+            with_email("alice@example.test", Some(true)),
+        )
+        .await,
+    );
+    let display = UserPatch {
+        display_name: Some(Some("Alice".to_owned())),
+        ..UserPatch::default()
+    };
+    let row = updated(patch_user(&store, &tenant, &root, &alice, display).await);
+    assert!(
+        row.email_verified,
+        "the same address keeps its verification"
+    );
+    let row = updated(
+        patch_user(
+            &store,
+            &tenant,
+            &root,
+            &alice,
+            with_email("alice@example.test", Some(false)),
+        )
+        .await,
+    );
+    assert!(
+        !row.email_verified,
+        "an explicit false unverifies the same address"
+    );
+    let display = UserPatch {
+        display_name: Some(Some("Alice B".to_owned())),
+        ..UserPatch::default()
+    };
+    let row = updated(patch_user(&store, &tenant, &root, &alice, display).await);
+    assert!(
+        !row.email_verified,
+        "an unverified address stays unverified"
+    );
+    let cleared = UserPatch {
+        email: Some(None),
+        ..UserPatch::default()
+    };
+    let row = updated(patch_user(&store, &tenant, &root, &alice, cleared).await);
+    assert_eq!(row.email, None);
+    assert!(
+        !row.email_verified,
+        "clearing the address clears verification"
+    );
+}
+
+async fn user_update_never_verifies_a_blank_address(store: DynStore) {
+    let (tenant, root, alice) = admin_and_enrolled_user(&store, "alice").await;
+    let refused = patch_user(&store, &tenant, &root, &alice, with_email("", Some(true))).await;
+    assert_eq!(
+        refused,
+        UserWrite::VerifiedWithoutEmail,
+        "a blank address is no address"
+    );
+    let row = store
+        .get_user(&tenant, &alice)
         .await
-        .expect("racing refresh token");
+        .expect("get")
+        .expect("alice");
+    assert_eq!(row.email, None, "a refused patch writes nothing");
+    let row = updated(patch_user(&store, &tenant, &root, &alice, with_email("", None)).await);
+    assert!(!row.email_verified, "a blank address starts unverified");
+    let refused = patch_user(
+        &store,
+        &tenant,
+        &root,
+        &alice,
+        with_email(" \t", Some(true)),
+    )
+    .await;
+    assert_eq!(
+        refused,
+        UserWrite::VerifiedWithoutEmail,
+        "a whitespace-only address is no address"
+    );
+    let row = updated(patch_user(&store, &tenant, &root, &alice, with_email(" \t", None)).await);
+    assert_eq!(
+        row.email, None,
+        "a whitespace-only address is stored as no address"
+    );
+    assert!(
+        !row.email_verified,
+        "a whitespace-only address is unverified"
+    );
+}
+
+async fn disabled_user_is_given_no_new_live_rows(store: DynStore) {
+    let (tenant, root, alice) = admin_and_enrolled_user(&store, "alice").await;
+    disable_user(&store, &tenant, &root, &alice).await;
+    let before = audit_actions(&store, &tenant).await;
+    refuse_every_raw_live_row(&store, &tenant, &alice).await;
+    assert_eq!(
+        audit_actions(&store, &tenant).await,
+        before,
+        "a refused write audits nothing"
+    );
+    assert_eq!(
+        store
+            .passkeys_for_user(&tenant, &alice)
+            .await
+            .expect("passkeys")
+            .len(),
+        1,
+        "only the original passkey is kept"
+    );
+}
+
+async fn reenable_does_not_revive_rows_refused_while_disabled(store: DynStore) {
+    let (tenant, root, alice) = admin_and_enrolled_user(&store, "alice").await;
+    disable_user(&store, &tenant, &root, &alice).await;
+    refuse_every_raw_live_row(&store, &tenant, &alice).await;
+    enable_user(&store, &tenant, &root, &alice).await;
     assert!(
         store
-            .get_session(&tenant.id, &hash_secret("session-racing"))
+            .get_session(&tenant, &hash_secret("session-late"))
             .await
             .expect("get session")
             .is_none(),
-        "a disabled user's session is not read"
+        "a refused session was never stored, so re-enabling cannot revive it"
     );
     assert!(
         store
-            .peek_refresh_token(&tenant.id, &hash_secret("refresh-racing"))
+            .peek_refresh_token(&tenant, &hash_secret("refresh-late"))
+            .await
+            .expect("peek refresh")
+            .is_none(),
+        "a refused refresh token was never stored"
+    );
+    assert!(
+        store
+            .peek_auth_code(&tenant, &hash_secret("code-late"))
+            .await
+            .expect("peek code")
+            .is_none(),
+        "a refused authorization code was never stored"
+    );
+    assert_eq!(
+        store
+            .passkeys_for_user(&tenant, &alice)
+            .await
+            .expect("passkeys")
+            .len(),
+        1,
+        "a refused passkey was never stored"
+    );
+    store
+        .create_session(session_row(&tenant, &alice, "session-new"))
+        .await
+        .expect("a re-enabled user can start a session");
+    assert!(
+        store
+            .get_session(&tenant, &hash_secret("session-new"))
+            .await
+            .expect("get session")
+            .is_some(),
+        "ordinary writes work again after re-enabling"
+    );
+}
+
+async fn disabled_user_refresh_token_cannot_rotate_replay_or_be_consumed(store: DynStore) {
+    let (tenant, root, alice) = admin_and_enrolled_user(&store, "alice").await;
+    store
+        .create_refresh_token(refresh_token(&tenant, &alice, "refresh-old"))
+        .await
+        .expect("refresh token");
+    disable_user(&store, &tenant, &root, &alice).await;
+    let before = audit_actions(&store, &tenant).await;
+    let token = hash_secret("refresh-old");
+    assert!(
+        store
+            .peek_refresh_token(&tenant, &token)
             .await
             .expect("peek refresh")
             .is_none(),
@@ -8797,7 +9126,7 @@ async fn disabled_user_refresh_session_and_link_paths_are_refused(store: DynStor
     );
     assert!(
         store
-            .consume_refresh_token(&tenant.id, &hash_secret("refresh-racing"))
+            .consume_refresh_token(&tenant, &token)
             .await
             .expect("consume refresh")
             .is_none(),
@@ -8805,11 +9134,11 @@ async fn disabled_user_refresh_session_and_link_paths_are_refused(store: DynStor
     );
     let rotated = store
         .rotate_refresh_token(
-            &tenant.id,
-            &hash_secret("refresh-racing"),
+            &tenant,
+            &token,
             refresh_check("hatid-cli"),
             None,
-            issued_audit(&alice.id),
+            issued_audit(&alice),
         )
         .await
         .expect("rotate");
@@ -8819,96 +9148,296 @@ async fn disabled_user_refresh_session_and_link_paths_are_refused(store: DynStor
     );
     assert!(
         !store
-            .replay_refresh_token(
-                &tenant.id,
-                &hash_secret("refresh-racing"),
-                refresh_check("hatid-cli")
-            )
+            .replay_refresh_token(&tenant, &token, refresh_check("hatid-cli"))
             .await
             .expect("replay"),
         "a replay for a disabled user revokes nothing"
     );
     assert_eq!(
-        audit_count(&store, &tenant.id, "token.reuse_detected").await,
-        0
+        audit_actions(&store, &tenant).await,
+        before,
+        "no rotation, reuse or issue event is written"
     );
-    assert_eq!(
-        audit_count(&store, &tenant.id, "token.issued").await,
-        0,
-        "a refused refresh writes no event"
-    );
+}
 
-    let recent = super::RecentSession {
-        id_hash: &hash_secret("session-racing"),
-        user: &alice.id,
-        max_age: Duration::hours(1),
-    };
-    assert_eq!(
+async fn disabled_user_reset_link_cannot_peek_or_finish(store: DynStore) {
+    let (tenant, root, alice) = admin_and_enrolled_user(&store, "alice").await;
+    let issued = store
+        .issue_reset(
+            &tenant,
+            &alice,
+            enrollment_for("reset-live"),
+            lifecycle_audit(&root, "user.reset.issue", json!({})),
+        )
+        .await
+        .expect("issue reset");
+    assert_eq!(issued, ResetIssue::Issued);
+    disable_user(&store, &tenant, &root, &alice).await;
+    let before = audit_actions(&store, &tenant).await;
+    let link = hash_secret("reset-live");
+    assert!(
         store
-            .add_passkey_recent(
-                &tenant.id,
-                &recent,
-                passkey_for(&alice.id, "cred-added"),
-                issued_audit(&alice.id),
-            )
+            .peek_reset(&tenant, &link)
             .await
-            .expect("add passkey"),
-        super::AccountChange::ReauthRequired,
-        "a disabled user adds no passkey"
+            .expect("peek reset")
+            .is_none(),
+        "a disabled user's reset link is not read"
     );
-    assert_eq!(
+    assert!(
         store
-            .passkeys_for_user(&tenant.id, &alice.id)
+            .complete_reset(&tenant, &link, reset_completion(&alice, "cred-new"))
             .await
-            .expect("passkeys")
-            .len(),
-        1,
-        "only the original passkey is kept"
+            .expect("complete reset")
+            .is_none(),
+        "a disabled user's reset link does not finish"
     );
+    let passkeys = store
+        .passkeys_for_user(&tenant, &alice)
+        .await
+        .expect("passkeys");
+    assert_eq!(passkeys.len(), 1, "the reset replaced nothing");
+    assert_eq!(passkeys[0].credential_id, "cred-alice");
+    assert_eq!(audit_actions(&store, &tenant).await, before);
+}
 
+async fn disabled_user_enrollment_link_cannot_peek_or_finish(store: DynStore) {
+    let (tenant, root, _alice) = admin_and_enrolled_user(&store, "alice").await;
     let carol = UserId(Uuid::new_v4());
     store
         .create_user_with_enrollment(
-            &tenant.id,
+            &tenant,
             carol.clone(),
             new_user("carol"),
             enrollment_for("enroll-carol"),
-            lifecycle_audit(&root.id, "user.create", json!({})),
+            lifecycle_audit(&root, "user.create", json!({})),
         )
         .await
         .expect("carol with a link");
-    store
-        .set_user_enabled_audited(
-            &tenant.id,
-            &carol,
-            false,
-            lifecycle_audit(&root.id, "user.disable", json!({})),
-        )
-        .await
-        .expect("disable carol");
+    disable_user(&store, &tenant, &root, &carol).await;
+    let before = audit_actions(&store, &tenant).await;
+    let link = hash_secret("enroll-carol");
     assert!(
         store
-            .peek_enrollment(&tenant.id, &hash_secret("enroll-carol"))
+            .peek_enrollment(&tenant, &link)
             .await
             .expect("peek enrollment")
             .is_none(),
-        "the disable revoked carol's link"
+        "a disabled user's enrollment link is not read"
     );
-    let completion = super::EnrollmentCompletion {
-        passkey: passkey_for(&carol, "cred-carol"),
-        audit: issued_audit(&carol),
-    };
     assert!(
         store
-            .complete_enrollment(&tenant.id, &hash_secret("enroll-carol"), completion)
+            .complete_enrollment(&tenant, &link, enrollment_completion(&carol, "cred-carol"))
             .await
             .expect("complete enrollment")
             .is_none(),
-        "a disabled user's link does not enroll"
+        "a disabled user's enrollment link does not finish"
     );
     assert_eq!(
         store
-            .passkeys_for_user(&tenant.id, &carol)
+            .passkeys_for_user(&tenant, &carol)
+            .await
+            .expect("passkeys")
+            .len(),
+        0,
+        "no passkey is added"
+    );
+    assert_eq!(audit_actions(&store, &tenant).await, before);
+}
+
+async fn disabled_user_passkey_changes_need_a_live_session(store: DynStore) {
+    let (tenant, root, alice) = admin_and_enrolled_user(&store, "alice").await;
+    let extra = passkey_for(&alice, "cred-extra");
+    let extra_id = extra.id;
+    store
+        .add_passkey(&tenant, extra)
+        .await
+        .expect("second passkey");
+    let hash = session_signed_in_ago(&store, &tenant, &alice, "session-recent", 1).await;
+    disable_user(&store, &tenant, &root, &alice).await;
+    let before = audit_actions(&store, &tenant).await;
+    let window = recent_window(&hash, &alice);
+    let added = store
+        .add_passkey_recent(
+            &tenant,
+            &window,
+            passkey_for(&alice, "cred-added"),
+            lifecycle_audit(&alice, "passkey.add", json!({})),
+        )
+        .await
+        .expect("add passkey");
+    assert_eq!(
+        added,
+        AccountChange::ReauthRequired,
+        "the disable ended the session, so a disabled user adds no passkey"
+    );
+    let removed = store
+        .remove_passkey_recent(
+            &tenant,
+            &window,
+            extra_id,
+            lifecycle_audit(&alice, "passkey.remove", json!({})),
+        )
+        .await
+        .expect("remove passkey");
+    assert_eq!(
+        removed,
+        PasskeyRemoval::ReauthRequired,
+        "the disable ended the session, so a disabled user removes no passkey"
+    );
+    assert_eq!(
+        store
+            .passkeys_for_user(&tenant, &alice)
+            .await
+            .expect("passkeys")
+            .len(),
+        2,
+        "both passkeys are kept"
+    );
+    assert_eq!(audit_actions(&store, &tenant).await, before);
+}
+
+async fn delete_user_removes_links_and_ceremonies_and_keeps_the_audit_actor(store: DynStore) {
+    let (tenant, root, alice) = admin_and_enrolled_user(&store, "alice").await;
+    // The user is the actor of an event of their own. The event must outlive the user.
+    let own_change = UserPatch {
+        display_name: Some(Some("Alice".to_owned())),
+        ..UserPatch::default()
+    };
+    updated(patch_user(&store, &tenant, &alice, &alice, own_change).await);
+    let issued = store
+        .issue_reset(
+            &tenant,
+            &alice,
+            enrollment_for("reset-gone"),
+            lifecycle_audit(&root, "user.reset.issue", json!({})),
+        )
+        .await
+        .expect("issue reset");
+    assert_eq!(issued, ResetIssue::Issued);
+    let (bound, unbound) = (Uuid::new_v4(), Uuid::new_v4());
+    store
+        .put_ceremony(ceremony(&tenant, bound, Some(&alice)))
+        .await
+        .expect("a ceremony for the user");
+    store
+        .put_ceremony(ceremony(&tenant, unbound, None))
+        .await
+        .expect("a ceremony for no user");
+    let outcome = store
+        .delete_user_audited(
+            &tenant,
+            &alice,
+            lifecycle_audit(&root, "user.delete", json!({})),
+        )
+        .await
+        .expect("delete");
+    assert_eq!(outcome, UserDelete::Deleted);
+    assert!(
+        store
+            .peek_reset(&tenant, &hash_secret("reset-gone"))
+            .await
+            .expect("peek reset")
+            .is_none(),
+        "the user's reset link goes with the user"
+    );
+    assert!(
+        store
+            .take_ceremony(&tenant, bound)
+            .await
+            .expect("take ceremony")
+            .is_none(),
+        "the user's ceremony goes with the user"
+    );
+    assert!(
+        store
+            .take_ceremony(&tenant, unbound)
+            .await
+            .expect("take ceremony")
+            .is_some(),
+        "a ceremony with no user is left alone"
+    );
+    assert!(
+        store
+            .get_user(&tenant, &alice)
+            .await
+            .expect("get user")
+            .is_none()
+    );
+    let actors: Vec<Option<UserId>> = store
+        .list_audit(&tenant)
+        .await
+        .expect("list audit")
+        .into_iter()
+        .map(|row| row.actor)
+        .collect();
+    assert!(
+        actors.contains(&Some(alice.clone())),
+        "the deleted user is still the actor of the audit events they caused"
+    );
+}
+
+async fn reenable_does_not_revive_a_refresh_token_or_enrollment_link(store: DynStore) {
+    let (tenant, root, alice) = admin_and_enrolled_user(&store, "alice").await;
+    store
+        .create_refresh_token(refresh_token(&tenant, &alice, "refresh-old"))
+        .await
+        .expect("refresh token");
+    let dan = UserId(Uuid::new_v4());
+    store
+        .create_user_with_enrollment(
+            &tenant,
+            dan.clone(),
+            new_user("dan"),
+            enrollment_for("enroll-dan"),
+            lifecycle_audit(&root, "user.create", json!({})),
+        )
+        .await
+        .expect("dan with a link");
+    for user in [&alice, &dan] {
+        disable_user(&store, &tenant, &root, user).await;
+    }
+    for user in [&alice, &dan] {
+        enable_user(&store, &tenant, &root, user).await;
+    }
+    assert!(
+        store
+            .peek_refresh_token(&tenant, &hash_secret("refresh-old"))
+            .await
+            .expect("peek refresh")
+            .is_none(),
+        "the refresh token ended by the disable stays ended"
+    );
+    let rotated = store
+        .rotate_refresh_token(
+            &tenant,
+            &hash_secret("refresh-old"),
+            refresh_check("hatid-cli"),
+            None,
+            issued_audit(&alice),
+        )
+        .await
+        .expect("rotate");
+    assert!(rotated.is_none(), "the old refresh token does not rotate");
+    let link = hash_secret("enroll-dan");
+    assert!(
+        store
+            .peek_enrollment(&tenant, &link)
+            .await
+            .expect("peek enrollment")
+            .is_none(),
+        "the enrollment link ended by the disable stays ended"
+    );
+    assert!(
+        store
+            .complete_enrollment(&tenant, &link, enrollment_completion(&dan, "cred-dan"))
+            .await
+            .expect("complete enrollment")
+            .is_none(),
+        "the old enrollment link does not finish"
+    );
+    assert_eq!(
+        store
+            .passkeys_for_user(&tenant, &dan)
             .await
             .expect("passkeys")
             .len(),

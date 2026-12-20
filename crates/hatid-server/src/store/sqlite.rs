@@ -24,8 +24,9 @@ use super::{
     unique_violation,
 };
 use super::{
-    CLIENT_CHANGED, CLIENT_TAKEN, PUBLIC_CLIENT_HAS_NO_SECRET, admits_client, admits_code_issue,
-    client_allows_redirect, client_allows_scope, refuse_built_in, refuse_inconsistent,
+    CLIENT_CHANGED, CLIENT_TAKEN, PUBLIC_CLIENT_HAS_NO_SECRET, USER_DISABLED, admits_client,
+    admits_code_issue, client_allows_redirect, client_allows_scope, refuse_built_in,
+    refuse_inconsistent,
 };
 
 /// Fixed-width UTC timestamp with nanoseconds, so text order matches time order.
@@ -986,6 +987,21 @@ async fn enabled_tx(
     Ok(enabled)
 }
 
+/// Refuses a write for a user who is missing or disabled. Called under the caller's write transaction,
+/// so the check and the insert that follows see the same state. A disabled user is refused with
+/// [`USER_DISABLED`], so a row can never be stored for an account that a re-enable would make live.
+async fn require_enabled_tx(
+    conn: &mut SqliteConnection,
+    tenant: &str,
+    user: &str,
+) -> Result<(), StoreError> {
+    match enabled_tx(conn, tenant, user).await? {
+        None => Err(StoreError::NotFound),
+        Some(false) => Err(StoreError::Conflict(USER_DISABLED.to_owned())),
+        Some(true) => Ok(()),
+    }
+}
+
 /// Whether the user is a usable administrator: a member of the built-in group, enabled, and holding at
 /// least one passkey. An enabled administrator with no passkey cannot sign in, so it does not count.
 async fn is_usable_admin_tx(
@@ -1539,36 +1555,10 @@ impl Store for SqliteStore {
         let Some(current) = user_row_tx(&mut tx, &tenant_text, &user_text).await? else {
             return Ok(super::UserWrite::NoSuchUser);
         };
-        let super::UserPatch {
-            username,
-            display_name,
-            email,
-            email_verified,
-        } = patch;
-        let address_changed = email
-            .as_ref()
-            .is_some_and(|address| *address != current.email);
-        let mut next = current.clone();
-        if let Some(name) = username {
-            next.username = name;
-        }
-        if let Some(name) = display_name {
-            next.display_name = name;
-        }
-        if let Some(address) = email {
-            next.email = address;
-        }
-        // Verification needs an address. Clearing the address clears verification. A new address starts
-        // unverified unless the patch says otherwise.
-        if next.email.is_none() {
-            if email_verified == Some(true) {
-                return Ok(super::UserWrite::VerifiedWithoutEmail);
-            }
-            next.email_verified = false;
-        } else {
-            next.email_verified =
-                email_verified.unwrap_or(current.email_verified && !address_changed);
-        }
+        // The email rule is shared with every backend: see `UserPatch::apply`.
+        let Some(next) = patch.apply(&current) else {
+            return Ok(super::UserWrite::VerifiedWithoutEmail);
+        };
         if next == current {
             return Ok(super::UserWrite::Updated(current));
         }
@@ -1625,6 +1615,9 @@ impl Store for SqliteStore {
         // Read after the lock, so the stamps reflect any wait.
         let at = encode_ts(now());
         if enabled {
+            // The guards refuse every live write while a user is disabled, so this ends nothing in normal
+            // use. It ends any row that reached the tables another way, so no such row survives the enable.
+            end_live_state_tx(&mut tx, &tenant_text, &user_text, &at).await?;
             sqlx::query("UPDATE users SET enabled = 1 WHERE tenant_id = ?1 AND id = ?2")
                 .bind(&tenant_text)
                 .bind(&user_text)
@@ -2264,21 +2257,26 @@ impl Store for SqliteStore {
     }
 
     async fn add_passkey(&self, tenant: &TenantId, passkey: PasskeyRow) -> Result<(), StoreError> {
+        let tenant_text = tenant.0.to_string();
+        let user_text = passkey.user_id.0.to_string();
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        require_enabled_tx(&mut tx, &tenant_text, &user_text).await?;
         sqlx::query(
             "INSERT INTO passkeys (id, tenant_id, user_id, credential_id, passkey_json, name, \
              created_at, last_used_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         )
         .bind(passkey.id.to_string())
-        .bind(tenant.0.to_string())
-        .bind(passkey.user_id.0.to_string())
+        .bind(&tenant_text)
+        .bind(&user_text)
         .bind(passkey.credential_id)
         .bind(passkey.passkey_json)
         .bind(passkey.name)
         .bind(encode_ts(passkey.created_at))
         .bind(passkey.last_used_at.map(encode_ts))
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(|err| unique_violation(err, CREDENTIAL_REGISTERED))?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -2399,6 +2397,13 @@ impl Store for SqliteStore {
     }
 
     async fn create_session(&self, session: SessionRow) -> Result<(), StoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        require_enabled_tx(
+            &mut tx,
+            &session.tenant_id.0.to_string(),
+            &session.user_id.0.to_string(),
+        )
+        .await?;
         sqlx::query(
             "INSERT INTO sessions (id_hash, tenant_id, user_id, created_at, expires_at) \
              VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -2408,8 +2413,9 @@ impl Store for SqliteStore {
         .bind(session.user_id.0.to_string())
         .bind(encode_ts(session.created_at))
         .bind(encode_ts(session.expires_at))
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -2487,24 +2493,15 @@ impl Store for SqliteStore {
     }
 
     async fn create_auth_code(&self, code: AuthCodeRow) -> Result<(), StoreError> {
-        sqlx::query(
-            "INSERT INTO auth_codes (code_hash, tenant_id, client_id, user_id, redirect_uri, scope, \
-             nonce, code_challenge, auth_time, expires_at, used_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        require_enabled_tx(
+            &mut tx,
+            &code.tenant_id.0.to_string(),
+            &code.user_id.0.to_string(),
         )
-        .bind(code.code_hash.as_str())
-        .bind(code.tenant_id.0.to_string())
-        .bind(code.client_id)
-        .bind(code.user_id.0.to_string())
-        .bind(code.redirect_uri)
-        .bind(code.scope)
-        .bind(code.nonce)
-        .bind(code.code_challenge)
-        .bind(encode_ts(code.auth_time))
-        .bind(encode_ts(code.expires_at))
-        .bind(code.used_at.map(encode_ts))
-        .execute(&self.pool)
         .await?;
+        insert_auth_code_tx(&mut tx, &code).await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -2529,21 +2526,15 @@ impl Store for SqliteStore {
     }
 
     async fn create_refresh_token(&self, token: RefreshTokenRow) -> Result<(), StoreError> {
-        sqlx::query(
-            "INSERT INTO refresh_tokens (token_hash, tenant_id, client_id, user_id, family_id, scope, \
-             auth_time, expires_at, revoked_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        require_enabled_tx(
+            &mut tx,
+            &token.tenant_id.0.to_string(),
+            &token.user_id.0.to_string(),
         )
-        .bind(token.token_hash.as_str())
-        .bind(token.tenant_id.0.to_string())
-        .bind(token.client_id)
-        .bind(token.user_id.0.to_string())
-        .bind(token.family_id)
-        .bind(token.scope)
-        .bind(encode_ts(token.auth_time))
-        .bind(encode_ts(token.expires_at))
-        .bind(token.revoked_at.map(encode_ts))
-        .execute(&self.pool)
         .await?;
+        insert_refresh_tx(&mut tx, &token).await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -3648,5 +3639,342 @@ mod refresh_family_tests {
                 .is_some();
             assert_eq!(found, current, "{raw}");
         }
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_fixture_tests {
+    use hatid::{TenantId, UserId};
+    use serde_json::json;
+    use time::Duration;
+    use uuid::Uuid;
+
+    use super::*;
+    use crate::store::{
+        AuditEvent, ClientRow, NewUser, StoreError, UserDelete, UserState, hash_secret, now,
+    };
+
+    const ISSUER: &str = "https://issuer.example.test";
+    const CLIENT: &str = "hatid-cli";
+
+    fn new_user(username: &str) -> NewUser {
+        NewUser {
+            username: username.to_owned(),
+            email: None,
+            email_verified: false,
+            display_name: None,
+        }
+    }
+
+    fn self_audit(user: &UserId, action: &str) -> AuditEvent {
+        AuditEvent {
+            actor: Some(user.clone()),
+            action: action.to_owned(),
+            detail: json!({}),
+        }
+    }
+
+    /// Runs one raw write whose values are all text. Used only for fixtures, to put rows in place that
+    /// the store methods refuse to write.
+    async fn raw_write(pool: &SqlitePool, sql: &'static str, values: &[String]) {
+        let mut query = sqlx::query(sql);
+        for value in values {
+            query = query.bind(value.clone());
+        }
+        query.execute(pool).await.expect("raw fixture write");
+    }
+
+    /// A tenant with the built-in CLI client, and a user `alice` who has been disabled.
+    async fn disabled_alice(store: &SqliteStore) -> (TenantId, UserId) {
+        let tenant = store
+            .create_tenant("default", ISSUER)
+            .await
+            .expect("tenant")
+            .id;
+        store
+            .upsert_client(
+                &tenant,
+                ClientRow {
+                    id: CLIENT.to_owned(),
+                    name: "hatid CLI".to_owned(),
+                    client_type: "public".to_owned(),
+                    secret_hash: None,
+                    redirect_uris_json: "[\"http://127.0.0.1/callback\"]".to_owned(),
+                    grant_types_json: "[\"authorization_code\",\"refresh_token\"]".to_owned(),
+                    scopes_json: "[\"openid\",\"offline_access\"]".to_owned(),
+                    skip_consent: true,
+                },
+            )
+            .await
+            .expect("client");
+        let alice = store
+            .create_user(&tenant, new_user("alice"))
+            .await
+            .expect("alice")
+            .id;
+        let outcome = store
+            .set_user_enabled_audited(&tenant, &alice, false, self_audit(&alice, "user.disable"))
+            .await
+            .expect("disable");
+        assert!(matches!(outcome, UserState::Changed(_)), "{outcome:?}");
+        (tenant, alice)
+    }
+
+    /// Writes the live rows a disabled user must never hold, straight into the tables, as corruption or an
+    /// out-of-band write would leave them. Returns the ceremony's ID.
+    async fn write_live_rows_past_the_guard(
+        pool: &SqlitePool,
+        tenant: &TenantId,
+        user: &UserId,
+    ) -> Uuid {
+        let (tenant, user) = (tenant.0.to_string(), user.0.to_string());
+        let now_text = encode_ts(now());
+        let later = encode_ts(now() + Duration::hours(1));
+        let ceremony = Uuid::new_v4();
+        raw_write(
+            pool,
+            "INSERT INTO sessions (id_hash, tenant_id, user_id, created_at, expires_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            &[
+                hash_secret("raw-session").as_str().to_owned(),
+                tenant.clone(),
+                user.clone(),
+                now_text.clone(),
+                later.clone(),
+            ],
+        )
+        .await;
+        raw_write(
+            pool,
+            "INSERT INTO auth_codes (code_hash, tenant_id, client_id, user_id, redirect_uri, scope, \
+             nonce, code_challenge, auth_time, expires_at, used_at) \
+             VALUES (?1, ?2, 'hatid-cli', ?3, 'http://127.0.0.1/callback', 'openid', NULL, NULL, ?4, ?5, NULL)",
+            &[
+                hash_secret("raw-code").as_str().to_owned(),
+                tenant.clone(),
+                user.clone(),
+                now_text.clone(),
+                later.clone(),
+            ],
+        )
+        .await;
+        raw_write(
+            pool,
+            "INSERT INTO refresh_tokens (token_hash, tenant_id, client_id, user_id, family_id, scope, \
+             auth_time, expires_at, revoked_at) \
+             VALUES (?1, ?2, 'hatid-cli', ?3, 'family-raw', 'openid offline_access', ?4, ?5, NULL)",
+            &[
+                hash_secret("raw-refresh").as_str().to_owned(),
+                tenant.clone(),
+                user.clone(),
+                now_text.clone(),
+                later.clone(),
+            ],
+        )
+        .await;
+        raw_write(
+            pool,
+            "INSERT INTO enrollment_tokens (token_hash, tenant_id, user_id, created_at, expires_at, \
+             used_at, revoked_at) VALUES (?1, ?2, ?3, ?4, ?5, NULL, NULL)",
+            &[
+                hash_secret("raw-enroll").as_str().to_owned(),
+                tenant.clone(),
+                user.clone(),
+                now_text,
+                later.clone(),
+            ],
+        )
+        .await;
+        raw_write(
+            pool,
+            "INSERT INTO webauthn_ceremonies (id, tenant_id, kind, state_json, user_id, expires_at) \
+             VALUES (?1, ?2, 'authenticate', '{}', ?3, ?4)",
+            &[ceremony.to_string(), tenant, user, later],
+        )
+        .await;
+        ceremony
+    }
+
+    /// Rows written past the guard are ended by re-enabling. None of them can be used afterwards.
+    #[tokio::test]
+    async fn sqlite_reenable_ends_live_rows_written_past_the_guard() {
+        let store = SqliteStore::in_memory().await.expect("open");
+        let (tenant, alice) = disabled_alice(&store).await;
+        let ceremony =
+            write_live_rows_past_the_guard(store.pool_for_tests(), &tenant, &alice).await;
+        assert!(
+            store
+                .get_session(&tenant, &hash_secret("raw-session"))
+                .await
+                .expect("get session")
+                .is_none(),
+            "a disabled user's raw session is not read"
+        );
+        let outcome = store
+            .set_user_enabled_audited(&tenant, &alice, true, self_audit(&alice, "user.enable"))
+            .await
+            .expect("enable");
+        assert!(matches!(outcome, UserState::Changed(_)), "{outcome:?}");
+        assert!(
+            store
+                .get_session(&tenant, &hash_secret("raw-session"))
+                .await
+                .expect("get session")
+                .is_none(),
+            "re-enabling does not revive a session"
+        );
+        assert!(
+            store
+                .peek_auth_code(&tenant, &hash_secret("raw-code"))
+                .await
+                .expect("peek code")
+                .is_none(),
+            "re-enabling does not revive an authorization code"
+        );
+        assert!(
+            store
+                .peek_refresh_token(&tenant, &hash_secret("raw-refresh"))
+                .await
+                .expect("peek refresh")
+                .is_none(),
+            "re-enabling does not revive a refresh token"
+        );
+        assert!(
+            store
+                .peek_enrollment(&tenant, &hash_secret("raw-enroll"))
+                .await
+                .expect("peek enrollment")
+                .is_none(),
+            "re-enabling does not revive an enrollment link"
+        );
+        assert!(
+            store
+                .take_ceremony(&tenant, ceremony)
+                .await
+                .expect("take ceremony")
+                .is_none(),
+            "re-enabling does not revive a user's ceremony"
+        );
+    }
+
+    /// Applies the migrations up to `version` only, as the release before them left the file.
+    async fn migrate_to(url: &str, version: i64) {
+        let pool = SqlitePoolOptions::new()
+            .connect(url)
+            .await
+            .expect("connect");
+        migrator()
+            .run_to(version, &pool)
+            .await
+            .expect("migrate to version");
+        pool.close().await;
+    }
+
+    /// A file written by the release before 0007 keeps every account enabled at generation zero, and each
+    /// account keeps its details and its username.
+    #[tokio::test]
+    async fn sqlite_0007_upgrade_keeps_legacy_accounts_enabled_with_their_details() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let url = format!(
+            "sqlite://{}?mode=rwc",
+            dir.path().join("hatid.db").display()
+        );
+        migrate_to(&url, 6).await;
+        let tenant = TenantId(Uuid::new_v4());
+        let alice = UserId(Uuid::new_v4());
+        let pool = SqlitePoolOptions::new()
+            .connect(&url)
+            .await
+            .expect("connect");
+        let at = encode_ts(now());
+        raw_write(
+            &pool,
+            "INSERT INTO tenants (id, slug, issuer, created_at) VALUES (?1, 'default', ?2, ?3)",
+            &[tenant.0.to_string(), ISSUER.to_owned(), at.clone()],
+        )
+        .await;
+        raw_write(
+            &pool,
+            "INSERT INTO principals (id, tenant_id, kind, created_at) VALUES (?1, ?2, 'user', ?3)",
+            &[alice.0.to_string(), tenant.0.to_string(), at.clone()],
+        )
+        .await;
+        raw_write(
+            &pool,
+            "INSERT INTO users (id, tenant_id, username, email, email_verified, display_name, created_at) \
+             VALUES (?1, ?2, 'alice', 'alice@example.test', 1, 'Alice', ?3)",
+            &[alice.0.to_string(), tenant.0.to_string(), at],
+        )
+        .await;
+        pool.close().await;
+
+        let store = SqliteStore::open(&url)
+            .await
+            .expect("open upgrades to 0007");
+        let row = store
+            .get_user(&tenant, &alice)
+            .await
+            .expect("get user")
+            .expect("alice survives the upgrade");
+        assert!(row.enabled, "a legacy account stays enabled");
+        assert_eq!(
+            row.access_generation, 0,
+            "a legacy account starts at generation zero"
+        );
+        assert_eq!(row.username, "alice");
+        assert_eq!(row.email.as_deref(), Some("alice@example.test"));
+        assert!(row.email_verified, "verification is kept");
+        assert_eq!(row.display_name.as_deref(), Some("Alice"));
+        let clash = store.create_user(&tenant, new_user("alice")).await;
+        assert!(
+            matches!(clash, Err(StoreError::Conflict(_))),
+            "username uniqueness survives the upgrade: {clash:?}"
+        );
+    }
+
+    /// Deleting a user removes that user's external identities. The principal row stays as the tombstone
+    /// that the user's audit events still name.
+    #[tokio::test]
+    async fn sqlite_delete_removes_external_identities_and_keeps_the_principal() {
+        let store = SqliteStore::in_memory().await.expect("open");
+        let tenant = store
+            .create_tenant("default", ISSUER)
+            .await
+            .expect("tenant")
+            .id;
+        let alice = store
+            .create_user(&tenant, new_user("alice"))
+            .await
+            .expect("alice")
+            .id;
+        raw_write(
+            store.pool_for_tests(),
+            "INSERT INTO external_identities (id, tenant_id, user_id, provider, subject) \
+             VALUES (?1, ?2, ?3, 'oidc', 'subject-1')",
+            &[
+                Uuid::new_v4().to_string(),
+                tenant.0.to_string(),
+                alice.0.to_string(),
+            ],
+        )
+        .await;
+        let outcome = store
+            .delete_user_audited(&tenant, &alice, self_audit(&alice, "user.delete"))
+            .await
+            .expect("delete");
+        assert_eq!(outcome, UserDelete::Deleted);
+        let identities: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM external_identities WHERE user_id = ?1")
+                .bind(alice.0.to_string())
+                .fetch_one(store.pool_for_tests())
+                .await
+                .expect("count identities");
+        assert_eq!(identities, 0, "the external identity goes with the user");
+        let principals: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM principals WHERE id = ?1")
+            .bind(alice.0.to_string())
+            .fetch_one(store.pool_for_tests())
+            .await
+            .expect("count principals");
+        assert_eq!(principals, 1, "the principal stays as the tombstone");
     }
 }
