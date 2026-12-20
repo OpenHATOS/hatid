@@ -37,7 +37,8 @@ created=()
 
 cleanup() {
     for name in ${created[@]+"${created[@]}"}; do
-        "$engine" rm -f "$name" >/dev/null 2>&1 || true
+        # -v removes this run's anonymous volumes. Only containers named above are touched.
+        "$engine" rm -f -v "$name" >/dev/null 2>&1 || true
     done
     rm -rf "$work"
 }
@@ -112,15 +113,20 @@ created+=("$tls_name")
     -p "127.0.0.1:$plain_port:5432" postgres:17 >/dev/null
 created+=("$plain_name")
 
-# Readiness is checked over TCP. pg_isready exits 0 when the server accepts connections and 1 when
-# it refuses them, so 0 and 1 both mean the server is up. 2 means no response yet.
+# Readiness is checked over TCP. The plain server is ready when pg_isready exits 0. The TLS-only
+# server rejects cleartext, so it is ready only when a real SSL session completes: psql with
+# sslmode=require runs inside the container, and the password is passed through its environment.
 for name in "$tls_name" "$plain_name"; do
     ready=0
     for _ in $(seq 90); do
-        status=0
-        "$engine" exec "$name" pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1 || status=$?
-        if [ "$status" -eq 0 ] || [ "$status" -eq 1 ]; then
-            ready=1
+        if [ "$name" = "$tls_name" ]; then
+            "$engine" exec -e PGPASSWORD="$pw" "$name" psql \
+                "host=127.0.0.1 user=postgres dbname=postgres sslmode=require" -Atc 'select 1' \
+                >/dev/null 2>&1 && ready=1
+        else
+            "$engine" exec "$name" pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1 && ready=1
+        fi
+        if [ "$ready" -eq 1 ]; then
             break
         fi
         sleep 1

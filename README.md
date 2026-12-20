@@ -61,7 +61,7 @@ Custom CA: put `sslrootcert=/path/to/ca.pem` in the URL, or set `PGSSLROOTCERT`.
 
 ## Development
 
-You need the Rust toolchain (development tracks the stable channel in `rust-toolchain.toml`; the container build uses the preinstalled Rust 1.100.x toolchain), [just](https://github.com/casey/just), and podman or docker for the PostgreSQL tests.
+You need the Rust toolchain (development tracks the stable channel in `rust-toolchain.toml`; the container build uses the preinstalled Rust 1.100.x toolchain), [just](https://github.com/casey/just), and podman or docker for the PostgreSQL tests. `just test-pg-tls` also needs `python3` (to pick free ports) and the `openssl` command-line tool (to create the test certificates); it uses `ip` when present to find a LAN address.
 
 ```sh
 just check     # format check, clippy with zero warnings, tests
