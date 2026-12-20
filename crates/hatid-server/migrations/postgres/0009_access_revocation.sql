@@ -1,5 +1,6 @@
 -- Access token revocation (issue #16, RFC 7009). The SQLite migration of the same number carries the full
--- rationale. JTIs are stored as SHA-256 hashes, families by a domain-separated grant reference. The user
+-- rationale. JTIs are stored as domain-separated SHA-256 hashes (`hatid:access-jti:v1:`), families by a
+-- domain-separated grant reference (`hatid:access-grant:v1:`). The user
 -- reference cascades. The client is deliberately not a foreign key: deleting a client must not discard a live
 -- revocation, because its access tokens stay valid until they expire. Every row expires within the access
 -- token lifetime.

@@ -1143,8 +1143,9 @@ pub trait Store: Send + Sync {
     /// [`Revocation::ClientRefused`]; the grant need not still be allowed). `client.client_id` must equal the
     /// token's client, or nothing changes. Records a JTI tombstone for `(tenant, user, client)`, expiring at
     /// the token's own expiry capped to the access lifetime. Only a newly recorded tombstone writes the
-    /// `token.access_revoked` audit event. The JTI is stored only as its hash. Expiry is never read as
-    /// revocation.
+    /// `token.access_revoked` audit event. The JTI is stored only as its domain-separated hash. Expiry is never
+    /// read as revocation. An absent client row (deleted after the HTTP layer authenticated it) is
+    /// [`Revocation::Unchanged`]; a present client with a stale credential is [`Revocation::ClientRefused`].
     async fn revoke_access_token(
         &self,
         tenant: &TenantId,
@@ -1158,9 +1159,12 @@ pub trait Store: Send + Sync {
     /// The token may be current or rotated, but must be unexpired and belong to `client.client_id`; otherwise
     /// nothing changes and the result is [`Revocation::Unchanged`] (no audit). A family that already ended
     /// is also unchanged, with no audit.
-    /// For a token of that client, the client's current credential is re-read under its lock first, so a
-    /// stale credential is [`Revocation::ClientRefused`]. Audits `token.family_revoked` only when something
-    /// ended. Lock order: user, client, then the family.
+    /// For a token of the presenting client, the client's current credential is re-read under its lock before
+    /// the token's state is judged, so a stale credential is [`Revocation::ClientRefused`] whether the token is
+    /// live, expired or ended. A client row that is absent (deleted after the HTTP layer authenticated it) is
+    /// [`Revocation::Unchanged`]: there is no credential left to refuse. A token of another client is unchanged.
+    /// Audits `token.family_revoked` only when something ended or a new tombstone was recorded. Lock order:
+    /// user, client, then the family.
     async fn revoke_refresh_family(
         &self,
         tenant: &TenantId,
@@ -1334,6 +1338,20 @@ impl fmt::Debug for AccessIdentity {
             .field("expires_at", &self.expires_at)
             .finish()
     }
+}
+
+/// The stored form of an access token's `jti`: a domain-separated SHA-256 of it. The raw JTI is never stored,
+/// so a tombstone cannot be turned back into a usable token.
+pub(super) fn jti_hash(jti: &str) -> String {
+    hash_secret(&format!("hatid:access-jti:v1:{jti}"))
+        .as_str()
+        .to_owned()
+}
+
+/// Whether the client row, read under its lock, is the credential's client with the credential's current
+/// secret. The grant is not checked: an RFC 7009 revocation must still work after the grant was removed.
+pub(super) fn admits_credential(client: &ClientRow, credential: ClientCredentialCheck<'_>) -> bool {
+    client.id == credential.client_id && secret_matches(client, credential.secret_hash)
 }
 
 /// Whether the client row, read under its lock, still admits a request by `check`: it is the same client,

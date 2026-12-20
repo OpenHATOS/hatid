@@ -18,16 +18,17 @@ use uuid::Uuid;
 use super::sqlite_file;
 use super::{
     AuditEvent, AuditRow, AuthCodeRow, BootstrapCompletion, CREDENTIAL_REGISTERED, CeremonyRow,
-    ClientCheck, ClientPatch, ClientRow, CodeBinding, GroupRow, NewUser, PasskeyRow,
-    RefreshTokenRow, SecretHash, SessionRow, SigningKeyRow, Store, StoreError, TenantRow,
-    USERNAME_TAKEN, UserRow, VerifiedPasskey, continues, continues_code, new_user_row, now,
-    unique_violation,
+    ClientCheck, ClientCredentialCheck, ClientPatch, ClientRow, CodeBinding, GroupRow, NewUser,
+    PasskeyRow, RefreshTokenRow, Revocation, SecretHash, SessionRow, SigningKeyRow, Store,
+    StoreError, TenantRow, USERNAME_TAKEN, UserRow, VerifiedPasskey, continues, continues_code,
+    new_user_row, now, unique_violation,
 };
 use super::{
     CLIENT_CHANGED, CLIENT_TAKEN, PUBLIC_CLIENT_HAS_NO_SECRET, USER_DISABLED, admits_client,
-    admits_code_issue, client_allows_redirect, client_allows_scope, refuse_built_in,
-    refuse_inconsistent,
+    admits_code_issue, admits_credential, client_allows_redirect, client_allows_scope, jti_hash,
+    refuse_built_in, refuse_inconsistent,
 };
+use crate::oidc::ACCESS_TOKEN_TTL;
 
 /// Fixed-width UTC timestamp with nanoseconds, so text order matches time order.
 const TIMESTAMP_FORMAT: &[time::format_description::FormatItem<'static>] =
@@ -789,6 +790,21 @@ async fn revoke_replayed_family_tx(
     .execute(&mut **tx)
     .await?
     .rows_affected();
+    // Nothing ended, so an earlier replay or an end already covers the family: no tombstone and no event.
+    if revoked == 0 {
+        return Ok(false);
+    }
+    // The family's access tokens are dead for their lifetime, recorded in the same transaction as the ended rows.
+    insert_grant_revocation_tx(
+        tx,
+        tenant,
+        &user,
+        client_id,
+        &super::grant_ref(&family),
+        &encode_ts(at + ACCESS_TOKEN_TTL),
+        &at_text,
+    )
+    .await?;
     let audit = AuditEvent {
         actor: Some(UserId(decode_uuid(&user)?)),
         action: "token.reuse_detected".to_owned(),
@@ -796,6 +812,93 @@ async fn revoke_replayed_family_tx(
     };
     audit_tx(tx, tenant, &audit, &at_text).await?;
     Ok(true)
+}
+
+/// Ends the refresh family of `token_hash` inside the caller's write transaction, for an RFC 7009 revocation.
+/// The token must belong to `client`, be unexpired, and be current or rotated away; a token ended some other way
+/// is already dead. The client's current credential is then checked under the lock, so a stale credential is
+/// refused with nothing changed. Every live row of the family is ended and the grant tombstone is written.
+/// Returns [`Revocation::Revoked`] only when a row ended or a new tombstone was recorded, and audits that case.
+async fn revoke_family_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tenant: &str,
+    client: ClientCredentialCheck<'_>,
+    token_hash: &SecretHash,
+    at: OffsetDateTime,
+) -> Result<Revocation, StoreError> {
+    let row = sqlx::query(
+        "SELECT family_id, user_id, client_id, rotated_at, revoked_at, expires_at FROM refresh_tokens \
+         WHERE tenant_id = ?1 AND token_hash = ?2",
+    )
+    .bind(tenant)
+    .bind(token_hash.as_str())
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some(row) = row else {
+        return Ok(Revocation::Unchanged);
+    };
+    let family: String = row.try_get("family_id")?;
+    let user: String = row.try_get("user_id")?;
+    let owner: String = row.try_get("client_id")?;
+    let rotated: Option<String> = row.try_get("rotated_at")?;
+    let revoked: Option<String> = row.try_get("revoked_at")?;
+    let expires_at = col_ts(&row, "expires_at")?;
+    // A token of another client is unchanged, and reveals nothing about the owner's credential.
+    if owner != client.client_id {
+        return Ok(Revocation::Unchanged);
+    }
+    // The owning client's current credential is rechecked before the token's state is judged, so a stale
+    // credential is refused whether the token is live, expired or already ended. A client row that is absent
+    // was deleted after the HTTP layer authenticated it: it has no credential left to refuse, so it is unchanged.
+    match client_in_tx(tx, tenant, client.client_id).await? {
+        None => return Ok(Revocation::Unchanged),
+        Some(registered) if !admits_credential(&registered, client) => {
+            return Ok(Revocation::ClientRefused);
+        }
+        Some(_) => {}
+    }
+    // Ended by something other than rotation (a revocation or a disable): nothing is left to end.
+    let ended_otherwise = revoked.is_some() && rotated.is_none();
+    if family.is_empty() || expires_at <= at || ended_otherwise {
+        return Ok(Revocation::Unchanged);
+    }
+    let at_text = encode_ts(at);
+    let ended = sqlx::query(
+        "UPDATE refresh_tokens SET revoked_at = ?1 WHERE tenant_id = ?2 AND client_id = ?3 \
+         AND user_id = ?4 AND family_id = ?5 AND revoked_at IS NULL",
+    )
+    .bind(&at_text)
+    .bind(tenant)
+    .bind(client.client_id)
+    .bind(&user)
+    .bind(&family)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+    let tombstoned = insert_grant_revocation_tx(
+        tx,
+        tenant,
+        &user,
+        client.client_id,
+        &super::grant_ref(&family),
+        &encode_ts(at + ACCESS_TOKEN_TTL),
+        &at_text,
+    )
+    .await?;
+    if ended == 0 && !tombstoned {
+        return Ok(Revocation::Unchanged);
+    }
+    let audit = AuditEvent {
+        actor: Some(UserId(decode_uuid(&user)?)),
+        action: "token.family_revoked".to_owned(),
+        detail: serde_json::json!({
+            "client_id": client.client_id,
+            "user_id": user,
+            "rows_ended": ended,
+        }),
+    };
+    audit_tx(tx, tenant, &audit, &at_text).await?;
+    Ok(Revocation::Revoked)
 }
 
 /// Reads one client inside the caller's write transaction, so the row cannot change until it commits.
@@ -1417,7 +1520,125 @@ async fn require_administrator_tx(
             return Err(StoreError::Forbidden);
         }
     }
+    // The access token the administrator acted with must still be unexpired, and neither its JTI nor its
+    // grant may be revoked. The clock is read here, under the actor lock, not when the request was authorized.
+    if let Some(access) = &admin.access {
+        let at = now();
+        if access.expires_at <= at
+            || access_revoked_on(
+                &mut *conn,
+                tenant,
+                &admin.admin.0.to_string(),
+                &access.client_id,
+                &jti_hash(&access.jti),
+                access.grant_ref.as_deref(),
+                &encode_ts(at),
+            )
+            .await?
+        {
+            return Err(StoreError::Forbidden);
+        }
+    }
     Ok(())
+}
+
+/// Whether a live tombstone of `(tenant, user, client_id)` revokes the access token with this hashed JTI or
+/// this grant reference (`None` matches no grant). Reads only rows that expire after `at`. Runs on a pool or on
+/// the caller's transaction connection, so a revocation that committed first is seen.
+async fn access_revoked_on<'e, E>(
+    exec: E,
+    tenant: &str,
+    user: &str,
+    client_id: &str,
+    jti_hash: &str,
+    grant_ref: Option<&str>,
+    at: &str,
+) -> Result<bool, StoreError>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
+    let revoked: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM access_token_revocations WHERE tenant_id = ?1 AND user_id = ?2 \
+         AND client_id = ?3 AND jti_hash = ?4 AND expires_at > ?5) \
+         OR EXISTS (SELECT 1 FROM grant_revocations WHERE tenant_id = ?1 AND user_id = ?2 \
+         AND client_id = ?3 AND grant_ref = ?6 AND expires_at > ?5)",
+    )
+    .bind(tenant)
+    .bind(user)
+    .bind(client_id)
+    .bind(jti_hash)
+    .bind(at)
+    .bind(grant_ref)
+    .fetch_one(exec)
+    .await?;
+    Ok(revoked)
+}
+
+/// Writes one JTI tombstone inside the caller's transaction. `true` only when a new row was recorded.
+async fn insert_access_revocation_tx(
+    conn: &mut SqliteConnection,
+    tenant: &str,
+    user: &str,
+    client_id: &str,
+    jti_hash: &str,
+    expires_at: &str,
+    at: &str,
+) -> Result<bool, StoreError> {
+    let inserted = sqlx::query(
+        "INSERT INTO access_token_revocations (tenant_id, user_id, client_id, jti_hash, expires_at, \
+         revoked_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT DO NOTHING",
+    )
+    .bind(tenant)
+    .bind(user)
+    .bind(client_id)
+    .bind(jti_hash)
+    .bind(expires_at)
+    .bind(at)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    Ok(inserted == 1)
+}
+
+/// Writes one grant tombstone inside the caller's transaction. `true` only when a new row was recorded.
+async fn insert_grant_revocation_tx(
+    conn: &mut SqliteConnection,
+    tenant: &str,
+    user: &str,
+    client_id: &str,
+    grant_ref: &str,
+    expires_at: &str,
+    at: &str,
+) -> Result<bool, StoreError> {
+    let inserted = sqlx::query(
+        "INSERT INTO grant_revocations (tenant_id, user_id, client_id, grant_ref, expires_at, \
+         revoked_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT DO NOTHING",
+    )
+    .bind(tenant)
+    .bind(user)
+    .bind(client_id)
+    .bind(grant_ref)
+    .bind(expires_at)
+    .bind(at)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    Ok(inserted == 1)
+}
+
+/// Whether the user row exists in the tenant, inside the caller's write transaction.
+async fn user_exists_tx(
+    conn: &mut SqliteConnection,
+    tenant: &str,
+    user: &str,
+) -> Result<bool, StoreError> {
+    let exists: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM users WHERE tenant_id = ?1 AND id = ?2)")
+            .bind(tenant)
+            .bind(user)
+            .fetch_one(&mut *conn)
+            .await?;
+    Ok(exists)
 }
 
 /// Whether the user is a usable administrator: a member of the built-in group, enabled, and holding at
@@ -3356,42 +3577,136 @@ impl Store for SqliteStore {
 
     async fn revoke_access_token(
         &self,
-        _tenant: &TenantId,
-        _user: &UserId,
-        _client: super::ClientCredentialCheck<'_>,
-        _jti: &str,
-        _token_expires_at: OffsetDateTime,
-    ) -> Result<super::Revocation, StoreError> {
-        unimplemented!("revocation: access token tombstone not implemented yet")
+        tenant: &TenantId,
+        user: &UserId,
+        client: ClientCredentialCheck<'_>,
+        jti: &str,
+        token_expires_at: OffsetDateTime,
+    ) -> Result<Revocation, StoreError> {
+        let tenant_text = tenant.0.to_string();
+        let user_text = user.0.to_string();
+        let mut conn = self.pool.acquire().await?;
+        // BEGIN IMMEDIATE takes the write lock first. The client credential is checked before the user is read.
+        let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
+        let at = now();
+        let at_text = encode_ts(at);
+        // An absent client row was deleted after the HTTP layer authenticated it: unchanged, not refused.
+        let registered = client_in_tx(&mut tx, &tenant_text, client.client_id).await?;
+        let outcome = if registered.is_none() {
+            Revocation::Unchanged
+        } else if !registered
+            .as_ref()
+            .is_some_and(|row| admits_credential(row, client))
+        {
+            Revocation::ClientRefused
+        } else if token_expires_at <= at
+            || !user_exists_tx(&mut tx, &tenant_text, &user_text).await?
+        {
+            // An expired token is already dead, and an unknown user has no token to revoke.
+            Revocation::Unchanged
+        } else {
+            // A tombstone lives no longer than the token it names, and no longer than the access lifetime.
+            let expires_at = (at + ACCESS_TOKEN_TTL).min(token_expires_at);
+            let inserted = insert_access_revocation_tx(
+                &mut tx,
+                &tenant_text,
+                &user_text,
+                client.client_id,
+                &jti_hash(jti),
+                &encode_ts(expires_at),
+                &at_text,
+            )
+            .await?;
+            if inserted {
+                let audit = AuditEvent {
+                    actor: Some(user.clone()),
+                    action: "token.access_revoked".to_owned(),
+                    detail: serde_json::json!({
+                        "client_id": client.client_id,
+                        "user_id": user_text,
+                    }),
+                };
+                audit_tx(&mut tx, &tenant_text, &audit, &at_text).await?;
+                Revocation::Revoked
+            } else {
+                Revocation::Unchanged
+            }
+        };
+        if outcome == Revocation::Revoked {
+            tx.commit().await?;
+        } else {
+            tx.rollback().await?;
+        }
+        Ok(outcome)
     }
 
     async fn revoke_refresh_family(
         &self,
-        _tenant: &TenantId,
-        _client: super::ClientCredentialCheck<'_>,
-        _token_hash: &SecretHash,
-    ) -> Result<super::Revocation, StoreError> {
-        unimplemented!("revocation: family revocation not implemented yet")
+        tenant: &TenantId,
+        client: ClientCredentialCheck<'_>,
+        token_hash: &SecretHash,
+    ) -> Result<Revocation, StoreError> {
+        let tenant_text = tenant.0.to_string();
+        let mut conn = self.pool.acquire().await?;
+        // BEGIN IMMEDIATE takes the write lock before the token, the client and the family are read.
+        let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
+        let outcome = revoke_family_tx(&mut tx, &tenant_text, client, token_hash, now()).await?;
+        if outcome == Revocation::Revoked {
+            tx.commit().await?;
+        } else {
+            tx.rollback().await?;
+        }
+        Ok(outcome)
     }
 
     async fn access_token_revoked(
         &self,
-        _tenant: &TenantId,
-        _user: &UserId,
-        _client_id: &str,
-        _jti: &str,
-        _grant_ref: Option<&str>,
-        _at: OffsetDateTime,
+        tenant: &TenantId,
+        user: &UserId,
+        client_id: &str,
+        jti: &str,
+        grant_ref: Option<&str>,
+        at: OffsetDateTime,
     ) -> Result<bool, StoreError> {
-        unimplemented!("revocation: access state query not implemented yet")
+        // A plain read of live rows: no lock and no transaction, so it is safe on the pool.
+        access_revoked_on(
+            &self.pool,
+            &tenant.0.to_string(),
+            &user.0.to_string(),
+            client_id,
+            &jti_hash(jti),
+            grant_ref,
+            &encode_ts(at),
+        )
+        .await
     }
 
     async fn purge_revocation_tombstones(
         &self,
-        _now: OffsetDateTime,
-        _limit: u32,
+        now_at: OffsetDateTime,
+        limit: u32,
     ) -> Result<u64, StoreError> {
-        unimplemented!("revocation: cleanup not implemented yet")
+        // Both bounded deletes run in one immediate transaction, so a cleanup sees one consistent write lock.
+        // Each statement walks the expiry index and deletes at most `limit` expired rows of its table.
+        let at = encode_ts(now_at);
+        let mut conn = self.pool.acquire().await?;
+        let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
+        let mut deleted = 0_u64;
+        for statement in [
+            "DELETE FROM access_token_revocations WHERE rowid IN (SELECT rowid FROM \
+             access_token_revocations WHERE expires_at <= ?1 ORDER BY expires_at LIMIT ?2)",
+            "DELETE FROM grant_revocations WHERE rowid IN (SELECT rowid FROM grant_revocations \
+             WHERE expires_at <= ?1 ORDER BY expires_at LIMIT ?2)",
+        ] {
+            deleted += sqlx::query(statement)
+                .bind(&at)
+                .bind(i64::from(limit))
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+        }
+        tx.commit().await?;
+        Ok(deleted)
     }
 
     async fn add_signing_key(&self, key: SigningKeyRow) -> Result<(), StoreError> {

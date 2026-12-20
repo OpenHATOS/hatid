@@ -1,7 +1,8 @@
 -- Access token revocation (issue #16, RFC 7009). Two bounded tombstone tables.
 --
 -- Neither table stores a raw token, a raw JTI or the internal refresh family ID. An access token's JTI is
--- kept as its SHA-256 hash. A family is named by its grant reference: a domain-separated hash of the
+-- kept as a domain-separated SHA-256 of it (`hatid:access-jti:v1:`), never the raw value. A family is named by
+-- its grant reference: a domain-separated (`hatid:access-grant:v1:`) hash of the
 -- internal family ID, fixed for the family's life, so every token of one family derives the same reference
 -- and the legacy family IDs (which embed a token hash) never leave the store.
 --

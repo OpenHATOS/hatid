@@ -77,7 +77,7 @@ pub(crate) struct AccessClaims {
     pub(crate) sid: Option<String>,
 }
 
-/// Redacted: the session `sid` is not printed, only whether the token names one.
+/// Redacted: the `jti` and the session `sid` are not printed, only whether the token names a session.
 impl std::fmt::Debug for AccessClaims {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AccessClaims")
@@ -88,7 +88,7 @@ impl std::fmt::Debug for AccessClaims {
             .field("iat", &self.iat)
             .field("scope", &self.scope)
             .field("client_id", &self.client_id)
-            .field("jti", &self.jti)
+            .field("jti", &"<redacted>")
             .field("access_generation", &self.access_generation)
             .field("sid", &self.sid.as_ref().map(|_| "<redacted>"))
             .finish()
