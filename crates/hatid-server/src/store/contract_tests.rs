@@ -3097,26 +3097,54 @@ async fn reissue_racing_a_finish_never_leaves_a_link_beside_a_passkey(store: Dyn
     );
 }
 
-/// Creates a link in `tenant` for a new user that expires one second from now, and returns the
-/// user's ID. The link's raw token is `raw`.
-async fn enrollment_expiring_in_one_second(
+/// How long a link lives in the held-lock tests. The link is minted after the test's connections
+/// exist, so this window covers only the link's creation, the lock, and the queued wait. Three
+/// seconds leaves room for a loaded runner to finish those steps while the link is still live.
+const HELD_LINK_TTL: Duration = Duration::seconds(3);
+
+/// Creates a link for a new user in `tenant` that expires `HELD_LINK_TTL` from now. Returns the new
+/// user's ID and the link's exact expiry, which the test waits against.
+async fn enrollment_expiring_soon(
     store: &DynStore,
     tenant: &TenantId,
     raw: &str,
-) -> UserId {
+) -> (UserId, OffsetDateTime) {
     let admin = new_user_in(store, tenant, "admin-held").await;
     let carol = UserId(Uuid::new_v4());
+    let expires_at = now() + HELD_LINK_TTL;
     store
         .create_user_with_enrollment(
             tenant,
             carol.clone(),
             new_user("carol"),
-            enrollment(raw, now() + Duration::seconds(1)),
+            enrollment(raw, expires_at),
             user_create_audit(admin.id.clone(), &carol, "carol"),
         )
         .await
-        .expect("create carol with a link that expires in a second");
-    carol
+        .expect("create carol with a link that expires shortly");
+    (carol, expires_at)
+}
+
+/// Asserts that the link is still live at the moment a held-lock test has confirmed its racer is
+/// queued. A link that has already expired here means the test's margin was too short, so the
+/// test fails loudly instead of passing for the wrong reason.
+fn assert_link_live(expires_at: OffsetDateTime, moment: &str) {
+    assert!(
+        now() < expires_at,
+        "the link expired before {moment}; the test margin is too short for this runner"
+    );
+}
+
+/// Waits until `expires_at` has passed, plus a short slack so the store's clock is past it too. The
+/// wait is bounded by `HELD_LINK_TTL`, because the link was minted with that lifetime.
+async fn wait_past_expiry(expires_at: OffsetDateTime) {
+    let remaining = (expires_at - now()).max(Duration::ZERO);
+    let remaining = std::time::Duration::try_from(remaining).expect("non-negative remaining time");
+    tokio::time::sleep(remaining + std::time::Duration::from_millis(200)).await;
+    assert!(
+        now() > expires_at,
+        "the link has not expired after the wait"
+    );
 }
 
 /// A link that expires while its completion waits for the user's row lock is not spent: the
@@ -3139,14 +3167,16 @@ async fn postgres_enrollment_expiry_is_rechecked_after_waiting_for_the_user_lock
     );
     let tenant = new_tenant(&store, "default").await;
     let raw = "held-user-lock-link";
-    let carol = enrollment_expiring_in_one_second(&store, &tenant.id, raw).await;
 
+    // Connections first, so their setup is outside the link's lifetime.
     let mut rival = PgConnection::connect_with(&options)
         .await
         .expect("rival connection");
     let mut observer = PgConnection::connect_with(&options)
         .await
         .expect("observer connection");
+    let (carol, expires_at) = enrollment_expiring_soon(&store, &tenant.id, raw).await;
+
     let mut rival_tx = rival.begin().await.expect("begin rival transaction");
     sqlx::query("SELECT id FROM users WHERE tenant_id = $1 AND id = $2 FOR UPDATE")
         .bind(tenant.id.0)
@@ -3171,7 +3201,8 @@ async fn postgres_enrollment_expiry_is_rechecked_after_waiting_for_the_user_lock
         })
     };
     wait_for_lock_waiters(&mut observer, &app, 1).await;
-    tokio::time::sleep(std::time::Duration::from_millis(1_300)).await;
+    assert_link_live(expires_at, "the completion queued behind the user lock");
+    wait_past_expiry(expires_at).await;
     rival_tx.commit().await.expect("release carol's row");
 
     let outcome = task.await.expect("join").expect("completion");
@@ -3209,7 +3240,6 @@ async fn postgres_enrollment_expiry_is_rechecked_after_waiting_for_the_token_loc
     );
     let tenant = new_tenant(&store, "default").await;
     let raw = "held-token-lock-link";
-    let carol = enrollment_expiring_in_one_second(&store, &tenant.id, raw).await;
 
     let mut rival = PgConnection::connect_with(&options)
         .await
@@ -3217,6 +3247,8 @@ async fn postgres_enrollment_expiry_is_rechecked_after_waiting_for_the_token_loc
     let mut observer = PgConnection::connect_with(&options)
         .await
         .expect("observer connection");
+    let (carol, expires_at) = enrollment_expiring_soon(&store, &tenant.id, raw).await;
+
     let mut rival_tx = rival.begin().await.expect("begin rival transaction");
     sqlx::query("SELECT token_hash FROM enrollment_tokens WHERE token_hash = $1 FOR UPDATE")
         .bind(SecretHash::of(raw).as_str())
@@ -3240,7 +3272,11 @@ async fn postgres_enrollment_expiry_is_rechecked_after_waiting_for_the_token_loc
         })
     };
     wait_for_lock_waiters(&mut observer, &app, 1).await;
-    tokio::time::sleep(std::time::Duration::from_millis(1_300)).await;
+    assert_link_live(
+        expires_at,
+        "the completion queued behind the link's row lock",
+    );
+    wait_past_expiry(expires_at).await;
     rival_tx.commit().await.expect("release the link's row");
 
     let outcome = task.await.expect("join").expect("completion");
@@ -3271,15 +3307,16 @@ async fn sqlite_enrollment_expiry_is_rechecked_after_waiting_for_the_write_lock(
     );
     let tenant = new_tenant(&store, "default").await;
     let raw = "held-write-lock-link";
-    let carol = enrollment_expiring_in_one_second(&store, &tenant.id, raw).await;
 
     let mut rival = sqlx::SqliteConnection::connect(&url)
         .await
         .expect("rival connection");
+    let (carol, expires_at) = enrollment_expiring_soon(&store, &tenant.id, raw).await;
     sqlx::query("BEGIN IMMEDIATE")
         .execute(&mut rival)
         .await
         .expect("rival takes the write lock");
+    assert_link_live(expires_at, "the completion started behind the write lock");
 
     let task = {
         let store = store.clone();
@@ -3295,7 +3332,7 @@ async fn sqlite_enrollment_expiry_is_rechecked_after_waiting_for_the_write_lock(
                 .await
         })
     };
-    tokio::time::sleep(std::time::Duration::from_millis(1_300)).await;
+    wait_past_expiry(expires_at).await;
     sqlx::query("COMMIT")
         .execute(&mut rival)
         .await
@@ -3320,21 +3357,23 @@ async fn sqlite_peek_refuses_a_link_that_expires_while_waiting_for_a_connection(
     let store: DynStore = concrete.clone();
     let tenant = new_tenant(&store, "default").await;
     let raw = "held-pool-peek-link";
-    enrollment_expiring_in_one_second(&store, &tenant.id, raw).await;
+    let (_carol, expires_at) = enrollment_expiring_soon(&store, &tenant.id, raw).await;
 
-    // The in-memory pool has one connection, so the lookup must wait for this one.
+    // The in-memory pool has one connection, so the lookup must wait for this one. The link is
+    // checked live right after the hold, so the lookup starts while the link is unexpired.
     let hold = concrete
         .pool_for_tests()
         .acquire()
         .await
         .expect("hold the only connection");
+    assert_link_live(expires_at, "the lookup started behind the held connection");
     let task = {
         let store = store.clone();
         let tenant_id = tenant.id.clone();
         let hash = SecretHash::of(raw);
         tokio::spawn(async move { store.peek_enrollment(&tenant_id, &hash).await })
     };
-    tokio::time::sleep(std::time::Duration::from_millis(1_300)).await;
+    wait_past_expiry(expires_at).await;
     drop(hold);
 
     let outcome = task.await.expect("join").expect("peek the link");
@@ -3364,7 +3403,6 @@ async fn postgres_peek_refuses_a_link_that_expires_while_waiting_for_a_lock() {
     );
     let tenant = new_tenant(&store, "default").await;
     let raw = "held-peek-lock-link";
-    enrollment_expiring_in_one_second(&store, &tenant.id, raw).await;
 
     let mut rival = PgConnection::connect_with(&options)
         .await
@@ -3372,6 +3410,8 @@ async fn postgres_peek_refuses_a_link_that_expires_while_waiting_for_a_lock() {
     let mut observer = PgConnection::connect_with(&options)
         .await
         .expect("observer connection");
+    let (_carol, expires_at) = enrollment_expiring_soon(&store, &tenant.id, raw).await;
+
     let mut rival_tx = rival.begin().await.expect("begin rival transaction");
     sqlx::query("LOCK TABLE enrollment_tokens IN ACCESS EXCLUSIVE MODE")
         .execute(&mut *rival_tx)
@@ -3385,7 +3425,11 @@ async fn postgres_peek_refuses_a_link_that_expires_while_waiting_for_a_lock() {
         tokio::spawn(async move { store.peek_enrollment(&tenant_id, &hash).await })
     };
     wait_for_lock_waiters(&mut observer, &app, 1).await;
-    tokio::time::sleep(std::time::Duration::from_millis(1_300)).await;
+    assert_link_live(
+        expires_at,
+        "the lookup queued behind the enrollment table lock",
+    );
+    wait_past_expiry(expires_at).await;
     rival_tx
         .commit()
         .await
