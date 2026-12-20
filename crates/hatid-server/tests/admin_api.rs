@@ -1,14 +1,17 @@
-//! End-to-end checks for the admin API: bearer authentication, the whoami and user routes, and the
-//! authorization rules. Every case runs on SQLite, and on PostgreSQL when `HATID_TEST_POSTGRES_URL`
+//! End-to-end checks for the admin API: bearer authentication, the whoami and user routes, the
+//! authorization rules, and the access-token rules that follow a user's live state (enabled flag and
+//! access generation). Every case runs on SQLite, and on PostgreSQL when `HATID_TEST_POSTGRES_URL`
 //! is set.
 
 mod common;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use common::*;
-use hatid::{ADMIN_SCOPE, CLI_CLIENT_ID, UserId};
-use hatid_server::store::AuditRow;
+use hatid::{ADMIN_SCOPE, ADMINS_GROUP, CLI_CLIENT_ID, GroupId, UserId};
+use hatid_server::store::{AdminAuthority, AuditEvent, AuditRow};
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, LOCATION, WWW_AUTHENTICATE};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
@@ -936,6 +939,666 @@ async fn reset_requires_an_administrator(backend: Backend) {
     );
 }
 
+// ---- Access tokens against live user state -------------------------------------------------------
+
+/// `GET /userinfo` with the bearer credential `auth`.
+async fn userinfo(server: &TestServer, auth: &str) -> Reply {
+    let response = plain_client()
+        .get(server.base.join("userinfo").expect("userinfo path"))
+        .header(AUTHORIZATION, auth)
+        .send()
+        .await
+        .expect("send GET /userinfo");
+    reply(response).await
+}
+
+/// The statuses of the admin user list and of userinfo, for the bearer credential `auth`.
+async fn admin_and_userinfo(server: &TestServer, auth: &str) -> (StatusCode, StatusCode) {
+    let admin = api(server, Method::GET, "/api/v1/users", Some(auth), None).await;
+    (admin.status, userinfo(server, auth).await.status)
+}
+
+/// An access token for `subject` whose generation claim is `generation`, signed by this server's key.
+fn sign_access_token_at_generation(
+    server: &TestServer,
+    subject: &str,
+    scope: &str,
+    generation: i64,
+) -> String {
+    let now = i64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("the clock is after 1970")
+            .as_secs(),
+    )
+    .expect("the clock fits an i64");
+    let claims = json!({
+        "iss": issuer(server),
+        "sub": subject,
+        "aud": CLI_CLIENT_ID,
+        "exp": now + 600,
+        "iat": now,
+        "scope": scope,
+        "client_id": CLI_CLIENT_ID,
+        "jti": "forged",
+        "access_generation": generation,
+    });
+    server
+        .app_state
+        .keyring
+        .sign(&claims)
+        .expect("sign the test token")
+}
+
+/// The `Authorization` header value for a token that was minted without a generation claim.
+fn legacy_bearer(server: &TestServer, subject: &UserId) -> String {
+    format!(
+        "Bearer {}",
+        sign_access_token(server, &subject.to_string(), ADMIN_REQUEST)
+    )
+}
+
+/// The access generation the store holds for `user`.
+async fn generation_of(server: &TestServer, user: &UserId) -> i64 {
+    let tenant = server.app_state.tenant.id.clone();
+    server
+        .app_state
+        .store
+        .get_user(&tenant, user)
+        .await
+        .expect("read the user")
+        .expect("the user exists")
+        .access_generation
+}
+
+/// The tenant's `hatid-admins` group ID.
+async fn admins_group(server: &TestServer) -> GroupId {
+    let tenant = server.app_state.tenant.id.clone();
+    server
+        .app_state
+        .store
+        .list_groups(&tenant)
+        .await
+        .expect("list groups")
+        .into_iter()
+        .find(|group| group.name == ADMINS_GROUP)
+        .expect("the tenant has hatid-admins")
+        .id
+}
+
+/// The authority `admin` acts with. Only alice is an administrator who acts in these cases, and she
+/// is never disabled, so she is at generation 0.
+fn authority_of(admin: &UserId) -> AdminAuthority {
+    AdminAuthority {
+        admin: admin.clone(),
+        access_generation: 0,
+    }
+}
+
+/// The audit event for a change `admin` makes through the store.
+fn audit_of(admin: &UserId, action: &str) -> AuditEvent {
+    AuditEvent {
+        actor: Some(admin.clone()),
+        action: action.to_owned(),
+        detail: json!({}),
+    }
+}
+
+/// Disables or enables `user` as `admin`, through the store.
+async fn set_enabled(server: &TestServer, admin: &UserId, user: &UserId, enabled: bool) {
+    let tenant = server.app_state.tenant.id.clone();
+    let action = if enabled {
+        "user.enable"
+    } else {
+        "user.disable"
+    };
+    server
+        .app_state
+        .store
+        .set_user_enabled_audited(
+            &tenant,
+            user,
+            enabled,
+            &authority_of(admin),
+            audit_of(admin, action),
+        )
+        .await
+        .expect("change the user's state");
+}
+
+/// Adds `user` to `hatid-admins`, or removes it, as `admin`, through the store.
+async fn set_admin(server: &TestServer, admin: &UserId, user: &UserId, present: bool) {
+    let tenant = server.app_state.tenant.id.clone();
+    let group = admins_group(server).await;
+    server
+        .app_state
+        .store
+        .set_membership_audited(
+            &tenant,
+            &group,
+            user,
+            present,
+            &authority_of(admin),
+            audit_of(admin, "group.membership"),
+        )
+        .await
+        .expect("change the membership");
+}
+
+/// Sets up alice, the first administrator, and returns her ID with a bearer credential for her admin
+/// token.
+async fn alice_setup(server: &TestServer) -> (UserId, String) {
+    let (client, _passkey) = register_admin_with_passkey(server, "alice").await;
+    let alice = id_of(server, "alice").await;
+    let auth = bearer_header(&token_response(server, &client, ADMIN_REQUEST).await);
+    (alice, auth)
+}
+
+/// Creates `name` through the admin API, enrolls its passkey, and returns the user and the passkey.
+async fn enrolled_user(server: &TestServer, auth: &str, name: &str) -> (UserId, TestPasskey) {
+    let id = UserId(Uuid::parse_str(&create_plain_user(server, auth, name).await).expect("a UUID"));
+    let passkey = enroll_user_passkey(server, id.clone()).await;
+    (id, passkey)
+}
+
+/// Alice, plus carol: an enrolled user made an administrator through the store. Returns alice's ID,
+/// carol's ID and carol's passkey.
+async fn administrator_setup(server: &TestServer) -> (UserId, UserId, TestPasskey) {
+    let (alice, alice_auth) = alice_setup(server).await;
+    let (carol, passkey) = enrolled_user(server, &alice_auth, "carol").await;
+    set_admin(server, &alice, &carol, true).await;
+    (alice, carol, passkey)
+}
+
+/// Whether the `groups` claim of a userinfo reply names `hatid-admins`.
+fn lists_admins_group(reply: &Reply) -> bool {
+    reply.body["groups"]
+        .as_array()
+        .is_some_and(|groups| groups.iter().any(|group| group == ADMINS_GROUP))
+}
+
+/// The usernames the tenant holds, as an administrator's user list shows them.
+async fn usernames(server: &TestServer) -> Vec<String> {
+    let tenant = server.app_state.tenant.id.clone();
+    server
+        .app_state
+        .store
+        .list_users(&tenant)
+        .await
+        .expect("list users")
+        .into_iter()
+        .map(|user| user.username)
+        .collect()
+}
+
+/// Posts `pairs` as a form to `/token`.
+async fn token_form(server: &TestServer, pairs: &[(&str, &str)]) -> Reply {
+    let response = plain_client()
+        .post(server.base.join("token").expect("token path"))
+        .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(form_body(pairs))
+        .send()
+        .await
+        .expect("send /token");
+    reply(response).await
+}
+
+/// Exchanges `code` at `/token`, as the CLI client.
+async fn exchange_code(server: &TestServer, code: &str) -> Reply {
+    token_form(
+        server,
+        &[
+            ("grant_type", "authorization_code"),
+            ("code", code),
+            ("redirect_uri", REDIRECT),
+            ("client_id", CLI_CLIENT_ID),
+            ("code_verifier", VERIFIER),
+        ],
+    )
+    .await
+}
+
+/// Exchanges `refresh` at `/token`, as the CLI client.
+async fn exchange_refresh(server: &TestServer, refresh: &str) -> Reply {
+    token_form(
+        server,
+        &[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh),
+            ("client_id", CLI_CLIENT_ID),
+        ],
+    )
+    .await
+}
+
+/// Asserts that `reply` is the OAuth refusal `invalid_grant`.
+fn assert_invalid_grant(reply: &Reply, what: &str) {
+    assert_eq!(
+        reply.status,
+        StatusCode::BAD_REQUEST,
+        "{what}: {}",
+        reply.body
+    );
+    assert_eq!(reply.body["error"], "invalid_grant", "{what}");
+}
+
+/// The code `/authorize` sends back for `scope` in `session`, or `None` when the redirect carries
+/// none, as it does for a session that is no longer live.
+async fn authorization_code_for(
+    server: &TestServer,
+    session: &reqwest::Client,
+    scope: &str,
+) -> Option<String> {
+    let mut target = server.base.join("authorize").expect("authorize path");
+    target.query_pairs_mut().extend_pairs([
+        ("response_type", "code"),
+        ("client_id", CLI_CLIENT_ID),
+        ("redirect_uri", REDIRECT),
+        ("scope", scope),
+        ("code_challenge", CHALLENGE),
+        ("code_challenge_method", "S256"),
+    ]);
+    let response = session.get(target).send().await.expect("send /authorize");
+    let location = response
+        .headers()
+        .get(LOCATION)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned)?;
+    let redirect = server.base.join(&location).expect("Location is a URL");
+    redirect
+        .query_pairs()
+        .find_map(|(key, value)| (key == "code").then(|| value.into_owned()))
+}
+
+/// A user with a live passkey session, an unused authorization code and a refresh token, all issued
+/// before the test changes the user's state.
+struct LiveCredentials {
+    alice: UserId,
+    bob: UserId,
+    passkey: TestPasskey,
+    session: reqwest::Client,
+    code: String,
+    refresh: String,
+}
+
+async fn live_credentials(server: &TestServer) -> LiveCredentials {
+    let (alice, alice_auth) = alice_setup(server).await;
+    let (bob, mut passkey) = enrolled_user(server, &alice_auth, "bob").await;
+    let session = signin(server, &mut passkey).await;
+    let tokens = token_response(server, &session, "openid profile offline_access").await;
+    let refresh = tokens["refresh_token"]
+        .as_str()
+        .expect("offline_access returns a refresh token")
+        .to_owned();
+    let code = authorization_code_for(server, &session, PLAIN_REQUEST)
+        .await
+        .expect("an enabled user's session gets a code");
+    LiveCredentials {
+        alice,
+        bob,
+        passkey,
+        session,
+        code,
+        refresh,
+    }
+}
+
+/// An enabled administrator's current and legacy tokens work at the admin API and at userinfo. A
+/// disabled administrator's tokens of both kinds are refused at both, at once.
+async fn disabled_administrator_tokens_are_refused(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (alice, carol, mut passkey) = administrator_setup(&server).await;
+    let carol_client = signin(&server, &mut passkey).await;
+    let current = bearer_header(&token_response(&server, &carol_client, ADMIN_REQUEST).await);
+    let legacy = legacy_bearer(&server, &carol);
+    assert_eq!(
+        admin_and_userinfo(&server, &current).await,
+        (StatusCode::OK, StatusCode::OK),
+        "an enabled administrator's token works"
+    );
+    assert_eq!(
+        admin_and_userinfo(&server, &legacy).await,
+        (StatusCode::OK, StatusCode::OK),
+        "an enabled administrator's legacy token works"
+    );
+
+    set_enabled(&server, &alice, &carol, false).await;
+    assert_eq!(
+        admin_and_userinfo(&server, &current).await,
+        (StatusCode::UNAUTHORIZED, StatusCode::UNAUTHORIZED),
+        "a token issued before the disable is refused at once"
+    );
+    assert_eq!(
+        admin_and_userinfo(&server, &legacy).await,
+        (StatusCode::UNAUTHORIZED, StatusCode::UNAUTHORIZED),
+        "a legacy token of a disabled administrator is refused at once"
+    );
+
+    // The generation alone is not enough: a token that claims the generation the disabled user holds
+    // is refused too, because the enabled flag is checked as well.
+    let held = generation_of(&server, &carol).await;
+    assert_eq!(held, 1, "a disable raises the generation once");
+    let at_held = format!(
+        "Bearer {}",
+        sign_access_token_at_generation(&server, &carol.to_string(), ADMIN_REQUEST, held)
+    );
+    assert_eq!(
+        admin_and_userinfo(&server, &at_held).await,
+        (StatusCode::UNAUTHORIZED, StatusCode::UNAUTHORIZED),
+        "a token claiming the disabled user's generation is refused"
+    );
+}
+
+/// Re-enabling does not revive a token issued before the disable, legacy or current. A sign-in after
+/// the re-enable gets a token that works.
+async fn reenabling_does_not_revive_tokens_from_before_the_disable(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (alice, carol, mut passkey) = administrator_setup(&server).await;
+    let carol_client = signin(&server, &mut passkey).await;
+    let before = bearer_header(&token_response(&server, &carol_client, ADMIN_REQUEST).await);
+    let legacy = legacy_bearer(&server, &carol);
+
+    set_enabled(&server, &alice, &carol, false).await;
+    set_enabled(&server, &alice, &carol, true).await;
+    assert_eq!(
+        admin_and_userinfo(&server, &before).await,
+        (StatusCode::UNAUTHORIZED, StatusCode::UNAUTHORIZED),
+        "a current token from before the disable stays dead after the re-enable"
+    );
+    assert_eq!(
+        admin_and_userinfo(&server, &legacy).await,
+        (StatusCode::UNAUTHORIZED, StatusCode::UNAUTHORIZED),
+        "a legacy token from before the disable stays dead after the re-enable"
+    );
+
+    let fresh_client = signin(&server, &mut passkey).await;
+    let fresh = bearer_header(&token_response(&server, &fresh_client, ADMIN_REQUEST).await);
+    assert_eq!(
+        admin_and_userinfo(&server, &fresh).await,
+        (StatusCode::OK, StatusCode::OK),
+        "a sign-in after the re-enable gets a working token"
+    );
+}
+
+/// A token claiming a generation its user does not hold is refused. The generation the user holds
+/// is accepted.
+async fn a_token_claiming_a_generation_its_user_does_not_hold_is_refused(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (_alice, carol, _passkey) = administrator_setup(&server).await;
+    let subject = carol.to_string();
+    let held = format!(
+        "Bearer {}",
+        sign_access_token_at_generation(&server, &subject, ADMIN_REQUEST, 0)
+    );
+    let ahead = format!(
+        "Bearer {}",
+        sign_access_token_at_generation(&server, &subject, ADMIN_REQUEST, 1)
+    );
+    assert_eq!(
+        admin_and_userinfo(&server, &held).await,
+        (StatusCode::OK, StatusCode::OK),
+        "generation 0 is the generation carol holds"
+    );
+    assert_eq!(
+        admin_and_userinfo(&server, &ahead).await,
+        (StatusCode::UNAUTHORIZED, StatusCode::UNAUTHORIZED),
+        "generation 1 is not the generation carol holds"
+    );
+}
+
+/// A disabled user's authorization code and refresh token are refused at `/token`, and its passkey
+/// no longer starts a session.
+async fn a_disabled_users_code_and_refresh_token_are_refused(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let mut live = live_credentials(&server).await;
+    set_enabled(&server, &live.alice, &live.bob, false).await;
+
+    assert_invalid_grant(
+        &exchange_code(&server, &live.code).await,
+        "a code issued before the disable",
+    );
+    assert_invalid_grant(
+        &exchange_refresh(&server, &live.refresh).await,
+        "a refresh token issued before the disable",
+    );
+    assert!(
+        authorization_code_for(&server, &live.session, PLAIN_REQUEST)
+            .await
+            .is_none(),
+        "a session from before the disable gets no code"
+    );
+    let (session, status, body) =
+        signin_attempt(&server, &mut live.passkey, "/", UserHandle::Owner).await;
+    assert_ne!(
+        status,
+        StatusCode::OK,
+        "a disabled user's passkey does not sign in: {body}"
+    );
+    assert!(
+        authorization_code_for(&server, &session, PLAIN_REQUEST)
+            .await
+            .is_none(),
+        "a refused sign-in gives no session"
+    );
+}
+
+/// Re-enabling a user does not revive its code, refresh token or session from before the disable. A
+/// new sign-in still works.
+async fn reenabling_does_not_revive_a_code_refresh_token_or_session(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let mut live = live_credentials(&server).await;
+    set_enabled(&server, &live.alice, &live.bob, false).await;
+    set_enabled(&server, &live.alice, &live.bob, true).await;
+
+    assert_invalid_grant(
+        &exchange_code(&server, &live.code).await,
+        "a code issued before the disable",
+    );
+    assert_invalid_grant(
+        &exchange_refresh(&server, &live.refresh).await,
+        "a refresh token issued before the disable",
+    );
+    assert!(
+        authorization_code_for(&server, &live.session, PLAIN_REQUEST)
+            .await
+            .is_none(),
+        "a session from before the disable stays dead"
+    );
+    let fresh = signin(&server, &mut live.passkey).await;
+    assert!(
+        authorization_code_for(&server, &fresh, PLAIN_REQUEST)
+            .await
+            .is_some(),
+        "a sign-in after the re-enable gets a code"
+    );
+}
+
+/// A disabled user's enrollment link and reset link both stop working: each start is refused as
+/// gone, and neither is spent.
+async fn disabled_users_enrollment_and_reset_links_cannot_complete(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (alice, alice_auth) = alice_setup(&server).await;
+    let created = create_user(&server, &alice_auth, json!({"username": "carol"})).await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let carol = UserId(
+        serde_json::from_value(created.body["user"]["id"].clone()).expect("carol's user ID"),
+    );
+    let enrollment = created.body["enrollment_url"]
+        .as_str()
+        .expect("the response carries enrollment_url")
+        .to_owned();
+    let (dave, _passkey) = enrolled_user(&server, &alice_auth, "dave").await;
+    let reset = admin_reset(&server, &alice_auth, &dave.to_string()).await;
+    assert_eq!(reset.status, StatusCode::CREATED, "{}", reset.body);
+    let reset_link = reset.body["reset_url"]
+        .as_str()
+        .expect("the response carries reset_url")
+        .to_owned();
+
+    set_enabled(&server, &alice, &carol, false).await;
+    set_enabled(&server, &alice, &dave, false).await;
+
+    let (status, body) = post_json(
+        &plain_client(),
+        &server,
+        "/enroll/passkey/start",
+        json!({ "token": reset_token(&enrollment) }),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::GONE,
+        "a disabled user's enrollment link: {body}"
+    );
+    let (status, body) = post_json(
+        &plain_client(),
+        &server,
+        "/reset/passkey/start",
+        json!({ "token": reset_token(&reset_link) }),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::GONE,
+        "a disabled user's reset link: {body}"
+    );
+}
+
+/// An administrator removed from `hatid-admins` cannot mutate, and her token's administrator
+/// status follows the store, not the token. Her userinfo still answers, because she is an enabled
+/// user.
+async fn a_demoted_administrators_token_cannot_mutate(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (alice, carol, mut passkey) = administrator_setup(&server).await;
+    let carol_client = signin(&server, &mut passkey).await;
+    let carol_auth = bearer_header(&token_response(&server, &carol_client, ADMIN_REQUEST).await);
+
+    set_admin(&server, &alice, &carol, false).await;
+    let created = create_user(&server, &carol_auth, json!({"username": "dave"})).await;
+    assert_eq!(created.status, StatusCode::FORBIDDEN, "{}", created.body);
+    assert_eq!(
+        admin_and_userinfo(&server, &carol_auth).await,
+        (StatusCode::FORBIDDEN, StatusCode::OK),
+        "a demoted administrator's token is no longer an admin token"
+    );
+    assert!(
+        !usernames(&server).await.contains(&"dave".to_owned()),
+        "a refused create writes nothing"
+    );
+}
+
+/// Userinfo's `groups` claim reads current membership, so it follows a membership change that happens
+/// after the token was issued.
+async fn userinfo_groups_follow_current_membership(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (alice, carol, mut passkey) = administrator_setup(&server).await;
+    let carol_client = signin(&server, &mut passkey).await;
+    let carol_auth = bearer_header(&token_response(&server, &carol_client, ADMIN_REQUEST).await);
+    let before = userinfo(&server, &carol_auth).await;
+    assert_eq!(before.status, StatusCode::OK, "{}", before.body);
+    assert!(
+        lists_admins_group(&before),
+        "carol is in hatid-admins: {}",
+        before.body
+    );
+
+    set_admin(&server, &alice, &carol, false).await;
+    let after = userinfo(&server, &carol_auth).await;
+    assert_eq!(after.status, StatusCode::OK, "{}", after.body);
+    assert!(
+        !lists_admins_group(&after),
+        "userinfo reads the membership as it is now: {}",
+        after.body
+    );
+}
+
+/// The claims of the ID token in a token response. The test has just received the token from the
+/// server, so the payload is read without verifying the signature again.
+fn id_token_claims(tokens: &Value) -> Value {
+    let token = tokens["id_token"]
+        .as_str()
+        .expect("the response carries an id_token");
+    let payload = token.split('.').nth(1).expect("a JWT has a payload");
+    let bytes = URL_SAFE_NO_PAD
+        .decode(payload)
+        .expect("the payload is base64url");
+    serde_json::from_slice(&bytes).expect("the payload is JSON")
+}
+
+/// Whether the `groups` claim of a token response's ID token names `hatid-admins`.
+fn id_token_lists_admins(tokens: &Value) -> bool {
+    id_token_claims(tokens)["groups"]
+        .as_array()
+        .is_some_and(|groups| groups.iter().any(|group| group == ADMINS_GROUP))
+}
+
+/// The ID token from a fresh sign-in and from a refresh grant carry the groups the user holds when
+/// the token is issued. A membership change therefore shows on the next sign-in and the next
+/// refresh, and not before.
+async fn fresh_id_tokens_and_refreshes_carry_the_current_groups(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (alice, carol, mut passkey) = administrator_setup(&server).await;
+    let scope = "openid profile groups offline_access hatid:admin";
+    let carol_client = signin(&server, &mut passkey).await;
+    let first = token_response(&server, &carol_client, scope).await;
+    assert!(
+        id_token_lists_admins(&first),
+        "carol is in hatid-admins at her first sign-in: {}",
+        id_token_claims(&first)
+    );
+    let refresh = first["refresh_token"]
+        .as_str()
+        .expect("offline_access gives a refresh token")
+        .to_owned();
+
+    set_admin(&server, &alice, &carol, false).await;
+
+    let refreshed = exchange_refresh(&server, &refresh).await;
+    assert_eq!(refreshed.status, StatusCode::OK, "{}", refreshed.body);
+    assert!(
+        !id_token_lists_admins(&refreshed.body),
+        "a refresh after the removal carries the current groups: {}",
+        id_token_claims(&refreshed.body)
+    );
+
+    let fresh_client = signin(&server, &mut passkey).await;
+    let fresh = token_response(&server, &fresh_client, scope).await;
+    let claims = id_token_claims(&fresh);
+    assert!(
+        !id_token_lists_admins(&fresh),
+        "a sign-in after the removal carries the current groups: {claims}"
+    );
+    assert_eq!(claims["sub"], json!(carol.to_string()));
+    assert_eq!(claims["aud"], json!(CLI_CLIENT_ID));
+
+    set_admin(&server, &alice, &carol, true).await;
+    let readded_client = signin(&server, &mut passkey).await;
+    let readded = token_response(&server, &readded_client, scope).await;
+    assert!(
+        id_token_lists_admins(&readded),
+        "a sign-in after the re-add carries hatid-admins: {}",
+        id_token_claims(&readded)
+    );
+}
+
 macro_rules! on_both_backends {
     ($($case:ident),+ $(,)?) => {
         mod sqlite {
@@ -971,4 +1634,13 @@ on_both_backends!(
     a_reissued_admin_reset_link_replaces_the_earlier_one,
     reset_refuses_a_malformed_or_unknown_user,
     reset_requires_an_administrator,
+    disabled_administrator_tokens_are_refused,
+    reenabling_does_not_revive_tokens_from_before_the_disable,
+    a_token_claiming_a_generation_its_user_does_not_hold_is_refused,
+    a_disabled_users_code_and_refresh_token_are_refused,
+    reenabling_does_not_revive_a_code_refresh_token_or_session,
+    disabled_users_enrollment_and_reset_links_cannot_complete,
+    a_demoted_administrators_token_cannot_mutate,
+    userinfo_groups_follow_current_membership,
+    fresh_id_tokens_and_refreshes_carry_the_current_groups,
 );

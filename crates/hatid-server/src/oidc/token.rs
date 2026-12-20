@@ -448,13 +448,20 @@ async fn refresh_token(
     Ok(issued.response)
 }
 
+/// The user a grant is for, as the token endpoint reads it before it signs anything. A disabled user
+/// gets no tokens, and is refused as an unknown grant. The store refuses the same grant under its own
+/// lock when it spends it, so this read only keeps the refusal before any token is signed.
 async fn load_user(state: &AppState, user_id: &UserId) -> Result<UserRow, Failure> {
-    state
+    let user = state
         .store
         .get_user(&state.tenant.id, user_id)
         .await
         .map_err(Failure::server)?
-        .ok_or_else(Failure::invalid_grant)
+        .ok_or_else(Failure::invalid_grant)?;
+    if !user.enabled {
+        return Err(Failure::invalid_grant());
+    }
+    Ok(user)
 }
 
 /// The audit event for a token issue: the user, and the client that asked.
@@ -509,6 +516,9 @@ async fn build_tokens(
         scope: scope.to_owned(),
         client_id: client.id.clone(),
         jti: Uuid::new_v4().to_string(),
+        // Read from the user row this request loaded. A disable after that read leaves the token with a
+        // generation that is no longer current, so it fails at the server, as it should.
+        access_generation: user.access_generation,
     };
     let access_token = state.keyring.sign(&access).map_err(Failure::server)?;
 

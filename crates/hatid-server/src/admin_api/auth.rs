@@ -2,9 +2,9 @@
 //!
 //! [`AdminPrincipal`] is the extractor every admin route takes. It accepts exactly one
 //! `Authorization: Bearer` credential and verifies it as an access token of this issuer. It then
-//! requires the subject to be a user of the tenant, the token to carry `hatid:admin`, and the user to
-//! be a current member of `hatid-admins`. The last check reads the database, so a claim alone never
-//! grants access.
+//! requires the subject to be a user of the tenant who is enabled and still at the token's access
+//! generation, the token to carry `hatid:admin`, and the user to be a current member of
+//! `hatid-admins`. The last checks read the database, so a claim alone never grants access.
 
 use axum::Json;
 use axum::extract::{FromRequestParts, State};
@@ -15,13 +15,18 @@ use uuid::Uuid;
 
 use super::{Failure, users};
 use crate::AppState;
-use crate::oidc::{AccessClaims, has_scope};
+use crate::oidc::{AccessClaims, access_is_current, has_scope};
+use crate::store::AdminAuthority;
 
 /// The administrator behind an admin API request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdminPrincipal {
     /// The administrator's user ID.
     pub user_id: UserId,
+    /// The authority the request acts with. It is taken from the verified token, and the check above
+    /// has matched its generation to the user's current one, so a mutation that carries it is refused
+    /// by the store once the administrator has been disabled or demoted.
+    pub authority: AdminAuthority,
 }
 
 impl FromRequestParts<AppState> for AdminPrincipal {
@@ -38,14 +43,18 @@ impl FromRequestParts<AppState> for AdminPrincipal {
         let subject = Uuid::parse_str(&claims.sub).map_err(|_| Failure::unauthorized())?;
         let user_id = UserId(subject);
 
-        // The subject must be a user of this tenant. A token for an unknown subject is unauthorized,
-        // whatever its scope says.
-        state
+        // The subject must be a user of this tenant who is enabled and still at the token's generation.
+        // A token for an unknown subject, a disabled user, or a token from before a disable is
+        // unauthorized, whatever its scope says.
+        let user = state
             .store
             .get_user(&state.tenant.id, &user_id)
             .await
             .map_err(Failure::internal)?
             .ok_or_else(Failure::unauthorized)?;
+        if !access_is_current(&claims, &user) {
+            return Err(Failure::unauthorized());
+        }
 
         if !has_scope(&claims.scope, ADMIN_SCOPE) {
             return Err(Failure::forbidden());
@@ -58,7 +67,11 @@ impl FromRequestParts<AppState> for AdminPrincipal {
         if !is_admin {
             return Err(Failure::forbidden());
         }
-        Ok(Self { user_id })
+        let authority = AdminAuthority {
+            admin: user_id.clone(),
+            access_generation: claims.access_generation,
+        };
+        Ok(Self { user_id, authority })
     }
 }
 
