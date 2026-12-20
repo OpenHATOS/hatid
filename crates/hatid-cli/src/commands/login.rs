@@ -358,13 +358,12 @@ mod tests {
         panic!("a store was opened before the state directory was synced")
     }
 
-    /// A first login whose state directory cannot be synced fails in the state lock, before any
-    /// store is opened or the journal or configuration is written. The directory is made unreadable
-    /// after it exists, so the sync is a real failure. Root can read any directory, so the case is
-    /// skipped for root.
+    /// A first login whose state directory would be made under a parent that cannot be read fails in
+    /// the state lock, before the directory is made, and so before any store is opened or the journal
+    /// or configuration is written. Root can read any directory, so the case is skipped for root.
     #[cfg(unix)]
     #[test]
-    fn a_login_whose_state_directory_cannot_be_synced_stores_nothing() {
+    fn a_login_under_an_unreadable_parent_makes_nothing_and_stores_nothing() {
         use std::os::unix::fs::PermissionsExt;
         if rustix::process::geteuid().is_root() {
             eprintln!("skipped: root can read a directory without read permission");
@@ -392,7 +391,8 @@ mod tests {
         let Err(Failure::Error(text)) = result else {
             panic!("the login fails before it stores anything")
         };
-        assert!(text.contains("cannot sync"), "{text}");
+        assert!(text.contains("cannot create"), "{text}");
+        assert!(!hatid_dir.exists(), "the directory is not made");
         assert!(
             !profile::config_file(&hatid_dir).exists(),
             "no configuration is written"

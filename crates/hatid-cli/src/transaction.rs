@@ -1326,8 +1326,9 @@ mod tests {
     }
 
     /// Names that differ only in non-UTF-8 bytes are distinct directories, and never share an
-    /// identity, even though they are the same after a lossy UTF-8 conversion.
-    #[cfg(unix)]
+    /// identity, even though they are the same after a lossy UTF-8 conversion. macOS (APFS) rejects
+    /// names that are not valid UTF-8, so the test runs on Unix systems other than macOS only.
+    #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn non_utf8_names_that_differ_only_in_bytes_never_share_an_identity() {
         use std::os::unix::ffi::OsStrExt;
