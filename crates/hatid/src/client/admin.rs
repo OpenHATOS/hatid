@@ -9,7 +9,7 @@ use url::Url;
 
 use crate::admin::{ApiError, CreateUserRequest, CreateUserResponse, User, WhoAmI};
 
-use super::{ClientError, HttpClients, http_client, join_path};
+use super::{ClientError, HttpClients, http_client, is_loopback, join_path, unsafe_url};
 
 /// Calls the admin API at `server` with one bearer access token.
 ///
@@ -96,6 +96,12 @@ impl AdminClient {
         segments: &[&str],
     ) -> Result<reqwest::RequestBuilder, ClientError> {
         let url = join_path(&self.server, "server URL", segments)?;
+        if url.scheme() != "https" && !(url.scheme() == "http" && is_loopback(&url)) {
+            return Err(unsafe_url(
+                "server URL",
+                "the scheme must be https, or http on a loopback host",
+            ));
+        }
         let http = self.clients()?.for_url(&url);
         Ok(http.request(method, url).bearer_auth(&self.access_token))
     }

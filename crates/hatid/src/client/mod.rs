@@ -76,13 +76,23 @@ fn http_client() -> Result<HttpClients, reqwest::Error> {
     })
 }
 
-/// Whether `url` names this machine: `localhost`, or an address in a loopback range. Such a URL is
-/// reached directly. A forward proxy cannot reach it, and must not see the credentials it carries.
-fn is_loopback(url: &Url) -> bool {
+/// Whether `url` names this machine: `localhost` (with or without one trailing dot), an IPv4
+/// address in `127.0.0.0/8`, `::1`, or an IPv4-mapped form of one of those such as
+/// `::ffff:127.0.0.1`. Such a URL is reached directly. A forward proxy cannot reach it, and must
+/// not see the credentials it carries. Other names, including ones that merely contain
+/// `localhost`, are not loopback.
+pub(crate) fn is_loopback(url: &Url) -> bool {
     match url.host() {
-        Some(url::Host::Domain(domain)) => domain == "localhost",
+        Some(url::Host::Domain(domain)) => {
+            domain.strip_suffix('.').unwrap_or(domain) == "localhost"
+        }
         Some(url::Host::Ipv4(address)) => address.is_loopback(),
-        Some(url::Host::Ipv6(address)) => address.is_loopback(),
+        Some(url::Host::Ipv6(address)) => {
+            address.is_loopback()
+                || address
+                    .to_ipv4_mapped()
+                    .is_some_and(|mapped| mapped.is_loopback())
+        }
         None => false,
     }
 }
@@ -366,6 +376,53 @@ mod tests {
         )
         .expect("a joined URL");
         assert_eq!(without.as_str(), "http://localhost:8080/api/v1/whoami");
+    }
+
+    #[test]
+    fn loopback_classification_covers_localhost_forms_and_mapped_addresses() {
+        for loopback in [
+            "https://localhost/",
+            "https://localhost./",
+            "http://localhost:8080/",
+            "https://127.0.0.1/",
+            "https://127.5.6.7/",
+            "https://[::1]/",
+            "https://[::ffff:127.0.0.1]/",
+            "http://[::ffff:127.0.0.1]:8080/",
+        ] {
+            assert!(is_loopback(&url(loopback)), "{loopback}");
+        }
+        for remote in [
+            "https://localhost.example.test/",
+            "https://evil-localhost/",
+            "https://localhost..example.test/",
+            "https://localhost../",
+            "https://id.example.test/",
+            "https://10.0.0.1/",
+            "https://[::ffff:10.0.0.1]/",
+            "https://[::ffff:8.8.8.8]/",
+            "https://[2001:db8::1]/",
+        ] {
+            assert!(!is_loopback(&url(remote)), "{remote}");
+        }
+    }
+
+    #[test]
+    fn accepted_plain_http_hosts_are_unchanged_by_the_loopback_classification() {
+        // The plain-http set stays exact: a trailing dot or a mapped address is refused as before.
+        for refused in [
+            "http://localhost./",
+            "http://[::ffff:127.0.0.1]/",
+            "http://127.0.0.2/",
+        ] {
+            assert!(
+                matches!(
+                    check_base(&url(refused), "test URL"),
+                    Err(ClientError::UnsafeUrl { .. })
+                ),
+                "{refused}"
+            );
+        }
     }
 
     #[test]
