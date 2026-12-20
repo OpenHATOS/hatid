@@ -5,9 +5,9 @@
 //! The server's output is discarded: a first start prints a setup link, and the master key must
 //! never reach test output.
 //!
-//! The database file is pre-created here on purpose. Whether SQLite creates `hatid.db` inside the
-//! data directory under the umask is a separate issue, #35 (blocked by #3), so this PR does not
-//! change it.
+//! Most tests here pre-create the database file, so the umask does not decide whether SQLite can
+//! open it. The tests whose name says "default database" use the default SQLite URL instead: the
+//! server creates `hatid.db` in the data directory itself, and it must be owner-only.
 
 #![cfg(unix)]
 
@@ -105,6 +105,21 @@ impl Setup {
         Self {
             data_dir,
             addr: self.addr,
+            env,
+        }
+    }
+
+    /// Settings with no database URL, so the server uses the default `data_dir/hatid.db`.
+    fn default_database(data_dir: PathBuf) -> Self {
+        let addr = free_addr();
+        let env = vec![
+            ("HATID_DATA_DIR", data_dir.display().to_string()),
+            ("HATID_LISTEN", addr.to_string()),
+            ("HATID_ISSUER", format!("http://localhost:{}", addr.port())),
+        ];
+        Self {
+            data_dir,
+            addr,
             env,
         }
     }
@@ -427,4 +442,120 @@ fn startup_through_a_missing_component_then_an_existing_symlink_follows_the_link
     wait_listening(&mut server, setup.addr).expect("startup follows the symlink after ..");
     assert_eq!(mode_of(&target.join("data")), 0o700);
     assert_eq!(mode_of(&target.join("data").join("master.key")), 0o600);
+}
+
+/// The two ways the master key can be supplied. `None` keeps the key file in the data directory.
+const KEY_SOURCES: [Option<&str>; 2] = [None, Some("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")];
+
+/// Every file of the default database, and its SQLite sidecars, that exists now, is owner-only.
+fn assert_default_database_owner_only(data_dir: &Path, context: &str) {
+    for name in [
+        "hatid.db",
+        "hatid.db-wal",
+        "hatid.db-shm",
+        "hatid.db-journal",
+    ] {
+        let path = data_dir.join(name);
+        if path.exists() {
+            assert_eq!(mode_of(&path), 0o600, "{context}: {name} is owner-only");
+        }
+    }
+    assert!(
+        data_dir.join("hatid.db").exists(),
+        "{context}: the default database was created"
+    );
+}
+
+/// The default database is created in the data directory under restrictive and ordinary umasks,
+/// with either key source. The server then serves, and a restart, which opens the same file again,
+/// also serves.
+#[test]
+fn serve_creates_an_owner_only_default_database_under_every_umask_and_key_source() {
+    for umask in ["0777", "0477", "0277", "0000", "0022"] {
+        for key in KEY_SOURCES {
+            let root = tempfile::tempdir().expect("temp dir");
+            let data_dir = root.path().join("a").join("data");
+            let setup = Setup::default_database(data_dir.clone());
+            let setup = match key {
+                Some(key) => setup.with_env_key(key),
+                None => setup,
+            };
+            let context = format!("umask {umask}, env key {}", key.is_some());
+
+            let mut first = setup.start(umask, &[]);
+            wait_listening(&mut first, setup.addr)
+                .unwrap_or_else(|status| panic!("{context}: serve exited with {status}"));
+            assert_default_database_owner_only(&data_dir, &context);
+            drop(first);
+
+            let mut second = setup.start(umask, &[]);
+            wait_listening(&mut second, setup.addr)
+                .unwrap_or_else(|status| panic!("{context}: restart exited with {status}"));
+            assert_default_database_owner_only(&data_dir, &context);
+        }
+    }
+}
+
+/// `setup-link` on a fresh data directory creates the default database before it stops for lack of
+/// a tenant. The database is owner-only, whatever the umask.
+#[test]
+fn setup_link_on_a_fresh_data_dir_creates_an_owner_only_default_database() {
+    for umask in ["0777", "0022"] {
+        let root = tempfile::tempdir().expect("temp dir");
+        let data_dir = root.path().join("a").join("data");
+        let setup = Setup::default_database(data_dir.clone());
+        let stderr_file = fs::File::create(root.path().join("stderr.txt")).expect("stderr file");
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c")
+            .arg("umask \"$1\" && shift && exec \"$0\" \"$@\"")
+            .arg(BIN)
+            .arg(umask)
+            .arg("setup-link")
+            .env_clear()
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(stderr_file);
+        for (name, value) in &setup.env {
+            cmd.env(name, value);
+        }
+        let mut child = Server(cmd.spawn().expect("start setup-link"));
+        let status = wait_exit(&mut child);
+        drop(child);
+        assert!(!status.success(), "umask {umask}: no tenant to link yet");
+        let stderr = fs::read_to_string(root.path().join("stderr.txt")).expect("stderr");
+        assert!(
+            stderr.contains("no default tenant exists"),
+            "umask {umask}: stderr did not name the bootstrap step"
+        );
+        assert_default_database_owner_only(&data_dir, &format!("umask {umask}"));
+    }
+}
+
+/// After a bootstrap through the default database, `setup-link` opens the same file and succeeds,
+/// under restrictive and ordinary umasks and with either key source.
+#[test]
+fn setup_link_after_bootstrap_with_the_default_database_succeeds_under_every_key_source() {
+    for umask in ["0777", "0022"] {
+        for key in KEY_SOURCES {
+            let root = tempfile::tempdir().expect("temp dir");
+            let data_dir = root.path().join("a").join("b").join("data");
+            let setup = Setup::default_database(data_dir.clone());
+            let setup = match key {
+                Some(key) => setup.with_env_key(key),
+                None => setup,
+            };
+            let context = format!("umask {umask}, env key {}", key.is_some());
+            let mut server = setup.start(umask, &[]);
+            wait_listening(&mut server, setup.addr)
+                .unwrap_or_else(|status| panic!("{context}: bootstrap exited with {status}"));
+            drop(server);
+            let mut link = setup.start(umask, &["setup-link"]);
+            let status = wait_exit(&mut link);
+            assert!(
+                status.success(),
+                "{context}: setup-link exits with {status}"
+            );
+            assert_default_database_owner_only(&data_dir, &context);
+        }
+    }
 }

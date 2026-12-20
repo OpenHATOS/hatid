@@ -12,6 +12,8 @@ use time::macros::format_description;
 use time::{OffsetDateTime, UtcOffset};
 use uuid::Uuid;
 
+#[cfg(unix)]
+use super::sqlite_file;
 use super::{
     AuditEvent, AuditRow, AuthCodeRow, BootstrapCompletion, CREDENTIAL_REGISTERED, CeremonyRow,
     ClientRow, CodeBinding, NewUser, PasskeyRow, RefreshTokenRow, SecretHash, SessionRow,
@@ -29,9 +31,12 @@ pub(super) struct SqliteStore {
 
 impl SqliteStore {
     /// Opens the database named by a `sqlite:` URL, creating the file if the URL asks for it,
-    /// and runs the migrations.
+    /// and runs the migrations. On Unix, a new file is owner-only whatever the umask (see
+    /// [`sqlite_file`]).
     pub(super) async fn open(url: &str) -> Result<Self, StoreError> {
         let options = SqliteConnectOptions::from_str(url)?.foreign_keys(true);
+        #[cfg(unix)]
+        let options = sqlite_file::create_private(options)?;
         let pool = SqlitePoolOptions::new().connect_with(options).await?;
         Self::migrated(pool).await
     }

@@ -7,6 +7,8 @@
 
 mod postgres;
 mod sqlite;
+#[cfg(unix)]
+mod sqlite_file;
 
 #[cfg(test)]
 mod contract_tests;
