@@ -414,7 +414,10 @@ async fn refresh_token(
         .await
         .map_err(Failure::server)?;
     if rotated.is_none() {
-        // Another request rotated the token first, or it was revoked meanwhile. No tokens are sent.
+        // Another request rotated the presented token first. The store then treats this presentation
+        // as a replay and revokes the whole family, including the successor the winning request
+        // stored; it does the same for a rotated token that is presented again later. A token revoked
+        // some other way is not a replay and leaves the family alone. Either way no tokens are sent.
         return Err(Failure::invalid_grant());
     }
     Ok(issued.response)

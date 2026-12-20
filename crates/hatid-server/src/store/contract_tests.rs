@@ -2829,6 +2829,68 @@ async fn seed_legacy_rows_pg(conn: &mut PgConnection, tenant: Uuid, user: Uuid) 
     }
 }
 
+/// A binary from before `family_id` inserts refresh rows without it. On a migrated database that
+/// insert must fail and store nothing, and so must an update that blanks a family.
+#[tokio::test]
+async fn postgres_old_writer_cannot_store_a_refresh_row_without_a_family() {
+    let Ok(url) = std::env::var("HATID_TEST_POSTGRES_URL") else {
+        eprintln!("skipping PostgreSQL old-writer test: HATID_TEST_POSTGRES_URL is not set");
+        return;
+    };
+    let schema = create_postgres_schema(&url).await;
+    let options = PgConnectOptions::from_str(&url)
+        .expect("valid test PostgreSQL URL")
+        .options([("search_path", schema.as_str())]);
+    let tenant = Uuid::new_v4();
+    let user = Uuid::new_v4();
+    {
+        let pool = sqlx::PgPool::connect_with(options.clone())
+            .await
+            .expect("connect");
+        sqlx::migrate!("migrations/postgres")
+            .run_to(3, &pool)
+            .await
+            .expect("migrate to version 3");
+        let mut conn = pool.acquire().await.expect("acquire");
+        seed_legacy_rows_pg(&mut conn, tenant, user).await;
+        drop(conn);
+        pool.close().await;
+    }
+    let store = super::postgres::PgStore::connect_with(options.clone())
+        .await
+        .expect("migrate to version 4");
+    drop(store);
+    let mut conn = PgConnection::connect_with(&options)
+        .await
+        .expect("connection");
+
+    // The column list an old binary uses: no family_id and no rotated_at.
+    let inserted = sqlx::query(
+        "INSERT INTO refresh_tokens (token_hash, tenant_id, client_id, user_id, scope, \
+         auth_time, expires_at, revoked_at) VALUES ('old-writer', $1, 'hatid-cli', $2, \
+         'openid', now(), now() + interval '1 day', NULL)",
+    )
+    .bind(tenant)
+    .bind(user)
+    .execute(&mut conn)
+    .await;
+    let err = inserted.expect_err("an old writer's insert must be rejected");
+    assert!(err.to_string().contains("family_id"), "{err}");
+    let stored: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM refresh_tokens WHERE token_hash = 'old-writer'")
+            .fetch_one(&mut conn)
+            .await
+            .expect("count the old writer's row");
+    assert_eq!(stored, 0, "the rejected insert persists nothing");
+
+    let blanked = sqlx::query("UPDATE refresh_tokens SET family_id = '' WHERE token_hash = $1")
+        .bind(hash_secret("legacy-1").as_str().to_owned())
+        .execute(&mut conn)
+        .await;
+    let err = blanked.expect_err("a family cannot be blanked");
+    assert!(err.to_string().contains("family_id"), "{err}");
+}
+
 /// Legacy rows are grouped by their exact tuple, so a PostgreSQL migration of rows that would collide
 /// when joined with a separator stays in separate families, and rotated rows are marked rotated.
 #[tokio::test]

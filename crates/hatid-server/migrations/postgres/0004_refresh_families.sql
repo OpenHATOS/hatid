@@ -15,15 +15,16 @@
 -- other way never triggers family revocation. No code path revoked a token any other way before this
 -- migration, so every legacy row with revoked_at is marked rotated.
 --
--- A binary from before this migration cannot be run against the migrated database: it inserts rows
--- without family_id, and those rows would fall back to the empty default.
+-- Binaries from before this migration. Their refresh-token inserts omit family_id. The column loses
+-- its default below, so such an insert fails the NOT NULL check and stores nothing. The CHECK below
+-- rejects an empty family on any write, so no untracked row can be stored by any writer. Downgrading
+-- to a binary from before this migration is unsupported.
 ALTER TABLE refresh_tokens ADD COLUMN family_id TEXT NOT NULL DEFAULT '';
 ALTER TABLE refresh_tokens ADD COLUMN rotated_at TIMESTAMPTZ;
 
 UPDATE refresh_tokens SET rotated_at = revoked_at WHERE revoked_at IS NOT NULL;
 
--- One pass: the groups are computed once, grouped by the exact tuple, and joined back. The work is
--- linear in the number of rows, not a per-row scan of the table.
+-- One grouped aggregate, joined back to the rows, instead of a subquery run once per row.
 UPDATE refresh_tokens
 SET family_id = 'legacy:' || groups.first_hash
 FROM (
@@ -37,5 +38,6 @@ WHERE groups.tenant_id = refresh_tokens.tenant_id
   AND groups.scope = refresh_tokens.scope
   AND groups.auth_time = refresh_tokens.auth_time;
 ALTER TABLE refresh_tokens ALTER COLUMN family_id DROP DEFAULT;
+ALTER TABLE refresh_tokens ADD CONSTRAINT refresh_tokens_family_id_not_empty CHECK (family_id <> '');
 
 CREATE INDEX IF NOT EXISTS idx_refresh_tokens_family ON refresh_tokens (tenant_id, family_id);

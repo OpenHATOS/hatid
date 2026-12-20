@@ -1938,6 +1938,63 @@ mod refresh_family_tests {
         }
     }
 
+    /// A binary from before `family_id` inserts refresh rows without it. On a migrated database that
+    /// insert must fail and store nothing, and so must an update that blanks a family.
+    #[tokio::test]
+    async fn an_old_writer_cannot_store_a_refresh_row_without_a_family() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let url = file_url(dir.path());
+        let tenant_uuid = Uuid::new_v4();
+        let user_uuid = Uuid::new_v4();
+        {
+            let pool = SqlitePoolOptions::new()
+                .connect(&url)
+                .await
+                .expect("connect");
+            migrator()
+                .run_to(3, &pool)
+                .await
+                .expect("migrate to version 3");
+            seed_legacy_rows(&pool, tenant_uuid, user_uuid).await;
+            pool.close().await;
+        }
+        let store = SqliteStore::open(&url).await.expect("migrate to version 4");
+
+        // The column list an old binary uses: no family_id and no rotated_at.
+        let inserted = sqlx::query(
+            "INSERT INTO refresh_tokens (token_hash, tenant_id, client_id, user_id, scope, \
+             auth_time, expires_at, revoked_at) VALUES ('old-writer', ?1, 'hatid-cli', ?2, \
+             'openid', '2026-01-01T00:00:00.000000000Z', '2099-01-01T00:00:00.000000000Z', NULL)",
+        )
+        .bind(tenant_uuid.to_string())
+        .bind(user_uuid.to_string())
+        .execute(&store.pool)
+        .await;
+        let err = inserted.expect_err("an old writer's insert must be rejected");
+        assert!(err.to_string().contains("family_id"), "{err}");
+        let stored: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM refresh_tokens WHERE token_hash = 'old-writer'",
+        )
+        .fetch_one(&store.pool)
+        .await
+        .expect("count the old writer's row");
+        assert_eq!(stored, 0, "the rejected insert persists nothing");
+
+        let blanked = sqlx::query("UPDATE refresh_tokens SET family_id = '' WHERE token_hash = ?1")
+            .bind(hash_secret("legacy-1").as_str())
+            .execute(&store.pool)
+            .await;
+        let err = blanked.expect_err("a family cannot be blanked");
+        assert!(err.to_string().contains("family_id"), "{err}");
+        let family: String =
+            sqlx::query_scalar("SELECT family_id FROM refresh_tokens WHERE token_hash = ?1")
+                .bind(hash_secret("legacy-1").as_str())
+                .fetch_one(&store.pool)
+                .await
+                .expect("read the family");
+        assert!(family.starts_with("legacy:"), "{family}");
+    }
+
     #[tokio::test]
     async fn legacy_refresh_rows_are_grouped_by_their_exact_tuple() {
         let dir = tempfile::tempdir().expect("temp dir");
