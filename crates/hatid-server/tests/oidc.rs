@@ -1213,7 +1213,8 @@ async fn max_age_is_strict_for_existing_sessions(backend: Backend) {
     assert_eq!(param(&target, "return_to").as_deref(), Some(path.as_str()));
     assert!(param(&target, "code").is_none());
 
-    // Two seconds is over max_age=1 and within max_age=3.
+    // Two seconds is over max_age=1 and well within max_age=30. The wide positive limit keeps the
+    // check clear of scheduling delay; the exact boundaries are covered by the unit tests.
     let aged = session_client_at(&server, now() - Duration::seconds(2)).await;
     let target = authorize_target(&server, &aged, &cli_path_with(&[("max_age", "1")])).await;
     assert_eq!(
@@ -1221,10 +1222,10 @@ async fn max_age_is_strict_for_existing_sessions(backend: Backend) {
         "/signin",
         "a session two seconds old is over max_age=1"
     );
-    let target = authorize_target(&server, &aged, &cli_path_with(&[("max_age", "3")])).await;
+    let target = authorize_target(&server, &aged, &cli_path_with(&[("max_age", "30")])).await;
     assert!(
         param(&target, "code").is_some(),
-        "a session two seconds old is within max_age=3"
+        "a session two seconds old is within max_age=30"
     );
 
     // Three days old, with no limit: the session still authorizes.
@@ -1368,6 +1369,50 @@ async fn unregistered_return_is_not_continued(backend: Backend) {
     assert_eq!(
         redirect, path,
         "a request that fails client validation is not continued"
+    );
+}
+
+/// A sign-in whose continued authorization request fails on the server is a 500 from the finish
+/// request, with no redirect. The client row here cannot be read, which is the lookup failure the
+/// continuation reports. The browser must not be sent back to `/authorize`, where `max_age=0` asks
+/// for another sign-in.
+async fn signin_continuation_server_failure_is_a_500(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (_fresh, mut passkey) = register_admin_with_passkey(&server, "alice").await;
+    register_client(
+        &server,
+        ClientRow {
+            redirect_uris_json: "not json".to_owned(),
+            ..public_client(
+                "broken-redirects",
+                r#"["authorization_code"]"#,
+                r#"["openid"]"#,
+            )
+        },
+    )
+    .await;
+    let path = authorize_path(&[
+        ("response_type", "code"),
+        ("client_id", "broken-redirects"),
+        ("redirect_uri", REDIRECT),
+        ("scope", "openid"),
+        ("state", "xyz"),
+        ("code_challenge", CHALLENGE),
+        ("code_challenge_method", "S256"),
+        ("max_age", "0"),
+    ]);
+    let (_client, status, finished) =
+        signin_attempt(&server, &mut passkey, &path, UserHandle::Owner).await;
+    assert_eq!(
+        status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "a server failure is not a redirect: {finished}"
+    );
+    assert!(
+        finished.get("redirect").is_none(),
+        "no redirect follows a server failure: {finished}"
     );
 }
 
@@ -1538,6 +1583,7 @@ on_both_backends!(
     delayed_continuation_still_authorizes,
     continuation_proof_cannot_be_replayed,
     unregistered_return_is_not_continued,
+    signin_continuation_server_failure_is_a_500,
     prompt_none_reports_login_required,
     max_age_and_prompt_values_are_validated,
     signin_finish_response_is_not_cacheable,

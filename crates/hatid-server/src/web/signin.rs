@@ -97,7 +97,7 @@ pub async fn start(
 /// # Errors
 ///
 /// Returns 410 for an expired ceremony, 401 when the passkey is unknown or fails verification, and
-/// 500 when the store fails.
+/// 500 when the store fails or the sign-in's authorization request cannot be completed.
 pub async fn finish(
     State(state): State<AppState>,
     Json(request): Json<FinishRequest>,
@@ -158,7 +158,7 @@ pub async fn finish(
         auth_time,
     };
     let redirect =
-        match authorize::continue_after_signin(&state, &pending.return_to, just_signed_in).await {
+        match authorize::continue_after_signin(&state, &pending.return_to, just_signed_in).await? {
             Some(location) => location,
             None => pending.return_to,
         };

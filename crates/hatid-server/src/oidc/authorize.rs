@@ -18,7 +18,7 @@ use super::{AUTH_CODE_TTL, found, is_s256_challenge, redirect};
 use crate::AppState;
 use crate::session::{SessionUser, current_user, random_value};
 use crate::store::{AuthCodeRow, ClientRow, SecretHash, now};
-use crate::web::{internal_error, message_page};
+use crate::web::{ApiError, internal_error, message_page};
 
 /// The parameters that may appear at most once. Once the client and redirect URI are trusted, a
 /// repeat is an `invalid_request` redirect.
@@ -105,28 +105,36 @@ pub async fn authorize(
 /// just signed in. `return_to` is the sign-in's checked local path. The result is the redirect the
 /// browser should follow: the client's callback with a code, or the client's error.
 ///
-/// `None` means the path is not an authorization request, or the request fails before any sign-in
-/// is needed. The caller then sends the browser to `return_to`. That is loop-free, because the same
-/// request fails the same way on a GET, before it reaches the session check.
+/// `Ok(None)` means the path is not an authorization request, or the request fails a deterministic
+/// check before any sign-in is needed (an unknown client, an unregistered redirect URI). The caller
+/// then sends the browser to `return_to`. That is loop-free, because the same request fails the same
+/// way on a GET, before it reaches the session check.
+///
+/// `Err` means the server could not complete the request, such as a transient client lookup or store
+/// failure. The browser is not sent to `return_to` then: that would send it to `/authorize` again,
+/// which checks `max_age` anew and can ask for another sign-in.
 pub(crate) async fn continue_after_signin(
     state: &AppState,
     return_to: &str,
     user: SessionUser,
-) -> Option<String> {
+) -> Result<Option<String>, ApiError> {
     let (path, query) = return_to.split_once('?').unwrap_or((return_to, ""));
     if path != "/authorize" {
-        return None;
+        return Ok(None);
     }
     let response = respond(state, query, Who::JustSignedIn(user), return_to).await;
-    if response.status() != StatusCode::FOUND {
-        return None;
+    match response.status() {
+        StatusCode::FOUND => response
+            .headers()
+            .get(header::LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .map(|location| Some(location.to_owned()))
+            .ok_or_else(|| ApiError::internal("an authorization redirect has no Location")),
+        StatusCode::BAD_REQUEST => Ok(None),
+        status => Err(ApiError::internal(format!(
+            "the authorization request failed with status {status} after sign-in"
+        ))),
     }
-    response
-        .headers()
-        .get(header::LOCATION)?
-        .to_str()
-        .ok()
-        .map(str::to_owned)
 }
 
 /// Checks the request and answers it for `who`. `return_to` is where a sign-in sends the browser
