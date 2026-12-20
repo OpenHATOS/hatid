@@ -3294,8 +3294,20 @@ async fn postgres_enrollment_expiry_is_rechecked_after_waiting_for_the_token_loc
     );
 }
 
+/// Polls a pinned future exactly once and reports whether that first poll is pending. A future that
+/// is first polled after the link expired would never show the held lock, so the tests use this to
+/// put the first poll behind it.
+async fn first_poll_is_pending<F: std::future::Future>(future: &mut std::pin::Pin<Box<F>>) -> bool {
+    std::future::poll_fn(|cx| {
+        std::task::Poll::Ready(std::future::Future::poll(future.as_mut(), cx).is_pending())
+    })
+    .await
+}
+
 /// The SQLite counterpart: a write lock held by another connection delays the completion past the
 /// link's expiry. The completion takes the lock first and reads the clock after it, so it refuses.
+/// The completion is pinned and polled once while the lock is held, so its first poll is behind
+/// the lock and the link is still live then.
 #[tokio::test]
 async fn sqlite_enrollment_expiry_is_rechecked_after_waiting_for_the_write_lock() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -3318,27 +3330,27 @@ async fn sqlite_enrollment_expiry_is_rechecked_after_waiting_for_the_write_lock(
         .expect("rival takes the write lock");
     assert_link_live(expires_at, "the completion started behind the write lock");
 
-    let task = {
-        let store = store.clone();
-        let tenant_id = tenant.id.clone();
-        let hash = SecretHash::of(raw);
-        tokio::spawn(async move {
-            store
-                .complete_enrollment(
-                    &tenant_id,
-                    &hash,
-                    enrollment_completion(&carol, "cred-write-wait"),
-                )
-                .await
-        })
-    };
+    let hash = SecretHash::of(raw);
+    let mut completion = Box::pin(store.complete_enrollment(
+        &tenant.id,
+        &hash,
+        enrollment_completion(&carol, "cred-write-wait"),
+    ));
+    assert!(
+        first_poll_is_pending(&mut completion).await,
+        "the completion's first poll must wait behind the rival's write lock"
+    );
+    assert_link_live(
+        expires_at,
+        "the completion's first poll ran behind the write lock",
+    );
     wait_past_expiry(expires_at).await;
     sqlx::query("COMMIT")
         .execute(&mut rival)
         .await
         .expect("rival releases the write lock");
 
-    let outcome = task.await.expect("join").expect("completion");
+    let outcome = completion.await.expect("completion");
     assert!(
         outcome.is_none(),
         "a link that expired while the completion waited for the write lock is not spent"
@@ -3346,7 +3358,8 @@ async fn sqlite_enrollment_expiry_is_rechecked_after_waiting_for_the_write_lock(
 }
 
 /// A link that expires while `peek_enrollment` waits for a pool connection is not returned. The
-/// lookup must read the clock after its query returns, not before it waited.
+/// lookup must read the clock after its query returns, not before it waited. The lookup is pinned
+/// and polled once while the only connection is held, so its first poll is behind the hold.
 #[tokio::test]
 async fn sqlite_peek_refuses_a_link_that_expires_while_waiting_for_a_connection() {
     let concrete = Arc::new(
@@ -3359,24 +3372,27 @@ async fn sqlite_peek_refuses_a_link_that_expires_while_waiting_for_a_connection(
     let raw = "held-pool-peek-link";
     let (_carol, expires_at) = enrollment_expiring_soon(&store, &tenant.id, raw).await;
 
-    // The in-memory pool has one connection, so the lookup must wait for this one. The link is
-    // checked live right after the hold, so the lookup starts while the link is unexpired.
+    // The in-memory pool has one connection, so the lookup must wait for this one.
     let hold = concrete
         .pool_for_tests()
         .acquire()
         .await
         .expect("hold the only connection");
     assert_link_live(expires_at, "the lookup started behind the held connection");
-    let task = {
-        let store = store.clone();
-        let tenant_id = tenant.id.clone();
-        let hash = SecretHash::of(raw);
-        tokio::spawn(async move { store.peek_enrollment(&tenant_id, &hash).await })
-    };
+    let hash = SecretHash::of(raw);
+    let mut peek = Box::pin(store.peek_enrollment(&tenant.id, &hash));
+    assert!(
+        first_poll_is_pending(&mut peek).await,
+        "the lookup's first poll must wait for the held connection"
+    );
+    assert_link_live(
+        expires_at,
+        "the lookup's first poll ran behind the held connection",
+    );
     wait_past_expiry(expires_at).await;
     drop(hold);
 
-    let outcome = task.await.expect("join").expect("peek the link");
+    let outcome = peek.await.expect("peek the link");
     assert!(
         outcome.is_none(),
         "a link that expired while the lookup waited for a connection is not returned"
