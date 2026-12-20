@@ -245,6 +245,12 @@ pub enum ClientError {
         "owner-only file permissions are not available on this platform, so tokens cannot be saved to a file here"
     )]
     PermissionsUnavailable,
+    /// The file system read back a mode that is not owner-only (FAT and exFAT mounts report fixed
+    /// modes and ignore chmod), so nothing was saved there.
+    #[error(
+        "the file system at {path} does not keep token files owner-only, so the token was not saved"
+    )]
+    OwnerOnlyNotEnforced { path: String },
     /// No native credential store exists on this platform, so the keyring is not used.
     #[error("no OS credential store is available on this platform")]
     KeyringUnsupported,
