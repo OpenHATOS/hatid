@@ -2237,6 +2237,85 @@ impl Store for PgStore {
         Ok(())
     }
 
+    async fn create_user_with_enrollment_for_admin(
+        &self,
+        tenant: &TenantId,
+        id: UserId,
+        user: NewUser,
+        enrollment: super::NewEnrollment,
+        _admin: &super::AdminAuthority,
+        audit: AuditEvent,
+    ) -> Result<UserRow, StoreError> {
+        self.create_user_with_enrollment(tenant, id, user, enrollment, audit)
+            .await
+    }
+
+    async fn issue_enrollment_for_admin(
+        &self,
+        tenant: &TenantId,
+        user: &UserId,
+        enrollment: super::NewEnrollment,
+        _admin: &super::AdminAuthority,
+        audit: AuditEvent,
+    ) -> Result<super::EnrollmentIssue, StoreError> {
+        self.issue_enrollment(tenant, user, enrollment, audit).await
+    }
+
+    async fn issue_reset_for_admin(
+        &self,
+        tenant: &TenantId,
+        user: &UserId,
+        reset: super::NewEnrollment,
+        _admin: &super::AdminAuthority,
+        audit: AuditEvent,
+    ) -> Result<super::ResetIssue, StoreError> {
+        self.issue_reset(tenant, user, reset, audit).await
+    }
+
+    async fn create_client_audited_for_admin(
+        &self,
+        tenant: &TenantId,
+        client: ClientRow,
+        _admin: &super::AdminAuthority,
+        audit: AuditEvent,
+    ) -> Result<(), StoreError> {
+        self.create_client_audited(tenant, client, audit).await
+    }
+
+    async fn update_client_audited_for_admin(
+        &self,
+        tenant: &TenantId,
+        client_id: &str,
+        patch: ClientPatch,
+        _admin: &super::AdminAuthority,
+        audit: AuditEvent,
+    ) -> Result<ClientRow, StoreError> {
+        self.update_client_audited(tenant, client_id, patch, audit)
+            .await
+    }
+
+    async fn rotate_client_secret_audited_for_admin(
+        &self,
+        tenant: &TenantId,
+        client_id: &str,
+        secret_hash: &SecretHash,
+        _admin: &super::AdminAuthority,
+        audit: AuditEvent,
+    ) -> Result<ClientRow, StoreError> {
+        self.rotate_client_secret_audited(tenant, client_id, secret_hash, audit)
+            .await
+    }
+
+    async fn delete_client_audited_for_admin(
+        &self,
+        tenant: &TenantId,
+        client_id: &str,
+        _admin: &super::AdminAuthority,
+        audit: AuditEvent,
+    ) -> Result<(), StoreError> {
+        self.delete_client_audited(tenant, client_id, audit).await
+    }
+
     async fn get_client(
         &self,
         tenant: &TenantId,

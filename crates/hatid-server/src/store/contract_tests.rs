@@ -6729,6 +6729,9 @@ macro_rules! contract_cases {
             lifecycle_is_tenant_scoped,
             delete_user_removes_dependents_and_keeps_audit,
             lifecycle_refuses_every_actor_that_is_not_a_current_enabled_administrator,
+            guarded_user_creation_refuses_every_stale_actor,
+            guarded_links_refuse_every_stale_actor,
+            guarded_client_writes_refuse_every_stale_actor,
             user_update_verifies_a_new_address_unless_the_patch_says_otherwise,
             user_update_keeps_verification_while_the_address_is_unchanged,
             user_update_never_verifies_a_blank_address,
@@ -13374,5 +13377,563 @@ async fn postgres_reenable_behind_the_lock_leaves_a_stale_authority_refused() {
         deleted,
         UserDelete::Deleted,
         "carol's current authority still deletes"
+    );
+}
+
+// ---- issue #15 checkpoint 10: administrator authority on the admin routes' mutations ----------------
+
+/// How an acting administrator's authority is wrong when a write reaches the store. The phases run in this
+/// order on one tenant, and each one moves the state on only as far as its own authority needs.
+#[derive(Clone, Copy, Debug)]
+enum StaleActor {
+    AuditNamesSomeoneElse,
+    NotAnAdministrator,
+    UnknownPrincipal,
+    GenerationNotHeld,
+    Disabled,
+    PredatesReenable,
+    Removed,
+}
+
+const STALE_ACTORS: [StaleActor; 7] = [
+    StaleActor::AuditNamesSomeoneElse,
+    StaleActor::NotAnAdministrator,
+    StaleActor::UnknownPrincipal,
+    StaleActor::GenerationNotHeld,
+    StaleActor::Disabled,
+    StaleActor::PredatesReenable,
+    StaleActor::Removed,
+];
+
+/// Two enrolled administrators, `root` and `carol`, a plain user `alice`, and the administrators group.
+struct ActorFixture {
+    tenant: TenantId,
+    root: UserId,
+    carol: UserId,
+    alice: UserId,
+    admins: GroupId,
+}
+
+async fn actor_fixture(store: &DynStore) -> ActorFixture {
+    let (tenant, root, carol) = two_administrators(store).await;
+    let alice = new_user_in(store, &tenant, "alice").await.id;
+    let admins = admins_group(store, &tenant).await;
+    ActorFixture {
+        tenant,
+        root,
+        carol,
+        alice,
+        admins,
+    }
+}
+
+/// Moves the fixture to the state `actor` needs, then returns the authority the request presents and the
+/// actor its audit event names. The root administrator's generation is 0 until its disable, which makes it 1.
+async fn present_as(
+    store: &DynStore,
+    fx: &ActorFixture,
+    actor: StaleActor,
+) -> (AdminAuthority, UserId) {
+    match actor {
+        StaleActor::AuditNamesSomeoneElse => (authority(&fx.root), fx.carol.clone()),
+        StaleActor::NotAnAdministrator => (authority(&fx.alice), fx.alice.clone()),
+        StaleActor::UnknownPrincipal => {
+            let ghost = UserId(Uuid::new_v4());
+            (authority(&ghost), ghost)
+        }
+        StaleActor::GenerationNotHeld => (
+            AdminAuthority {
+                admin: fx.root.clone(),
+                access_generation: 7,
+            },
+            fx.root.clone(),
+        ),
+        StaleActor::Disabled => {
+            disable_user(store, &fx.tenant, &fx.carol, &fx.root).await;
+            (
+                AdminAuthority {
+                    admin: fx.root.clone(),
+                    access_generation: 1,
+                },
+                fx.root.clone(),
+            )
+        }
+        StaleActor::PredatesReenable => {
+            let outcome = store
+                .set_user_enabled_audited(
+                    &fx.tenant,
+                    &fx.root,
+                    true,
+                    &authority(&fx.carol),
+                    lifecycle_audit(&fx.carol, "user.enable", json!({})),
+                )
+                .await
+                .expect("re-enable the root administrator");
+            assert!(matches!(outcome, UserState::Changed(_)), "{outcome:?}");
+            // A re-enable keeps generation 1, so the generation-0 authority predates the disable.
+            (authority(&fx.root), fx.root.clone())
+        }
+        StaleActor::Removed => {
+            let removed = store
+                .set_membership_audited(
+                    &fx.tenant,
+                    &fx.admins,
+                    &fx.root,
+                    false,
+                    &authority(&fx.carol),
+                    lifecycle_audit(&fx.carol, "group.member.remove", json!({})),
+                )
+                .await
+                .expect("remove the root administrator");
+            assert_eq!(removed, Membership::Changed);
+            (
+                AdminAuthority {
+                    admin: fx.root.clone(),
+                    access_generation: 1,
+                },
+                fx.root.clone(),
+            )
+        }
+    }
+}
+
+/// A refused write is `Forbidden`, whatever the state it found.
+fn assert_forbidden<T: std::fmt::Debug>(
+    outcome: &Result<T, StoreError>,
+    actor: StaleActor,
+    what: &str,
+) {
+    assert_eq!(
+        outcome_kind(outcome),
+        "Forbidden",
+        "{what} as {actor:?} must be refused: {outcome:?}"
+    );
+}
+
+/// The number of audit events in the tenant, whatever their action.
+async fn audit_total(store: &DynStore, tenant: &TenantId) -> usize {
+    store.list_audit(tenant).await.expect("list audit").len()
+}
+
+/// Creating a user with its enrollment link, as each stale actor and then as a current administrator. A
+/// refused create stores no user, no link and no audit event.
+async fn guarded_user_creation_refuses_every_stale_actor(store: DynStore) {
+    let fx = actor_fixture(&store).await;
+    let before = audit_total(&store, &fx.tenant).await;
+    for (index, actor) in STALE_ACTORS.into_iter().enumerate() {
+        let (admin, audit_actor) = present_as(&store, &fx, actor).await;
+        let id = UserId(Uuid::new_v4());
+        let raw = format!("stale-enroll-{index}");
+        let outcome = store
+            .create_user_with_enrollment_for_admin(
+                &fx.tenant,
+                id.clone(),
+                new_user(&format!("stale{index}")),
+                enrollment_for(&raw),
+                &admin,
+                lifecycle_audit(&audit_actor, "user.create", json!({})),
+            )
+            .await;
+        assert_forbidden(&outcome, actor, "creating a user");
+        assert!(
+            store
+                .get_user(&fx.tenant, &id)
+                .await
+                .expect("get user")
+                .is_none(),
+            "{actor:?} creates no user"
+        );
+        assert!(
+            store
+                .peek_enrollment(&fx.tenant, &hash_secret(&raw))
+                .await
+                .expect("peek")
+                .is_none(),
+            "{actor:?} stores no enrollment link"
+        );
+    }
+    assert_eq!(
+        audit_total(&store, &fx.tenant).await,
+        before,
+        "no refused create is audited"
+    );
+
+    let id = UserId(Uuid::new_v4());
+    let created = store
+        .create_user_with_enrollment_for_admin(
+            &fx.tenant,
+            id.clone(),
+            new_user("current"),
+            enrollment_for("current-enroll"),
+            &authority(&fx.carol),
+            lifecycle_audit(&fx.carol, "user.create", json!({})),
+        )
+        .await
+        .expect("a current administrator creates the user");
+    assert_eq!(created.id, id);
+    assert_eq!(audit_total(&store, &fx.tenant).await, before + 1);
+}
+
+/// Reissuing an enrollment link and issuing a reset link, as each stale actor and then as a current
+/// administrator. A refused issue leaves the earlier live link usable and writes no audit event.
+async fn guarded_links_refuse_every_stale_actor(store: DynStore) {
+    let fx = actor_fixture(&store).await;
+    let erin = new_user_in(&store, &fx.tenant, "erin").await.id;
+    store
+        .issue_enrollment(
+            &fx.tenant,
+            &erin,
+            enrollment_for("old-enroll"),
+            enrollment_issue_audit(&fx.carol, &erin, "erin"),
+        )
+        .await
+        .expect("seed erin's enrollment link");
+    let bob = new_user_in(&store, &fx.tenant, "bob").await.id;
+    store
+        .add_passkey(&fx.tenant, passkey_for(&bob, "cred-bob"))
+        .await
+        .expect("bob enrolls");
+    assert_eq!(
+        store
+            .issue_reset(
+                &fx.tenant,
+                &bob,
+                reset_link("old-reset", future()),
+                reset_issue_audit(&fx.carol, &bob),
+            )
+            .await
+            .expect("seed bob's reset link"),
+        ResetIssue::Issued
+    );
+    let before = audit_total(&store, &fx.tenant).await;
+
+    for (index, actor) in STALE_ACTORS.into_iter().enumerate() {
+        let (admin, audit_actor) = present_as(&store, &fx, actor).await;
+        let enroll_raw = format!("stale-enroll-link-{index}");
+        let enrollment = store
+            .issue_enrollment_for_admin(
+                &fx.tenant,
+                &erin,
+                enrollment_for(&enroll_raw),
+                &admin,
+                enrollment_issue_audit(&audit_actor, &erin, "erin"),
+            )
+            .await;
+        assert_forbidden(&enrollment, actor, "reissuing an enrollment link");
+        assert!(
+            store
+                .peek_enrollment(&fx.tenant, &hash_secret("old-enroll"))
+                .await
+                .expect("peek")
+                .is_some(),
+            "{actor:?} leaves erin's earlier link usable"
+        );
+        assert!(
+            store
+                .peek_enrollment(&fx.tenant, &hash_secret(&enroll_raw))
+                .await
+                .expect("peek")
+                .is_none(),
+            "{actor:?} stores no new enrollment link"
+        );
+
+        let reset_raw = format!("stale-reset-link-{index}");
+        let reset = store
+            .issue_reset_for_admin(
+                &fx.tenant,
+                &bob,
+                reset_link(&reset_raw, future()),
+                &admin,
+                reset_issue_audit(&audit_actor, &bob),
+            )
+            .await;
+        assert_forbidden(&reset, actor, "issuing a reset link");
+        assert!(
+            store
+                .peek_reset(&fx.tenant, &hash_secret("old-reset"))
+                .await
+                .expect("peek")
+                .is_some(),
+            "{actor:?} leaves bob's earlier reset link usable"
+        );
+        assert!(
+            store
+                .peek_reset(&fx.tenant, &hash_secret(&reset_raw))
+                .await
+                .expect("peek")
+                .is_none(),
+            "{actor:?} stores no new reset link"
+        );
+    }
+    assert_eq!(
+        audit_total(&store, &fx.tenant).await,
+        before,
+        "no refused link issue is audited"
+    );
+
+    let enrollment = store
+        .issue_enrollment_for_admin(
+            &fx.tenant,
+            &erin,
+            enrollment_for("current-enroll-link"),
+            &authority(&fx.carol),
+            enrollment_issue_audit(&fx.carol, &erin, "erin"),
+        )
+        .await
+        .expect("a current administrator reissues");
+    assert_eq!(enrollment, EnrollmentIssue::Issued);
+    assert!(
+        store
+            .peek_enrollment(&fx.tenant, &hash_secret("old-enroll"))
+            .await
+            .expect("peek")
+            .is_none(),
+        "the current reissue revokes the earlier link"
+    );
+    let reset = store
+        .issue_reset_for_admin(
+            &fx.tenant,
+            &bob,
+            reset_link("current-reset-link", future()),
+            &authority(&fx.carol),
+            reset_issue_audit(&fx.carol, &bob),
+        )
+        .await
+        .expect("a current administrator issues a reset");
+    assert_eq!(reset, ResetIssue::Issued);
+}
+
+/// Creating, updating, rotating and deleting a client, as each stale actor and then as a current administrator.
+/// A refused write leaves the client exactly as it was and writes no audit event.
+async fn guarded_client_writes_refuse_every_stale_actor(store: DynStore) {
+    let fx = actor_fixture(&store).await;
+    store
+        .upsert_client(&fx.tenant, confidential_client("app", "old-secret"))
+        .await
+        .expect("seed the client");
+    let before_client = client_of(&store, &fx.tenant, "app").await;
+    let before = audit_total(&store, &fx.tenant).await;
+    let patch = ClientPatch {
+        name: Some("renamed".to_owned()),
+        ..ClientPatch::default()
+    };
+
+    for (index, actor) in STALE_ACTORS.into_iter().enumerate() {
+        let (admin, audit_actor) = present_as(&store, &fx, actor).await;
+        let new_id = format!("stale-new-{index}");
+        let created = store
+            .create_client_audited_for_admin(
+                &fx.tenant,
+                confidential_client(&new_id, "s"),
+                &admin,
+                client_audit(&audit_actor, "client.create", &new_id),
+            )
+            .await;
+        assert_forbidden(&created, actor, "creating a client");
+        assert!(
+            store
+                .get_client(&fx.tenant, &new_id)
+                .await
+                .expect("get")
+                .is_none(),
+            "{actor:?} creates no client"
+        );
+
+        let updated = store
+            .update_client_audited_for_admin(
+                &fx.tenant,
+                "app",
+                patch.clone(),
+                &admin,
+                client_audit(&audit_actor, "client.update", "app"),
+            )
+            .await;
+        assert_forbidden(&updated, actor, "updating a client");
+
+        let rotated = store
+            .rotate_client_secret_audited_for_admin(
+                &fx.tenant,
+                "app",
+                &SecretHash::of("rotated-secret"),
+                &admin,
+                client_audit(&audit_actor, "client.secret.rotate", "app"),
+            )
+            .await;
+        assert_forbidden(&rotated, actor, "rotating a client secret");
+
+        let deleted = store
+            .delete_client_audited_for_admin(
+                &fx.tenant,
+                "app",
+                &admin,
+                client_audit(&audit_actor, "client.delete", "app"),
+            )
+            .await;
+        assert_forbidden(&deleted, actor, "deleting a client");
+
+        assert_eq!(
+            client_of(&store, &fx.tenant, "app").await,
+            before_client,
+            "{actor:?} leaves the client as it was"
+        );
+    }
+    assert_eq!(
+        audit_total(&store, &fx.tenant).await,
+        before,
+        "no refused client write is audited"
+    );
+
+    let current = authority(&fx.carol);
+    let renamed = store
+        .update_client_audited_for_admin(
+            &fx.tenant,
+            "app",
+            patch,
+            &current,
+            client_audit(&fx.carol, "client.update", "app"),
+        )
+        .await
+        .expect("a current administrator updates the client");
+    assert_eq!(renamed.name, "renamed");
+    store
+        .rotate_client_secret_audited_for_admin(
+            &fx.tenant,
+            "app",
+            &SecretHash::of("current-secret"),
+            &current,
+            client_audit(&fx.carol, "client.secret.rotate", "app"),
+        )
+        .await
+        .expect("a current administrator rotates the secret");
+}
+
+/// PostgreSQL, held lock, REPEATABLE READ session default: an administrator removed while its user creation
+/// waits behind the tenant's lifecycle lock creates no user. The creation must set READ COMMITTED before it
+/// takes the lock, or its snapshot would predate the removal and it would still see the administrator.
+#[tokio::test]
+async fn postgres_removal_queued_behind_the_lock_creates_no_user() {
+    let app = format!("hatid-authority-create-{}", Uuid::new_v4().simple());
+    let Some((store, options)) = pg_lock_fixture_with(
+        &app,
+        &[("default_transaction_isolation", "repeatable read")],
+    )
+    .await
+    else {
+        return;
+    };
+    let (tenant, root, _carol) = two_administrators(&store).await;
+    let admins = admins_group(&store, &tenant).await;
+
+    let mut rival = PgConnection::connect_with(&options)
+        .await
+        .expect("rival connection");
+    let mut observer = PgConnection::connect_with(&options)
+        .await
+        .expect("observer connection");
+    let mut rival_tx = rival.begin().await.expect("begin rival transaction");
+    rival_holds_tenant_lock(&mut rival_tx, &tenant).await;
+    sqlx::query("DELETE FROM group_members WHERE tenant_id = $1 AND group_id = $2 AND principal_id = $3")
+        .bind(tenant.0)
+        .bind(admins.0)
+        .bind(root.0)
+        .execute(&mut *rival_tx)
+        .await
+        .expect("the rival removes the root administrator");
+
+    let id = UserId(Uuid::new_v4());
+    let create = {
+        let store = store.clone();
+        let tenant_id = tenant.clone();
+        let id = id.clone();
+        let root = root.clone();
+        tokio::spawn(async move {
+            store
+                .create_user_with_enrollment_for_admin(
+                    &tenant_id,
+                    id,
+                    new_user("queued"),
+                    enrollment_for("queued-enroll"),
+                    &authority(&root),
+                    lifecycle_audit(&root, "user.create", json!({})),
+                )
+                .await
+        })
+    };
+    wait_for_lock_waiters(&mut observer, &app, 1).await;
+    rival_tx.commit().await.expect("release the lifecycle lock");
+
+    let outcome = create.await.expect("join the creation");
+    assert_forbidden(&outcome, StaleActor::Removed, "a queued creation");
+    assert!(
+        store
+            .get_user(&tenant, &id)
+            .await
+            .expect("get user")
+            .is_none(),
+        "the refused creation stores no user"
+    );
+}
+
+/// PostgreSQL, held lock: an administrator disabled while a client update waits behind the lifecycle lock
+/// leaves the client unchanged.
+#[tokio::test]
+async fn postgres_disable_queued_behind_the_lock_leaves_the_client_unchanged() {
+    let app = format!("hatid-authority-client-{}", Uuid::new_v4().simple());
+    let Some((store, options)) = pg_lock_fixture(&app).await else {
+        return;
+    };
+    let (tenant, root, _carol) = two_administrators(&store).await;
+    store
+        .upsert_client(&tenant, confidential_client("app", "old-secret"))
+        .await
+        .expect("seed the client");
+    let before = client_of(&store, &tenant, "app").await;
+
+    let mut rival = PgConnection::connect_with(&options)
+        .await
+        .expect("rival connection");
+    let mut observer = PgConnection::connect_with(&options)
+        .await
+        .expect("observer connection");
+    let mut rival_tx = rival.begin().await.expect("begin rival transaction");
+    rival_holds_tenant_lock(&mut rival_tx, &tenant).await;
+    sqlx::query(
+        "UPDATE users SET enabled = FALSE, access_generation = access_generation + 1 \
+         WHERE tenant_id = $1 AND id = $2",
+    )
+    .bind(tenant.0)
+    .bind(root.0)
+    .execute(&mut *rival_tx)
+    .await
+    .expect("the rival disables the root administrator");
+
+    let update = {
+        let store = store.clone();
+        let tenant_id = tenant.clone();
+        let root = root.clone();
+        tokio::spawn(async move {
+            store
+                .update_client_audited_for_admin(
+                    &tenant_id,
+                    "app",
+                    ClientPatch {
+                        name: Some("queued".to_owned()),
+                        ..ClientPatch::default()
+                    },
+                    &authority(&root),
+                    client_audit(&root, "client.update", "app"),
+                )
+                .await
+        })
+    };
+    wait_for_lock_waiters(&mut observer, &app, 1).await;
+    rival_tx.commit().await.expect("release the lifecycle lock");
+
+    let outcome = update.await.expect("join the update");
+    assert_forbidden(&outcome, StaleActor::Disabled, "a queued client update");
+    assert_eq!(
+        client_of(&store, &tenant, "app").await,
+        before,
+        "the refused update leaves the client as it was"
     );
 }

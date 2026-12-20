@@ -803,6 +803,72 @@ pub trait Store: Send + Sync {
         client_id: &str,
         audit: AuditEvent,
     ) -> Result<(), StoreError>;
+    /// Administrator-authorized forms of the user and client writes above. Each one checks `admin` under the
+    /// tenant's lifecycle lock, before it reads or writes anything: the administrator must be enabled, a
+    /// current member of `hatid-admins`, at `admin.access_generation`, and the audit event must name the same
+    /// administrator. A refused write returns [`StoreError::Forbidden`] and writes nothing. The admin routes
+    /// call only these forms. The unguarded forms above stay for bootstrap, system and test code.
+    async fn create_user_with_enrollment_for_admin(
+        &self,
+        tenant: &TenantId,
+        id: UserId,
+        user: NewUser,
+        enrollment: NewEnrollment,
+        admin: &AdminAuthority,
+        audit: AuditEvent,
+    ) -> Result<UserRow, StoreError>;
+    /// The administrator-authorized form of [`Store::issue_enrollment`].
+    async fn issue_enrollment_for_admin(
+        &self,
+        tenant: &TenantId,
+        user: &UserId,
+        enrollment: NewEnrollment,
+        admin: &AdminAuthority,
+        audit: AuditEvent,
+    ) -> Result<EnrollmentIssue, StoreError>;
+    /// The administrator-authorized form of [`Store::issue_reset`].
+    async fn issue_reset_for_admin(
+        &self,
+        tenant: &TenantId,
+        user: &UserId,
+        reset: NewEnrollment,
+        admin: &AdminAuthority,
+        audit: AuditEvent,
+    ) -> Result<ResetIssue, StoreError>;
+    /// The administrator-authorized form of [`Store::create_client_audited`].
+    async fn create_client_audited_for_admin(
+        &self,
+        tenant: &TenantId,
+        client: ClientRow,
+        admin: &AdminAuthority,
+        audit: AuditEvent,
+    ) -> Result<(), StoreError>;
+    /// The administrator-authorized form of [`Store::update_client_audited`].
+    async fn update_client_audited_for_admin(
+        &self,
+        tenant: &TenantId,
+        client_id: &str,
+        patch: ClientPatch,
+        admin: &AdminAuthority,
+        audit: AuditEvent,
+    ) -> Result<ClientRow, StoreError>;
+    /// The administrator-authorized form of [`Store::rotate_client_secret_audited`].
+    async fn rotate_client_secret_audited_for_admin(
+        &self,
+        tenant: &TenantId,
+        client_id: &str,
+        secret_hash: &SecretHash,
+        admin: &AdminAuthority,
+        audit: AuditEvent,
+    ) -> Result<ClientRow, StoreError>;
+    /// The administrator-authorized form of [`Store::delete_client_audited`].
+    async fn delete_client_audited_for_admin(
+        &self,
+        tenant: &TenantId,
+        client_id: &str,
+        admin: &AdminAuthority,
+        audit: AuditEvent,
+    ) -> Result<(), StoreError>;
     /// Returns the client with this ID in this tenant.
     async fn get_client(
         &self,
