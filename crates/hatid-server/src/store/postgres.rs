@@ -473,6 +473,7 @@ fn auth_code_from_row(row: &PgRow) -> Result<AuthCodeRow, sqlx::Error> {
         auth_time: row.try_get("auth_time")?,
         expires_at: row.try_get("expires_at")?,
         used_at: row.try_get("used_at")?,
+        session_public_id: row.try_get("session_public_id")?,
     })
 }
 
@@ -487,6 +488,7 @@ fn refresh_token_from_row(row: &PgRow) -> Result<RefreshTokenRow, sqlx::Error> {
         auth_time: row.try_get("auth_time")?,
         expires_at: row.try_get("expires_at")?,
         revoked_at: row.try_get("revoked_at")?,
+        session_public_id: row.try_get("session_public_id")?,
     })
 }
 
@@ -1288,6 +1290,12 @@ async fn require_administrator_tx(
     if audit.actor.as_ref() != Some(&admin.admin) {
         return Err(StoreError::Forbidden);
     }
+    // The acting administrator's own row is locked before any check, so a revocation or reset that holds that
+    // row finishes first, and the checks below read the state it left. This is the same row every such writer
+    // locks, so the lock order is lifecycle, then this row, then the targets.
+    if user_locked_tx(tx, tenant, admin.admin.0).await?.is_none() {
+        return Err(StoreError::Forbidden);
+    }
     let authorized: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM group_members gm \
          JOIN groups g ON g.tenant_id = gm.tenant_id AND g.id = gm.group_id \
@@ -1301,11 +1309,25 @@ async fn require_administrator_tx(
     .bind(admin.access_generation)
     .fetch_one(&mut **tx)
     .await?;
-    if authorized {
-        Ok(())
-    } else {
-        Err(StoreError::Forbidden)
+    if !authorized {
+        return Err(StoreError::Forbidden);
     }
+    // A session the token named must still be the administrator's and not explicitly revoked. Expiry is not read.
+    if let Some(session) = admin.session {
+        let live: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM sessions WHERE tenant_id = $1 AND user_id = $2 \
+             AND public_id = $3 AND revoked_at IS NULL)",
+        )
+        .bind(tenant)
+        .bind(admin.admin.0)
+        .bind(session)
+        .fetch_one(&mut **tx)
+        .await?;
+        if !live {
+            return Err(StoreError::Forbidden);
+        }
+    }
+    Ok(())
 }
 
 /// Whether the user is a usable administrator: a member of the built-in group, enabled, and holding at
@@ -2861,7 +2883,7 @@ impl Store for PgStore {
              AND used_at IS NULL AND expires_at > $1 \
              AND user_id IN (SELECT id FROM users WHERE tenant_id = $2 AND enabled) \
              RETURNING code_hash, tenant_id, client_id, user_id, redirect_uri, scope, nonce, \
-             code_challenge, auth_time, expires_at, used_at",
+             code_challenge, auth_time, expires_at, used_at, session_public_id",
         )
         .bind(now())
         .bind(tenant.0)
@@ -3108,7 +3130,7 @@ impl Store for PgStore {
              AND revoked_at IS NULL AND expires_at > $1 \
              AND user_id IN (SELECT id FROM users WHERE tenant_id = $2 AND enabled) \
              RETURNING token_hash, tenant_id, client_id, user_id, family_id, scope, auth_time, \
-             expires_at, revoked_at",
+             expires_at, revoked_at, session_public_id",
         )
         .bind(now())
         .bind(tenant.0)
@@ -3125,7 +3147,7 @@ impl Store for PgStore {
     ) -> Result<Option<AuthCodeRow>, StoreError> {
         let row = sqlx::query(
             "SELECT code_hash, tenant_id, client_id, user_id, redirect_uri, scope, nonce, \
-             code_challenge, auth_time, expires_at, used_at FROM auth_codes \
+             code_challenge, auth_time, expires_at, used_at, session_public_id FROM auth_codes \
              WHERE tenant_id = $1 AND code_hash = $2 AND used_at IS NULL AND expires_at > $3 \
              AND user_id IN (SELECT id FROM users WHERE tenant_id = $1 AND enabled)",
         )
@@ -3240,7 +3262,7 @@ impl Store for PgStore {
     ) -> Result<Option<RefreshTokenRow>, StoreError> {
         let row = sqlx::query(
             "SELECT token_hash, tenant_id, client_id, user_id, family_id, scope, auth_time, \
-             expires_at, revoked_at FROM refresh_tokens \
+             expires_at, revoked_at, session_public_id FROM refresh_tokens \
              WHERE tenant_id = $1 AND token_hash = $2 AND revoked_at IS NULL AND expires_at > $3 \
              AND user_id IN (SELECT id FROM users WHERE tenant_id = $1 AND enabled)",
         )

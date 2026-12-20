@@ -139,6 +139,10 @@ pub(crate) async fn continue_after_signin(
 
 /// Checks the request and answers it for `who`. `return_to` is where a sign-in sends the browser
 /// afterwards.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one sequential request flow; the code row now carries its session link"
+)]
 async fn respond(state: &AppState, raw: &str, who: Who<'_>, return_to: &str) -> Response {
     let params = Params::parse(raw);
 
@@ -225,6 +229,7 @@ async fn respond(state: &AppState, raw: &str, who: Who<'_>, return_to: &str) -> 
         .store
         .create_auth_code_for_session(
             AuthCodeRow {
+                session_public_id: None,
                 code_hash: SecretHash::of(&code),
                 tenant_id: state.tenant.id.clone(),
                 client_id: client.id.clone(),

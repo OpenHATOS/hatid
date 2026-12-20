@@ -57,7 +57,7 @@ pub fn router() -> Router<AppState> {
 
 /// The claims of an access token. The ID token has none of `client_id`, `scope` or `jti`, so a
 /// verified ID token does not deserialize as one of these.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 pub(crate) struct AccessClaims {
     iss: String,
     pub(crate) sub: String,
@@ -71,6 +71,28 @@ pub(crate) struct AccessClaims {
     /// existed has no such claim, and reads as generation 0.
     #[serde(default)]
     pub(crate) access_generation: i64,
+    /// The public ID of the browser session the grant belongs to, when the grant is session-linked. A token
+    /// without one, from a grant made before sessions were linked, is judged by its generation alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) sid: Option<String>,
+}
+
+/// Redacted: the session `sid` is not printed, only whether the token names one.
+impl std::fmt::Debug for AccessClaims {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AccessClaims")
+            .field("iss", &self.iss)
+            .field("sub", &self.sub)
+            .field("aud", &self.aud)
+            .field("exp", &self.exp)
+            .field("iat", &self.iat)
+            .field("scope", &self.scope)
+            .field("client_id", &self.client_id)
+            .field("jti", &self.jti)
+            .field("access_generation", &self.access_generation)
+            .field("sid", &self.sid.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
 }
 
 /// Whether an access token still stands for its subject: the user is enabled, and the generation the

@@ -404,6 +404,9 @@ pub struct AuthCodeRow {
     pub expires_at: OffsetDateTime,
     /// When the code was consumed. `None` until then.
     pub used_at: Option<OffsetDateTime>,
+    /// The public ID of the session the code was issued in, read from the store. The store writes its
+    /// own link and ignores this field on write.
+    pub session_public_id: Option<Uuid>,
 }
 
 /// A stored refresh token. Only its hash is kept.
@@ -428,6 +431,9 @@ pub struct RefreshTokenRow {
     pub expires_at: OffsetDateTime,
     /// When the token was rotated away. `None` while it is current.
     pub revoked_at: Option<OffsetDateTime>,
+    /// The public ID of the session the token's grant belongs to, read from the store. The store writes its
+    /// own link and ignores this field on write.
+    pub session_public_id: Option<Uuid>,
 }
 
 /// A browser session. Only the hash of its ID is kept.
@@ -1525,12 +1531,26 @@ pub enum SessionActor<'a> {
 /// group, and must still hold `access_generation`. A disable bumps the generation, so authority granted
 /// before a disable is refused after a re-enable. The audit event of the mutation must name the same
 /// administrator.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct AdminAuthority {
     /// The acting administrator's user ID.
     pub admin: UserId,
     /// The administrator's access generation when the request was authorized.
     pub access_generation: i64,
+    /// The public ID of the session the administrator's token was minted in (`sid`), if any. The store
+    /// refuses the authority once that session is explicitly revoked.
+    pub session: Option<Uuid>,
+}
+
+/// Redacted: the session ID is a credential-linked identifier, so only whether one is present is shown.
+impl std::fmt::Debug for AdminAuthority {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AdminAuthority")
+            .field("admin", &self.admin)
+            .field("access_generation", &self.access_generation)
+            .field("session", &self.session.map(|_| "<redacted>"))
+            .finish()
+    }
 }
 
 /// An audit event written in the same transaction as the change it records.

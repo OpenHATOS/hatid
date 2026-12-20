@@ -113,6 +113,7 @@ fn auth_code(
     expires_at: OffsetDateTime,
 ) -> AuthCodeRow {
     AuthCodeRow {
+        session_public_id: None,
         code_hash: hash_secret(code),
         tenant_id: tenant.clone(),
         client_id: "hatid-cli".to_owned(),
@@ -401,6 +402,7 @@ async fn token_rejects_client_from_other_tenant(store: DynStore) {
 
     let refreshed = store
         .create_refresh_token(RefreshTokenRow {
+            session_public_id: None,
             token_hash: hash_secret("refresh-b-client"),
             tenant_id: a.id.clone(),
             client_id: "b-only".to_owned(),
@@ -744,6 +746,7 @@ async fn refresh_token_rotates(store: DynStore) {
     let hash = hash_secret("refresh-1");
     store
         .create_refresh_token(RefreshTokenRow {
+            session_public_id: None,
             token_hash: hash.clone(),
             tenant_id: tenant.id.clone(),
             client_id: "hatid-cli".to_owned(),
@@ -1084,6 +1087,7 @@ async fn complete_bootstrap_refuses_spent_token(store: DynStore) {
 
 fn refresh_token(tenant: &TenantId, user: &UserId, raw: &str) -> RefreshTokenRow {
     RefreshTokenRow {
+        session_public_id: None,
         token_hash: hash_secret(raw),
         tenant_id: tenant.clone(),
         client_id: "hatid-cli".to_owned(),
@@ -1344,6 +1348,7 @@ async fn redeem_failure_keeps_the_code(store: DynStore) {
 /// auth time as the code, with a fresh token value and expiry.
 fn code_continuation(origin: &AuthCodeRow, raw: &str) -> RefreshTokenRow {
     RefreshTokenRow {
+        session_public_id: None,
         token_hash: hash_secret(raw),
         tenant_id: origin.tenant_id.clone(),
         client_id: origin.client_id.clone(),
@@ -1496,6 +1501,7 @@ async fn redeem_successor_must_continue_the_code(store: DynStore) {
 /// a fresh token value and expiry.
 fn continuation(origin: &RefreshTokenRow, raw: &str) -> RefreshTokenRow {
     RefreshTokenRow {
+        session_public_id: None,
         token_hash: hash_secret(raw),
         tenant_id: origin.tenant_id.clone(),
         client_id: origin.client_id.clone(),
@@ -3936,6 +3942,7 @@ async fn enrolled_with_live_tokens(
     new_app_client(store, tenant).await;
     store
         .create_refresh_token(RefreshTokenRow {
+            session_public_id: None,
             token_hash: hash_secret(&format!("refresh-{name}")),
             tenant_id: tenant.clone(),
             client_id: "app".to_owned(),
@@ -3957,6 +3964,7 @@ async fn enrolled_with_live_tokens(
 
 fn auth_code_row(tenant: &TenantId, user: &UserId, raw: &str) -> AuthCodeRow {
     AuthCodeRow {
+        session_public_id: None,
         code_hash: hash_secret(raw),
         tenant_id: tenant.clone(),
         client_id: "app".to_owned(),
@@ -7061,6 +7069,7 @@ async fn session_revoke_revokes_linked_family_and_keeps_unlinked(store: DynStore
         .expect("peek the linked code")
         .expect("the linked code is live");
     let linked_family = RefreshTokenRow {
+        session_public_id: None,
         token_hash: hash_secret("refresh-linked"),
         tenant_id: tenant.id.clone(),
         client_id: "hatid-cli".to_owned(),
@@ -7197,6 +7206,7 @@ async fn admin_session_revoke_refuses_stale_authority(store: DynStore) {
         .expect("alice");
     let target = listed(&store, &tenant.id, &alice.id, "cookie-a").await[0].public_id;
     let stale = AdminAuthority {
+        session: None,
         admin: root.id.clone(),
         access_generation: 99,
     };
@@ -7750,6 +7760,7 @@ async fn refused_revoke_all_bumps_nothing_and_writes_no_event(store: DynStore) {
         .access_generation;
 
     let stale = AdminAuthority {
+        session: None,
         admin: root.id.clone(),
         access_generation: 99,
     };
@@ -7944,6 +7955,7 @@ async fn admin_actor_is_refused_before_the_target_is_looked_up(store: DynStore) 
     let missing = Uuid::new_v4();
 
     let stale = AdminAuthority {
+        session: None,
         admin: third.id.clone(),
         access_generation: 99,
     };
@@ -8016,6 +8028,7 @@ async fn admin_actor_is_refused_before_the_target_is_looked_up(store: DynStore) 
         .await
         .access_generation;
     let disabled_admin = AdminAuthority {
+        session: None,
         admin: helper.id.clone(),
         access_generation: helper_generation,
     };
@@ -8698,6 +8711,8 @@ macro_rules! contract_cases {
             session_revoke_revokes_linked_family_and_keeps_unlinked,
             revoke_all_ends_every_grant_including_current_and_bumps_generation,
             admin_session_revoke_refuses_stale_authority,
+            linked_grants_read_back_their_session,
+            admin_authority_session_must_be_live_and_its_own,
             session_list_shows_lapsed_grant_sessions_and_omits_the_rest,
             lapsed_session_refresh_rotates_and_successor_keeps_the_link,
             revoke_ends_only_its_own_linked_successor_and_code,
@@ -9058,6 +9073,7 @@ async fn postgres_code_expiry_is_rechecked_after_waiting_for_the_row_lock() {
     let hash = hash_secret("code-expiring-pg");
     store
         .create_auth_code(AuthCodeRow {
+            session_public_id: None,
             code_hash: hash.clone(),
             tenant_id: tenant.id.clone(),
             client_id: "hatid-cli".to_owned(),
@@ -9152,6 +9168,7 @@ async fn postgres_session_expiry_is_rechecked_after_waiting_for_the_client_lock(
     new_client(&store, &tenant.id, "hatid-cli").await;
 
     let code_for = |raw: &str| AuthCodeRow {
+        session_public_id: None,
         code_hash: hash_secret(raw),
         tenant_id: tenant.id.clone(),
         client_id: "hatid-cli".to_owned(),
@@ -9457,6 +9474,7 @@ fn enrollment_for(raw: &str) -> NewEnrollment {
 /// The authority of an administrator who has never been disabled, so holds the first access generation.
 fn authority(admin: &UserId) -> AdminAuthority {
     AdminAuthority {
+        session: None,
         admin: admin.clone(),
         access_generation: 0,
     }
@@ -11909,10 +11927,12 @@ async fn lifecycle_refuses_every_actor_that_is_not_a_current_enabled_administrat
     let frank_now = user_row(&store, &tenant.id, &frank.id).await;
     assert!(frank_now.enabled, "frank is enabled again");
     let stale = AdminAuthority {
+        session: None,
         admin: frank.id.clone(),
         access_generation: 0,
     };
     let current = AdminAuthority {
+        session: None,
         admin: frank.id.clone(),
         access_generation: frank_now.access_generation,
     };
@@ -11924,6 +11944,7 @@ async fn lifecycle_refuses_every_actor_that_is_not_a_current_enabled_administrat
     let audits_before = store.list_audit(&tenant.id).await.expect("audit").len();
     let unknown = UserId(Uuid::new_v4());
     let unknown_by = AdminAuthority {
+        session: None,
         admin: unknown.clone(),
         access_generation: 0,
     };
@@ -16173,6 +16194,7 @@ async fn postgres_enable_ends_rows_written_out_of_band_while_disabled() {
         "the refused delete changed nothing"
     );
     let current = AdminAuthority {
+        session: None,
         admin: carol.clone(),
         access_generation: generation_of(&store, &tenant, &carol).await,
     };
@@ -16400,6 +16422,7 @@ async fn postgres_reenable_behind_the_lock_leaves_a_stale_authority_refused() {
         "the stale authority deleted nothing"
     );
     let current = AdminAuthority {
+        session: None,
         admin: carol.clone(),
         access_generation: 1,
     };
@@ -16476,6 +16499,7 @@ async fn present_as(
         }
         StaleActor::GenerationNotHeld => (
             AdminAuthority {
+                session: None,
                 admin: fx.root.clone(),
                 access_generation: 7,
             },
@@ -16485,6 +16509,7 @@ async fn present_as(
             disable_user(store, &fx.tenant, &fx.carol, &fx.root).await;
             (
                 AdminAuthority {
+                    session: None,
                     admin: fx.root.clone(),
                     access_generation: 1,
                 },
@@ -16521,6 +16546,7 @@ async fn present_as(
             assert_eq!(removed, Membership::Changed);
             (
                 AdminAuthority {
+                    session: None,
                     admin: fx.root.clone(),
                     access_generation: 1,
                 },
@@ -16977,5 +17003,416 @@ async fn postgres_disable_queued_behind_the_lock_leaves_the_client_unchanged() {
         client_of(&store, &tenant, "app").await,
         before,
         "the refused update leaves the client as it was"
+    );
+}
+
+// ---- issue #16 stage 2: store-owned session link on grants and the administrator's session -------------
+
+/// A grant issued in a session reads back that session's public ID, on both the code and the refresh token
+/// that redeems it. A caller's own link on a write is ignored, so an unlinked grant stays unlinked.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one linked-grant story across code, redeem, rotate and the spoofed writes, read in order"
+)]
+async fn linked_grants_read_back_their_session(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await.id;
+    let alice = new_user_in(&store, &tenant, "alice").await.id;
+    new_client(&store, &tenant, "hatid-cli").await;
+    store
+        .create_session(session_row(&tenant, &alice, "cookie-a"))
+        .await
+        .expect("session");
+    let sid = listed(&store, &tenant, &alice, "cookie-a")
+        .await
+        .remove(0)
+        .public_id;
+
+    let issued = store
+        .create_auth_code_for_session(
+            auth_code(&tenant, &alice, "code-a", future()),
+            &hash_secret("cookie-a"),
+        )
+        .await
+        .expect("issue in the live session");
+    assert!(issued, "the code is stored in the live session");
+    let linked = store
+        .peek_auth_code(&tenant, &hash_secret("code-a"))
+        .await
+        .expect("peek")
+        .expect("the code is live");
+    assert_eq!(
+        linked.session_public_id,
+        Some(sid),
+        "a code reads back its session"
+    );
+
+    let mut spoofed = auth_code(&tenant, &alice, "code-spoof", future());
+    spoofed.session_public_id = Some(Uuid::new_v4());
+    assert!(
+        store
+            .create_auth_code_for_session(spoofed, &hash_secret("cookie-a"))
+            .await
+            .expect("issue in the live session"),
+        "the spoofed code is stored in the live session"
+    );
+    assert_eq!(
+        store
+            .peek_auth_code(&tenant, &hash_secret("code-spoof"))
+            .await
+            .expect("peek")
+            .expect("live")
+            .session_public_id,
+        Some(sid),
+        "a caller's link on a session write is ignored: the store links the session it checked"
+    );
+
+    let mut legacy = auth_code(&tenant, &alice, "code-legacy", future());
+    legacy.session_public_id = Some(sid);
+    store
+        .create_auth_code(legacy)
+        .await
+        .expect("an unlinked code stores");
+    let unlinked = store
+        .peek_auth_code(&tenant, &hash_secret("code-legacy"))
+        .await
+        .expect("peek")
+        .expect("the code is live");
+    assert_eq!(
+        unlinked.session_public_id, None,
+        "a caller's link on write is ignored"
+    );
+
+    let origin =
+        redeem_linked_code(&store, &tenant, &alice, "cookie-a", "code-r", "refresh-r").await;
+    assert_eq!(
+        origin.session_public_id,
+        Some(sid),
+        "the refresh token of a session-linked redemption reads back its session"
+    );
+
+    // A rotation's successor takes the parent's session, whatever the caller put on the row.
+    let mut rotated_successor = continuation(&origin, "refresh-next");
+    rotated_successor.session_public_id = Some(Uuid::new_v4());
+    store
+        .rotate_refresh_token(
+            &tenant,
+            &hash_secret("refresh-r"),
+            refresh_check("hatid-cli"),
+            Some(rotated_successor),
+            issued_audit(&alice),
+        )
+        .await
+        .expect("rotate")
+        .expect("the linked token rotates");
+    assert_eq!(
+        stored_refresh(&store, &tenant, "refresh-next")
+            .await
+            .session_public_id,
+        Some(sid),
+        "a rotation's successor keeps the parent's session, not the caller's"
+    );
+
+    // A redemption's successor takes the spent code's session, whatever the caller put on the row.
+    let spent = store
+        .peek_auth_code(&tenant, &hash_secret("code-spoof"))
+        .await
+        .expect("peek")
+        .expect("live");
+    let mut redeemed_successor = code_continuation(&spent, "refresh-redeemed");
+    redeemed_successor.session_public_id = Some(Uuid::new_v4());
+    store
+        .redeem_auth_code(
+            &tenant,
+            &hash_secret("code-spoof"),
+            CodeBinding {
+                client_id: "hatid-cli",
+                grant: "authorization_code",
+                secret_hash: None,
+                redirect_uri: REDIRECT,
+                challenge: Some("challenge-1"),
+            },
+            Some(redeemed_successor),
+            issued_audit(&alice),
+        )
+        .await
+        .expect("redeem")
+        .expect("the spoofed-link code redeems");
+    assert_eq!(
+        stored_refresh(&store, &tenant, "refresh-redeemed")
+            .await
+            .session_public_id,
+        Some(sid),
+        "a redemption's successor takes the code's session, not the caller's"
+    );
+
+    let mut forged = refresh_token(&tenant, &alice, "refresh-legacy");
+    forged.session_public_id = Some(sid);
+    store
+        .create_refresh_token(forged)
+        .await
+        .expect("an unlinked refresh stores");
+    assert_eq!(
+        stored_refresh(&store, &tenant, "refresh-legacy")
+            .await
+            .session_public_id,
+        None,
+        "a caller's refresh link on write is ignored"
+    );
+}
+
+/// The administrator's session is authority only while it is live and belongs to the administrator. A
+/// revoked session, an unknown one, and another administrator's are each refused as Forbidden, and a live
+/// own session is accepted, under the same checks on both engines.
+async fn admin_authority_session_must_be_live_and_its_own(store: DynStore) {
+    let (tenant, root, carol) = two_administrators(&store).await;
+    store
+        .create_session(session_row(&tenant, &root, "cookie-root"))
+        .await
+        .expect("root session");
+    store
+        .create_session(session_row(&tenant, &carol, "cookie-carol"))
+        .await
+        .expect("carol session");
+    let root_sid = listed(&store, &tenant, &root, "cookie-root")
+        .await
+        .remove(0)
+        .public_id;
+    let carol_sid = listed(&store, &tenant, &carol, "cookie-carol")
+        .await
+        .remove(0)
+        .public_id;
+    let mut short = session_row(&tenant, &root, "cookie-short");
+    short.expires_at = now() + Duration::seconds(3);
+    store.create_session(short).await.expect("short session");
+    let short_sid = listed(&store, &tenant, &root, "cookie-short")
+        .await
+        .remove(0)
+        .public_id;
+    tokio::time::sleep(std::time::Duration::from_millis(3500)).await;
+    let mut targets = Vec::new();
+    for name in ["erin", "frank", "gwen", "hugo", "ivy"] {
+        targets.push(new_user_in(&store, &tenant, name).await.id);
+    }
+    let authority = |session| AdminAuthority {
+        admin: root.clone(),
+        access_generation: 0,
+        session,
+    };
+
+    let live = set_enabled_as(
+        store.clone(),
+        tenant.clone(),
+        targets[0].clone(),
+        false,
+        authority(Some(root_sid)),
+    )
+    .await;
+    assert!(
+        matches!(live, Ok(UserState::Changed(_))),
+        "a live session of the administrator authorizes: {live:?}"
+    );
+
+    let expired_but_live = set_enabled_as(
+        store.clone(),
+        tenant.clone(),
+        targets[4].clone(),
+        false,
+        authority(Some(short_sid)),
+    )
+    .await;
+    assert!(
+        matches!(expired_but_live, Ok(UserState::Changed(_))),
+        "an expired but unrevoked session still authorizes: {expired_but_live:?}"
+    );
+
+    store
+        .revoke_session_audited(
+            &tenant,
+            &root,
+            root_sid,
+            super::SessionActor::Admin(&authority(None)),
+            lifecycle_audit(&root, "session.revoke", json!({})),
+        )
+        .await
+        .expect("revoke the administrator's own session");
+
+    for (target, session, label) in [
+        (&targets[1], Some(root_sid), "a revoked"),
+        (&targets[2], Some(Uuid::new_v4()), "an unknown"),
+        (&targets[3], Some(carol_sid), "another administrator's"),
+    ] {
+        let outcome = set_enabled_as(
+            store.clone(),
+            tenant.clone(),
+            target.clone(),
+            false,
+            authority(session),
+        )
+        .await;
+        assert_eq!(
+            outcome_kind(&outcome),
+            "Forbidden",
+            "{label} session refuses the authority: {outcome:?}"
+        );
+        assert!(
+            user_is_enabled(&store, &tenant, target).await,
+            "{label} session disables nothing"
+        );
+    }
+}
+
+/// PostgreSQL: a lifecycle write queued behind a rival that holds the administrator's user row waits there,
+/// then refuses an authority whose session the rival revoked. Nothing is written.
+async fn queued_admin_mutation_refuses_a_revoked_session(defaults: &[(&str, &str)]) {
+    let app = format!("hatid-actor-row-{}", Uuid::new_v4().simple());
+    let Some((store, options)) = pg_lock_fixture_with(&app, defaults).await else {
+        return;
+    };
+    let (tenant, root, _carol) = two_administrators(&store).await;
+    let dave = new_user_in(&store, &tenant, "dave").await.id;
+    store
+        .create_session(session_row(&tenant, &root, "cookie-root"))
+        .await
+        .expect("root session");
+    let root_sid = listed(&store, &tenant, &root, "cookie-root")
+        .await
+        .remove(0)
+        .public_id;
+    let authority = AdminAuthority {
+        admin: root.clone(),
+        access_generation: 0,
+        session: Some(root_sid),
+    };
+
+    let mut rival = PgConnection::connect_with(&options)
+        .await
+        .expect("rival connection");
+    let mut observer = PgConnection::connect_with(&options)
+        .await
+        .expect("observer connection");
+    let mut rival_tx = rival.begin().await.expect("begin rival transaction");
+    rival_locks_user(&mut rival_tx, &tenant, &root).await;
+    sqlx::query("UPDATE sessions SET revoked_at = now() WHERE tenant_id = $1 AND public_id = $2")
+        .bind(tenant.0)
+        .bind(root_sid)
+        .execute(&mut *rival_tx)
+        .await
+        .expect("the rival revokes the administrator's session");
+    let queued = tokio::spawn(set_enabled_as(
+        store.clone(),
+        tenant.clone(),
+        dave.clone(),
+        false,
+        authority,
+    ));
+    wait_for_lock_waiters(&mut observer, &app, 1).await;
+    rival_tx
+        .commit()
+        .await
+        .expect("release the administrator's row");
+
+    let outcome = queued.await.expect("join the queued disable");
+    assert_eq!(
+        outcome_kind(&outcome),
+        "Forbidden",
+        "the queued write refuses the revoked session: {outcome:?}"
+    );
+    assert!(
+        user_is_enabled(&store, &tenant, &dave).await,
+        "dave stays enabled"
+    );
+}
+
+#[tokio::test]
+async fn postgres_queued_admin_mutation_refuses_a_session_revoked_under_its_actor_row() {
+    queued_admin_mutation_refuses_a_revoked_session(&[]).await;
+}
+
+#[tokio::test]
+async fn postgres_repeatable_read_default_queued_admin_mutation_refuses_a_revoked_session() {
+    queued_admin_mutation_refuses_a_revoked_session(&[(
+        "default_transaction_isolation",
+        "repeatable read",
+    )])
+    .await;
+}
+
+/// SQLite: a lifecycle write pinned behind a held write lock refuses an authority whose session a rival
+/// revoked under that lock.
+#[tokio::test]
+async fn sqlite_admin_mutation_pinned_behind_the_write_lock_refuses_a_revoked_session() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let url = format!("sqlite://{}/hatid.db?mode=rwc", dir.path().display());
+    let store: DynStore = Arc::new(
+        super::sqlite::SqliteStore::open(&url)
+            .await
+            .expect("open SQLite store"),
+    );
+    let (tenant, root, _carol) = {
+        let tenant = new_tenant(&store, "default").await.id;
+        let root = new_user_in(&store, &tenant, "root").await.id;
+        make_enrolled_admin(&store, &tenant, &root, "cred-root").await;
+        let carol = new_user_in(&store, &tenant, "carol").await.id;
+        make_enrolled_admin(&store, &tenant, &carol, "cred-carol").await;
+        (tenant, root, carol)
+    };
+    let dave = new_user_in(&store, &tenant, "dave").await.id;
+    store
+        .create_session(session_row(&tenant, &root, "cookie-root"))
+        .await
+        .expect("root session");
+    let root_sid = listed(&store, &tenant, &root, "cookie-root")
+        .await
+        .remove(0)
+        .public_id;
+    let authority = AdminAuthority {
+        admin: root.clone(),
+        access_generation: 0,
+        session: Some(root_sid),
+    };
+
+    let mut rival = sqlx::SqliteConnection::connect(&url)
+        .await
+        .expect("rival connection");
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut rival)
+        .await
+        .expect("rival takes the write lock");
+    sqlx::query("UPDATE sessions SET revoked_at = ?1 WHERE tenant_id = ?2 AND public_id = ?3")
+        .bind(
+            now()
+                .format(&time::format_description::well_known::Rfc3339)
+                .expect("format"),
+        )
+        .bind(tenant.0.to_string())
+        .bind(root_sid.to_string())
+        .execute(&mut rival)
+        .await
+        .expect("the rival revokes the administrator's session");
+    let mut queued = Box::pin(set_enabled_as(
+        store.clone(),
+        tenant.clone(),
+        dave.clone(),
+        false,
+        authority,
+    ));
+    assert!(
+        first_poll_is_pending(&mut queued).await,
+        "the disable waits behind the rival's write lock"
+    );
+    sqlx::query("COMMIT")
+        .execute(&mut rival)
+        .await
+        .expect("rival releases the write lock");
+
+    let outcome = queued.await;
+    assert_eq!(
+        outcome_kind(&outcome),
+        "Forbidden",
+        "the pinned write refuses the revoked session: {outcome:?}"
+    );
+    assert!(
+        user_is_enabled(&store, &tenant, &dave).await,
+        "dave stays enabled"
     );
 }

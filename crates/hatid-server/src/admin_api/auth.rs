@@ -55,6 +55,23 @@ impl FromRequestParts<AppState> for AdminPrincipal {
         if !access_is_current(&claims, &user) {
             return Err(Failure::unauthorized());
         }
+        // A token minted in a session is refused once that session is explicitly revoked. The store checks the
+        // same session again under its own lock before any mutation, so this check is the early refusal.
+        let session = match &claims.sid {
+            None => None,
+            Some(sid) => {
+                let session = Uuid::parse_str(sid).map_err(|_| Failure::unauthorized())?;
+                let live = state
+                    .store
+                    .session_not_revoked(&state.tenant.id, &user_id, session)
+                    .await
+                    .map_err(Failure::internal)?;
+                if !live {
+                    return Err(Failure::unauthorized());
+                }
+                Some(session)
+            }
+        };
 
         if !has_scope(&claims.scope, ADMIN_SCOPE) {
             return Err(Failure::forbidden());
@@ -70,6 +87,7 @@ impl FromRequestParts<AppState> for AdminPrincipal {
         let authority = AdminAuthority {
             admin: user_id.clone(),
             access_generation: claims.access_generation,
+            session,
         };
         Ok(Self { user_id, authority })
     }

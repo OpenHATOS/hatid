@@ -408,6 +408,13 @@ fn col_hash(row: &SqliteRow, column: &str) -> Result<SecretHash, sqlx::Error> {
     SecretHash::from_hex(&row.try_get::<String, _>(column)?).map_err(decode_err)
 }
 
+/// An optional UUID stored as text, such as a session's public ID on a grant. `NULL` reads as `None`.
+fn col_opt_uuid(row: &SqliteRow, column: &str) -> Result<Option<Uuid>, sqlx::Error> {
+    let text: Option<String> = row.try_get(column)?;
+    text.map(|text| Uuid::parse_str(&text).map_err(decode_err))
+        .transpose()
+}
+
 fn col_opt_ts(row: &SqliteRow, column: &str) -> Result<Option<OffsetDateTime>, sqlx::Error> {
     row.try_get::<Option<String>, _>(column)?
         .as_deref()
@@ -503,6 +510,7 @@ fn auth_code_from_row(row: &SqliteRow) -> Result<AuthCodeRow, sqlx::Error> {
         auth_time: col_ts(row, "auth_time")?,
         expires_at: col_ts(row, "expires_at")?,
         used_at: col_opt_ts(row, "used_at")?,
+        session_public_id: col_opt_uuid(row, "session_public_id")?,
     })
 }
 
@@ -517,6 +525,7 @@ fn refresh_token_from_row(row: &SqliteRow) -> Result<RefreshTokenRow, sqlx::Erro
         auth_time: col_ts(row, "auth_time")?,
         expires_at: col_ts(row, "expires_at")?,
         revoked_at: col_opt_ts(row, "revoked_at")?,
+        session_public_id: col_opt_uuid(row, "session_public_id")?,
     })
 }
 
@@ -1390,11 +1399,25 @@ async fn require_administrator_tx(
     .bind(admin.access_generation)
     .fetch_one(&mut *conn)
     .await?;
-    if authorized {
-        Ok(())
-    } else {
-        Err(StoreError::Forbidden)
+    if !authorized {
+        return Err(StoreError::Forbidden);
     }
+    // A session the token named must still be the administrator's and not explicitly revoked. Expiry is not read.
+    if let Some(session) = admin.session {
+        let live: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM sessions WHERE tenant_id = ?1 AND user_id = ?2 \
+             AND public_id = ?3 AND revoked_at IS NULL)",
+        )
+        .bind(tenant)
+        .bind(admin.admin.0.to_string())
+        .bind(session.to_string())
+        .fetch_one(&mut *conn)
+        .await?;
+        if !live {
+            return Err(StoreError::Forbidden);
+        }
+    }
+    Ok(())
 }
 
 /// Whether the user is a usable administrator: a member of the built-in group, enabled, and holding at
@@ -2867,7 +2890,7 @@ impl Store for SqliteStore {
              AND used_at IS NULL AND expires_at > ?1 \
              AND user_id IN (SELECT id FROM users WHERE tenant_id = ?2 AND enabled = 1) \
              RETURNING code_hash, tenant_id, client_id, user_id, redirect_uri, scope, nonce, \
-             code_challenge, auth_time, expires_at, used_at",
+             code_challenge, auth_time, expires_at, used_at, session_public_id",
         )
         .bind(encode_ts(now()))
         .bind(tenant.0.to_string())
@@ -3113,7 +3136,7 @@ impl Store for SqliteStore {
              AND user_id IN (SELECT id FROM users WHERE tenant_id = ?2 AND enabled = 1) \
              RETURNING token_hash, tenant_id, client_id, user_id, family_id, scope, auth_time, \
              expires_at, \
-             revoked_at",
+             revoked_at, session_public_id",
         )
         .bind(encode_ts(now()))
         .bind(tenant.0.to_string())
@@ -3130,7 +3153,7 @@ impl Store for SqliteStore {
     ) -> Result<Option<AuthCodeRow>, StoreError> {
         let row = sqlx::query(
             "SELECT code_hash, tenant_id, client_id, user_id, redirect_uri, scope, nonce, \
-             code_challenge, auth_time, expires_at, used_at FROM auth_codes \
+             code_challenge, auth_time, expires_at, used_at, session_public_id FROM auth_codes \
              WHERE tenant_id = ?1 AND code_hash = ?2 AND used_at IS NULL AND expires_at > ?3 \
              AND user_id IN (SELECT id FROM users WHERE tenant_id = ?1 AND enabled = 1)",
         )
@@ -3221,7 +3244,7 @@ impl Store for SqliteStore {
         let row = sqlx::query(
             "SELECT token_hash, tenant_id, client_id, user_id, family_id, scope, auth_time, \
              expires_at, \
-             revoked_at FROM refresh_tokens \
+             revoked_at, session_public_id FROM refresh_tokens \
              WHERE tenant_id = ?1 AND token_hash = ?2 AND revoked_at IS NULL AND expires_at > ?3 \
              AND user_id IN (SELECT id FROM users WHERE tenant_id = ?1 AND enabled = 1)",
         )
@@ -3895,6 +3918,7 @@ mod refresh_family_tests {
             .await
             .expect("client");
         let code_for = |code_hash: SecretHash, expires_at: time::OffsetDateTime| AuthCodeRow {
+            session_public_id: None,
             code_hash,
             tenant_id: tenant.id.clone(),
             client_id: "hatid-cli".to_owned(),
@@ -4260,6 +4284,7 @@ mod lifecycle_fixture_tests {
             .await
             .expect("make an administrator");
         AdminAuthority {
+            session: None,
             admin,
             access_generation: 0,
         }

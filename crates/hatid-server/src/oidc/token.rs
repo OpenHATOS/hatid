@@ -334,6 +334,7 @@ async fn authorization_code(
         row.nonce.as_deref(),
         row.auth_time,
         &family,
+        row.session_public_id,
     )
     .await?;
     let binding = CodeBinding {
@@ -417,6 +418,7 @@ async fn refresh_token(
         None,
         row.auth_time,
         &row.family_id,
+        row.session_public_id,
     )
     .await?;
     let rotated = state
@@ -484,6 +486,10 @@ struct Issued {
     successor: Option<RefreshTokenRow>,
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the grant's own fields plus the session link, passed separately so the link can never be built from the request"
+)]
 async fn build_tokens(
     state: &AppState,
     client: &ClientRow,
@@ -492,6 +498,7 @@ async fn build_tokens(
     nonce: Option<&str>,
     auth_time: OffsetDateTime,
     family: &str,
+    session: Option<Uuid>,
 ) -> Result<Issued, Failure> {
     let issued_at = now();
     let issuer = state.config.issuer_str();
@@ -516,6 +523,7 @@ async fn build_tokens(
         scope: scope.to_owned(),
         client_id: client.id.clone(),
         jti: Uuid::new_v4().to_string(),
+        sid: session.map(|session| session.to_string()),
         // Read from the user row this request loaded. A disable after that read leaves the token with a
         // generation that is no longer current, so it fails at the server, as it should.
         access_generation: user.access_generation,
@@ -537,6 +545,9 @@ async fn build_tokens(
         if let Some(nonce) = nonce {
             claims.insert("nonce".to_owned(), json!(nonce));
         }
+        if let Some(session) = session {
+            claims.insert("sid".to_owned(), json!(session.to_string()));
+        }
         Some(state.keyring.sign(&claims).map_err(Failure::server)?)
     } else {
         None
@@ -554,6 +565,8 @@ async fn build_tokens(
             auth_time,
             expires_at: issued_at + REFRESH_TOKEN_TTL,
             revoked_at: None,
+            // The store writes its own link from the grant it spends, so this is informational only.
+            session_public_id: session,
         };
         (Some(raw), Some(row))
     } else {

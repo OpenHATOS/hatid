@@ -8,8 +8,11 @@ use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use common::*;
 use hatid::CLI_CLIENT_ID;
+use hatid::UserId;
 use hatid::oidc::Discovery;
-use hatid_server::store::{AuditEvent, ClientRow, NewUser, SecretHash, SessionRow};
+use hatid_server::store::{
+    AdminAuthority, AuditEvent, ClientRow, NewUser, SecretHash, SessionActor, SessionRow,
+};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 use reqwest::StatusCode;
 use reqwest::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, LOCATION, WWW_AUTHENTICATE};
@@ -17,6 +20,7 @@ use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use time::{Duration, OffsetDateTime};
 use url::Url;
+use uuid::Uuid;
 
 /// The loopback redirect the CLI registers. Any port matches.
 const REDIRECT: &str = "http://127.0.0.1:53817/callback";
@@ -2238,6 +2242,10 @@ macro_rules! on_both_backends {
 
 on_both_backends!(
     confidential_code_without_pkce_refuses_a_verifier,
+    session_linked_tokens_carry_the_session_id,
+    refresh_keeps_the_session_id,
+    revoking_one_session_ends_only_its_bearer,
+    an_access_token_naming_no_live_session_is_refused,
     id_token_auth_time_is_session_time,
     discovery_matches_issuer,
     auth_code_pkce_flow,
@@ -2274,3 +2282,218 @@ on_both_backends!(
     rotated_secret_refuses_the_old_secret_and_keeps_its_sources,
     loopback_registration_roundtrips_any_port,
 );
+
+// ---- issue #16 stage 2: `sid` on tokens and explicit session revocation at the bearer ----------------
+
+/// The subject of verified token claims, as a user ID.
+fn subject_of(claims: &Value) -> UserId {
+    UserId(
+        Uuid::parse_str(claims["sub"].as_str().expect("the token names its subject"))
+            .expect("sub is a UUID"),
+    )
+}
+
+/// The access token of a redemption, verified, with its claims.
+async fn access_claims_of(server: &TestServer, body: &Value) -> Value {
+    verified_id_claims(
+        server,
+        body["access_token"].as_str().expect("an access token"),
+    )
+    .await
+}
+
+/// The public IDs of the user's live (listed) sessions.
+async fn listed_session_ids(server: &TestServer, user: &UserId) -> Vec<Uuid> {
+    server
+        .app_state
+        .store
+        .list_sessions(&server.app_state.tenant.id, user, None)
+        .await
+        .expect("list sessions")
+        .into_iter()
+        .map(|session| session.public_id)
+        .collect()
+}
+
+async fn session_linked_tokens_carry_the_session_id(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (admin, _passkey) = register_admin_with_passkey(&server, "alice").await;
+    let code = authorize_code(&server, &admin, VERIFIER).await;
+    let issued = redeem(&server, &code, VERIFIER).await;
+    assert_eq!(issued.status, StatusCode::OK, "{}", issued.body);
+    let access = access_claims_of(&server, &issued.body).await;
+    let id = verified_id_claims(
+        &server,
+        issued.body["id_token"].as_str().expect("an ID token"),
+    )
+    .await;
+    let sid = access["sid"]
+        .as_str()
+        .expect("the access token names its session")
+        .to_owned();
+    assert_eq!(
+        id["sid"].as_str(),
+        Some(sid.as_str()),
+        "the ID token names the same session"
+    );
+    let sid = Uuid::parse_str(&sid).expect("sid is a UUID");
+    assert!(
+        listed_session_ids(&server, &subject_of(&access))
+            .await
+            .contains(&sid),
+        "sid is a live session of the subject"
+    );
+}
+
+async fn refresh_keeps_the_session_id(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (admin, _passkey) = register_admin_with_passkey(&server, "alice").await;
+    let code = authorize_code(&server, &admin, VERIFIER).await;
+    let issued = redeem(&server, &code, VERIFIER).await;
+    assert_eq!(issued.status, StatusCode::OK, "{}", issued.body);
+    let first = access_claims_of(&server, &issued.body).await;
+    let original = issued.body["refresh_token"]
+        .as_str()
+        .expect("refresh token")
+        .to_owned();
+    let rotated = post_form(
+        &server,
+        "/token",
+        None,
+        &[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", original.as_str()),
+            ("client_id", CLI_CLIENT_ID),
+        ],
+    )
+    .await;
+    assert_eq!(rotated.status, StatusCode::OK, "{}", rotated.body);
+    let next = access_claims_of(&server, &rotated.body).await;
+    assert!(
+        first["sid"].is_string(),
+        "the first access token names its session"
+    );
+    assert_eq!(
+        next["sid"], first["sid"],
+        "a refreshed access token stays in the same session"
+    );
+}
+
+/// Two sessions of one user, each with its own grant. Revoking one session ends its access token at
+/// `/userinfo` while the other session's token keeps working.
+async fn revoking_one_session_ends_only_its_bearer(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (first, mut passkey) = register_admin_with_passkey(&server, "alice").await;
+    let second = signin(&server, &mut passkey).await;
+    let issued_a = redeem(
+        &server,
+        &authorize_code(&server, &first, VERIFIER).await,
+        VERIFIER,
+    )
+    .await;
+    let issued_b = redeem(
+        &server,
+        &authorize_code(&server, &second, VERIFIER).await,
+        VERIFIER,
+    )
+    .await;
+    assert_eq!(issued_a.status, StatusCode::OK, "{}", issued_a.body);
+    assert_eq!(issued_b.status, StatusCode::OK, "{}", issued_b.body);
+    let claims_a = access_claims_of(&server, &issued_a.body).await;
+    let claims_b = access_claims_of(&server, &issued_b.body).await;
+    assert_ne!(
+        claims_a["sid"], claims_b["sid"],
+        "each sign-in has its own session"
+    );
+    let bearer_a = format!(
+        "Bearer {}",
+        issued_a.body["access_token"].as_str().expect("token")
+    );
+    let bearer_b = format!(
+        "Bearer {}",
+        issued_b.body["access_token"].as_str().expect("token")
+    );
+    assert_eq!(
+        userinfo(&server, Some(&bearer_a)).await.status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        userinfo(&server, Some(&bearer_b)).await.status,
+        StatusCode::OK
+    );
+
+    let alice = subject_of(&claims_a);
+    let sid_a = Uuid::parse_str(claims_a["sid"].as_str().expect("sid")).expect("UUID");
+    let authority = AdminAuthority {
+        admin: alice.clone(),
+        access_generation: 0,
+        session: None,
+    };
+    let audit = AuditEvent {
+        actor: Some(alice.clone()),
+        action: "session.revoke".to_owned(),
+        detail: json!({}),
+    };
+    server
+        .app_state
+        .store
+        .revoke_session_audited(
+            &server.app_state.tenant.id,
+            &alice,
+            sid_a,
+            SessionActor::Admin(&authority),
+            audit,
+        )
+        .await
+        .expect("revoke the first session");
+
+    let revoked = userinfo(&server, Some(&bearer_a)).await;
+    assert_eq!(revoked.status, StatusCode::UNAUTHORIZED, "{}", revoked.body);
+    assert_eq!(revoked.body["error"], "invalid_token");
+    assert_eq!(
+        userinfo(&server, Some(&bearer_b)).await.status,
+        StatusCode::OK,
+        "the other session survives"
+    );
+}
+
+/// An access token whose `sid` names no live session of its subject is refused, even when its signature,
+/// subject and generation are good. An ID token is refused as an access token.
+async fn an_access_token_naming_no_live_session_is_refused(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (admin, _passkey) = register_admin_with_passkey(&server, "alice").await;
+    let issued = redeem(
+        &server,
+        &authorize_code(&server, &admin, VERIFIER).await,
+        VERIFIER,
+    )
+    .await;
+    assert_eq!(issued.status, StatusCode::OK, "{}", issued.body);
+    let mut forged = access_claims_of(&server, &issued.body).await;
+    forged["sid"] = json!(Uuid::new_v4().to_string());
+    let token = server
+        .app_state
+        .keyring
+        .sign(&forged)
+        .expect("the test signs with the server key");
+    let refused = userinfo(&server, Some(&format!("Bearer {token}"))).await;
+    assert_eq!(refused.status, StatusCode::UNAUTHORIZED, "{}", refused.body);
+    assert_eq!(refused.body["error"], "invalid_token");
+
+    let id_token = issued.body["id_token"].as_str().expect("an ID token");
+    let as_access = userinfo(&server, Some(&format!("Bearer {id_token}"))).await;
+    assert_eq!(
+        as_access.status,
+        StatusCode::UNAUTHORIZED,
+        "{}",
+        as_access.body
+    );
+}

@@ -36,6 +36,21 @@ pub async fn userinfo(State(state): State<AppState>, headers: HeaderMap) -> Resp
         Ok(_) => return unauthorized(Some("invalid_token")),
         Err(err) => return crate::web::internal_error(err),
     };
+    // A token minted in a session is refused once that session is explicitly revoked, whatever its expiry.
+    if let Some(sid) = &claims.sid {
+        let Ok(session) = Uuid::parse_str(sid) else {
+            return unauthorized(Some("invalid_token"));
+        };
+        match state
+            .store
+            .session_not_revoked(&state.tenant.id, &user_id, session)
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => return unauthorized(Some("invalid_token")),
+            Err(err) => return crate::web::internal_error(err),
+        }
+    }
     if !has_scope(&claims.scope, "openid") {
         return no_store(error(
             StatusCode::FORBIDDEN,
