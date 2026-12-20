@@ -1171,6 +1171,159 @@ async fn id_token_auth_time_is_session_time(backend: Backend) {
     assert_eq!(claims["auth_time"], started.unix_timestamp());
 }
 
+/// The CLI's `/authorize` path with `extra` parameters appended to the standard request.
+fn cli_path_with(extra: &[(&str, &str)]) -> String {
+    let mut pairs = cli_request(CHALLENGE);
+    pairs.extend_from_slice(extra);
+    authorize_path(&pairs)
+}
+
+/// `max_age` is enforced against the session's `auth_time`: a stale session goes to sign-in, a
+/// session from just now authorizes, and a request without `max_age` is unchanged.
+async fn max_age_requires_a_recent_authentication(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (fresh, _passkey) = register_admin_with_passkey(&server, "alice").await;
+    let (stale, _started) = old_session_client(&server).await;
+
+    // max_age=0 with a three-day-old session: sign in again, and no code.
+    let path = cli_path_with(&[("max_age", "0")]);
+    let target = authorize_target(&server, &stale, &path).await;
+    assert_eq!(target.path(), "/signin");
+    assert_eq!(param(&target, "return_to").as_deref(), Some(path.as_str()));
+    assert!(
+        param(&target, "code").is_none(),
+        "a stale session issued a code"
+    );
+
+    // The same stale session fails a generous limit too.
+    let target = authorize_target(&server, &stale, &cli_path_with(&[("max_age", "3600")])).await;
+    assert_eq!(target.path(), "/signin");
+
+    // A session from just now satisfies it.
+    let target = authorize_target(&server, &fresh, &cli_path_with(&[("max_age", "3600")])).await;
+    assert_eq!(param(&target, "state").as_deref(), Some("xyz"));
+    assert!(
+        param(&target, "code").is_some(),
+        "a fresh session must authorize"
+    );
+
+    // Without max_age, the old session still authorizes.
+    let target = authorize_target(&server, &stale, &cli_path_with(&[])).await;
+    assert!(
+        param(&target, "code").is_some(),
+        "no max_age means no age check"
+    );
+}
+
+/// After a stale session is sent to sign in, the passkey sign-in returns to the same request, and a
+/// fresh session with the new `auth_time` authorizes it. Each step runs once, so there is no loop.
+async fn reauthentication_returns_to_the_same_request(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (_fresh, mut passkey) = register_admin_with_passkey(&server, "alice").await;
+    let (stale, started) = old_session_client(&server).await;
+
+    // max_age=0 is the case that loops when the return is judged against a whole-second clock. The
+    // sign-in that completes the request must authorize it on the first return.
+    for max_age in ["0", "3600"] {
+        let path = cli_path_with(&[("max_age", max_age)]);
+        let target = authorize_target(&server, &stale, &path).await;
+        assert_eq!(target.path(), "/signin", "max_age={max_age}");
+        assert_eq!(param(&target, "return_to").as_deref(), Some(path.as_str()));
+
+        let before = now();
+        let (signed_in, redirect) = signin_with_return_to(&server, &mut passkey, &path).await;
+        assert_eq!(
+            redirect, path,
+            "sign-in returns to the original request, query included"
+        );
+
+        let target = authorize_target(&server, &signed_in, &redirect).await;
+        assert_eq!(
+            target.path(),
+            "/callback",
+            "max_age={max_age}: the return must not be sent to sign-in again"
+        );
+        assert_eq!(param(&target, "state").as_deref(), Some("xyz"));
+        let code = param(&target, "code").expect("a fresh sign-in authorizes the request");
+        let issued = redeem(&server, &code, VERIFIER).await;
+        assert_eq!(issued.status, StatusCode::OK, "{}", issued.body);
+        let claims =
+            verified_id_claims(&server, issued.body["id_token"].as_str().expect("ID token")).await;
+        let auth_time = claims["auth_time"]
+            .as_i64()
+            .expect("auth_time is an integer");
+        assert!(
+            auth_time >= before.unix_timestamp() && auth_time > started.unix_timestamp(),
+            "the ID token reports the new sign-in, not the old session: {auth_time}"
+        );
+    }
+}
+
+/// `prompt=none` never shows a sign-in page: a missing or stale session is `login_required` at the
+/// client's redirect URI, with `state`. A fresh session still authorizes.
+async fn prompt_none_reports_login_required(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (fresh, _passkey) = register_admin_with_passkey(&server, "alice").await;
+    let (stale, _started) = old_session_client(&server).await;
+
+    let anonymous = plain_client();
+    for (client, extra) in [
+        (&anonymous, vec![("prompt", "none")]),
+        (&stale, vec![("prompt", "none"), ("max_age", "3600")]),
+    ] {
+        let target = authorize_target(&server, client, &cli_path_with(&extra)).await;
+        assert!(
+            target.as_str().starts_with(REDIRECT),
+            "error goes to the client: {target}"
+        );
+        assert_eq!(
+            param(&target, "error").as_deref(),
+            Some("login_required"),
+            "{extra:?}"
+        );
+        assert_eq!(param(&target, "state").as_deref(), Some("xyz"));
+        assert!(param(&target, "code").is_none());
+    }
+
+    let target = authorize_target(&server, &fresh, &cli_path_with(&[("prompt", "none")])).await;
+    assert!(
+        param(&target, "code").is_some(),
+        "a fresh session authorizes with prompt=none"
+    );
+}
+
+/// `max_age` must be a non-negative integer and may appear once. `prompt=none` cannot be combined
+/// with another value. Each mistake is `invalid_request` at the client, with `state`.
+async fn max_age_and_prompt_values_are_validated(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (fresh, _passkey) = register_admin_with_passkey(&server, "alice").await;
+
+    let bad: [Vec<(&str, &str)>; 5] = [
+        vec![("max_age", "-1")],
+        vec![("max_age", "soon")],
+        vec![("max_age", "")],
+        vec![("max_age", "60"), ("max_age", "3600")],
+        vec![("prompt", "none login")],
+    ];
+    for extra in &bad {
+        let target = authorize_target(&server, &fresh, &cli_path_with(extra)).await;
+        assert_eq!(
+            param(&target, "error").as_deref(),
+            Some("invalid_request"),
+            "{extra:?}"
+        );
+        assert_eq!(param(&target, "state").as_deref(), Some("xyz"));
+    }
+}
+
 macro_rules! on_both_backends {
     ($($case:ident),+ $(,)?) => {
         mod sqlite {
@@ -1215,4 +1368,8 @@ on_both_backends!(
     token_server_failure_is_a_json_500,
     openid_only_token_names_the_user_without_groups,
     confidential_client_partial_pkce_is_refused,
+    max_age_requires_a_recent_authentication,
+    reauthentication_returns_to_the_same_request,
+    prompt_none_reports_login_required,
+    max_age_and_prompt_values_are_validated,
 );
