@@ -14168,6 +14168,574 @@ async fn rival_holds_tenant_lock(
         .expect("the rival takes the lifecycle lock");
 }
 
+/// The populated tables of a release before 0009, each row as PostgreSQL renders it, in key order.
+const POPULATED_TABLES: [&str; 5] = [
+    "SELECT row_to_json(t)::text FROM users t ORDER BY id",
+    "SELECT row_to_json(t)::text FROM sessions t ORDER BY id_hash",
+    "SELECT row_to_json(t)::text FROM auth_codes t ORDER BY code_hash",
+    "SELECT row_to_json(t)::text FROM refresh_tokens t ORDER BY token_hash",
+    "SELECT row_to_json(t)::text FROM audit_events t ORDER BY id",
+];
+
+async fn populated_images(pool: &sqlx::PgPool) -> Vec<Vec<String>> {
+    let mut images = Vec::new();
+    for sql in POPULATED_TABLES {
+        images.push(
+            sqlx::query_scalar::<_, String>(sql)
+                .fetch_all(pool)
+                .await
+                .expect("read populated rows"),
+        );
+    }
+    images
+}
+
+/// A schema written through 0008 with populated rows (a linked session, code and refresh family, a user and an
+/// audit row) keeps every row exactly through 0009. Version 9 is recorded once, and the family written before the
+/// upgrade is revocable afterwards.
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one upgrade case states the populated rows, the exact preserved values and the revocation in order"
+)]
+async fn postgres_0009_upgrade_keeps_populated_rows_and_records_version_nine_once() {
+    let Ok(url) = std::env::var("HATID_TEST_POSTGRES_URL") else {
+        eprintln!("skipping PostgreSQL upgrade test: HATID_TEST_POSTGRES_URL is not set");
+        return;
+    };
+    let schema = create_postgres_schema(&url).await;
+    let options = PgConnectOptions::from_str(&url)
+        .expect("valid test PostgreSQL URL")
+        .options([("search_path", schema.as_str())]);
+    let (tenant, alice) = (TenantId(Uuid::new_v4()), UserId(Uuid::new_v4()));
+    let session = Uuid::new_v4();
+    let legacy = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(options.clone())
+        .await
+        .expect("connect");
+    sqlx::migrate!("migrations/postgres")
+        .run_to(8, &legacy)
+        .await
+        .expect("migrate to 0008");
+    sqlx::query("INSERT INTO tenants (id, slug, issuer, created_at) VALUES ($1, 'default', 'https://issuer.example.test', now())")
+        .bind(tenant.0)
+        .execute(&legacy)
+        .await
+        .expect("tenant");
+    sqlx::query(
+        "INSERT INTO principals (id, tenant_id, kind, created_at) VALUES ($1, $2, 'user', now())",
+    )
+    .bind(alice.0)
+    .bind(tenant.0)
+    .execute(&legacy)
+    .await
+    .expect("principal");
+    sqlx::query(
+        "INSERT INTO users (id, tenant_id, username, created_at) VALUES ($1, $2, 'alice', now())",
+    )
+    .bind(alice.0)
+    .bind(tenant.0)
+    .execute(&legacy)
+    .await
+    .expect("user");
+    sqlx::query(
+        "INSERT INTO clients (id, tenant_id, name, client_type, secret_hash, redirect_uris_json, \
+         grant_types_json, scopes_json, skip_consent) \
+         VALUES ('hatid-cli', $1, 'CLI', 'public', NULL, '[]', '[]', '[]', FALSE)",
+    )
+    .bind(tenant.0)
+    .execute(&legacy)
+    .await
+    .expect("client");
+    // 0008 gives session IDs no default, so each session insert names its own.
+    sqlx::query(
+        "INSERT INTO sessions (id_hash, tenant_id, user_id, created_at, expires_at, public_id) \
+         VALUES ($1, $2, $3, now(), now() + interval '1 hour', $4)",
+    )
+    .bind(hash_secret("legacy-session").as_str())
+    .bind(tenant.0)
+    .bind(alice.0)
+    .bind(session)
+    .execute(&legacy)
+    .await
+    .expect("session");
+    sqlx::query(
+        "INSERT INTO auth_codes (code_hash, tenant_id, client_id, user_id, redirect_uri, scope, nonce, \
+         code_challenge, auth_time, expires_at, used_at, session_public_id) \
+         VALUES ($1, $2, 'hatid-cli', $3, 'http://127.0.0.1/callback', 'openid', 'nonce-1', \
+         'challenge-1', now(), now() + interval '10 minutes', NULL, $4)",
+    )
+    .bind(hash_secret("legacy-code").as_str())
+    .bind(tenant.0)
+    .bind(alice.0)
+    .bind(session)
+    .execute(&legacy)
+    .await
+    .expect("code linked to the session");
+    sqlx::query(
+        "INSERT INTO refresh_tokens (token_hash, tenant_id, client_id, user_id, family_id, scope, \
+         auth_time, expires_at, revoked_at, rotated_at, session_public_id) \
+         VALUES ($1, $2, 'hatid-cli', $3, 'legacy:one', 'openid offline_access', now(), \
+         now() + interval '1 day', NULL, NULL, $4)",
+    )
+    .bind(hash_secret("legacy-refresh").as_str())
+    .bind(tenant.0)
+    .bind(alice.0)
+    .bind(session)
+    .execute(&legacy)
+    .await
+    .expect("refresh family linked to the session");
+    sqlx::query(
+        "INSERT INTO audit_events (id, tenant_id, at, actor_principal_id, action, detail_json) \
+         VALUES ($1, $2, now(), $3, 'user.create', '{\"username\":\"alice\"}')",
+    )
+    .bind(Uuid::new_v4())
+    .bind(tenant.0)
+    .bind(alice.0)
+    .execute(&legacy)
+    .await
+    .expect("audit row");
+    let before = populated_images(&legacy).await;
+    assert!(
+        before.iter().all(|rows| !rows.is_empty()),
+        "every populated table holds a row before the upgrade"
+    );
+    legacy.close().await;
+
+    let store: DynStore = Arc::new(
+        super::postgres::PgStore::connect_with(options.clone())
+            .await
+            .expect("open upgrades to 0009"),
+    );
+    let observed = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(options.clone())
+        .await
+        .expect("connect after the upgrade");
+    assert_eq!(
+        populated_images(&observed).await,
+        before,
+        "migration 0009 leaves every populated row exactly as 0008 wrote it"
+    );
+    let recorded: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations WHERE version = 9 AND success")
+            .fetch_one(&observed)
+            .await
+            .expect("count version 9");
+    assert_eq!(recorded, 1, "version 9 is recorded exactly once");
+
+    let ended = store
+        .revoke_refresh_family(
+            &tenant,
+            public_cred("hatid-cli"),
+            &hash_secret("legacy-refresh"),
+        )
+        .await
+        .expect("revoke the pre-upgrade family");
+    assert!(
+        matches!(ended, Revocation::Revoked),
+        "a family written before 0009 is revocable after it"
+    );
+    assert!(
+        store
+            .access_token_revoked(
+                &tenant,
+                &alice,
+                "hatid-cli",
+                "unrelated-jti",
+                Some(super::grant_ref("legacy:one").as_str()),
+                now(),
+            )
+            .await
+            .expect("grant state"),
+        "the pre-upgrade family's access tokens are revoked by its grant"
+    );
+}
+
+/// PostgreSQL: an administrator's lifecycle write queued behind the tenant's lifecycle lock is refused once the
+/// administrator's own access token JTI is revoked while the write waits. The token path takes no lifecycle lock,
+/// so the revoke commits first. The queued write then changes and audits nothing, while a different JTI of the same
+/// administrator still acts.
+#[tokio::test]
+async fn postgres_admin_mutation_queued_behind_lifecycle_refuses_a_jti_revoked_while_waiting() {
+    let app = format!("hatid-admin-jti-{}", Uuid::new_v4().simple());
+    let Some((store, options)) = pg_lock_fixture(&app).await else {
+        return;
+    };
+    let (tenant, root, _carol) = two_administrators(&store).await;
+    let dave = new_user_in(&store, &tenant, "dave").await.id;
+    let eve = new_user_in(&store, &tenant, "eve").await.id;
+    new_client(&store, &tenant, "hatid-cli").await;
+    let authority = |jti: &str| AdminAuthority {
+        admin: root.clone(),
+        access_generation: 0,
+        session: None,
+        access: Some(super::AccessIdentity {
+            client_id: "hatid-cli".to_owned(),
+            jti: jti.to_owned(),
+            grant_ref: None,
+            expires_at: long_lived(),
+        }),
+    };
+
+    let mut rival = PgConnection::connect_with(&options)
+        .await
+        .expect("rival connection");
+    let mut observer = PgConnection::connect_with(&options)
+        .await
+        .expect("observer connection");
+    let mut rival_tx = rival.begin().await.expect("begin rival transaction");
+    rival_holds_tenant_lock(&mut rival_tx, &tenant).await;
+    let audits_before = audit_total(&store, &tenant).await;
+    let queued = tokio::spawn(set_enabled_as(
+        store.clone(),
+        tenant.clone(),
+        dave.clone(),
+        false,
+        authority("jti-root"),
+    ));
+    wait_for_lock_waiters(&mut observer, &app, 1).await;
+    store
+        .revoke_access_token(
+            &tenant,
+            &root,
+            public_cred("hatid-cli"),
+            "jti-root",
+            long_lived(),
+        )
+        .await
+        .expect("revoke the administrator's JTI while its write waits");
+    rival_tx.commit().await.expect("release the lifecycle lock");
+
+    let outcome = queued.await.expect("join the queued disable");
+    assert_eq!(
+        outcome_kind(&outcome),
+        "Forbidden",
+        "the queued write refuses the JTI revoked while it waited: {outcome:?}"
+    );
+    assert!(
+        user_is_enabled(&store, &tenant, &dave).await,
+        "dave stays enabled"
+    );
+    assert_eq!(
+        audit_total(&store, &tenant).await,
+        audits_before + 1,
+        "only the revocation's own audit event is written"
+    );
+    assert!(
+        !audit_actions(&store, &tenant)
+            .await
+            .iter()
+            .any(|action| action == "user.disable"),
+        "the refused write audits nothing"
+    );
+    let other = set_enabled_as(
+        store.clone(),
+        tenant.clone(),
+        eve.clone(),
+        false,
+        authority("jti-root-other"),
+    )
+    .await;
+    assert_eq!(
+        outcome_kind(&other),
+        "Ok",
+        "a different JTI of the same administrator still acts"
+    );
+}
+
+/// A family revoke and a rotation of the same family, both queued behind the owner's row lock. Either order ends
+/// the family: a rotation queued behind the revoke finds its origin ended, and a rotation that ran first has its
+/// successor ended by the revoke. No successor survives.
+async fn family_revoke_races_rotation_on_the_user_lock(app: &str, revoke_first: bool) {
+    let Some((store, options)) = pg_lock_fixture(app).await else {
+        return;
+    };
+    let tenant = new_tenant(&store, "default").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    alice_with_two_linked_sessions(&store, &tenant.id, &alice.id).await;
+    let origin = stored_refresh(&store, &tenant.id, "refresh-b1").await;
+    let successor = continuation(&origin, "refresh-b2");
+
+    let mut rival = PgConnection::connect_with(&options)
+        .await
+        .expect("rival connection");
+    let mut observer = PgConnection::connect_with(&options)
+        .await
+        .expect("observer connection");
+    let mut rival_tx = rival.begin().await.expect("begin rival transaction");
+    rival_locks_user(&mut rival_tx, &tenant.id, &alice.id).await;
+    let spawn_family_revoke = |store: &DynStore, tenant: &TenantId| {
+        let (store, tenant) = (store.clone(), tenant.clone());
+        tokio::spawn(async move {
+            store
+                .revoke_refresh_family(
+                    &tenant,
+                    public_cred("hatid-cli"),
+                    &hash_secret("refresh-b1"),
+                )
+                .await
+        })
+    };
+    let (revoke, rotation) = if revoke_first {
+        let revoke = spawn_family_revoke(&store, &tenant.id);
+        wait_for_lock_waiters(&mut observer, app, 1).await;
+        let rotation = spawn_rotate(&store, &tenant.id, &alice.id, "refresh-b1", successor);
+        wait_for_lock_waiters(&mut observer, app, 2).await;
+        (revoke, rotation)
+    } else {
+        let rotation = spawn_rotate(&store, &tenant.id, &alice.id, "refresh-b1", successor);
+        wait_for_lock_waiters(&mut observer, app, 1).await;
+        let revoke = spawn_family_revoke(&store, &tenant.id);
+        wait_for_lock_waiters(&mut observer, app, 2).await;
+        (revoke, rotation)
+    };
+    rival_tx.commit().await.expect("release the user");
+
+    let rotated = rotation.await.expect("join rotation").expect("rotate");
+    let revoked = revoke.await.expect("join revoke").expect("revoke");
+    assert!(
+        matches!(revoked, Revocation::Revoked),
+        "the family revoke ends the family"
+    );
+    if revoke_first {
+        assert!(
+            rotated.is_none(),
+            "a rotation queued behind the revoke finds its origin ended"
+        );
+    } else {
+        assert!(rotated.is_some(), "the rotation runs first");
+    }
+    assert!(
+        !token_is_current(&store, &tenant.id, "refresh-b1").await,
+        "the origin is ended"
+    );
+    assert!(
+        !token_is_current(&store, &tenant.id, "refresh-b2").await,
+        "no successor survives the family revoke"
+    );
+    assert!(
+        token_is_current(&store, &tenant.id, "refresh-a1").await,
+        "another session's family survives"
+    );
+}
+
+#[tokio::test]
+async fn postgres_family_revoke_queued_before_rotation_leaves_no_successor() {
+    let app = format!("hatid-family-revoke-{}", Uuid::new_v4().simple());
+    family_revoke_races_rotation_on_the_user_lock(&app, true).await;
+}
+
+#[tokio::test]
+async fn postgres_rotation_queued_before_family_revoke_leaves_no_successor() {
+    let app = format!("hatid-family-rotate-{}", Uuid::new_v4().simple());
+    family_revoke_races_rotation_on_the_user_lock(&app, false).await;
+}
+
+/// A revocation that authenticated with a confidential client's old secret, queued behind a rival holding the
+/// client's row. Once it gets the lock it judges the client as it now is. A secret rotation or a delete that
+/// commits first refuses it (`ClientRefused`) or leaves it `Unchanged`, and writes neither a tombstone nor an audit
+/// event. A revoke that commits first keeps its tombstone through the later rotation or delete.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one race states both queue orders, the write, the revoke and the tombstone and audit checks in turn"
+)]
+async fn client_credential_races_revoke(app: &str, delete: bool, revoke_first: bool) {
+    let Some((store, options)) = pg_lock_fixture(app).await else {
+        return;
+    };
+    let tenant = new_tenant(&store, "default").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    store
+        .upsert_client(&tenant.id, confidential_client("rfc-cli", "old-secret"))
+        .await
+        .expect("register the confidential client");
+
+    let mut rival = PgConnection::connect_with(&options)
+        .await
+        .expect("rival connection");
+    let mut observer = PgConnection::connect_with(&options)
+        .await
+        .expect("observer connection");
+    let mut rival_tx = rival.begin().await.expect("begin rival transaction");
+    rival_locks_client(&mut rival_tx, &tenant.id, "rfc-cli", true).await;
+    let spawn_revoke = |store: &DynStore, tenant: &TenantId, user: &UserId| {
+        let (store, tenant, user) = (store.clone(), tenant.clone(), user.clone());
+        tokio::spawn(async move {
+            let old = hash_secret("old-secret");
+            store
+                .revoke_access_token(
+                    &tenant,
+                    &user,
+                    confidential_cred(&old),
+                    "jti-client",
+                    long_lived(),
+                )
+                .await
+        })
+    };
+    let spawn_write = move |store: &DynStore, tenant: &TenantId, user: &UserId| {
+        let (store, tenant, user) = (store.clone(), tenant.clone(), user.clone());
+        tokio::spawn(async move {
+            if delete {
+                store
+                    .delete_client_audited(
+                        &tenant,
+                        "rfc-cli",
+                        lifecycle_audit(&user, "client.delete", json!({})),
+                    )
+                    .await
+            } else {
+                store
+                    .rotate_client_secret_audited(
+                        &tenant,
+                        "rfc-cli",
+                        &hash_secret("new-secret"),
+                        lifecycle_audit(&user, "client.secret.rotate", json!({})),
+                    )
+                    .await
+                    .map(|_| ())
+            }
+        })
+    };
+    let (write, revoke) = if revoke_first {
+        let revoke = spawn_revoke(&store, &tenant.id, &alice.id);
+        wait_for_lock_waiters(&mut observer, app, 1).await;
+        let write = spawn_write(&store, &tenant.id, &alice.id);
+        wait_for_lock_waiters(&mut observer, app, 2).await;
+        (write, revoke)
+    } else {
+        let write = spawn_write(&store, &tenant.id, &alice.id);
+        wait_for_lock_waiters(&mut observer, app, 1).await;
+        let revoke = spawn_revoke(&store, &tenant.id, &alice.id);
+        wait_for_lock_waiters(&mut observer, app, 2).await;
+        (write, revoke)
+    };
+    rival_tx.commit().await.expect("release the client");
+
+    write
+        .await
+        .expect("join the client write")
+        .expect("the client write commits");
+    let outcome = revoke.await.expect("join revoke").expect("revoke");
+    let kind = match outcome {
+        Revocation::Revoked => "Revoked",
+        Revocation::Unchanged => "Unchanged",
+        Revocation::ClientRefused => "ClientRefused",
+    };
+    let (want, tombstoned) = match (revoke_first, delete) {
+        (true, _) => ("Revoked", true),
+        (false, true) => ("Unchanged", false),
+        (false, false) => ("ClientRefused", false),
+    };
+    assert_eq!(kind, want, "the revocation's outcome");
+    assert_eq!(
+        access_revoked(&store, &tenant.id, &alice.id, "rfc-cli", "jti-client").await,
+        tombstoned,
+        "the tombstone exists only when the revoke committed first"
+    );
+    assert_eq!(
+        audit_actions(&store, &tenant.id)
+            .await
+            .iter()
+            .any(|action| action == "token.access_revoked"),
+        tombstoned,
+        "the revoke audits only when it committed"
+    );
+}
+
+#[tokio::test]
+async fn postgres_secret_rotation_queued_before_revoke_refuses_the_stale_secret() {
+    let app = format!("hatid-rotate-revoke-{}", Uuid::new_v4().simple());
+    client_credential_races_revoke(&app, false, false).await;
+}
+
+#[tokio::test]
+async fn postgres_client_delete_queued_before_revoke_leaves_the_revoke_unchanged() {
+    let app = format!("hatid-delete-revoke-{}", Uuid::new_v4().simple());
+    client_credential_races_revoke(&app, true, false).await;
+}
+
+#[tokio::test]
+async fn postgres_revoke_queued_before_secret_rotation_keeps_its_tombstone() {
+    let app = format!("hatid-revoke-rotate-{}", Uuid::new_v4().simple());
+    client_credential_races_revoke(&app, false, true).await;
+}
+
+#[tokio::test]
+async fn postgres_revoke_queued_before_client_delete_keeps_its_tombstone() {
+    let app = format!("hatid-revoke-client-delete-{}", Uuid::new_v4().simple());
+    client_credential_races_revoke(&app, true, true).await;
+}
+
+/// SQLite: a revocation pinned behind a held write lock checks the client's credential only after the lock. A rival
+/// that rotates the client's secret and commits while the revoke waits makes the revoke `ClientRefused`, and it writes
+/// neither a tombstone nor an audit event.
+#[tokio::test]
+async fn sqlite_revoke_pinned_behind_the_write_lock_refuses_a_secret_rotated_while_it_waits() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let url = format!("sqlite://{}/hatid.db?mode=rwc", dir.path().display());
+    let store: DynStore = Arc::new(
+        super::sqlite::SqliteStore::open(&url)
+            .await
+            .expect("open SQLite store"),
+    );
+    let tenant = new_tenant(&store, "default").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    store
+        .upsert_client(&tenant.id, confidential_client("rfc-cli", "old-secret"))
+        .await
+        .expect("register the confidential client");
+
+    let mut rival = sqlx::SqliteConnection::connect(&url)
+        .await
+        .expect("rival connection");
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut rival)
+        .await
+        .expect("rival takes the write lock");
+    let old = hash_secret("old-secret");
+    let mut revoke = Box::pin(store.revoke_access_token(
+        &tenant.id,
+        &alice.id,
+        confidential_cred(&old),
+        "jti-pinned",
+        long_lived(),
+    ));
+    assert!(
+        first_poll_is_pending(&mut revoke).await,
+        "the revoke's first poll waits behind the rival's write lock"
+    );
+    sqlx::query("UPDATE clients SET secret_hash = ?1 WHERE tenant_id = ?2 AND id = 'rfc-cli'")
+        .bind(hash_secret("new-secret").as_str())
+        .bind(tenant.id.0.to_string())
+        .execute(&mut rival)
+        .await
+        .expect("the rival rotates the secret");
+    sqlx::query("COMMIT")
+        .execute(&mut rival)
+        .await
+        .expect("rival releases the write lock");
+
+    let outcome = revoke.await.expect("revoke");
+    assert!(
+        matches!(outcome, Revocation::ClientRefused),
+        "the revoke judges the rotated secret once it holds the lock"
+    );
+    assert!(
+        !access_revoked(&store, &tenant.id, &alice.id, "rfc-cli", "jti-pinned").await,
+        "a refused revoke writes no tombstone"
+    );
+    assert!(
+        !audit_actions(&store, &tenant.id)
+            .await
+            .iter()
+            .any(|action| action == "token.access_revoked"),
+        "a refused revoke audits nothing"
+    );
+}
+
 mod sqlite {
     use super::*;
 

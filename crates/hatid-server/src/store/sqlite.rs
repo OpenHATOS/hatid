@@ -5545,4 +5545,190 @@ mod lifecycle_fixture_tests {
             .expect("count principals");
         assert_eq!(principals, 1, "the principal stays as the tombstone");
     }
+
+    /// The populated tables of a release before 0009, each row as JSON text, in key order.
+    const POPULATED_TABLES: [&str; 6] = [
+        "SELECT json_array(id, tenant_id, username, created_at, enabled, access_generation) FROM users ORDER BY id",
+        "SELECT json_array(id_hash, tenant_id, user_id, created_at, expires_at, public_id, revoked_at) FROM sessions ORDER BY id_hash",
+        "SELECT json_array(code_hash, tenant_id, client_id, user_id, redirect_uri, scope, nonce, code_challenge, auth_time, expires_at, used_at, session_public_id) FROM auth_codes ORDER BY code_hash",
+        "SELECT json_array(token_hash, tenant_id, client_id, user_id, scope, auth_time, expires_at, revoked_at, family_id, rotated_at, session_public_id) FROM refresh_tokens ORDER BY token_hash",
+        "SELECT json_array(id, tenant_id, at, actor_principal_id, action, detail_json) FROM audit_events ORDER BY id",
+        "SELECT json_array(id, slug, issuer) FROM tenants ORDER BY id",
+    ];
+
+    async fn populated_images(pool: &SqlitePool) -> Vec<Vec<String>> {
+        let mut images = Vec::new();
+        for sql in POPULATED_TABLES {
+            images.push(
+                sqlx::query_scalar::<_, String>(sql)
+                    .fetch_all(pool)
+                    .await
+                    .expect("read populated rows"),
+            );
+        }
+        images
+    }
+
+    /// A file written by the release before 0009 keeps every populated row exactly as 0008 left it. Migration
+    /// 0009 records version 9 once, and a refresh family written before the upgrade is revocable afterwards.
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one upgrade case states the populated rows, the exact preserved values and the revocation in order"
+    )]
+    async fn sqlite_0009_upgrade_keeps_populated_rows_and_records_version_nine_once() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let url = format!(
+            "sqlite://{}?mode=rwc",
+            dir.path().join("hatid.db").display()
+        );
+        migrate_to(&url, 8).await;
+        let tenant = TenantId(Uuid::new_v4());
+        let alice = UserId(Uuid::new_v4());
+        let session = Uuid::new_v4().to_string();
+        let pool = SqlitePoolOptions::new()
+            .connect(&url)
+            .await
+            .expect("connect");
+        let issued = encode_ts(now());
+        let until = encode_ts(now() + Duration::days(1));
+        let tenant_text = tenant.0.to_string();
+        let alice_text = alice.0.to_string();
+        raw_write(
+            &pool,
+            "INSERT INTO tenants (id, slug, issuer, created_at) VALUES (?1, 'default', ?2, ?3)",
+            &[tenant_text.clone(), ISSUER.to_owned(), issued.clone()],
+        )
+        .await;
+        raw_write(
+            &pool,
+            "INSERT INTO principals (id, tenant_id, kind, created_at) VALUES (?1, ?2, 'user', ?3)",
+            &[alice_text.clone(), tenant_text.clone(), issued.clone()],
+        )
+        .await;
+        raw_write(
+            &pool,
+            "INSERT INTO users (id, tenant_id, username, created_at) VALUES (?1, ?2, 'alice', ?3)",
+            &[alice_text.clone(), tenant_text.clone(), issued.clone()],
+        )
+        .await;
+        raw_write(
+            &pool,
+            "INSERT INTO clients (id, tenant_id, name, client_type, secret_hash, redirect_uris_json, \
+             grant_types_json, scopes_json, skip_consent) \
+             VALUES ('hatid-cli', ?1, 'CLI', 'public', NULL, '[]', '[]', '[]', 0)",
+            std::slice::from_ref(&tenant_text),
+        )
+        .await;
+        raw_write(
+            &pool,
+            "INSERT INTO sessions (id_hash, tenant_id, user_id, created_at, expires_at, public_id) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            &[
+                hash_secret("legacy-session").as_str().to_owned(),
+                tenant_text.clone(),
+                alice_text.clone(),
+                issued.clone(),
+                until.clone(),
+                session.clone(),
+            ],
+        )
+        .await;
+        raw_write(
+            &pool,
+            "INSERT INTO auth_codes (code_hash, tenant_id, client_id, user_id, redirect_uri, scope, nonce, \
+             code_challenge, auth_time, expires_at, used_at, session_public_id) \
+             VALUES (?1, ?2, 'hatid-cli', ?3, 'http://127.0.0.1/callback', 'openid', 'nonce-1', \
+             'challenge-1', ?4, ?5, NULL, ?6)",
+            &[
+                hash_secret("legacy-code").as_str().to_owned(),
+                tenant_text.clone(),
+                alice_text.clone(),
+                issued.clone(),
+                until.clone(),
+                session.clone(),
+            ],
+        )
+        .await;
+        raw_write(
+            &pool,
+            "INSERT INTO refresh_tokens (token_hash, tenant_id, client_id, user_id, scope, auth_time, \
+             expires_at, revoked_at, family_id, rotated_at, session_public_id) \
+             VALUES (?1, ?2, 'hatid-cli', ?3, 'openid offline_access', ?4, ?5, NULL, 'legacy:one', NULL, ?6)",
+            &[
+                hash_secret("legacy-refresh").as_str().to_owned(),
+                tenant_text.clone(),
+                alice_text.clone(),
+                issued.clone(),
+                until.clone(),
+                session.clone(),
+            ],
+        )
+        .await;
+        raw_write(
+            &pool,
+            "INSERT INTO audit_events (id, tenant_id, at, actor_principal_id, action, detail_json) \
+             VALUES (?1, ?2, ?3, ?4, 'user.create', '{\"username\":\"alice\"}')",
+            &[
+                Uuid::new_v4().to_string(),
+                tenant_text.clone(),
+                issued.clone(),
+                alice_text.clone(),
+            ],
+        )
+        .await;
+        let before = populated_images(&pool).await;
+        assert!(
+            before.iter().all(|rows| !rows.is_empty()),
+            "every populated table holds a row before the upgrade"
+        );
+        pool.close().await;
+
+        let store = SqliteStore::open(&url)
+            .await
+            .expect("open upgrades to 0009");
+        let pool = store.pool_for_tests();
+        assert_eq!(
+            populated_images(pool).await,
+            before,
+            "migration 0009 leaves every populated row exactly as 0008 wrote it"
+        );
+        let recorded: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM _sqlx_migrations WHERE version = 9 AND success",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("count version 9");
+        assert_eq!(recorded, 1, "version 9 is recorded exactly once");
+
+        let ended = store
+            .revoke_refresh_family(
+                &tenant,
+                crate::store::ClientCredentialCheck {
+                    client_id: "hatid-cli",
+                    secret_hash: None,
+                },
+                &hash_secret("legacy-refresh"),
+            )
+            .await
+            .expect("revoke the pre-upgrade family");
+        assert!(
+            matches!(ended, crate::store::Revocation::Revoked),
+            "a family written before 0009 is revocable after it"
+        );
+        assert!(
+            store
+                .access_token_revoked(
+                    &tenant,
+                    &alice,
+                    "hatid-cli",
+                    "unrelated-jti",
+                    Some(crate::store::grant_ref("legacy:one").as_str()),
+                    now(),
+                )
+                .await
+                .expect("grant state"),
+            "the pre-upgrade family's access tokens are revoked by its grant"
+        );
+    }
 }
