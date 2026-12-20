@@ -269,7 +269,16 @@ pub async fn remove(
     user: Option<SessionUser>,
     axum::Form(form): axum::Form<RemoveForm>,
 ) -> Response {
-    if !same_origin(&state, &headers) {
+    no_store(remove_passkey(&state, &headers, user, form).await)
+}
+
+async fn remove_passkey(
+    state: &AppState,
+    headers: &HeaderMap,
+    user: Option<SessionUser>,
+    form: RemoveForm,
+) -> Response {
+    if !same_origin(state, headers) {
         return message_page(StatusCode::FORBIDDEN, "Request refused", CROSS_ORIGIN);
     }
     let Some(user) = user else {

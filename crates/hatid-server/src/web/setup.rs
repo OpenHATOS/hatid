@@ -242,6 +242,7 @@ pub async fn finish(
 
     let user_id = UserId(pending.user_id);
     let passkey_json = serde_json::to_string(&passkey).map_err(ApiError::internal)?;
+    let credential_id = encode_credential_id(passkey.cred_id().as_slice());
     let outcome = state
         .store
         .complete_bootstrap(
@@ -255,8 +256,8 @@ pub async fn finish(
                 passkey: PasskeyRow {
                     id: Uuid::new_v4(),
                     user_id,
-                    credential_id,
-                    passkey_json,
+                    credential_id: credential_id.clone(),
+                    passkey_json: passkey_json.clone(),
                     name: PASSKEY_NAME.to_owned(),
                     created_at: now(),
                     last_used_at: None,
@@ -282,10 +283,14 @@ pub async fn finish(
         Err(other) => return Err(other.into()),
     };
 
-    let (cookie, _) = session::start(&state, user.id).await?;
+    // The session is created with the same guard as sign-in: it is stored only while the passkey just
+    // registered is still the user's. A reset that won a race after setup committed leaves no session.
+    let started = session::start_with_passkey(&state, user.id, &credential_id, &passkey_json)
+        .await?
+        .ok_or_else(|| ApiError::internal("the passkey stored by setup is no longer registered"))?;
     Ok((
         [
-            (header::SET_COOKIE, cookie),
+            (header::SET_COOKIE, started.cookie),
             (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
         ],
         Json(json!({ "redirect": "/" })),

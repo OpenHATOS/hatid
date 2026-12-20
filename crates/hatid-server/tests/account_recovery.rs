@@ -1000,6 +1000,128 @@ async fn cross_origin_account_writes_are_refused(backend: Backend) {
     assert_eq!(status, StatusCode::OK, "the server's own origin may add");
 }
 
+async fn account_success_responses_are_not_cached(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (carol, mut first) = enrolled(&server, "carol").await;
+    let browser = signin(&server, &mut first).await;
+    let (status, started) = add_start(&server, &browser, Some(&origin_of(&server))).await;
+    assert_eq!(status, StatusCode::OK, "{started}");
+    let credential = TestPasskey::resident().register(&server.base, &started["options"]);
+    let finished = browser
+        .post(server.base.join("account/passkeys/finish").expect("path"))
+        .header(ORIGIN, origin_of(&server))
+        .json(&json!({
+            "name": "Work laptop",
+            "ceremony_id": started["ceremony_id"],
+            "credential": credential,
+        }))
+        .send()
+        .await
+        .expect("send the add finish");
+    assert_eq!(finished.status(), StatusCode::OK);
+    assert_eq!(
+        finished
+            .headers()
+            .get(CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store"),
+        "a successful add is never cached"
+    );
+
+    let ids = passkey_ids(&server, &carol).await;
+    let removal = remove_passkey(&server, &browser, Some(&origin_of(&server)), ids[1]).await;
+    assert_eq!(
+        removal
+            .headers()
+            .get(CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store"),
+        "a removal's answer is never cached"
+    );
+}
+
+async fn a_hostile_finish_is_refused_and_the_ceremony_survives(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (carol, mut first) = enrolled(&server, "carol").await;
+    let browser = signin(&server, &mut first).await;
+    let (status, started) = add_start(&server, &browser, Some(&origin_of(&server))).await;
+    assert_eq!(status, StatusCode::OK, "{started}");
+    let mut second = TestPasskey::resident();
+    let credential = second.register(&server.base, &started["options"]);
+
+    let hostile = browser
+        .post(server.base.join("account/passkeys/finish").expect("path"))
+        .header(ORIGIN, "https://evil.example")
+        .json(&json!({
+            "name": "Injected",
+            "ceremony_id": started["ceremony_id"],
+            "credential": credential.clone(),
+        }))
+        .send()
+        .await
+        .expect("send the hostile finish");
+    assert_eq!(
+        hostile.status(),
+        StatusCode::FORBIDDEN,
+        "a cross-origin finish is refused"
+    );
+    assert_eq!(
+        passkey_ids(&server, &carol).await.len(),
+        1,
+        "nothing was added"
+    );
+
+    // The refusal happens before the ceremony is spent, so this server's own finish still succeeds.
+    let (status, body) = add_finish(&server, &browser, &started["ceremony_id"], credential).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(passkey_ids(&server, &carol).await.len(), 2);
+    let _signed_in = signin(&server, &mut second).await;
+}
+
+async fn a_stale_account_page_offers_sign_in_and_no_changes(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (carol, _passkey) = enrolled(&server, "carol").await;
+    let stale = session_signed_in_at(
+        &server,
+        &carol,
+        OffsetDateTime::now_utc() - RECENT_SIGN_IN - Duration::minutes(1),
+    )
+    .await;
+    let response = stale
+        .get(server.base.join("account").expect("path"))
+        .send()
+        .await
+        .expect("GET /account");
+    assert_eq!(response.status(), StatusCode::OK, "the listing still shows");
+    assert_eq!(
+        response
+            .headers()
+            .get(CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let html = response.text().await.expect("the page body");
+    assert!(
+        html.contains("href=\"/signin?return_to=%2Faccount\""),
+        "a stale visitor is offered a sign-in link that returns to the account page"
+    );
+    assert!(html.contains("Sign in again"), "the reason is stated");
+    assert!(
+        !html.contains("action=\"/account/passkeys/remove\""),
+        "no removal control without a recent sign-in"
+    );
+    assert!(
+        !html.contains("id=\"add-passkey\""),
+        "no add form without a recent sign-in"
+    );
+}
+
 macro_rules! on_both_backends {
     ($($case:ident),+ $(,)?) => {
         mod sqlite {
@@ -1039,4 +1161,7 @@ on_both_backends!(
     the_last_passkey_cannot_be_removed,
     a_user_cannot_remove_another_users_passkey,
     cross_origin_account_writes_are_refused,
+    account_success_responses_are_not_cached,
+    a_hostile_finish_is_refused_and_the_ceremony_survives,
+    a_stale_account_page_offers_sign_in_and_no_changes,
 );
