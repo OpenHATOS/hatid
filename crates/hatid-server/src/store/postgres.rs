@@ -2728,6 +2728,36 @@ impl Store for PgStore {
         Ok(row.as_ref().map(auth_code_from_row).transpose()?)
     }
 
+    async fn list_sessions(
+        &self,
+        _tenant: &TenantId,
+        _user: &UserId,
+        _current: Option<&SecretHash>,
+    ) -> Result<Vec<super::SessionSummary>, StoreError> {
+        unimplemented!("issue 16: session listing is not implemented yet")
+    }
+
+    async fn revoke_session_audited(
+        &self,
+        _tenant: &TenantId,
+        _user: &UserId,
+        _public_id: Uuid,
+        _actor: super::SessionActor<'_>,
+        _audit: AuditEvent,
+    ) -> Result<super::SessionRevocation, StoreError> {
+        unimplemented!("issue 16: session revocation is not implemented yet")
+    }
+
+    async fn revoke_user_sessions_audited(
+        &self,
+        _tenant: &TenantId,
+        _user: &UserId,
+        _actor: super::SessionActor<'_>,
+        _audit: AuditEvent,
+    ) -> Result<Option<super::UserSessionsEnd>, StoreError> {
+        unimplemented!("issue 16: user-wide session revocation is not implemented yet")
+    }
+
     async fn create_refresh_token(&self, token: RefreshTokenRow) -> Result<(), StoreError> {
         // Issuance takes the user's row lock, the order reset uses, so a token either precedes a reset,
         // which then revokes it, or follows the reset. A missing or disabled user is refused before the insert.

@@ -6675,6 +6675,548 @@ async fn redeem_refuses_a_removed_redirect_or_scope_and_keeps_the_code(store: Dy
     );
 }
 
+/// Lists `user`'s sessions as seen from the cookie whose ID is `current_raw`.
+async fn listed(
+    store: &DynStore,
+    tenant: &TenantId,
+    user: &UserId,
+    current_raw: &str,
+) -> Vec<super::SessionSummary> {
+    store
+        .list_sessions(tenant, user, Some(&hash_secret(current_raw)))
+        .await
+        .expect("list sessions")
+}
+
+/// The public ID of the one listed session that is not `current_raw`.
+async fn other_public_id(
+    store: &DynStore,
+    tenant: &TenantId,
+    user: &UserId,
+    current_raw: &str,
+) -> Uuid {
+    listed(store, tenant, user, current_raw)
+        .await
+        .into_iter()
+        .find(|session| !session.current)
+        .expect("a second session is listed")
+        .public_id
+}
+
+async fn session_public_ids_are_listed_stable_and_not_the_cookie_hash(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    store
+        .create_session(session_row(&tenant.id, &alice.id, "cookie-a"))
+        .await
+        .expect("session a");
+    store
+        .create_session(session_row(&tenant.id, &alice.id, "cookie-b"))
+        .await
+        .expect("session b");
+
+    let first = listed(&store, &tenant.id, &alice.id, "cookie-a").await;
+    let second = listed(&store, &tenant.id, &alice.id, "cookie-a").await;
+    assert_eq!(first.len(), 2, "both unexpired sessions are listed");
+    assert_eq!(
+        first.iter().filter(|session| session.current).count(),
+        1,
+        "exactly one listed session is the cookie's"
+    );
+    assert_ne!(
+        first[0].public_id, first[1].public_id,
+        "public IDs are unique"
+    );
+    let mut ids: Vec<Uuid> = first.iter().map(|session| session.public_id).collect();
+    let mut again: Vec<Uuid> = second.iter().map(|session| session.public_id).collect();
+    ids.sort();
+    again.sort();
+    assert_eq!(ids, again, "public IDs are stable across reads");
+    let rendered = format!("{first:?}");
+    assert!(
+        !rendered.contains(hash_secret("cookie-a").as_str())
+            && !rendered.contains(hash_secret("cookie-b").as_str()),
+        "a listing never carries a session's stored hash"
+    );
+}
+
+async fn session_revoke_by_owner_ends_only_that_session(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    store
+        .create_session(session_row(&tenant.id, &alice.id, "cookie-a"))
+        .await
+        .expect("session a");
+    store
+        .create_session(session_row(&tenant.id, &alice.id, "cookie-b"))
+        .await
+        .expect("session b");
+    let target = other_public_id(&store, &tenant.id, &alice.id, "cookie-a").await;
+
+    let outcome = store
+        .revoke_session_audited(
+            &tenant.id,
+            &alice.id,
+            target,
+            super::SessionActor::SelfSession {
+                current: &hash_secret("cookie-a"),
+            },
+            lifecycle_audit(
+                &alice.id,
+                "session.revoke",
+                json!({ "session": target.to_string() }),
+            ),
+        )
+        .await
+        .expect("revoke own session");
+    assert!(
+        matches!(outcome, super::SessionRevocation::Revoked(_)),
+        "{outcome:?}"
+    );
+    assert!(
+        store
+            .get_session(&tenant.id, &hash_secret("cookie-b"))
+            .await
+            .expect("get session b")
+            .is_none(),
+        "the revoked session no longer authenticates"
+    );
+    assert!(
+        store
+            .get_session(&tenant.id, &hash_secret("cookie-a"))
+            .await
+            .expect("get session a")
+            .is_some(),
+        "the acting session stays live"
+    );
+    let remaining = listed(&store, &tenant.id, &alice.id, "cookie-a").await;
+    assert_eq!(
+        remaining.len(),
+        1,
+        "the revoked session is no longer listed"
+    );
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "one case states each refusal and its ended-cookie sequence in order"
+)]
+async fn session_revoke_refuses_other_users_tenants_and_ended_cookies(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    let bob = new_user_in(&store, &tenant.id, "bob").await;
+    store
+        .create_session(session_row(&tenant.id, &alice.id, "cookie-a"))
+        .await
+        .expect("alice a");
+    store
+        .create_session(session_row(&tenant.id, &alice.id, "cookie-c"))
+        .await
+        .expect("alice c");
+    store
+        .create_session(session_row(&tenant.id, &bob.id, "bob-cookie"))
+        .await
+        .expect("bob");
+    let bobs = listed(&store, &tenant.id, &bob.id, "bob-cookie").await[0].public_id;
+    let alices_other = other_public_id(&store, &tenant.id, &alice.id, "cookie-a").await;
+
+    let cross_user = store
+        .revoke_session_audited(
+            &tenant.id,
+            &alice.id,
+            bobs,
+            super::SessionActor::SelfSession {
+                current: &hash_secret("cookie-a"),
+            },
+            lifecycle_audit(&alice.id, "session.revoke", json!({})),
+        )
+        .await
+        .expect("cross-user attempt");
+    assert_eq!(
+        cross_user,
+        super::SessionRevocation::NotFound,
+        "another user's session is not found"
+    );
+    assert!(
+        store
+            .get_session(&tenant.id, &hash_secret("bob-cookie"))
+            .await
+            .expect("get bob")
+            .is_some(),
+        "bob's session is untouched"
+    );
+
+    let other_tenant = new_tenant(&store, "other").await;
+    let mallory = new_user_in(&store, &other_tenant.id, "mallory").await;
+    store
+        .create_session(session_row(&other_tenant.id, &mallory.id, "mallory-cookie"))
+        .await
+        .expect("mallory");
+    let mallorys =
+        listed(&store, &other_tenant.id, &mallory.id, "mallory-cookie").await[0].public_id;
+    let cross_tenant = store
+        .revoke_session_audited(
+            &tenant.id,
+            &alice.id,
+            mallorys,
+            super::SessionActor::SelfSession {
+                current: &hash_secret("cookie-a"),
+            },
+            lifecycle_audit(&alice.id, "session.revoke", json!({})),
+        )
+        .await
+        .expect("cross-tenant attempt");
+    assert_eq!(cross_tenant, super::SessionRevocation::NotFound);
+    assert!(
+        store
+            .get_session(&other_tenant.id, &hash_secret("mallory-cookie"))
+            .await
+            .expect("get mallory")
+            .is_some(),
+        "the other tenant's session is untouched"
+    );
+
+    // The acting cookie ends its own session. A concurrent request that still holds that cookie must
+    // not act afterwards.
+    let alices_own = listed(&store, &tenant.id, &alice.id, "cookie-a")
+        .await
+        .into_iter()
+        .find(|session| session.current)
+        .expect("the acting session is listed")
+        .public_id;
+    let own = store
+        .revoke_session_audited(
+            &tenant.id,
+            &alice.id,
+            alices_own,
+            super::SessionActor::SelfSession {
+                current: &hash_secret("cookie-a"),
+            },
+            lifecycle_audit(&alice.id, "session.revoke", json!({})),
+        )
+        .await
+        .expect("end the acting cookie's own session");
+    assert!(
+        matches!(own, super::SessionRevocation::Revoked(_)),
+        "the acting session revokes itself: {own:?}"
+    );
+    let ended_cookie = store
+        .revoke_session_audited(
+            &tenant.id,
+            &alice.id,
+            alices_other,
+            super::SessionActor::SelfSession {
+                current: &hash_secret("cookie-a"),
+            },
+            lifecycle_audit(&alice.id, "session.revoke", json!({})),
+        )
+        .await
+        .expect("revoke with an ended cookie");
+    assert_eq!(
+        ended_cookie,
+        super::SessionRevocation::Refused,
+        "an ended acting cookie revokes nothing"
+    );
+    assert!(
+        store
+            .get_session(&tenant.id, &hash_secret("cookie-c"))
+            .await
+            .expect("get session c")
+            .is_some(),
+        "the other session survives an ended acting cookie"
+    );
+}
+
+async fn session_revoke_twice_is_already_ended_and_audited_once(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    store
+        .create_session(session_row(&tenant.id, &alice.id, "cookie-a"))
+        .await
+        .expect("session a");
+    store
+        .create_session(session_row(&tenant.id, &alice.id, "cookie-b"))
+        .await
+        .expect("session b");
+    let target = other_public_id(&store, &tenant.id, &alice.id, "cookie-a").await;
+    let actor = super::SessionActor::SelfSession {
+        current: &hash_secret("cookie-a"),
+    };
+    let audit = || {
+        lifecycle_audit(
+            &alice.id,
+            "session.revoke",
+            json!({ "session": target.to_string() }),
+        )
+    };
+
+    let first = store
+        .revoke_session_audited(&tenant.id, &alice.id, target, actor, audit())
+        .await
+        .expect("first revoke");
+    assert!(
+        matches!(first, super::SessionRevocation::Revoked(_)),
+        "{first:?}"
+    );
+    let second = store
+        .revoke_session_audited(&tenant.id, &alice.id, target, actor, audit())
+        .await
+        .expect("second revoke");
+    assert_eq!(second, super::SessionRevocation::AlreadyEnded);
+
+    let events = store.list_audit(&tenant.id).await.expect("list audit");
+    let revocations = events
+        .iter()
+        .filter(|event| event.action == "session.revoke")
+        .count();
+    assert_eq!(revocations, 1, "a repeated revoke records no second event");
+}
+
+async fn session_revoke_spends_linked_auth_code(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    new_client(&store, &tenant.id, "hatid-cli").await;
+    store
+        .create_session(session_row(&tenant.id, &alice.id, "cookie-a"))
+        .await
+        .expect("session a");
+    store
+        .create_session(session_row(&tenant.id, &alice.id, "cookie-b"))
+        .await
+        .expect("session b");
+    let linked = store
+        .create_auth_code_for_session(
+            auth_code(&tenant.id, &alice.id, "code-b", future()),
+            &hash_secret("cookie-b"),
+        )
+        .await
+        .expect("code for session b");
+    assert!(linked, "a live session takes a code");
+    let target = other_public_id(&store, &tenant.id, &alice.id, "cookie-a").await;
+
+    let outcome = store
+        .revoke_session_audited(
+            &tenant.id,
+            &alice.id,
+            target,
+            super::SessionActor::SelfSession {
+                current: &hash_secret("cookie-a"),
+            },
+            lifecycle_audit(&alice.id, "session.revoke", json!({})),
+        )
+        .await
+        .expect("revoke");
+    let super::SessionRevocation::Revoked(end) = outcome else {
+        panic!("session b is revoked: {outcome:?}");
+    };
+    assert_eq!(end.auth_codes, 1, "the linked unused code is counted");
+    assert!(
+        store
+            .peek_auth_code(&tenant.id, &hash_secret("code-b"))
+            .await
+            .expect("peek code")
+            .is_none(),
+        "a code linked to a revoked session can no longer be redeemed"
+    );
+}
+
+async fn session_revoke_revokes_linked_family_and_keeps_unlinked(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    new_client(&store, &tenant.id, "hatid-cli").await;
+    store
+        .create_session(session_row(&tenant.id, &alice.id, "cookie-a"))
+        .await
+        .expect("session a");
+    store
+        .create_session(session_row(&tenant.id, &alice.id, "cookie-b"))
+        .await
+        .expect("session b");
+    assert!(
+        store
+            .create_auth_code_for_session(
+                auth_code(&tenant.id, &alice.id, "code-b", future()),
+                &hash_secret("cookie-b"),
+            )
+            .await
+            .expect("code for session b"),
+    );
+    let binding = CodeBinding {
+        client_id: "hatid-cli",
+        grant: "authorization_code",
+        secret_hash: None,
+        redirect_uri: "http://127.0.0.1/callback",
+        challenge: Some("challenge-1"),
+    };
+    let code = store
+        .peek_auth_code(&tenant.id, &hash_secret("code-b"))
+        .await
+        .expect("peek the linked code")
+        .expect("the linked code is live");
+    let linked_family = RefreshTokenRow {
+        token_hash: hash_secret("refresh-linked"),
+        tenant_id: tenant.id.clone(),
+        client_id: "hatid-cli".to_owned(),
+        user_id: alice.id.clone(),
+        family_id: "family-linked".to_owned(),
+        scope: code.scope.clone(),
+        auth_time: code.auth_time,
+        expires_at: future(),
+        revoked_at: None,
+    };
+    let redeemed = store
+        .redeem_auth_code(
+            &tenant.id,
+            &hash_secret("code-b"),
+            binding,
+            Some(linked_family),
+            lifecycle_audit(&alice.id, "token.issued", json!({})),
+        )
+        .await
+        .expect("redeem the linked code");
+    assert!(redeemed.is_some(), "the linked code redeems once");
+    store
+        .create_refresh_token(RefreshTokenRow {
+            family_id: "family-legacy".to_owned(),
+            ..refresh_token(&tenant.id, &alice.id, "refresh-legacy")
+        })
+        .await
+        .expect("unlinked legacy family");
+    let target = other_public_id(&store, &tenant.id, &alice.id, "cookie-a").await;
+
+    let outcome = store
+        .revoke_session_audited(
+            &tenant.id,
+            &alice.id,
+            target,
+            super::SessionActor::SelfSession {
+                current: &hash_secret("cookie-a"),
+            },
+            lifecycle_audit(&alice.id, "session.revoke", json!({})),
+        )
+        .await
+        .expect("revoke");
+    let super::SessionRevocation::Revoked(end) = outcome else {
+        panic!("session b is revoked: {outcome:?}");
+    };
+    assert_eq!(end.refresh_tokens, 1, "the linked current token is revoked");
+    assert!(
+        store
+            .peek_refresh_token(&tenant.id, &hash_secret("refresh-linked"))
+            .await
+            .expect("peek linked")
+            .is_none(),
+        "a refresh token of a revoked session is no longer current"
+    );
+    assert!(
+        store
+            .peek_refresh_token(&tenant.id, &hash_secret("refresh-legacy"))
+            .await
+            .expect("peek legacy")
+            .is_some(),
+        "an unlinked legacy grant is not touched by a single-session revoke"
+    );
+}
+
+async fn revoke_all_ends_every_grant_including_current_and_bumps_generation(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    new_client(&store, &tenant.id, "hatid-cli").await;
+    store
+        .create_session(session_row(&tenant.id, &alice.id, "cookie-a"))
+        .await
+        .expect("session a");
+    store
+        .create_session(session_row(&tenant.id, &alice.id, "cookie-b"))
+        .await
+        .expect("session b");
+    assert!(
+        store
+            .create_auth_code_for_session(
+                auth_code(&tenant.id, &alice.id, "code-b", future()),
+                &hash_secret("cookie-b"),
+            )
+            .await
+            .expect("code for session b"),
+    );
+    store
+        .create_refresh_token(refresh_token(&tenant.id, &alice.id, "refresh-legacy"))
+        .await
+        .expect("unlinked refresh");
+    let before = user_row(&store, &tenant.id, &alice.id).await;
+
+    let end = store
+        .revoke_user_sessions_audited(
+            &tenant.id,
+            &alice.id,
+            super::SessionActor::SelfSession {
+                current: &hash_secret("cookie-a"),
+            },
+            lifecycle_audit(&alice.id, "session.revoke_all", json!({})),
+        )
+        .await
+        .expect("revoke all")
+        .expect("the acting session is live");
+    assert_eq!(end.sessions, 2, "the acting session is among those revoked");
+    assert_eq!(end.auth_codes, 1);
+    assert_eq!(
+        end.refresh_tokens, 1,
+        "unlinked refresh tokens are revoked too"
+    );
+    assert!(
+        store
+            .get_session(&tenant.id, &hash_secret("cookie-a"))
+            .await
+            .expect("get a")
+            .is_none(),
+        "the acting session is ended as well"
+    );
+    let after = user_row(&store, &tenant.id, &alice.id).await;
+    assert_eq!(
+        after.access_generation,
+        before.access_generation + 1,
+        "revoke-all bumps the generation"
+    );
+}
+
+async fn admin_session_revoke_refuses_stale_authority(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let root = new_user_in(&store, &tenant.id, "root").await;
+    make_enrolled_admin(&store, &tenant.id, &root.id, "cred-root").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    store
+        .create_session(session_row(&tenant.id, &alice.id, "cookie-a"))
+        .await
+        .expect("alice");
+    let target = listed(&store, &tenant.id, &alice.id, "cookie-a").await[0].public_id;
+    let stale = AdminAuthority {
+        admin: root.id.clone(),
+        access_generation: 99,
+    };
+
+    let refused = store
+        .revoke_session_audited(
+            &tenant.id,
+            &alice.id,
+            target,
+            super::SessionActor::Admin(&stale),
+            lifecycle_audit(&root.id, "session.revoke", json!({})),
+        )
+        .await;
+    assert!(
+        matches!(refused, Err(StoreError::Forbidden)),
+        "a stale administrator is refused, got {refused:?}"
+    );
+    assert!(
+        store
+            .get_session(&tenant.id, &hash_secret("cookie-a"))
+            .await
+            .expect("get alice")
+            .is_some(),
+        "a refused administrator revokes nothing"
+    );
+}
+
 macro_rules! contract_cases {
     ($fresh:ident) => {
         contract_cases!(@each $fresh;
@@ -6725,6 +7267,14 @@ macro_rules! contract_cases {
             setup_token_single_use,
             setup_token_expired,
             session_expired_is_none,
+            session_public_ids_are_listed_stable_and_not_the_cookie_hash,
+            session_revoke_by_owner_ends_only_that_session,
+            session_revoke_refuses_other_users_tenants_and_ended_cookies,
+            session_revoke_twice_is_already_ended_and_audited_once,
+            session_revoke_spends_linked_auth_code,
+            session_revoke_revokes_linked_family_and_keeps_unlinked,
+            revoke_all_ends_every_grant_including_current_and_bumps_generation,
+            admin_session_revoke_refuses_stale_authority,
             ceremony_take_removes_it,
             user_update_changes_details_and_audits_changed_fields_only,
             user_update_refuses_verifying_without_an_address,

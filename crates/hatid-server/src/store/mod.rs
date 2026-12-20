@@ -952,6 +952,41 @@ pub trait Store: Send + Sync {
         tenant: &TenantId,
         id_hash: &SecretHash,
     ) -> Result<Option<SessionRow>, StoreError>;
+    /// Lists the user's sessions that are not explicitly revoked and are either unexpired or still
+    /// hold a live linked grant. `current` is the cookie's session hash for the owner's own listing,
+    /// and `None` for an administrator's listing; `current` is `true` only when the hash matches. An
+    /// explicit revocation is checked by `revoked_at`, never by `expires_at`. Returns no hash.
+    async fn list_sessions(
+        &self,
+        tenant: &TenantId,
+        user: &UserId,
+        current: Option<&SecretHash>,
+    ) -> Result<Vec<SessionSummary>, StoreError>;
+    /// Explicitly revokes one session of `user` by public ID, and in the same transaction spends its
+    /// unused linked codes and revokes its current linked refresh tokens (not rotated). Runs under the
+    /// user's row lock with a fresh clock. A self actor must name a live session of `user`, or the
+    /// result is [`SessionRevocation::Refused`]. An admin actor is revalidated under the lifecycle lock:
+    /// a stale one is [`StoreError::Forbidden`]. `audit.actor` must name the acting principal, and the
+    /// audit row is appended only when a session is ended. Any failure rolls the whole transaction back.
+    async fn revoke_session_audited(
+        &self,
+        tenant: &TenantId,
+        user: &UserId,
+        public_id: Uuid,
+        actor: SessionActor<'_>,
+        audit: AuditEvent,
+    ) -> Result<SessionRevocation, StoreError>;
+    /// Explicitly revokes every session of `user`, spends all of the user's unused codes, revokes all
+    /// current refresh tokens regardless of linkage, and bumps `access_generation`. Audited on every
+    /// successful call. The same actor rules as [`Store::revoke_session_audited`] apply; a refused self
+    /// actor returns `Ok(None)` and writes nothing. The acting session may be among those revoked.
+    async fn revoke_user_sessions_audited(
+        &self,
+        tenant: &TenantId,
+        user: &UserId,
+        actor: SessionActor<'_>,
+        audit: AuditEvent,
+    ) -> Result<Option<UserSessionsEnd>, StoreError>;
 
     /// Stores a setup token by its hash. An `automatic` token is one that startup minted while no
     /// administrator existed. It completes setup only while the issuer is still unlocked. A
@@ -1403,6 +1438,72 @@ pub enum PasskeyRemoval {
     NotFound,
     /// It is the user's only passkey. A user always keeps one, so nothing was written.
     LastPasskey,
+}
+
+/// A browser session as its owner or an administrator lists it. It carries no hash and no cookie value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionSummary {
+    /// The session's public identifier, the only handle the API and UI use.
+    pub public_id: Uuid,
+    /// When the session started.
+    pub created_at: OffsetDateTime,
+    /// When the browser session stops being valid by expiry. Separate from explicit revocation.
+    pub expires_at: OffsetDateTime,
+    /// Whether this is the session the request's cookie names.
+    pub current: bool,
+    /// Whether the session is unexpired. An expired session is listed only while it still has a
+    /// live linked grant, and then reads as `active: false`.
+    pub active: bool,
+}
+
+/// What ending one session also ended: the live grants linked to it, spent or revoked in the same
+/// transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionEnd {
+    /// Unused authorization codes spent.
+    pub auth_codes: u64,
+    /// Current refresh tokens revoked (not rotated).
+    pub refresh_tokens: u64,
+}
+
+/// The outcome of revoking one session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionRevocation {
+    /// The session was ended now, and its linked grants with it. An expired but unrevoked session
+    /// counts here: expiry is not revocation.
+    Revoked(SessionEnd),
+    /// The session was already explicitly revoked. Nothing was written and no event was appended.
+    AlreadyEnded,
+    /// No session with that public ID belongs to the user in this tenant. Nothing was written.
+    NotFound,
+    /// The acting session is missing, revoked, expired, or belongs to another user, or the user is
+    /// disabled. Generic on purpose: nothing was written.
+    Refused,
+}
+
+/// What ending all of a user's sessions ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UserSessionsEnd {
+    /// Sessions explicitly revoked now, including the acting one when it was live.
+    pub sessions: u64,
+    /// Unused authorization codes spent, whether or not linked.
+    pub auth_codes: u64,
+    /// Current refresh tokens revoked, whether or not linked.
+    pub refresh_tokens: u64,
+}
+
+/// Who acts on sessions. A signed-in user acts through the cookie whose hash they present. The store
+/// checks that hash under the user's lock, so a cookie ended concurrently cannot act. An administrator
+/// acts with an [`AdminAuthority`], checked under the lifecycle lock as other lifecycle mutations are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionActor<'a> {
+    /// The owner, acting through the session whose ID hash is `current`.
+    SelfSession {
+        /// SHA-256 of the cookie's session ID.
+        current: &'a SecretHash,
+    },
+    /// An enabled administrator at their current access generation.
+    Admin(&'a AdminAuthority),
 }
 
 /// The administrator a lifecycle or group mutation acts for. The store checks it under its own lock
