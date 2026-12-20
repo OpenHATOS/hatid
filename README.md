@@ -124,7 +124,9 @@ Two different checks apply, and the difference matters for relying parties:
 - **Immediately, at the server's own endpoints.** A disabled user cannot start or complete a browser sign-in, get or use an enrollment or reset link, change the account, create or redeem an authorization code, or refresh. The server's admin API and its user info endpoint check the user's current state on every call, so an access token the user already holds is refused there at once.
 - **Offline, at a relying party that verifies the token itself.** An access token and an ID token are signed JWTs that last 10 minutes. A relying party that checks only the signature and the expiry keeps accepting them until they expire, and that check does not consult the database. The disable therefore cannot revoke them early. Revoking them before they expire is tracked in issue #16. The generation rule above applies only to the server's own endpoints, which is why the server refuses at once while an offline check does not.
 
-The same split applies to a deletion, and to removing a user from a group: the server's own endpoints refuse at once, while an offline check accepts the token until it expires.
+A deletion follows the same split. The server's own endpoints refuse a deleted user's access token at once, because the user no longer exists, while an offline check accepts an access or ID token until it expires.
+
+Removing a user from a group is different. The user info response reports the user's current groups at once. The admin API refuses at once when the removal takes the user out of `hatid-admins`, because it checks current membership. Other group changes do not change admin access. A relying party that reads the `groups` claim from an ID token it verifies offline keeps the old claim until that token expires.
 
 ## Groups and administrators
 
@@ -237,7 +239,13 @@ A client secret appears in exactly two places: the output of `hatid app add` for
 
 ### Lifetimes of tokens (#16)
 
-An authorization code lasts 60 seconds and works once. An access token and an ID token last 10 minutes. A refresh token lasts 30 days, and each refresh issues a new one. Access tokens and ID tokens are signed and stateless: the server does not check them against the database. Authorization codes and refresh tokens are opaque, and the server checks them against the database. A change made in the admin, such as a deletion, a removed grant or a rotated secret, takes effect at once for codes and refresh tokens, but an access token that was already issued stays valid until its 10-minute expiry. Revoking such tokens before they expire is tracked in issue #16.
+An authorization code lasts 60 seconds and works once. An access token and an ID token last 10 minutes. A refresh token lasts 30 days, and each refresh issues a new one.
+
+Authorization codes and refresh tokens are opaque, and the server checks them against the database. A change made in the admin takes effect at the next use. A deleted application ends its codes and refresh tokens. A grant type removed from an application is refused at the next code exchange or refresh, and a scope removed from it is refused at the next refresh. A disabled or deleted user's codes and refresh tokens end at once. A rotated secret does not end a refresh token that was issued before the rotation, as the application section explains.
+
+Access tokens are signed JWTs. The server's own admin API and user info endpoint check an access token against the database on each call. The subject must exist and be enabled, and the token's access generation must equal the user's current one. The admin API also requires the `hatid:admin` scope and current `hatid-admins` membership. So a deleted or disabled user's access token is refused there at once, and so is an administrator's token after the administrator leaves `hatid-admins`. Changing or deleting an application does not revoke its access tokens at these endpoints, and neither does rotating its secret. The admin API and the user info response follow current group membership, not the membership at the time of issue.
+
+An ID token is checked only offline, by signature and expiry, and keeps its claims until it expires. A relying party that verifies an access or ID token itself keeps accepting it until its 10-minute expiry. Revoking such tokens before they expire is tracked in issue #16.
 
 ## Managing passkeys on the account page
 
