@@ -12596,3 +12596,783 @@ async fn postgres_0006_names_legacy_links_as_enrollment_and_checks_purpose() {
         .await
         .expect("a reset link is accepted");
 }
+
+// Issue #15: PostgreSQL parity with the SQLite fixtures, and deterministic races behind the lifecycle lock.
+
+/// Two enrolled administrators, `root` and `carol`, in one tenant's `hatid-admins` group.
+async fn two_administrators(store: &DynStore) -> (TenantId, UserId, UserId) {
+    let tenant = new_tenant(store, "default").await.id;
+    let root = new_user_in(store, &tenant, "root").await.id;
+    make_enrolled_admin(store, &tenant, &root, "cred-root").await;
+    let carol = new_user_in(store, &tenant, "carol").await.id;
+    make_enrolled_admin(store, &tenant, &carol, "cred-carol").await;
+    (tenant, root, carol)
+}
+
+/// The users among `candidates` who are usable administrators now: enabled, in `hatid-admins`, and holding a
+/// passkey. A deleted user is not usable.
+async fn usable_admins(store: &DynStore, tenant: &TenantId, candidates: &[UserId]) -> Vec<UserId> {
+    let mut usable = Vec::new();
+    for user in candidates {
+        let enabled = store
+            .get_user(tenant, user)
+            .await
+            .expect("get user")
+            .is_some_and(|row| row.enabled);
+        let member = store
+            .is_member(tenant, ADMINS_GROUP, user)
+            .await
+            .expect("is member");
+        let enrolled = !store
+            .passkeys_for_user(tenant, user)
+            .await
+            .expect("passkeys")
+            .is_empty();
+        if enabled && member && enrolled {
+            usable.push(user.clone());
+        }
+    }
+    usable
+}
+
+/// Removes `target` from `hatid-admins` as `admin`, through the audited store method.
+async fn remove_admin(
+    store: DynStore,
+    tenant: TenantId,
+    admins: GroupId,
+    target: UserId,
+    admin: AdminAuthority,
+) -> Result<Membership, StoreError> {
+    let audit = lifecycle_audit(&admin.admin, "group.member.remove", json!({}));
+    store
+        .set_membership_audited(&tenant, &admins, &target, false, &admin, audit)
+        .await
+}
+
+/// Sets the enabled flag of `target` as `admin`, through the audited store method.
+async fn set_enabled_as(
+    store: DynStore,
+    tenant: TenantId,
+    target: UserId,
+    enabled: bool,
+    admin: AdminAuthority,
+) -> Result<UserState, StoreError> {
+    let action = if enabled {
+        "user.enable"
+    } else {
+        "user.disable"
+    };
+    let audit = lifecycle_audit(&admin.admin, action, json!({}));
+    store
+        .set_user_enabled_audited(&tenant, &target, enabled, &admin, audit)
+        .await
+}
+
+/// Deletes `target` as `admin`, through the audited store method.
+async fn delete_as(
+    store: DynStore,
+    tenant: TenantId,
+    target: UserId,
+    admin: AdminAuthority,
+) -> Result<UserDelete, StoreError> {
+    let audit = lifecycle_audit(&admin.admin, "user.delete", json!({}));
+    store
+        .delete_user_audited(&tenant, &target, &admin, audit)
+        .await
+}
+
+/// Inserts a live session for `user` directly, outside the store, with the store's own hash of `raw`.
+async fn raw_session(options: &PgConnectOptions, tenant: &TenantId, user: &UserId, raw: &str) {
+    let mut conn = PgConnection::connect_with(options)
+        .await
+        .expect("raw connection");
+    sqlx::query(
+        "INSERT INTO sessions (id_hash, tenant_id, user_id, created_at, expires_at) \
+         VALUES ($1, $2, $3, now(), now() + interval '1 day')",
+    )
+    .bind(hash_secret(raw).as_str())
+    .bind(tenant.0)
+    .bind(user.0)
+    .execute(&mut conn)
+    .await
+    .expect("raw session");
+}
+
+/// Migration 0007 on PostgreSQL, on the fixture the SQLite upgrade test uses: a schema written through 0006
+/// keeps every account enabled at generation zero with its details and username, and a row written by the
+/// release before 0007 (which names no enabled column) comes out enabled at generation zero too.
+#[tokio::test]
+async fn postgres_0007_upgrade_keeps_legacy_accounts_enabled_with_their_details() {
+    let Ok(url) = std::env::var("HATID_TEST_POSTGRES_URL") else {
+        eprintln!("skipping PostgreSQL upgrade test: HATID_TEST_POSTGRES_URL is not set");
+        return;
+    };
+    let schema = create_postgres_schema(&url).await;
+    let options = PgConnectOptions::from_str(&url)
+        .expect("valid test PostgreSQL URL")
+        .options([("search_path", schema.as_str())]);
+    let (tenant, alice, bob) = (
+        TenantId(Uuid::new_v4()),
+        UserId(Uuid::new_v4()),
+        UserId(Uuid::new_v4()),
+    );
+    let legacy = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(options.clone())
+        .await
+        .expect("connect");
+    sqlx::migrate!("migrations/postgres")
+        .run_to(6, &legacy)
+        .await
+        .expect("migrate to 0006");
+    sqlx::query("INSERT INTO tenants (id, slug, issuer, created_at) VALUES ($1, 'default', 'https://issuer.example.test', now())")
+        .bind(tenant.0)
+        .execute(&legacy)
+        .await
+        .expect("tenant");
+    sqlx::query(
+        "INSERT INTO principals (id, tenant_id, kind, created_at) VALUES ($1, $2, 'user', now())",
+    )
+    .bind(alice.0)
+    .bind(tenant.0)
+    .execute(&legacy)
+    .await
+    .expect("principal");
+    sqlx::query("INSERT INTO users (id, tenant_id, username, email, email_verified, display_name, created_at) \
+                 VALUES ($1, $2, 'alice', 'alice@example.test', TRUE, 'Alice', now())")
+        .bind(alice.0)
+        .bind(tenant.0)
+        .execute(&legacy)
+        .await
+        .expect("legacy user");
+    legacy.close().await;
+
+    let store: DynStore = Arc::new(
+        super::postgres::PgStore::connect_with(options.clone())
+            .await
+            .expect("open upgrades to 0007"),
+    );
+    let row = store
+        .get_user(&tenant, &alice)
+        .await
+        .expect("get user")
+        .expect("alice survives the upgrade");
+    assert!(row.enabled, "a legacy account stays enabled");
+    assert_eq!(
+        row.access_generation, 0,
+        "a legacy account starts at generation zero"
+    );
+    assert_eq!(row.username, "alice");
+    assert_eq!(row.email.as_deref(), Some("alice@example.test"));
+    assert!(row.email_verified, "verification is kept");
+    assert_eq!(row.display_name.as_deref(), Some("Alice"));
+
+    let mut conn = PgConnection::connect_with(&options)
+        .await
+        .expect("raw connection");
+    sqlx::query(
+        "INSERT INTO principals (id, tenant_id, kind, created_at) VALUES ($1, $2, 'user', now())",
+    )
+    .bind(bob.0)
+    .bind(tenant.0)
+    .execute(&mut conn)
+    .await
+    .expect("bob's principal");
+    sqlx::query(
+        "INSERT INTO users (id, tenant_id, username, created_at) VALUES ($1, $2, 'bob', now())",
+    )
+    .bind(bob.0)
+    .bind(tenant.0)
+    .execute(&mut conn)
+    .await
+    .expect("a row written by the release before 0007");
+    let written = store
+        .get_user(&tenant, &bob)
+        .await
+        .expect("get user")
+        .expect("bob exists");
+    assert!(
+        written.enabled,
+        "a row with no enabled column defaults to enabled"
+    );
+    assert_eq!(written.access_generation, 0, "and to generation zero");
+
+    let clash = store.create_user(&tenant, new_user("alice")).await;
+    assert!(
+        matches!(clash, Err(StoreError::Conflict(_))),
+        "username uniqueness survives the upgrade: {clash:?}"
+    );
+}
+
+/// PostgreSQL parity with the SQLite delete test: deleting a user removes that user's external identities, and
+/// keeps the principal row as the tombstone that the user's audit events name.
+#[tokio::test]
+async fn postgres_delete_removes_external_identities_and_keeps_the_principal() {
+    let app = format!("hatid-delete-identities-{}", Uuid::new_v4().simple());
+    let Some((store, options)) = pg_lock_fixture(&app).await else {
+        return;
+    };
+    let (tenant, root, _carol) = two_administrators(&store).await;
+    let alice = new_user_in(&store, &tenant, "alice").await.id;
+    let mut conn = PgConnection::connect_with(&options)
+        .await
+        .expect("raw connection");
+    sqlx::query(
+        "INSERT INTO external_identities (id, tenant_id, user_id, provider, subject) \
+         VALUES ($1, $2, $3, 'oidc', 'subject-1')",
+    )
+    .bind(Uuid::new_v4())
+    .bind(tenant.0)
+    .bind(alice.0)
+    .execute(&mut conn)
+    .await
+    .expect("an external identity for alice");
+
+    let outcome = delete_as(
+        store.clone(),
+        tenant.clone(),
+        alice.clone(),
+        authority(&root),
+    )
+    .await
+    .expect("delete");
+    assert_eq!(outcome, UserDelete::Deleted);
+    let identities: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM external_identities WHERE tenant_id = $1 AND user_id = $2",
+    )
+    .bind(tenant.0)
+    .bind(alice.0)
+    .fetch_one(&mut conn)
+    .await
+    .expect("count identities");
+    assert_eq!(identities, 0, "the external identity goes with the user");
+    let principals: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM principals WHERE tenant_id = $1 AND id = $2")
+            .bind(tenant.0)
+            .bind(alice.0)
+            .fetch_one(&mut conn)
+            .await
+            .expect("count principals");
+    assert_eq!(principals, 1, "the principal stays as the tombstone");
+}
+
+/// A session row written directly for a disabled user is not a session. `get_session` checks the user's enabled
+/// state in its own statement, and a passkey added from an account page checks it under the user's lock and in
+/// the session join. Neither stores or returns anything for the raw row.
+#[tokio::test]
+async fn postgres_raw_session_of_a_disabled_user_is_not_a_session() {
+    let app = format!("hatid-raw-session-{}", Uuid::new_v4().simple());
+    let Some((store, options)) = pg_lock_fixture(&app).await else {
+        return;
+    };
+    let (tenant, root, _carol) = two_administrators(&store).await;
+    let alice = new_user_in(&store, &tenant, "alice").await.id;
+    store
+        .add_passkey(&tenant, passkey_for(&alice, "cred-alice"))
+        .await
+        .expect("alice's passkey");
+    disable_user(&store, &tenant, &root, &alice).await;
+
+    raw_session(&options, &tenant, &alice, "session-raw").await;
+    assert!(
+        store
+            .get_session(&tenant, &hash_secret("session-raw"))
+            .await
+            .expect("get session")
+            .is_none(),
+        "a raw session of a disabled user is not returned"
+    );
+    let hash = hash_secret("session-raw");
+    let added = store
+        .add_passkey_recent(
+            &tenant,
+            &recent_window(&hash, &alice),
+            passkey_for(&alice, "cred-late"),
+            account_audit("passkey.add", &alice),
+        )
+        .await;
+    assert_eq!(
+        added.expect("the passkey add is answered, not failed"),
+        AccountChange::ReauthRequired,
+        "a raw session of a disabled user cannot add a passkey"
+    );
+    assert_eq!(
+        store
+            .passkeys_for_user(&tenant, &alice)
+            .await
+            .expect("passkeys")
+            .len(),
+        1,
+        "no passkey was added"
+    );
+}
+
+/// Counts the access generation of `user`, as stored.
+async fn generation_of(store: &DynStore, tenant: &TenantId, user: &UserId) -> i64 {
+    store
+        .get_user(tenant, user)
+        .await
+        .expect("get user")
+        .expect("the user exists")
+        .access_generation
+}
+
+/// Writes a live session, an unspent authorization code, a live refresh token, an unspent reset link and a
+/// user-bound ceremony for `user` directly, named after `tag`. The store refuses each of these for a disabled
+/// user, so only a direct write can put them there. Returns the ceremony's ID.
+async fn raw_live_rows(
+    options: &PgConnectOptions,
+    tenant: &TenantId,
+    user: &UserId,
+    tag: &str,
+) -> Uuid {
+    let mut conn = PgConnection::connect_with(options)
+        .await
+        .expect("raw connection");
+    sqlx::query(
+        "INSERT INTO sessions (id_hash, tenant_id, user_id, created_at, expires_at) \
+         VALUES ($1, $2, $3, now(), now() + interval '1 day')",
+    )
+    .bind(hash_secret(&format!("session-{tag}")).as_str())
+    .bind(tenant.0)
+    .bind(user.0)
+    .execute(&mut conn)
+    .await
+    .expect("a raw session");
+    sqlx::query(
+        "INSERT INTO auth_codes (code_hash, tenant_id, client_id, user_id, redirect_uri, scope, auth_time, expires_at) \
+         VALUES ($1, $2, 'app', $3, 'https://app.example.test/callback', 'openid', now(), now() + interval '1 day')",
+    )
+    .bind(hash_secret(&format!("code-{tag}")).as_str())
+    .bind(tenant.0)
+    .bind(user.0)
+    .execute(&mut conn)
+    .await
+    .expect("a raw authorization code");
+    sqlx::query(
+        "INSERT INTO refresh_tokens (token_hash, tenant_id, client_id, user_id, family_id, scope, auth_time, expires_at) \
+         VALUES ($1, $2, 'app', $3, $4, 'openid', now(), now() + interval '1 day')",
+    )
+    .bind(hash_secret(&format!("refresh-{tag}")).as_str())
+    .bind(tenant.0)
+    .bind(user.0)
+    .bind(format!("family-{tag}"))
+    .execute(&mut conn)
+    .await
+    .expect("a raw refresh token");
+    sqlx::query(
+        "INSERT INTO enrollment_tokens (token_hash, tenant_id, user_id, created_at, expires_at, purpose) \
+         VALUES ($1, $2, $3, now(), now() + interval '1 day', 'reset')",
+    )
+    .bind(hash_secret(&format!("reset-{tag}")).as_str())
+    .bind(tenant.0)
+    .bind(user.0)
+    .execute(&mut conn)
+    .await
+    .expect("a raw reset link");
+    let ceremony = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO webauthn_ceremonies (id, tenant_id, kind, state_json, user_id, expires_at) \
+         VALUES ($1, $2, 'authenticate', '{}', $3, now() + interval '1 day')",
+    )
+    .bind(ceremony)
+    .bind(tenant.0)
+    .bind(user.0)
+    .execute(&mut conn)
+    .await
+    .expect("a raw ceremony");
+    ceremony
+}
+
+/// Asserts that every credential named after `tag` is dead: no session, no unspent code, no live refresh token,
+/// no usable reset link (it neither finishes nor adds a passkey), and the ceremony is gone.
+async fn assert_credentials_dead(
+    store: &DynStore,
+    tenant: &TenantId,
+    user: &UserId,
+    tag: &str,
+    ceremony: Uuid,
+) {
+    assert!(
+        store
+            .get_session(tenant, &hash_secret(&format!("session-{tag}")))
+            .await
+            .expect("get session")
+            .is_none(),
+        "session-{tag} stays ended"
+    );
+    assert!(
+        store
+            .peek_auth_code(tenant, &hash_secret(&format!("code-{tag}")))
+            .await
+            .expect("peek code")
+            .is_none(),
+        "code-{tag} stays spent"
+    );
+    assert!(
+        store
+            .peek_refresh_token(tenant, &hash_secret(&format!("refresh-{tag}")))
+            .await
+            .expect("peek refresh")
+            .is_none(),
+        "refresh-{tag} stays revoked"
+    );
+    let rotated = store
+        .rotate_refresh_token(
+            tenant,
+            &hash_secret(&format!("refresh-{tag}")),
+            refresh_check("app"),
+            None,
+            issued_audit(user),
+        )
+        .await
+        .expect("rotate");
+    assert!(rotated.is_none(), "refresh-{tag} does not rotate");
+    assert!(
+        store
+            .peek_reset(tenant, &hash_secret(&format!("reset-{tag}")))
+            .await
+            .expect("peek reset")
+            .is_none(),
+        "reset-{tag} stays revoked"
+    );
+    assert!(
+        store
+            .complete_reset(
+                tenant,
+                &hash_secret(&format!("reset-{tag}")),
+                reset_completion(user, &format!("cred-late-{tag}")),
+            )
+            .await
+            .expect("complete reset")
+            .is_none(),
+        "reset-{tag} does not finish"
+    );
+    assert!(
+        store
+            .take_ceremony(tenant, ceremony)
+            .await
+            .expect("take ceremony")
+            .is_none(),
+        "the ceremony stays deleted"
+    );
+}
+
+/// PostgreSQL: rows written out of band while a user is disabled are ended when the user is enabled through the
+/// store, as the disable ended the rows written before it. The store refuses each of these rows for a disabled
+/// user, so the test writes them directly. The passkey the disable kept is still there. The enable does not bump
+/// the generation, so an authority captured before the disable stays refused and the current one is accepted.
+#[tokio::test]
+async fn postgres_enable_ends_rows_written_out_of_band_while_disabled() {
+    let app = format!("hatid-oob-enable-{}", Uuid::new_v4().simple());
+    let Some((store, options)) = pg_lock_fixture(&app).await else {
+        return;
+    };
+    let (tenant, root, carol) = two_administrators(&store).await;
+    let alice = enrolled_with_live_tokens(&store, &tenant, "alice", "cred-alice")
+        .await
+        .id;
+    assert_eq!(
+        store
+            .issue_reset(
+                &tenant,
+                &alice,
+                enrollment_for("reset-alice"),
+                lifecycle_audit(&root, "user.reset.issue", json!({})),
+            )
+            .await
+            .expect("issue reset"),
+        ResetIssue::Issued
+    );
+    let before = Uuid::new_v4();
+    store
+        .put_ceremony(ceremony(&tenant, before, Some(&alice)))
+        .await
+        .expect("a ceremony for alice");
+    let dan = new_user_in(&store, &tenant, "dan").await.id;
+
+    // carol's authority is captured before carol is disabled, so it holds generation zero.
+    let stale = authority(&carol);
+    disable_user(&store, &tenant, &root, &carol).await;
+    disable_user(&store, &tenant, &root, &alice).await;
+    assert_credentials_dead(&store, &tenant, &alice, "alice", before).await;
+    let during = raw_live_rows(&options, &tenant, &alice, "raw").await;
+    assert_eq!(generation_of(&store, &tenant, &alice).await, 1);
+
+    enable_user(&store, &tenant, &root, &alice).await;
+    enable_user(&store, &tenant, &root, &carol).await;
+    assert!(
+        user_is_enabled(&store, &tenant, &alice).await,
+        "alice is enabled"
+    );
+    assert_credentials_dead(&store, &tenant, &alice, "raw", during).await;
+    assert_credentials_dead(&store, &tenant, &alice, "alice", before).await;
+    assert_eq!(
+        store
+            .passkeys_for_user(&tenant, &alice)
+            .await
+            .expect("passkeys")
+            .len(),
+        1,
+        "the passkey the disable kept is still there"
+    );
+    assert_eq!(
+        generation_of(&store, &tenant, &alice).await,
+        1,
+        "the enable does not bump the generation"
+    );
+
+    let refused = delete_as(store.clone(), tenant.clone(), dan.clone(), stale).await;
+    assert_eq!(
+        outcome_kind(&refused),
+        "Forbidden",
+        "carol's authority from before the disable is stale after the enable"
+    );
+    assert!(
+        store
+            .get_user(&tenant, &dan)
+            .await
+            .expect("get dan")
+            .is_some(),
+        "the refused delete changed nothing"
+    );
+    let current = AdminAuthority {
+        admin: carol.clone(),
+        access_generation: generation_of(&store, &tenant, &carol).await,
+    };
+    let deleted = delete_as(store.clone(), tenant.clone(), dan.clone(), current)
+        .await
+        .expect("delete at the current generation");
+    assert_eq!(
+        deleted,
+        UserDelete::Deleted,
+        "the current generation is accepted"
+    );
+}
+
+/// PostgreSQL, held lock: two administrators each remove the other from `hatid-admins`, and both wait behind the
+/// tenant's lifecycle lock. The lock serializes them, so one removal lands and the other is refused as Forbidden,
+/// because its actor is no longer an administrator. Exactly one usable administrator remains, whichever order
+/// the lock grants.
+#[tokio::test]
+async fn postgres_administrators_removing_each_other_behind_the_lock_leave_one() {
+    let app = format!("hatid-queued-remove-remove-{}", Uuid::new_v4().simple());
+    let Some((store, options)) = pg_lock_fixture(&app).await else {
+        return;
+    };
+    let (tenant, root, carol) = two_administrators(&store).await;
+    let admins = admins_group(&store, &tenant).await;
+
+    let mut rival = PgConnection::connect_with(&options)
+        .await
+        .expect("rival connection");
+    let mut observer = PgConnection::connect_with(&options)
+        .await
+        .expect("observer connection");
+    let mut rival_tx = rival.begin().await.expect("begin rival transaction");
+    rival_holds_tenant_lock(&mut rival_tx, &tenant).await;
+    let first = tokio::spawn(remove_admin(
+        store.clone(),
+        tenant.clone(),
+        admins.clone(),
+        carol.clone(),
+        authority(&root),
+    ));
+    let second = tokio::spawn(remove_admin(
+        store.clone(),
+        tenant.clone(),
+        admins.clone(),
+        root.clone(),
+        authority(&carol),
+    ));
+    wait_for_lock_waiters(&mut observer, &app, 2).await;
+    rival_tx.commit().await.expect("release the lifecycle lock");
+
+    let outcomes = [
+        first.await.expect("join the first removal"),
+        second.await.expect("join the second removal"),
+    ];
+    let changed = outcomes
+        .iter()
+        .filter(|outcome| matches!(outcome, Ok(Membership::Changed)))
+        .count();
+    let forbidden = outcomes
+        .iter()
+        .filter(|outcome| matches!(outcome, Err(StoreError::Forbidden)))
+        .count();
+    assert_eq!(
+        (changed, forbidden),
+        (1, 1),
+        "one removal lands and the other is refused: {outcomes:?}"
+    );
+    assert_eq!(
+        usable_admins(&store, &tenant, &[root, carol]).await.len(),
+        1,
+        "exactly one usable administrator remains"
+    );
+}
+
+/// PostgreSQL, held lock: an administrator's removal, another's disable of the first, and a third deletion of the
+/// second, all queued behind the tenant's lifecycle lock. Each lands or is refused as Forbidden, never as the
+/// last-administrator refusal, which two administrators cannot reach. At least one is refused, and exactly one
+/// usable administrator remains, whichever order the lock grants.
+#[tokio::test]
+async fn postgres_removal_disable_and_delete_behind_the_lock_leave_one_usable_admin() {
+    let app = format!("hatid-queued-three-{}", Uuid::new_v4().simple());
+    let Some((store, options)) = pg_lock_fixture(&app).await else {
+        return;
+    };
+    let (tenant, root, carol) = two_administrators(&store).await;
+    let admins = admins_group(&store, &tenant).await;
+
+    let mut rival = PgConnection::connect_with(&options)
+        .await
+        .expect("rival connection");
+    let mut observer = PgConnection::connect_with(&options)
+        .await
+        .expect("observer connection");
+    let mut rival_tx = rival.begin().await.expect("begin rival transaction");
+    rival_holds_tenant_lock(&mut rival_tx, &tenant).await;
+    let removal = tokio::spawn(remove_admin(
+        store.clone(),
+        tenant.clone(),
+        admins.clone(),
+        carol.clone(),
+        authority(&root),
+    ));
+    let disable = tokio::spawn(set_enabled_as(
+        store.clone(),
+        tenant.clone(),
+        root.clone(),
+        false,
+        authority(&carol),
+    ));
+    let deletion = tokio::spawn(delete_as(
+        store.clone(),
+        tenant.clone(),
+        carol.clone(),
+        authority(&root),
+    ));
+    wait_for_lock_waiters(&mut observer, &app, 3).await;
+    rival_tx.commit().await.expect("release the lifecycle lock");
+
+    let removal = removal.await.expect("join the removal");
+    let disable = disable.await.expect("join the disable");
+    let deletion = deletion.await.expect("join the delete");
+    assert!(
+        matches!(
+            removal,
+            Ok(Membership::Changed | Membership::NoSuchUser) | Err(StoreError::Forbidden)
+        ),
+        "removal: {removal:?}"
+    );
+    assert!(
+        matches!(
+            disable,
+            Ok(UserState::Changed(_)) | Err(StoreError::Forbidden)
+        ),
+        "disable: {disable:?}"
+    );
+    assert!(
+        matches!(
+            deletion,
+            Ok(UserDelete::Deleted) | Err(StoreError::Forbidden)
+        ),
+        "delete: {deletion:?}"
+    );
+    let refused = [
+        outcome_kind(&removal),
+        outcome_kind(&disable),
+        outcome_kind(&deletion),
+    ]
+    .iter()
+    .filter(|kind| **kind == "Forbidden")
+    .count();
+    assert!(
+        refused >= 1,
+        "two administrators cannot both act: {removal:?} {disable:?} {deletion:?}"
+    );
+    assert_eq!(
+        usable_admins(&store, &tenant, &[root, carol]).await.len(),
+        1,
+        "exactly one usable administrator remains"
+    );
+}
+
+/// PostgreSQL, held lock: an administrator is re-enabled while an earlier authority of the same administrator
+/// (captured before the disable) waits behind the lock. Re-enabling does not bump the generation, and the stale
+/// authority is refused whichever order the lock grants: before the re-enable the administrator is disabled, and
+/// after it the generation no longer matches.
+#[tokio::test]
+async fn postgres_reenable_behind_the_lock_leaves_a_stale_authority_refused() {
+    let app = format!("hatid-queued-reenable-{}", Uuid::new_v4().simple());
+    let Some((store, options)) = pg_lock_fixture(&app).await else {
+        return;
+    };
+    let (tenant, root, carol) = two_administrators(&store).await;
+    let alice = new_user_in(&store, &tenant, "alice").await.id;
+    let stale = authority(&carol);
+    disable_user(&store, &tenant, &root, &carol).await;
+
+    let mut rival = PgConnection::connect_with(&options)
+        .await
+        .expect("rival connection");
+    let mut observer = PgConnection::connect_with(&options)
+        .await
+        .expect("observer connection");
+    let mut rival_tx = rival.begin().await.expect("begin rival transaction");
+    rival_holds_tenant_lock(&mut rival_tx, &tenant).await;
+    let reenable = tokio::spawn(set_enabled_as(
+        store.clone(),
+        tenant.clone(),
+        carol.clone(),
+        true,
+        authority(&root),
+    ));
+    let stale_delete = tokio::spawn(delete_as(
+        store.clone(),
+        tenant.clone(),
+        alice.clone(),
+        stale,
+    ));
+    wait_for_lock_waiters(&mut observer, &app, 2).await;
+    rival_tx.commit().await.expect("release the lifecycle lock");
+
+    assert!(
+        matches!(
+            reenable.await.expect("join the re-enable"),
+            Ok(UserState::Changed(_))
+        ),
+        "the re-enable lands"
+    );
+    let stale_outcome = stale_delete.await.expect("join the stale delete");
+    assert_eq!(
+        outcome_kind(&stale_outcome),
+        "Forbidden",
+        "carol's authority from before the disable is refused: {stale_outcome:?}"
+    );
+    assert!(
+        user_is_enabled(&store, &tenant, &carol).await,
+        "carol is enabled"
+    );
+    assert!(
+        store
+            .get_user(&tenant, &alice)
+            .await
+            .expect("get alice")
+            .is_some(),
+        "the stale authority deleted nothing"
+    );
+    let current = AdminAuthority {
+        admin: carol.clone(),
+        access_generation: 1,
+    };
+    let deleted = delete_as(store.clone(), tenant.clone(), alice.clone(), current)
+        .await
+        .expect("delete at the current generation");
+    assert_eq!(
+        deleted,
+        UserDelete::Deleted,
+        "carol's current authority still deletes"
+    );
+}

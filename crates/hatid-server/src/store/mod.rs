@@ -1459,13 +1459,13 @@ pub(super) fn now() -> OffsetDateTime {
         .expect("a whole microsecond is a valid nanosecond")
 }
 
-/// Maps a unique-constraint violation to [`StoreError::Conflict`] and passes other errors on.
 /// Whether a database error is a unique-constraint violation.
 pub(super) fn is_unique_violation(err: &sqlx::Error) -> bool {
     err.as_database_error()
         .is_some_and(sqlx::error::DatabaseError::is_unique_violation)
 }
 
+/// Maps a unique-constraint violation to [`StoreError::Conflict`] and passes other errors on.
 pub(super) fn unique_violation(err: sqlx::Error, message: &str) -> StoreError {
     if err
         .as_database_error()
