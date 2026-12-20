@@ -100,7 +100,11 @@ async fn admin_client_lists_and_creates_users(backend: Backend) {
         .await
         .expect("create bob");
     assert_eq!(created.user.username, "bob");
-    assert_eq!(created.enrollment_url, None);
+    let link = created
+        .enrollment_url
+        .as_deref()
+        .expect("a created user gets an enrollment link");
+    assert!(link.contains("/enroll?token="), "{link}");
 
     let names: Vec<String> = admin
         .list_users()

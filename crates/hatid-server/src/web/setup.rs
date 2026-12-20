@@ -30,8 +30,8 @@ use hatid::{ADMINS_GROUP, UserId};
 const USERNAME_MAX_CHARS: usize = 64;
 const DISPLAY_NAME_MAX_CHARS: usize = 128;
 const PASSKEY_NAME: &str = "Setup passkey";
-const NOT_RESIDENT: &str = "This authenticator did not keep the passkey on the device, so it could not sign you in later. Use a passkey that is saved on the device.";
-const DUPLICATE_PASSKEY: &str =
+pub(crate) const NOT_RESIDENT: &str = "This authenticator did not keep the passkey on the device, so it could not sign you in later. Use a passkey that is saved on the device.";
+pub(crate) const DUPLICATE_PASSKEY: &str =
     "This passkey is already registered. Use a different authenticator.";
 
 #[derive(Template)]
@@ -132,7 +132,7 @@ async fn setup_page(
 }
 
 /// Marks a response that carries the setup token as not cacheable.
-fn no_store(mut response: Response) -> Response {
+pub(crate) fn no_store(mut response: Response) -> Response {
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -320,7 +320,7 @@ fn clean_display_name(raw: &str) -> Result<Option<String>, ApiError> {
 
 /// True when the issuer is a loopback name and this page was opened under some other host name. A
 /// passkey is bound to the issuer's host, so it cannot be used from any other name.
-fn localhost_issuer_from_elsewhere(state: &AppState, headers: &HeaderMap) -> bool {
+pub(crate) fn localhost_issuer_from_elsewhere(state: &AppState, headers: &HeaderMap) -> bool {
     let host_header = headers
         .get(header::HOST)
         .and_then(|value| value.to_str().ok());

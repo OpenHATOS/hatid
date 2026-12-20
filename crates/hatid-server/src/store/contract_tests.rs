@@ -4,7 +4,7 @@
 use std::str::FromStr;
 use std::sync::Arc;
 
-use hatid::{TenantId, UserId};
+use hatid::{ADMINS_GROUP, TenantId, UserId};
 use sqlx::Connection;
 use sqlx::postgres::{PgConnectOptions, PgConnection};
 use time::{Duration, OffsetDateTime};
@@ -14,8 +14,9 @@ use serde_json::json;
 
 use super::{
     AuditEvent, AuditRow, AuthCodeRow, BootstrapCompletion, CREDENTIAL_REGISTERED, CeremonyRow,
-    ClientRow, CodeBinding, DynStore, NewUser, PasskeyRow, RefreshTokenRow, SecretHash, SessionRow,
-    SigningKeyRow, StoreError, TenantRow, USERNAME_TAKEN, UserRow, hash_secret, now,
+    ClientRow, CodeBinding, DynStore, EnrollmentCompletion, EnrollmentIssue, NewEnrollment,
+    NewUser, PasskeyRow, RefreshTokenRow, SecretHash, SessionRow, SigningKeyRow, StoreError,
+    TenantRow, USERNAME_TAKEN, UserRow, hash_secret, now,
 };
 
 fn past() -> OffsetDateTime {
@@ -2374,6 +2375,1270 @@ async fn ceremony_cleanup_is_bounded(store: DynStore) {
     assert_eq!(third, 0);
 }
 
+// Enrollment tokens. An administrator-created user gets a one-time link; the link is bound to
+// one user, expires, is stored only as its hash, and is spent by the passkey it registers.
+
+fn enrollment(raw: &str, expires_at: OffsetDateTime) -> NewEnrollment {
+    NewEnrollment {
+        token_hash: SecretHash::of(raw),
+        expires_at,
+    }
+}
+
+fn enrollment_issue_audit(actor: &UserId, user: &UserId, username: &str) -> AuditEvent {
+    AuditEvent {
+        actor: Some(actor.clone()),
+        action: "user.enrollment.reissue".to_owned(),
+        detail: json!({ "user_id": user.0.to_string(), "username": username }),
+    }
+}
+
+fn enrollment_complete_audit(user: &UserId) -> AuditEvent {
+    AuditEvent {
+        actor: Some(user.clone()),
+        action: "user.enrollment.complete".to_owned(),
+        detail: json!({ "user_id": user.0.to_string() }),
+    }
+}
+
+fn enrollment_completion(user: &UserId, credential_id: &str) -> EnrollmentCompletion {
+    EnrollmentCompletion {
+        passkey: passkey_for(user, credential_id),
+        audit: enrollment_complete_audit(user),
+    }
+}
+
+async fn enrollment_events(store: &DynStore, tenant: &TenantId, action: &str) -> Vec<AuditRow> {
+    store
+        .list_audit(tenant)
+        .await
+        .expect("list audit events")
+        .into_iter()
+        .filter(|event| event.action == action)
+        .collect()
+}
+
+async fn create_user_with_enrollment_writes_user_token_and_audit(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let admin = new_user_in(&store, &tenant.id, "alice").await;
+    let carol = UserId(Uuid::new_v4());
+    let row = store
+        .create_user_with_enrollment(
+            &tenant.id,
+            carol.clone(),
+            new_user("carol"),
+            enrollment("link-carol", future()),
+            user_create_audit(admin.id.clone(), &carol, "carol"),
+        )
+        .await
+        .expect("create carol with an enrollment link");
+    assert_eq!(row.id, carol);
+
+    let usable = store
+        .peek_enrollment(&tenant.id, &SecretHash::of("link-carol"))
+        .await
+        .expect("peek the link");
+    assert_eq!(
+        usable.map(|user| user.id),
+        Some(carol.clone()),
+        "the link names carol"
+    );
+    assert!(
+        store
+            .peek_enrollment(&tenant.id, &SecretHash::of("link-someone-else"))
+            .await
+            .expect("peek an unknown link")
+            .is_none(),
+        "an unknown link is not usable"
+    );
+    assert_eq!(user_create_events(&store, &tenant.id).await.len(), 1);
+}
+
+async fn create_user_with_enrollment_rolls_back_when_audit_fails(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let admin = new_user_in(&store, &tenant.id, "alice").await;
+    let carol = UserId(Uuid::new_v4());
+
+    let unknown_actor = UserId(Uuid::new_v4());
+    let failed = store
+        .create_user_with_enrollment(
+            &tenant.id,
+            carol.clone(),
+            new_user("carol"),
+            enrollment("link-rolled-back", future()),
+            user_create_audit(unknown_actor, &carol, "carol"),
+        )
+        .await;
+    assert!(
+        matches!(failed, Err(StoreError::Db(_))),
+        "an actor that is no principal fails the audit insert, got {failed:?}"
+    );
+    assert!(
+        store
+            .get_user(&tenant.id, &carol)
+            .await
+            .expect("read carol")
+            .is_none(),
+        "the user row rolled back"
+    );
+    assert!(
+        store
+            .peek_enrollment(&tenant.id, &SecretHash::of("link-rolled-back"))
+            .await
+            .expect("peek the link")
+            .is_none(),
+        "the link rolled back with the user"
+    );
+
+    // The username and the ID are free again, and the link works once the write succeeds.
+    store
+        .create_user_with_enrollment(
+            &tenant.id,
+            carol.clone(),
+            new_user("carol"),
+            enrollment("link-rolled-back", future()),
+            user_create_audit(admin.id.clone(), &carol, "carol"),
+        )
+        .await
+        .expect("retry with a real actor");
+    assert!(
+        store
+            .peek_enrollment(&tenant.id, &SecretHash::of("link-rolled-back"))
+            .await
+            .expect("peek the link")
+            .is_some()
+    );
+}
+
+async fn enrollment_is_single_use(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let admin = new_user_in(&store, &tenant.id, "alice").await;
+    let carol = UserId(Uuid::new_v4());
+    store
+        .create_user_with_enrollment(
+            &tenant.id,
+            carol.clone(),
+            new_user("carol"),
+            enrollment("link-once", future()),
+            user_create_audit(admin.id.clone(), &carol, "carol"),
+        )
+        .await
+        .expect("create carol");
+
+    let first = store
+        .complete_enrollment(
+            &tenant.id,
+            &SecretHash::of("link-once"),
+            enrollment_completion(&carol, "cred-first"),
+        )
+        .await
+        .expect("first completion");
+    assert_eq!(first.map(|user| user.id), Some(carol.clone()));
+
+    let replay = store
+        .complete_enrollment(
+            &tenant.id,
+            &SecretHash::of("link-once"),
+            enrollment_completion(&carol, "cred-replay"),
+        )
+        .await
+        .expect("replayed completion");
+    assert!(replay.is_none(), "a spent link completes nothing");
+    assert_eq!(
+        store
+            .passkeys_for_user(&tenant.id, &carol)
+            .await
+            .expect("passkeys")
+            .len(),
+        1,
+        "the replay stored no second passkey"
+    );
+    assert!(
+        store
+            .peek_enrollment(&tenant.id, &SecretHash::of("link-once"))
+            .await
+            .expect("peek")
+            .is_none(),
+        "a spent link is not usable"
+    );
+    assert_eq!(
+        enrollment_events(&store, &tenant.id, "user.enrollment.complete")
+            .await
+            .len(),
+        1,
+        "one completion is audited"
+    );
+}
+
+async fn enrollment_expired_is_refused(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let admin = new_user_in(&store, &tenant.id, "alice").await;
+    let carol = UserId(Uuid::new_v4());
+    store
+        .create_user_with_enrollment(
+            &tenant.id,
+            carol.clone(),
+            new_user("carol"),
+            enrollment("link-old", past()),
+            user_create_audit(admin.id.clone(), &carol, "carol"),
+        )
+        .await
+        .expect("create carol with a link that has already expired");
+
+    assert!(
+        store
+            .peek_enrollment(&tenant.id, &SecretHash::of("link-old"))
+            .await
+            .expect("peek")
+            .is_none(),
+        "an expired link is not usable"
+    );
+    let outcome = store
+        .complete_enrollment(
+            &tenant.id,
+            &SecretHash::of("link-old"),
+            enrollment_completion(&carol, "cred-late"),
+        )
+        .await
+        .expect("completion");
+    assert!(outcome.is_none(), "an expired link completes nothing");
+    let carol_passkeys = store
+        .passkeys_for_user(&tenant.id, &carol)
+        .await
+        .expect("passkeys");
+    assert_eq!(carol_passkeys.len(), 0, "an expired link stores no passkey");
+}
+
+async fn reissue_replaces_the_outstanding_link(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let admin = new_user_in(&store, &tenant.id, "alice").await;
+    let carol = UserId(Uuid::new_v4());
+    store
+        .create_user_with_enrollment(
+            &tenant.id,
+            carol.clone(),
+            new_user("carol"),
+            enrollment("link-first", future()),
+            user_create_audit(admin.id.clone(), &carol, "carol"),
+        )
+        .await
+        .expect("create carol");
+
+    let outcome = store
+        .issue_enrollment(
+            &tenant.id,
+            &carol,
+            enrollment("link-second", future()),
+            enrollment_issue_audit(&admin.id, &carol, "carol"),
+        )
+        .await
+        .expect("reissue");
+    assert_eq!(outcome, EnrollmentIssue::Issued);
+
+    assert!(
+        store
+            .peek_enrollment(&tenant.id, &SecretHash::of("link-first"))
+            .await
+            .expect("peek")
+            .is_none(),
+        "the earlier link is invalid after a reissue"
+    );
+    let stale = store
+        .complete_enrollment(
+            &tenant.id,
+            &SecretHash::of("link-first"),
+            enrollment_completion(&carol, "cred-stale"),
+        )
+        .await
+        .expect("stale completion");
+    assert!(stale.is_none(), "the earlier link completes nothing");
+
+    let fresh = store
+        .complete_enrollment(
+            &tenant.id,
+            &SecretHash::of("link-second"),
+            enrollment_completion(&carol, "cred-fresh"),
+        )
+        .await
+        .expect("fresh completion");
+    assert_eq!(fresh.map(|user| user.id), Some(carol.clone()));
+    assert_eq!(
+        enrollment_events(&store, &tenant.id, "user.enrollment.reissue")
+            .await
+            .len(),
+        1,
+        "the reissue is audited"
+    );
+}
+
+async fn reissue_refuses_unknown_foreign_and_enrolled_users(store: DynStore) {
+    let tenant_a = new_tenant(&store, "default").await;
+    let tenant_b = new_tenant(&store, "other").await;
+    let admin = new_user_in(&store, &tenant_a.id, "alice").await;
+    let foreign = new_user_in(&store, &tenant_b.id, "bob").await;
+    let unknown = UserId(Uuid::new_v4());
+
+    for target in [&unknown, &foreign.id] {
+        let outcome = store
+            .issue_enrollment(
+                &tenant_a.id,
+                target,
+                enrollment("link-nowhere", future()),
+                enrollment_issue_audit(&admin.id, target, "nobody"),
+            )
+            .await
+            .expect("reissue");
+        assert_eq!(outcome, EnrollmentIssue::NoSuchUser, "{target:?}");
+    }
+    assert!(
+        store
+            .peek_enrollment(&tenant_a.id, &SecretHash::of("link-nowhere"))
+            .await
+            .expect("peek")
+            .is_none(),
+        "a refused reissue issues nothing"
+    );
+
+    store
+        .add_passkey(&tenant_a.id, passkey_for(&admin.id, "cred-admin"))
+        .await
+        .expect("register alice's passkey");
+    let outcome = store
+        .issue_enrollment(
+            &tenant_a.id,
+            &admin.id,
+            enrollment("link-enrolled", future()),
+            enrollment_issue_audit(&admin.id, &admin.id, "alice"),
+        )
+        .await
+        .expect("reissue for an enrolled user");
+    assert_eq!(outcome, EnrollmentIssue::AlreadyEnrolled);
+    assert!(
+        store
+            .peek_enrollment(&tenant_a.id, &SecretHash::of("link-enrolled"))
+            .await
+            .expect("peek")
+            .is_none(),
+        "no link is issued to a user who already has a passkey"
+    );
+    assert!(
+        enrollment_events(&store, &tenant_a.id, "user.enrollment.reissue")
+            .await
+            .is_empty(),
+        "refused reissues are not audited as issued"
+    );
+}
+
+async fn enrollment_completion_is_bound_to_its_user(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let admin = new_user_in(&store, &tenant.id, "alice").await;
+    let carol = UserId(Uuid::new_v4());
+    store
+        .create_user_with_enrollment(
+            &tenant.id,
+            carol.clone(),
+            new_user("carol"),
+            enrollment("link-carol-only", future()),
+            user_create_audit(admin.id.clone(), &carol, "carol"),
+        )
+        .await
+        .expect("create carol");
+    let dave = new_user_in(&store, &tenant.id, "dave").await;
+
+    // A passkey for dave cannot be registered through carol's link, and the link stays unspent.
+    let substituted = store
+        .complete_enrollment(
+            &tenant.id,
+            &SecretHash::of("link-carol-only"),
+            enrollment_completion(&dave.id, "cred-substituted"),
+        )
+        .await
+        .expect("substituted completion");
+    assert!(substituted.is_none(), "another user's passkey is refused");
+    let dave_passkeys = store
+        .passkeys_for_user(&tenant.id, &dave.id)
+        .await
+        .expect("dave's passkeys");
+    assert_eq!(dave_passkeys.len(), 0, "dave stores no passkey");
+    assert!(
+        store
+            .peek_enrollment(&tenant.id, &SecretHash::of("link-carol-only"))
+            .await
+            .expect("peek")
+            .is_some(),
+        "the refused attempt did not spend carol's link"
+    );
+
+    let own = store
+        .complete_enrollment(
+            &tenant.id,
+            &SecretHash::of("link-carol-only"),
+            enrollment_completion(&carol, "cred-carol"),
+        )
+        .await
+        .expect("carol's completion");
+    assert_eq!(own.map(|user| user.id), Some(carol.clone()));
+}
+
+async fn enrollment_refuses_a_user_who_already_has_a_passkey(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let admin = new_user_in(&store, &tenant.id, "alice").await;
+    let carol = UserId(Uuid::new_v4());
+    store
+        .create_user_with_enrollment(
+            &tenant.id,
+            carol.clone(),
+            new_user("carol"),
+            enrollment("link-enrolled-elsewhere", future()),
+            user_create_audit(admin.id.clone(), &carol, "carol"),
+        )
+        .await
+        .expect("create carol");
+    store
+        .add_passkey(&tenant.id, passkey_for(&carol, "cred-other-path"))
+        .await
+        .expect("a passkey arrives by another route");
+
+    assert!(
+        store
+            .peek_enrollment(&tenant.id, &SecretHash::of("link-enrolled-elsewhere"))
+            .await
+            .expect("peek")
+            .is_none(),
+        "an enrolled user's link is not usable"
+    );
+    let outcome = store
+        .complete_enrollment(
+            &tenant.id,
+            &SecretHash::of("link-enrolled-elsewhere"),
+            enrollment_completion(&carol, "cred-second"),
+        )
+        .await
+        .expect("completion");
+    assert!(outcome.is_none(), "a second passkey is not enrolled");
+    assert_eq!(
+        store
+            .passkeys_for_user(&tenant.id, &carol)
+            .await
+            .expect("passkeys")
+            .len(),
+        1
+    );
+}
+
+async fn enrollment_duplicate_credential_keeps_the_link(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let admin = new_user_in(&store, &tenant.id, "alice").await;
+    let carol = UserId(Uuid::new_v4());
+    store
+        .add_passkey(&tenant.id, passkey_for(&admin.id, "cred-shared"))
+        .await
+        .expect("alice's passkey");
+    store
+        .create_user_with_enrollment(
+            &tenant.id,
+            carol.clone(),
+            new_user("carol"),
+            enrollment("link-dup", future()),
+            user_create_audit(admin.id.clone(), &carol, "carol"),
+        )
+        .await
+        .expect("create carol");
+
+    let clash = store
+        .complete_enrollment(
+            &tenant.id,
+            &SecretHash::of("link-dup"),
+            enrollment_completion(&carol, "cred-shared"),
+        )
+        .await;
+    assert!(
+        matches!(&clash, Err(StoreError::Conflict(message)) if message == CREDENTIAL_REGISTERED),
+        "a credential already registered is a conflict, got {clash:?}"
+    );
+    assert!(
+        store
+            .peek_enrollment(&tenant.id, &SecretHash::of("link-dup"))
+            .await
+            .expect("peek")
+            .is_some(),
+        "the rolled-back registration leaves the link usable"
+    );
+    let retry = store
+        .complete_enrollment(
+            &tenant.id,
+            &SecretHash::of("link-dup"),
+            enrollment_completion(&carol, "cred-fresh-dup"),
+        )
+        .await
+        .expect("retry with a new credential");
+    assert_eq!(retry.map(|user| user.id), Some(carol.clone()));
+}
+
+async fn enrollment_is_tenant_scoped(store: DynStore) {
+    let tenant_a = new_tenant(&store, "default").await;
+    let tenant_b = new_tenant(&store, "other").await;
+    let admin = new_user_in(&store, &tenant_a.id, "alice").await;
+    let carol = UserId(Uuid::new_v4());
+    store
+        .create_user_with_enrollment(
+            &tenant_a.id,
+            carol.clone(),
+            new_user("carol"),
+            enrollment("link-tenant-a", future()),
+            user_create_audit(admin.id.clone(), &carol, "carol"),
+        )
+        .await
+        .expect("create carol in tenant a");
+
+    assert!(
+        store
+            .peek_enrollment(&tenant_b.id, &SecretHash::of("link-tenant-a"))
+            .await
+            .expect("peek from tenant b")
+            .is_none(),
+        "another tenant cannot see the link"
+    );
+    let cross = store
+        .complete_enrollment(
+            &tenant_b.id,
+            &SecretHash::of("link-tenant-a"),
+            enrollment_completion(&carol, "cred-cross"),
+        )
+        .await
+        .expect("cross-tenant completion");
+    assert!(cross.is_none(), "another tenant cannot complete the link");
+    assert!(
+        store
+            .peek_enrollment(&tenant_a.id, &SecretHash::of("link-tenant-a"))
+            .await
+            .expect("peek")
+            .is_some(),
+        "the link is still usable in its own tenant"
+    );
+}
+
+async fn enrollment_grants_no_admin_rights(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let admin = new_user_in(&store, &tenant.id, "alice").await;
+    store
+        .ensure_group(&tenant.id, ADMINS_GROUP)
+        .await
+        .expect("the admin group exists");
+    let carol = UserId(Uuid::new_v4());
+    store
+        .create_user_with_enrollment(
+            &tenant.id,
+            carol.clone(),
+            new_user("carol"),
+            enrollment("link-no-admin", future()),
+            user_create_audit(admin.id.clone(), &carol, "carol"),
+        )
+        .await
+        .expect("create carol");
+    store
+        .complete_enrollment(
+            &tenant.id,
+            &SecretHash::of("link-no-admin"),
+            enrollment_completion(&carol, "cred-no-admin"),
+        )
+        .await
+        .expect("completion")
+        .expect("carol enrolls");
+    assert!(
+        !store
+            .is_member(&tenant.id, ADMINS_GROUP, &carol)
+            .await
+            .expect("membership"),
+        "enrollment never adds the user to hatid-admins"
+    );
+}
+
+async fn concurrent_finishes_have_one_winner(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let admin = new_user_in(&store, &tenant.id, "alice").await;
+    let carol = UserId(Uuid::new_v4());
+    store
+        .create_user_with_enrollment(
+            &tenant.id,
+            carol.clone(),
+            new_user("carol"),
+            enrollment("link-race", future()),
+            user_create_audit(admin.id.clone(), &carol, "carol"),
+        )
+        .await
+        .expect("create carol");
+
+    let race = SecretHash::of("link-race");
+    let (first, second) = tokio::join!(
+        store.complete_enrollment(
+            &tenant.id,
+            &race,
+            enrollment_completion(&carol, "cred-race-1"),
+        ),
+        store.complete_enrollment(
+            &tenant.id,
+            &race,
+            enrollment_completion(&carol, "cred-race-2"),
+        ),
+    );
+    let winners = [first, second]
+        .into_iter()
+        .filter(|outcome| matches!(outcome, Ok(Some(_))))
+        .count();
+    assert_eq!(winners, 1, "exactly one finish spends the link");
+    assert_eq!(
+        store
+            .passkeys_for_user(&tenant.id, &carol)
+            .await
+            .expect("passkeys")
+            .len(),
+        1
+    );
+}
+
+async fn concurrent_reissues_leave_one_usable_link(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let admin = new_user_in(&store, &tenant.id, "alice").await;
+    let carol = UserId(Uuid::new_v4());
+    store
+        .create_user_with_enrollment(
+            &tenant.id,
+            carol.clone(),
+            new_user("carol"),
+            enrollment("link-gen-0", future()),
+            user_create_audit(admin.id.clone(), &carol, "carol"),
+        )
+        .await
+        .expect("create carol");
+
+    let (second, third) = tokio::join!(
+        store.issue_enrollment(
+            &tenant.id,
+            &carol,
+            enrollment("link-gen-1", future()),
+            enrollment_issue_audit(&admin.id, &carol, "carol"),
+        ),
+        store.issue_enrollment(
+            &tenant.id,
+            &carol,
+            enrollment("link-gen-2", future()),
+            enrollment_issue_audit(&admin.id, &carol, "carol"),
+        ),
+    );
+    assert_eq!(second.expect("first reissue"), EnrollmentIssue::Issued);
+    assert_eq!(third.expect("second reissue"), EnrollmentIssue::Issued);
+
+    let mut usable = 0;
+    for raw in ["link-gen-0", "link-gen-1", "link-gen-2"] {
+        if store
+            .peek_enrollment(&tenant.id, &SecretHash::of(raw))
+            .await
+            .expect("peek")
+            .is_some()
+        {
+            usable += 1;
+        }
+    }
+    assert_eq!(usable, 1, "only the last issued link is usable");
+}
+
+async fn reissue_racing_a_finish_never_leaves_a_link_beside_a_passkey(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let admin = new_user_in(&store, &tenant.id, "alice").await;
+    let carol = UserId(Uuid::new_v4());
+    store
+        .create_user_with_enrollment(
+            &tenant.id,
+            carol.clone(),
+            new_user("carol"),
+            enrollment("link-old-race", future()),
+            user_create_audit(admin.id.clone(), &carol, "carol"),
+        )
+        .await
+        .expect("create carol");
+
+    let old_race = SecretHash::of("link-old-race");
+    let (issued, finished) = tokio::join!(
+        store.issue_enrollment(
+            &tenant.id,
+            &carol,
+            enrollment("link-new-race", future()),
+            enrollment_issue_audit(&admin.id, &carol, "carol"),
+        ),
+        store.complete_enrollment(
+            &tenant.id,
+            &old_race,
+            enrollment_completion(&carol, "cred-race-finish"),
+        ),
+    );
+    let issued = issued.expect("reissue");
+    let finished = finished.expect("finish").is_some();
+    // Whichever runs first, a reissue after an enrollment is refused, and a finish after a reissue
+    // finds its link revoked. So the two outcomes agree.
+    assert_eq!(
+        finished,
+        issued == EnrollmentIssue::AlreadyEnrolled,
+        "issued {issued:?}, finished {finished}"
+    );
+    let has_passkey = !store
+        .passkeys_for_user(&tenant.id, &carol)
+        .await
+        .expect("passkeys")
+        .is_empty();
+    let link_usable = store
+        .peek_enrollment(&tenant.id, &SecretHash::of("link-new-race"))
+        .await
+        .expect("peek")
+        .is_some();
+    assert!(
+        !(has_passkey && link_usable),
+        "an enrolled user has no usable link"
+    );
+}
+
+/// How long a link lives in the held-lock tests. The link is minted after the test's connections
+/// exist, so this window covers only the link's creation, the lock, and the queued wait. Three
+/// seconds leaves room for a loaded runner to finish those steps while the link is still live.
+const HELD_LINK_TTL: Duration = Duration::seconds(3);
+
+/// Creates a link for a new user in `tenant` that expires `HELD_LINK_TTL` from now. Returns the new
+/// user's ID and the link's exact expiry, which the test waits against.
+async fn enrollment_expiring_soon(
+    store: &DynStore,
+    tenant: &TenantId,
+    raw: &str,
+) -> (UserId, OffsetDateTime) {
+    let admin = new_user_in(store, tenant, "admin-held").await;
+    let carol = UserId(Uuid::new_v4());
+    let expires_at = now() + HELD_LINK_TTL;
+    store
+        .create_user_with_enrollment(
+            tenant,
+            carol.clone(),
+            new_user("carol"),
+            enrollment(raw, expires_at),
+            user_create_audit(admin.id.clone(), &carol, "carol"),
+        )
+        .await
+        .expect("create carol with a link that expires shortly");
+    (carol, expires_at)
+}
+
+/// Asserts that the link is still live at the moment a held-lock test has confirmed its racer is
+/// queued. A link that has already expired here means the test's margin was too short, so the
+/// test fails loudly instead of passing for the wrong reason.
+fn assert_link_live(expires_at: OffsetDateTime, moment: &str) {
+    assert!(
+        now() < expires_at,
+        "the link expired before {moment}; the test margin is too short for this runner"
+    );
+}
+
+/// Waits until `expires_at` has passed, plus a short slack so the store's clock is past it too. The
+/// wait is bounded by `HELD_LINK_TTL`, because the link was minted with that lifetime.
+async fn wait_past_expiry(expires_at: OffsetDateTime) {
+    let remaining = (expires_at - now()).max(Duration::ZERO);
+    let remaining = std::time::Duration::try_from(remaining).expect("non-negative remaining time");
+    tokio::time::sleep(remaining + std::time::Duration::from_millis(200)).await;
+    assert!(
+        now() > expires_at,
+        "the link has not expired after the wait"
+    );
+}
+
+/// A link that expires while its completion waits for the user's row lock is not spent: the
+/// completion reads the clock after it holds that lock.
+#[tokio::test]
+async fn postgres_enrollment_expiry_is_rechecked_after_waiting_for_the_user_lock() {
+    let Ok(url) = std::env::var("HATID_TEST_POSTGRES_URL") else {
+        eprintln!("skipping PostgreSQL enrollment expiry test: HATID_TEST_POSTGRES_URL is not set");
+        return;
+    };
+    let schema = create_postgres_schema(&url).await;
+    let options = PgConnectOptions::from_str(&url)
+        .expect("valid test PostgreSQL URL")
+        .options([("search_path", schema.as_str())]);
+    let app = format!("hatid-enroll-user-{}", Uuid::new_v4().simple());
+    let store: DynStore = Arc::new(
+        super::postgres::PgStore::connect_with(options.clone().application_name(&app))
+            .await
+            .expect("open PostgreSQL store"),
+    );
+    let tenant = new_tenant(&store, "default").await;
+    let raw = "held-user-lock-link";
+
+    // Connections first, so their setup is outside the link's lifetime.
+    let mut rival = PgConnection::connect_with(&options)
+        .await
+        .expect("rival connection");
+    let mut observer = PgConnection::connect_with(&options)
+        .await
+        .expect("observer connection");
+    let (carol, expires_at) = enrollment_expiring_soon(&store, &tenant.id, raw).await;
+
+    let mut rival_tx = rival.begin().await.expect("begin rival transaction");
+    sqlx::query("SELECT id FROM users WHERE tenant_id = $1 AND id = $2 FOR UPDATE")
+        .bind(tenant.id.0)
+        .bind(carol.0)
+        .fetch_one(&mut *rival_tx)
+        .await
+        .expect("rival locks carol's row");
+
+    let task = {
+        let store = store.clone();
+        let tenant_id = tenant.id.clone();
+        let hash = SecretHash::of(raw);
+        let carol_task = carol.clone();
+        tokio::spawn(async move {
+            store
+                .complete_enrollment(
+                    &tenant_id,
+                    &hash,
+                    enrollment_completion(&carol_task, "cred-user-wait"),
+                )
+                .await
+        })
+    };
+    wait_for_lock_waiters(&mut observer, &app, 1).await;
+    assert_link_live(expires_at, "the completion queued behind the user lock");
+    wait_past_expiry(expires_at).await;
+    rival_tx.commit().await.expect("release carol's row");
+
+    let outcome = task.await.expect("join").expect("completion");
+    assert!(
+        outcome.is_none(),
+        "a link that expired while the completion waited for the user lock is not spent"
+    );
+    assert!(
+        store
+            .passkeys_for_user(&tenant.id, &carol)
+            .await
+            .expect("passkeys")
+            .is_empty(),
+        "no passkey is stored"
+    );
+}
+
+/// A link that expires while its completion waits for the link's own row lock is not spent. The
+/// clock read before the wait is stale, so the completion must recheck expiry after the update.
+#[tokio::test]
+async fn postgres_enrollment_expiry_is_rechecked_after_waiting_for_the_token_lock() {
+    let Ok(url) = std::env::var("HATID_TEST_POSTGRES_URL") else {
+        eprintln!("skipping PostgreSQL enrollment expiry test: HATID_TEST_POSTGRES_URL is not set");
+        return;
+    };
+    let schema = create_postgres_schema(&url).await;
+    let options = PgConnectOptions::from_str(&url)
+        .expect("valid test PostgreSQL URL")
+        .options([("search_path", schema.as_str())]);
+    let app = format!("hatid-enroll-token-{}", Uuid::new_v4().simple());
+    let store: DynStore = Arc::new(
+        super::postgres::PgStore::connect_with(options.clone().application_name(&app))
+            .await
+            .expect("open PostgreSQL store"),
+    );
+    let tenant = new_tenant(&store, "default").await;
+    let raw = "held-token-lock-link";
+
+    let mut rival = PgConnection::connect_with(&options)
+        .await
+        .expect("rival connection");
+    let mut observer = PgConnection::connect_with(&options)
+        .await
+        .expect("observer connection");
+    let (carol, expires_at) = enrollment_expiring_soon(&store, &tenant.id, raw).await;
+
+    let mut rival_tx = rival.begin().await.expect("begin rival transaction");
+    sqlx::query("SELECT token_hash FROM enrollment_tokens WHERE token_hash = $1 FOR UPDATE")
+        .bind(SecretHash::of(raw).as_str())
+        .fetch_one(&mut *rival_tx)
+        .await
+        .expect("rival locks the link's row");
+
+    let task = {
+        let store = store.clone();
+        let tenant_id = tenant.id.clone();
+        let hash = SecretHash::of(raw);
+        let carol_task = carol.clone();
+        tokio::spawn(async move {
+            store
+                .complete_enrollment(
+                    &tenant_id,
+                    &hash,
+                    enrollment_completion(&carol_task, "cred-token-wait"),
+                )
+                .await
+        })
+    };
+    wait_for_lock_waiters(&mut observer, &app, 1).await;
+    assert_link_live(
+        expires_at,
+        "the completion queued behind the link's row lock",
+    );
+    wait_past_expiry(expires_at).await;
+    rival_tx.commit().await.expect("release the link's row");
+
+    let outcome = task.await.expect("join").expect("completion");
+    assert!(
+        outcome.is_none(),
+        "a link that expired while the completion waited for its row lock is not spent"
+    );
+    assert!(
+        store
+            .passkeys_for_user(&tenant.id, &carol)
+            .await
+            .expect("passkeys")
+            .is_empty(),
+        "no passkey is stored"
+    );
+}
+
+/// Polls a pinned future exactly once and reports whether that first poll is pending. A future that
+/// is first polled after the link expired would never show the held lock, so the tests use this to
+/// put the first poll behind it.
+async fn first_poll_is_pending<F: std::future::Future>(future: &mut std::pin::Pin<Box<F>>) -> bool {
+    std::future::poll_fn(|cx| {
+        std::task::Poll::Ready(std::future::Future::poll(future.as_mut(), cx).is_pending())
+    })
+    .await
+}
+
+/// The SQLite counterpart: a write lock held by another connection delays the completion past the
+/// link's expiry. The completion takes the lock first and reads the clock after it, so it refuses.
+/// The completion is pinned and polled once while the lock is held, so its first poll is behind
+/// the lock and the link is still live then.
+#[tokio::test]
+async fn sqlite_enrollment_expiry_is_rechecked_after_waiting_for_the_write_lock() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let url = format!("sqlite://{}/hatid.db?mode=rwc", dir.path().display());
+    let store: DynStore = Arc::new(
+        super::sqlite::SqliteStore::open(&url)
+            .await
+            .expect("open SQLite store"),
+    );
+    let tenant = new_tenant(&store, "default").await;
+    let raw = "held-write-lock-link";
+
+    let mut rival = sqlx::SqliteConnection::connect(&url)
+        .await
+        .expect("rival connection");
+    let (carol, expires_at) = enrollment_expiring_soon(&store, &tenant.id, raw).await;
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut rival)
+        .await
+        .expect("rival takes the write lock");
+    assert_link_live(expires_at, "the completion started behind the write lock");
+
+    let hash = SecretHash::of(raw);
+    let mut completion = Box::pin(store.complete_enrollment(
+        &tenant.id,
+        &hash,
+        enrollment_completion(&carol, "cred-write-wait"),
+    ));
+    assert!(
+        first_poll_is_pending(&mut completion).await,
+        "the completion's first poll must wait behind the rival's write lock"
+    );
+    assert_link_live(
+        expires_at,
+        "the completion's first poll ran behind the write lock",
+    );
+    wait_past_expiry(expires_at).await;
+    sqlx::query("COMMIT")
+        .execute(&mut rival)
+        .await
+        .expect("rival releases the write lock");
+
+    let outcome = completion.await.expect("completion");
+    assert!(
+        outcome.is_none(),
+        "a link that expired while the completion waited for the write lock is not spent"
+    );
+}
+
+/// A link that expires while `peek_enrollment` waits for a pool connection is not returned. The
+/// lookup must read the clock after its query returns, not before it waited. The lookup is pinned
+/// and polled once while the only connection is held, so its first poll is behind the hold.
+#[tokio::test]
+async fn sqlite_peek_refuses_a_link_that_expires_while_waiting_for_a_connection() {
+    let concrete = Arc::new(
+        super::sqlite::SqliteStore::in_memory()
+            .await
+            .expect("open in-memory SQLite"),
+    );
+    let store: DynStore = concrete.clone();
+    let tenant = new_tenant(&store, "default").await;
+    let raw = "held-pool-peek-link";
+    let (_carol, expires_at) = enrollment_expiring_soon(&store, &tenant.id, raw).await;
+
+    // The in-memory pool has one connection, so the lookup must wait for this one.
+    let hold = concrete
+        .pool_for_tests()
+        .acquire()
+        .await
+        .expect("hold the only connection");
+    assert_link_live(expires_at, "the lookup started behind the held connection");
+    let hash = SecretHash::of(raw);
+    let mut peek = Box::pin(store.peek_enrollment(&tenant.id, &hash));
+    assert!(
+        first_poll_is_pending(&mut peek).await,
+        "the lookup's first poll must wait for the held connection"
+    );
+    assert_link_live(
+        expires_at,
+        "the lookup's first poll ran behind the held connection",
+    );
+    wait_past_expiry(expires_at).await;
+    drop(hold);
+
+    let outcome = peek.await.expect("peek the link");
+    assert!(
+        outcome.is_none(),
+        "a link that expired while the lookup waited for a connection is not returned"
+    );
+}
+
+/// The PostgreSQL counterpart: a table lock held by another connection delays the lookup past the
+/// link's expiry. The lookup must recheck expiry after its query returns.
+#[tokio::test]
+async fn postgres_peek_refuses_a_link_that_expires_while_waiting_for_a_lock() {
+    let Ok(url) = std::env::var("HATID_TEST_POSTGRES_URL") else {
+        eprintln!("skipping PostgreSQL enrollment peek test: HATID_TEST_POSTGRES_URL is not set");
+        return;
+    };
+    let schema = create_postgres_schema(&url).await;
+    let options = PgConnectOptions::from_str(&url)
+        .expect("valid test PostgreSQL URL")
+        .options([("search_path", schema.as_str())]);
+    let app = format!("hatid-peek-lock-{}", Uuid::new_v4().simple());
+    let store: DynStore = Arc::new(
+        super::postgres::PgStore::connect_with(options.clone().application_name(&app))
+            .await
+            .expect("open PostgreSQL store"),
+    );
+    let tenant = new_tenant(&store, "default").await;
+    let raw = "held-peek-lock-link";
+
+    let mut rival = PgConnection::connect_with(&options)
+        .await
+        .expect("rival connection");
+    let mut observer = PgConnection::connect_with(&options)
+        .await
+        .expect("observer connection");
+    let (_carol, expires_at) = enrollment_expiring_soon(&store, &tenant.id, raw).await;
+
+    let mut rival_tx = rival.begin().await.expect("begin rival transaction");
+    sqlx::query("LOCK TABLE enrollment_tokens IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *rival_tx)
+        .await
+        .expect("rival locks the enrollment table");
+
+    let task = {
+        let store = store.clone();
+        let tenant_id = tenant.id.clone();
+        let hash = SecretHash::of(raw);
+        tokio::spawn(async move { store.peek_enrollment(&tenant_id, &hash).await })
+    };
+    wait_for_lock_waiters(&mut observer, &app, 1).await;
+    assert_link_live(
+        expires_at,
+        "the lookup queued behind the enrollment table lock",
+    );
+    wait_past_expiry(expires_at).await;
+    rival_tx
+        .commit()
+        .await
+        .expect("release the enrollment table");
+
+    let outcome = task.await.expect("join").expect("peek the link");
+    assert!(
+        outcome.is_none(),
+        "a link that expired while the lookup waited for a lock is not returned"
+    );
+}
+
+/// A second connection that takes the write lock without waiting. If a store call left its
+/// transaction open, this fails at once instead of waiting out the busy timeout.
+async fn assert_write_lock_is_free(url: &str) {
+    let mut probe = sqlx::SqliteConnection::connect(url)
+        .await
+        .expect("probe connection");
+    sqlx::query("PRAGMA busy_timeout = 0")
+        .execute(&mut probe)
+        .await
+        .expect("no busy wait");
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut probe)
+        .await
+        .expect("the write lock is free");
+    sqlx::query("ROLLBACK")
+        .execute(&mut probe)
+        .await
+        .expect("release the probe");
+}
+
+/// An enrollment write that fails after taking the write lock rolls back and releases the lock.
+/// The failed reissue revokes nothing, and the lock is free for the next writer.
+#[tokio::test]
+async fn sqlite_failed_enrollment_write_releases_the_write_lock() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let url = format!("sqlite://{}/hatid.db?mode=rwc", dir.path().display());
+    let store: DynStore = Arc::new(
+        super::sqlite::SqliteStore::open(&url)
+            .await
+            .expect("open SQLite store"),
+    );
+    let tenant = new_tenant(&store, "default").await;
+    let admin = new_user_in(&store, &tenant.id, "alice").await;
+    let carol = UserId(Uuid::new_v4());
+    store
+        .create_user_with_enrollment(
+            &tenant.id,
+            carol.clone(),
+            new_user("carol"),
+            enrollment("link-kept", future()),
+            user_create_audit(admin.id.clone(), &carol, "carol"),
+        )
+        .await
+        .expect("create carol");
+
+    // The audit event names an actor that is no principal, so the transaction fails after its
+    // writes. The link it would have revoked must still be usable.
+    let failed = store
+        .issue_enrollment(
+            &tenant.id,
+            &carol,
+            enrollment("link-never", future()),
+            enrollment_issue_audit(&UserId(Uuid::new_v4()), &carol, "carol"),
+        )
+        .await;
+    assert!(matches!(failed, Err(StoreError::Db(_))), "{failed:?}");
+    assert!(
+        store
+            .peek_enrollment(&tenant.id, &SecretHash::of("link-kept"))
+            .await
+            .expect("peek")
+            .is_some(),
+        "the failed reissue revoked nothing"
+    );
+    assert_write_lock_is_free(&url).await;
+
+    // A failed completion (a credential already registered) releases the lock too.
+    store
+        .add_passkey(&tenant.id, passkey_for(&admin.id, "cred-held"))
+        .await
+        .expect("alice's passkey");
+    let clash = store
+        .complete_enrollment(
+            &tenant.id,
+            &SecretHash::of("link-kept"),
+            enrollment_completion(&carol, "cred-held"),
+        )
+        .await;
+    assert!(matches!(clash, Err(StoreError::Conflict(_))), "{clash:?}");
+    assert_write_lock_is_free(&url).await;
+}
+
+/// A reissue that is cancelled while it waits for the write lock writes nothing, leaves no
+/// transaction open, and the store keeps working on every pooled connection afterwards.
+#[tokio::test]
+async fn sqlite_cancelled_enrollment_write_leaves_no_open_transaction() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let url = format!("sqlite://{}/hatid.db?mode=rwc", dir.path().display());
+    let store: DynStore = Arc::new(
+        super::sqlite::SqliteStore::open(&url)
+            .await
+            .expect("open SQLite store"),
+    );
+    let tenant = new_tenant(&store, "default").await;
+    let admin = new_user_in(&store, &tenant.id, "alice").await;
+    let carol = UserId(Uuid::new_v4());
+    store
+        .create_user_with_enrollment(
+            &tenant.id,
+            carol.clone(),
+            new_user("carol"),
+            enrollment("link-before", future()),
+            user_create_audit(admin.id.clone(), &carol, "carol"),
+        )
+        .await
+        .expect("create carol");
+
+    // A rival holds the write lock, so the reissue waits in BEGIN IMMEDIATE. The reissue is then
+    // cancelled while it waits.
+    let mut rival = sqlx::SqliteConnection::connect(&url)
+        .await
+        .expect("rival connection");
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut rival)
+        .await
+        .expect("rival takes the write lock");
+    let waiting = {
+        let store = store.clone();
+        let tenant_id = tenant.id.clone();
+        let carol = carol.clone();
+        let admin_id = admin.id.clone();
+        tokio::spawn(async move {
+            store
+                .issue_enrollment(
+                    &tenant_id,
+                    &carol,
+                    enrollment("link-cancelled", future()),
+                    enrollment_issue_audit(&admin_id, &carol, "carol"),
+                )
+                .await
+        })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    waiting.abort();
+    assert!(
+        waiting
+            .await
+            .expect_err("the reissue was cancelled")
+            .is_cancelled()
+    );
+    sqlx::query("COMMIT")
+        .execute(&mut rival)
+        .await
+        .expect("rival releases the write lock");
+
+    assert_write_lock_is_free(&url).await;
+    assert!(
+        store
+            .peek_enrollment(&tenant.id, &SecretHash::of("link-cancelled"))
+            .await
+            .expect("peek")
+            .is_none(),
+        "the cancelled reissue stored nothing"
+    );
+    assert!(
+        store
+            .peek_enrollment(&tenant.id, &SecretHash::of("link-before"))
+            .await
+            .expect("peek")
+            .is_some(),
+        "the earlier link is still usable"
+    );
+
+    // Several writes in a row use the pool again, so a connection left in a transaction would fail
+    // here.
+    for round in 0..4 {
+        let raw = format!("link-after-{round}");
+        let outcome = store
+            .issue_enrollment(
+                &tenant.id,
+                &carol,
+                enrollment(&raw, future()),
+                enrollment_issue_audit(&admin.id, &carol, "carol"),
+            )
+            .await
+            .expect("a later reissue succeeds");
+        assert_eq!(outcome, EnrollmentIssue::Issued, "round {round}");
+    }
+    assert_write_lock_is_free(&url).await;
+}
+
 macro_rules! contract_cases {
     ($fresh:ident) => {
         contract_cases!(@each $fresh;
@@ -2381,6 +3646,20 @@ macro_rules! contract_cases {
             duplicate_username_is_conflict,
             create_user_audited_writes_user_and_event,
             create_user_audited_rolls_back_when_audit_fails,
+            create_user_with_enrollment_writes_user_token_and_audit,
+            create_user_with_enrollment_rolls_back_when_audit_fails,
+            enrollment_is_single_use,
+            enrollment_expired_is_refused,
+            reissue_replaces_the_outstanding_link,
+            reissue_refuses_unknown_foreign_and_enrolled_users,
+            enrollment_completion_is_bound_to_its_user,
+            enrollment_refuses_a_user_who_already_has_a_passkey,
+            enrollment_duplicate_credential_keeps_the_link,
+            enrollment_is_tenant_scoped,
+            enrollment_grants_no_admin_rights,
+            concurrent_finishes_have_one_winner,
+            concurrent_reissues_leave_one_usable_link,
+            reissue_racing_a_finish_never_leaves_a_link_beside_a_passkey,
             create_user_audited_duplicate_writes_no_event,
             membership_rejects_cross_tenant_principal,
             session_rejects_cross_tenant_user,

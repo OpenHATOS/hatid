@@ -784,6 +784,241 @@ async fn user_add_json_postgres() {
     user_add_json_on(Backend::Postgres).await;
 }
 
+/// The enrollment link on the line the text output prints as `Enrollment link: <url>`.
+fn printed_link(output: &Output) -> String {
+    stdout_text(output)
+        .lines()
+        .find_map(|line| line.strip_prefix("Enrollment link: "))
+        .map(str::to_owned)
+        .expect("the text output names an enrollment link")
+}
+
+/// Whether `link` still opens the enrollment page. A spent, revoked or expired link gets 410.
+async fn link_is_live(link: &str) -> bool {
+    let status = reqwest::get(link).await.expect("GET the link").status();
+    status == reqwest::StatusCode::OK
+}
+
+/// The ID of the listed user called `name`.
+fn user_id_named(users: &Value, name: &str) -> String {
+    users
+        .as_array()
+        .expect("the user list is a JSON array")
+        .iter()
+        .find(|user| user["username"] == name)
+        .and_then(|user| user["id"].as_str())
+        .expect("the user is listed")
+        .to_owned()
+}
+
+async fn user_enrollment_links_on(backend: Backend) {
+    let Some(server) = start(backend).await else {
+        return;
+    };
+    let (browser, _passkey) = register_admin_with_passkey(&server, "alice").await;
+    let tokens = cli_login(&server, &browser).await;
+    let sandbox = Sandbox::new();
+    sandbox.write_config(server.base.as_str());
+    sandbox
+        .token_store()
+        .save("default", &tokens)
+        .expect("store the sign-in");
+    let issuer = server.base.as_str().trim_end_matches('/').to_owned();
+    let on_issuer = format!("{issuer}/enroll?token=");
+
+    // Text `user add` prints the link, which is on the issuer and opens the enrollment page.
+    let added = run(sandbox.command(&["user", "add", "carol"])).await;
+    assert_eq!(added.status.code(), Some(0), "{}", stderr_text(&added));
+    let first = printed_link(&added);
+    assert!(first.starts_with(&on_issuer), "{issuer}");
+    assert!(stdout_text(&added).contains("Created user carol."));
+    assert!(stdout_text(&added).contains("It works once"));
+    assert!(
+        link_is_live(&first).await,
+        "a new link opens the enrollment page"
+    );
+    assert_no_secrets(&added, &tokens);
+
+    // `--json user add` exposes the same link as `enrollment_url`.
+    let added_json = run(sandbox.command(&["--json", "user", "add", "dave"])).await;
+    assert_eq!(
+        added_json.status.code(),
+        Some(0),
+        "{}",
+        stderr_text(&added_json)
+    );
+    let body = stdout_json(&added_json);
+    assert_eq!(body["user"]["username"], "dave");
+    assert_eq!(body["user"]["is_admin"], false);
+    let dave_link = body["enrollment_url"]
+        .as_str()
+        .expect("JSON carries enrollment_url")
+        .to_owned();
+    assert!(dave_link.starts_with(&on_issuer), "{dave_link}");
+    assert!(link_is_live(&dave_link).await);
+
+    // `user enroll <username>` issues a fresh link and revokes the earlier one.
+    let reissued = run(sandbox.command(&["user", "enroll", "carol"])).await;
+    assert_eq!(
+        reissued.status.code(),
+        Some(0),
+        "{}",
+        stderr_text(&reissued)
+    );
+    let second = printed_link(&reissued);
+    assert_ne!(second, first, "a reissue issues a new token");
+    assert!(stdout_text(&reissued).contains("It expires at"));
+    assert!(stdout_text(&reissued).contains("no longer works"));
+    assert!(
+        !link_is_live(&first).await,
+        "the earlier link stops working"
+    );
+    assert!(link_is_live(&second).await);
+    assert_no_secrets(&reissued, &tokens);
+
+    // `--json user enroll --id <ID>` returns the link and its expiry.
+    let listed = run(sandbox.command(&["--json", "user", "list"])).await;
+    assert_eq!(listed.status.code(), Some(0), "{}", stderr_text(&listed));
+    let users = stdout_json(&listed);
+    let carol_id = user_id_named(&users, "carol");
+    let by_id =
+        run(sandbox.command(&["--json", "user", "enroll", "--id", carol_id.as_str()])).await;
+    assert_eq!(by_id.status.code(), Some(0), "{}", stderr_text(&by_id));
+    let json = stdout_json(&by_id);
+    let third = json["enrollment_url"]
+        .as_str()
+        .expect("JSON carries enrollment_url")
+        .to_owned();
+    assert!(json["expires_at"].is_string(), "{json}");
+    assert!(!link_is_live(&second).await);
+    assert!(link_is_live(&third).await);
+
+    // `--username` for dave, and a positional ID that no username shares.
+    let by_name = run(sandbox.command(&["user", "enroll", "--username", "dave"])).await;
+    assert_eq!(by_name.status.code(), Some(0), "{}", stderr_text(&by_name));
+    assert!(link_is_live(&printed_link(&by_name)).await);
+    let by_positional_id = run(sandbox.command(&["user", "enroll", carol_id.as_str()])).await;
+    assert_eq!(
+        by_positional_id.status.code(),
+        Some(0),
+        "{}",
+        stderr_text(&by_positional_id)
+    );
+    let fourth = printed_link(&by_positional_id);
+    assert!(!link_is_live(&third).await);
+    assert!(link_is_live(&fourth).await);
+
+    refusals_and_collisions(&sandbox, &tokens, &carol_id, &fourth).await;
+}
+
+/// The refusals, and a two-user collision, after the links the test above issued.
+async fn refusals_and_collisions(
+    sandbox: &Sandbox,
+    tokens: &TokenSet,
+    carol_id: &str,
+    fourth: &str,
+) {
+    let carol_id = carol_id.to_owned();
+    let fourth = fourth.to_owned();
+    // Refusals print an error, exit 1, and issue nothing.
+    let unknown = run(sandbox.command(&["user", "enroll", "nobody"])).await;
+    assert_eq!(unknown.status.code(), Some(1));
+    assert!(
+        stderr_text(&unknown).contains("no user named nobody"),
+        "{}",
+        stderr_text(&unknown)
+    );
+    let unknown_id = "00000000-0000-4000-8000-000000000001";
+    let missing = run(sandbox.command(&["user", "enroll", "--id", unknown_id])).await;
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(
+        stderr_text(&missing).contains("not_found"),
+        "{}",
+        stderr_text(&missing)
+    );
+    // Control characters in a name the operator typed are shown escaped, never raw.
+    let escaped = run(sandbox.command(&["user", "enroll", "no\u{1b}[2Jbody"])).await;
+    assert_eq!(escaped.status.code(), Some(1));
+    let err = stderr_text(&escaped);
+    assert!(!err.contains('\u{1b}'), "a raw escape byte was printed");
+    assert!(err.contains("\\u{1b}"), "{err}");
+    assert!(
+        link_is_live(&fourth).await,
+        "a refusal leaves carol's link alone"
+    );
+
+    // Two users, one whose username is carol's user ID. The positional form is refused, and the
+    // two flags pick each account.
+    let collide = run(sandbox.command(&["--json", "user", "add", carol_id.as_str()])).await;
+    assert_eq!(collide.status.code(), Some(0), "{}", stderr_text(&collide));
+    let ambiguous = run(sandbox.command(&["user", "enroll", carol_id.as_str()])).await;
+    assert_eq!(
+        ambiguous.status.code(),
+        Some(1),
+        "{}",
+        stdout_text(&ambiguous)
+    );
+    let err = stderr_text(&ambiguous);
+    assert!(err.contains("ambiguous"), "{err}");
+    assert!(err.contains("--username") && err.contains("--id"), "{err}");
+    assert!(
+        stdout_text(&ambiguous).is_empty(),
+        "no link is printed on a refusal"
+    );
+    assert!(
+        link_is_live(&fourth).await,
+        "a refused selector issues nothing"
+    );
+
+    let by_username =
+        run(sandbox.command(&["--json", "user", "enroll", "--username", carol_id.as_str()])).await;
+    assert_eq!(
+        by_username.status.code(),
+        Some(0),
+        "{}",
+        stderr_text(&by_username)
+    );
+    let shadow_link = stdout_json(&by_username)["enrollment_url"]
+        .as_str()
+        .expect("JSON carries enrollment_url")
+        .to_owned();
+    assert_ne!(shadow_link.as_str(), fourth.as_str());
+    assert!(
+        link_is_live(&shadow_link).await,
+        "--username picks the username holder"
+    );
+    assert!(
+        link_is_live(&fourth).await,
+        "carol's own link is not touched"
+    );
+
+    let by_id_flag = run(sandbox.command(&["user", "enroll", "--id", carol_id.as_str()])).await;
+    assert_eq!(
+        by_id_flag.status.code(),
+        Some(0),
+        "{}",
+        stderr_text(&by_id_flag)
+    );
+    let carol_fresh = printed_link(&by_id_flag);
+    assert!(!link_is_live(&fourth).await, "--id reissues carol's link");
+    assert!(link_is_live(&carol_fresh).await);
+    assert!(
+        link_is_live(&shadow_link).await,
+        "the other account keeps its link"
+    );
+    assert_no_secrets(&by_id_flag, tokens);
+}
+
+#[tokio::test]
+async fn user_enrollment_links() {
+    user_enrollment_links_on(Backend::Sqlite).await;
+}
+
+#[tokio::test]
+async fn user_enrollment_links_postgres() {
+    user_enrollment_links_on(Backend::Postgres).await;
+}
+
 async fn refresh_renews_an_expired_sign_in_on(backend: Backend) {
     let Some(server) = start(backend).await else {
         return;

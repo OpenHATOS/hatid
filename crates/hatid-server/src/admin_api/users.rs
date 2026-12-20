@@ -2,18 +2,26 @@
 //! takes an [`AdminPrincipal`], so only administrators reach them.
 
 use axum::Json;
-use axum::extract::State;
-use axum::extract::rejection::JsonRejection;
+use axum::extract::rejection::{JsonRejection, PathRejection};
+use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use hatid::admin::{CreateUserRequest, CreateUserResponse, User};
+use axum::response::Response;
+use hatid::admin::{CreateUserRequest, CreateUserResponse, EnrollmentLink, User};
 use hatid::{ADMINS_GROUP, UserId};
 use serde_json::json;
 use uuid::Uuid;
 
-use super::Failure;
 use super::auth::AdminPrincipal;
+use super::{Failure, no_store_json};
 use crate::AppState;
-use crate::store::{AuditEvent, NewUser, StoreError, USERNAME_TAKEN, UserRow};
+use crate::enrollment;
+use crate::store::{AuditEvent, EnrollmentIssue, NewUser, StoreError, USERNAME_TAKEN, UserRow};
+
+/// Shown when a reissue names no user of the tenant.
+const NO_SUCH_USER: &str = "no user of this tenant has that ID";
+
+/// Shown when a reissue names a user who already has a passkey.
+const ALREADY_ENROLLED: &str = "this user already has a passkey, so no enrollment link is needed";
 
 /// The longest username the server accepts.
 const USERNAME_MAX_LEN: usize = 64;
@@ -41,14 +49,15 @@ pub(crate) async fn list(
     Ok(Json(users))
 }
 
-/// `POST /api/v1/users`: creates a user and records the change in the audit log. A user the
-/// administrator gives an email address for is marked verified, since the administrator vouches for
-/// it. The new user is never an administrator.
+/// `POST /api/v1/users`: creates a user, its one-time enrollment link and the audit event, in one
+/// transaction. A user the administrator gives an email address for is marked verified, since the
+/// administrator vouches for it. The new user is never an administrator. The response carries the
+/// enrollment link, which the user opens to register a passkey.
 pub(crate) async fn create(
     admin: AdminPrincipal,
     State(state): State<AppState>,
     body: Result<Json<CreateUserRequest>, JsonRejection>,
-) -> Result<(StatusCode, Json<CreateUserResponse>), Failure> {
+) -> Result<Response, Failure> {
     let Json(request) =
         body.map_err(|rejection| Failure::invalid_request(&rejection.body_text()))?;
     if !is_valid_username(&request.username) {
@@ -70,9 +79,14 @@ pub(crate) async fn create(
         email_verified,
         display_name: request.display_name,
     };
-    // The ID is chosen here so the audit detail can name the new user. The store writes the user,
-    // its principal and the audit event in one transaction, or none of them.
+    // The ID is chosen here so the audit detail can name the new user. The link is built before the
+    // write, so a failure to build it creates nothing. The store writes the user, its enrollment
+    // link and the audit event in one transaction, or none of them.
     let id = UserId(Uuid::new_v4());
+    let token = enrollment::new_token();
+    let enrollment_url =
+        enrollment::enrollment_url(&state.tenant.issuer, &token).map_err(Failure::internal)?;
+    let record = enrollment::new_enrollment(&token);
     let audit = AuditEvent {
         actor: Some(admin.user_id),
         action: "user.create".to_owned(),
@@ -81,15 +95,58 @@ pub(crate) async fn create(
     let tenant = &state.tenant.id;
     let row = state
         .store
-        .create_user_audited(tenant, id, new_user, audit)
+        .create_user_with_enrollment(tenant, id, new_user, record, audit)
         .await
         .map_err(create_failure)?;
 
     let response = CreateUserResponse {
         user: to_api(row, false),
-        enrollment_url: None,
+        enrollment_url: Some(enrollment_url.to_string()),
     };
-    Ok((StatusCode::CREATED, Json(response)))
+    Ok(no_store_json(StatusCode::CREATED, response))
+}
+
+/// `POST /api/v1/users/{id}/enrollment`: issues a fresh one-time enrollment link for a user who has
+/// no passkey yet. Every earlier unspent link for that user is revoked in the same transaction. A
+/// user who already has a passkey is refused, since account reset belongs to a later change.
+///
+/// # Errors
+///
+/// Returns 400 for an ID that is not a UUID, 404 for an unknown user, 409 for a user who already has
+/// a passkey, and 500 on a storage failure.
+pub(crate) async fn reissue_enrollment(
+    admin: AdminPrincipal,
+    State(state): State<AppState>,
+    path: Result<Path<Uuid>, PathRejection>,
+) -> Result<Response, Failure> {
+    let Path(id) = path.map_err(|rejection| Failure::invalid_request(&rejection.body_text()))?;
+    let user = UserId(id);
+    let token = enrollment::new_token();
+    let enrollment_url =
+        enrollment::enrollment_url(&state.tenant.issuer, &token).map_err(Failure::internal)?;
+    let record = enrollment::new_enrollment(&token);
+    let expires_at = record.expires_at;
+    let audit = AuditEvent {
+        actor: Some(admin.user_id),
+        action: "user.enrollment.reissue".to_owned(),
+        detail: json!({ "user_id": user.to_string() }),
+    };
+    let outcome = state
+        .store
+        .issue_enrollment(&state.tenant.id, &user, record, audit)
+        .await
+        .map_err(Failure::internal)?;
+    match outcome {
+        EnrollmentIssue::Issued => Ok(no_store_json(
+            StatusCode::CREATED,
+            EnrollmentLink {
+                enrollment_url: enrollment_url.to_string(),
+                expires_at,
+            },
+        )),
+        EnrollmentIssue::NoSuchUser => Err(Failure::not_found(NO_SUCH_USER)),
+        EnrollmentIssue::AlreadyEnrolled => Err(Failure::conflict(ALREADY_ENROLLED)),
+    }
 }
 
 /// Maps a store error from creating a user. A duplicate username is a conflict, and everything

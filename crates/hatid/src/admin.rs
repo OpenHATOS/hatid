@@ -26,12 +26,21 @@ pub struct User {
     pub created_at: OffsetDateTime,
 }
 
-/// Response body after a user is created.
+/// Response body after a user is created. `enrollment_url` is the one-time passkey enrollment link
+/// for the new user. It is always present for a created user.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateUserResponse {
     pub user: User,
-    /// Enrollment link. Always `None` until enrollment ships in plan 3.
     pub enrollment_url: Option<String>,
+}
+
+/// A fresh one-time enrollment link for an existing user, as the reissue endpoint returns it. The
+/// link replaces any earlier one for that user, and it works once before `expires_at`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnrollmentLink {
+    pub enrollment_url: String,
+    #[serde(with = "time::serde::rfc3339")]
+    pub expires_at: OffsetDateTime,
 }
 
 /// Identity of the caller, with the issuer that minted the token.

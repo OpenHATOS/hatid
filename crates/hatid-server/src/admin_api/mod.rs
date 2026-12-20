@@ -17,7 +17,7 @@ use axum::Json;
 use axum::Router;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use hatid::admin::ApiError;
 
 use crate::AppState;
@@ -27,6 +27,10 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route("/api/v1/whoami", get(auth::whoami))
         .route("/api/v1/users", get(users::list).post(users::create))
+        .route(
+            "/api/v1/users/{id}/enrollment",
+            post(users::reissue_enrollment),
+        )
 }
 
 /// A failed admin API request: its status, its JSON body, and whether it carries the bearer
@@ -77,6 +81,11 @@ impl Failure {
         Self::with(StatusCode::CONFLICT, "conflict", message)
     }
 
+    /// No user of this tenant has the ID named in the request.
+    pub(crate) fn not_found(message: &str) -> Self {
+        Self::with(StatusCode::NOT_FOUND, "not_found", message)
+    }
+
     /// A storage failure. The cause is logged, not sent.
     pub(crate) fn internal(err: impl Display) -> Self {
         tracing::error!(error = %err, "admin API request failed");
@@ -94,6 +103,16 @@ impl Failure {
             bearer_challenge: false,
         }
     }
+}
+
+/// A success response that carries a one-time enrollment link. The body holds a live credential, so
+/// it is marked `Cache-Control: no-store` and is never kept by a cache.
+pub(crate) fn no_store_json<T: serde::Serialize>(status: StatusCode, body: T) -> Response {
+    let mut response = (status, Json(body)).into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
 }
 
 /// Builds an [`ApiError`] body from string slices.

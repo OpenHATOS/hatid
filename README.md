@@ -28,6 +28,30 @@ Notes for a real deployment:
 - To use another host port, set `HATID_PORT` and `HATID_ISSUER` together, for example `HATID_PORT=18080 HATID_ISSUER=http://localhost:18080`.
 - `down` keeps the volumes. The `hatid-data` volume holds the master key that seals your data; back it up. `down -v` deletes it.
 
+## Creating and enrolling users
+
+An administrator creates an account with `hatid user add <username>`, with optional `--email` and `--name`. The command prints a one-time enrollment link for the new user. Give the link to that user, who opens it in a browser and registers a passkey. After that the user signs in through the normal path, and is not an administrator. `hatid --json user add` prints the same link in the JSON as `enrollment_url`.
+
+To issue a new link for a user who has no passkey yet, run:
+
+```sh
+hatid user enroll <username or user ID>
+hatid user enroll --username <username>
+hatid user enroll --id <user ID>
+```
+
+The positional form resolves its argument as follows:
+
+- An exact username match is used first.
+- If the text is not a username but is a user ID, that user is used. A user ID that no user has is reported by the server as not found.
+- If the text is both one user's username and a different user's ID, the command refuses it and names the two flags to choose from. Nothing is reissued in that case. Use `--username` for the account with that username, or `--id` for the account with that ID.
+
+`--username` and `--id` each match only their own form. Give exactly one selector.
+
+A reissued link works once and expires one hour after it is issued, like the first one. Reissuing revokes every earlier link for that user, so an earlier link stops working. A user who already has a passkey gets no link: the command reports a conflict. Account reset and additional passkeys are handled separately (issue #13).
+
+Every link is a secret. Anyone who has it can register a passkey for that account until it is used or expires, so send it only to the user it names.
+
 ## PostgreSQL connections
 
 hatid chooses how to secure each PostgreSQL connection from the destination sqlx will dial. sqlx resolves the URL and the environment first (`PGHOST`, `PGHOSTADDR`, `PGSSLMODE`, `PGSSLROOTCERT` and the URL's parameters), and the policy checks the result.
