@@ -13,10 +13,11 @@ use uuid::Uuid;
 use serde_json::json;
 
 use super::{
-    AuditEvent, AuditRow, AuthCodeRow, BootstrapCompletion, CREDENTIAL_REGISTERED, CeremonyRow,
-    ClientRow, CodeBinding, DynStore, EnrollmentCompletion, EnrollmentIssue, NewEnrollment,
-    NewUser, PasskeyRow, RefreshTokenRow, SecretHash, SessionRow, SigningKeyRow, StoreError,
-    TenantRow, USERNAME_TAKEN, UserRow, hash_secret, now,
+    AccountChange, AuditEvent, AuditRow, AuthCodeRow, BootstrapCompletion, CREDENTIAL_REGISTERED,
+    CeremonyRow, ClientRow, CodeBinding, DynStore, EnrollmentCompletion, EnrollmentIssue,
+    NewEnrollment, NewUser, PasskeyRemoval, PasskeyRow, RecentSession, RefreshTokenRow,
+    ResetCompletion, ResetIssue, SecretHash, SessionRow, SigningKeyRow, StoreError, TenantRow,
+    USERNAME_TAKEN, UserRow, hash_secret, now,
 };
 
 fn past() -> OffsetDateTime {
@@ -3639,6 +3640,854 @@ async fn sqlite_cancelled_enrollment_write_leaves_no_open_transaction() {
     assert_write_lock_is_free(&url).await;
 }
 
+// Account recovery (issue #13). An administrator issues a reset link to a user who already has a passkey.
+// Spending it replaces every credential the user has, ends every session, and revokes the user's tokens.
+// Account passkey changes need a recent sign-in, and the last passkey can never be removed.
+
+fn reset_link(raw: &str, expires_at: OffsetDateTime) -> NewEnrollment {
+    NewEnrollment {
+        token_hash: SecretHash::of(raw),
+        expires_at,
+    }
+}
+
+fn reset_issue_audit(actor: &UserId, user: &UserId) -> AuditEvent {
+    AuditEvent {
+        actor: Some(actor.clone()),
+        action: "user.reset.issue".to_owned(),
+        detail: json!({ "user_id": user.0.to_string() }),
+    }
+}
+
+fn reset_completion(user: &UserId, credential_id: &str) -> ResetCompletion {
+    ResetCompletion {
+        passkey: passkey_for(user, credential_id),
+        audit: AuditEvent {
+            actor: Some(user.clone()),
+            action: "user.reset.complete".to_owned(),
+            detail: json!({ "user_id": user.0.to_string() }),
+        },
+    }
+}
+
+/// A user with one passkey, a live session, a current refresh token and an unused authorization code.
+async fn enrolled_with_live_tokens(
+    store: &DynStore,
+    tenant: &TenantId,
+    name: &str,
+    cred: &str,
+) -> UserRow {
+    let user = new_user_in(store, tenant, name).await;
+    store
+        .add_passkey(tenant, passkey_for(&user.id, cred))
+        .await
+        .expect("register the passkey");
+    store
+        .create_session(SessionRow {
+            id_hash: hash_secret(&format!("session-{name}")),
+            tenant_id: tenant.clone(),
+            user_id: user.id.clone(),
+            created_at: now(),
+            expires_at: future(),
+        })
+        .await
+        .expect("create session");
+    new_client(store, tenant, "app").await;
+    store
+        .create_refresh_token(RefreshTokenRow {
+            token_hash: hash_secret(&format!("refresh-{name}")),
+            tenant_id: tenant.clone(),
+            client_id: "app".to_owned(),
+            user_id: user.id.clone(),
+            family_id: format!("family-{name}"),
+            scope: "openid".to_owned(),
+            auth_time: now(),
+            expires_at: future(),
+            revoked_at: None,
+        })
+        .await
+        .expect("create refresh token");
+    store
+        .create_auth_code(auth_code_row(tenant, &user.id, &format!("code-{name}")))
+        .await
+        .expect("create authorization code");
+    user
+}
+
+fn auth_code_row(tenant: &TenantId, user: &UserId, raw: &str) -> AuthCodeRow {
+    AuthCodeRow {
+        code_hash: hash_secret(raw),
+        tenant_id: tenant.clone(),
+        client_id: "app".to_owned(),
+        user_id: user.clone(),
+        redirect_uri: "https://app.example/cb".to_owned(),
+        scope: "openid".to_owned(),
+        nonce: None,
+        code_challenge: None,
+        auth_time: now(),
+        expires_at: future(),
+        used_at: None,
+    }
+}
+
+async fn reset_fixture(store: &DynStore, tenant: &TenantId) -> (UserRow, UserId) {
+    let admin = new_user_in(store, tenant, "admin").await;
+    let carol = enrolled_with_live_tokens(store, tenant, "carol", "cred-carol-old").await;
+    (carol, admin.id)
+}
+
+async fn reset_issue_outcome(
+    store: &DynStore,
+    tenant: &TenantId,
+    admin: &UserId,
+    user: &UserId,
+    raw: &str,
+) -> ResetIssue {
+    store
+        .issue_reset(
+            tenant,
+            user,
+            reset_link(raw, future()),
+            reset_issue_audit(admin, user),
+        )
+        .await
+        .expect("issue a reset link")
+}
+
+async fn reset_issuance_is_refused_for_unknown_and_unenrolled_users(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let (carol, admin) = reset_fixture(&store, &tenant.id).await;
+    let dave = new_user_in(&store, &tenant.id, "dave").await;
+    assert_eq!(
+        reset_issue_outcome(&store, &tenant.id, &admin, &dave.id, "reset-dave").await,
+        ResetIssue::NotEnrolled,
+        "a user with no passkey enrolls with an enrollment link, not a reset"
+    );
+    let nobody = UserId(Uuid::new_v4());
+    assert_eq!(
+        reset_issue_outcome(&store, &tenant.id, &admin, &nobody, "reset-nobody").await,
+        ResetIssue::NoSuchUser
+    );
+    assert!(
+        store
+            .peek_reset(&tenant.id, &SecretHash::of("reset-dave"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        store
+            .passkeys_for_user(&tenant.id, &carol.id)
+            .await
+            .unwrap()
+            .len(),
+        1,
+        "issuing a reset never removes a passkey"
+    );
+}
+
+async fn reissued_reset_revokes_the_earlier_link(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let (carol, admin) = reset_fixture(&store, &tenant.id).await;
+    assert_eq!(
+        reset_issue_outcome(&store, &tenant.id, &admin, &carol.id, "reset-first").await,
+        ResetIssue::Issued
+    );
+    assert!(
+        store
+            .peek_reset(&tenant.id, &SecretHash::of("reset-first"))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        reset_issue_outcome(&store, &tenant.id, &admin, &carol.id, "reset-second").await,
+        ResetIssue::Issued
+    );
+    assert!(
+        store
+            .peek_reset(&tenant.id, &SecretHash::of("reset-first"))
+            .await
+            .unwrap()
+            .is_none(),
+        "reissuing revokes the earlier reset link"
+    );
+    assert!(
+        store
+            .peek_reset(&tenant.id, &SecretHash::of("reset-second"))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        store
+            .passkeys_for_user(&tenant.id, &carol.id)
+            .await
+            .unwrap()
+            .len(),
+        1,
+        "reissuing still keeps the usable credential"
+    );
+}
+
+async fn reset_replaces_credentials_and_ends_every_session_and_token(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let (carol, admin) = reset_fixture(&store, &tenant.id).await;
+    reset_issue_outcome(&store, &tenant.id, &admin, &carol.id, "reset-ok").await;
+    let outcome = store
+        .complete_reset(
+            &tenant.id,
+            &SecretHash::of("reset-ok"),
+            reset_completion(&carol.id, "cred-carol-new"),
+        )
+        .await
+        .expect("complete the reset")
+        .expect("a live reset link recovers the user");
+    assert_eq!(outcome.user.id, carol.id);
+    assert_eq!(outcome.superseded_passkeys, 1);
+    assert_eq!(outcome.revoked_sessions, 1);
+    assert_eq!(outcome.revoked_refresh_tokens, 1);
+    assert_eq!(outcome.revoked_auth_codes, 1);
+
+    let passkeys = store
+        .passkeys_for_user(&tenant.id, &carol.id)
+        .await
+        .unwrap();
+    assert_eq!(passkeys.len(), 1);
+    assert_eq!(
+        passkeys[0].credential_id, "cred-carol-new",
+        "the old credential is gone"
+    );
+    assert!(
+        store
+            .get_session(&tenant.id, &hash_secret("session-carol"))
+            .await
+            .unwrap()
+            .is_none(),
+        "the old session is ended"
+    );
+    assert!(
+        store
+            .peek_refresh_token(&tenant.id, &hash_secret("refresh-carol"))
+            .await
+            .unwrap()
+            .is_none(),
+        "the current refresh token is revoked"
+    );
+    assert!(
+        store
+            .peek_auth_code(&tenant.id, &hash_secret("code-carol"))
+            .await
+            .unwrap()
+            .is_none(),
+        "the unused authorization code is spent"
+    );
+    assert!(
+        store
+            .peek_reset(&tenant.id, &SecretHash::of("reset-ok"))
+            .await
+            .unwrap()
+            .is_none(),
+        "the link is spent"
+    );
+    let events = enrollment_events(&store, &tenant.id, "user.reset.complete").await;
+    assert_eq!(events.len(), 1, "one recovery audit event");
+}
+
+async fn reset_link_is_single_use_and_expired_links_are_refused(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let (carol, admin) = reset_fixture(&store, &tenant.id).await;
+    store
+        .issue_reset(
+            &tenant.id,
+            &carol.id,
+            reset_link("reset-once", future()),
+            reset_issue_audit(&admin, &carol.id),
+        )
+        .await
+        .expect("issue");
+    store
+        .complete_reset(
+            &tenant.id,
+            &SecretHash::of("reset-once"),
+            reset_completion(&carol.id, "cred-once"),
+        )
+        .await
+        .expect("first use")
+        .expect("first use recovers");
+    assert!(
+        store
+            .complete_reset(
+                &tenant.id,
+                &SecretHash::of("reset-once"),
+                reset_completion(&carol.id, "cred-replay")
+            )
+            .await
+            .expect("replay")
+            .is_none(),
+        "a spent link is refused"
+    );
+    store
+        .issue_reset(
+            &tenant.id,
+            &carol.id,
+            reset_link("reset-old", past()),
+            reset_issue_audit(&admin, &carol.id),
+        )
+        .await
+        .expect("issue an already expired link");
+    assert!(
+        store
+            .peek_reset(&tenant.id, &SecretHash::of("reset-old"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .complete_reset(
+                &tenant.id,
+                &SecretHash::of("reset-old"),
+                reset_completion(&carol.id, "cred-late")
+            )
+            .await
+            .expect("expired")
+            .is_none(),
+        "an expired link is refused"
+    );
+}
+
+async fn reset_and_enrollment_links_never_cross_purposes(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let (carol, admin) = reset_fixture(&store, &tenant.id).await;
+    let erin = UserId(Uuid::new_v4());
+    store
+        .create_user_with_enrollment(
+            &tenant.id,
+            erin.clone(),
+            new_user("erin"),
+            enrollment("enroll-erin", future()),
+            user_create_audit(admin.clone(), &erin, "erin"),
+        )
+        .await
+        .expect("create erin with an enrollment link");
+    reset_issue_outcome(&store, &tenant.id, &admin, &carol.id, "reset-purpose").await;
+    assert!(
+        store
+            .peek_enrollment(&tenant.id, &SecretHash::of("reset-purpose"))
+            .await
+            .unwrap()
+            .is_none(),
+        "a reset link does not enroll"
+    );
+    assert!(
+        store
+            .peek_reset(&tenant.id, &SecretHash::of("enroll-erin"))
+            .await
+            .unwrap()
+            .is_none(),
+        "an enrollment link does not recover"
+    );
+    assert!(
+        store
+            .complete_reset(
+                &tenant.id,
+                &SecretHash::of("reset-purpose"),
+                reset_completion(&erin, "cred-cross")
+            )
+            .await
+            .unwrap()
+            .is_none(),
+        "a reset link cannot recover a user other than its own"
+    );
+    assert!(
+        store
+            .complete_enrollment(
+                &tenant.id,
+                &SecretHash::of("reset-purpose"),
+                enrollment_completion(&carol.id, "cred-enroll-cross")
+            )
+            .await
+            .unwrap()
+            .is_none(),
+        "a reset link cannot complete an enrollment"
+    );
+}
+
+async fn reset_duplicate_credential_rolls_everything_back(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let (carol, admin) = reset_fixture(&store, &tenant.id).await;
+    let dave = enrolled_with_live_tokens(&store, &tenant.id, "dave", "cred-dave").await;
+    reset_issue_outcome(&store, &tenant.id, &admin, &carol.id, "reset-dup").await;
+    let err = store
+        .complete_reset(
+            &tenant.id,
+            &SecretHash::of("reset-dup"),
+            reset_completion(&carol.id, "cred-dave"),
+        )
+        .await
+        .expect_err("a credential owned by another user is refused");
+    assert!(matches!(err, StoreError::Conflict(ref m) if m == CREDENTIAL_REGISTERED));
+    assert!(
+        store
+            .peek_reset(&tenant.id, &SecretHash::of("reset-dup"))
+            .await
+            .unwrap()
+            .is_some(),
+        "the link stays usable"
+    );
+    assert_eq!(
+        store
+            .passkeys_for_user(&tenant.id, &carol.id)
+            .await
+            .unwrap()[0]
+            .credential_id,
+        "cred-carol-old"
+    );
+    assert_eq!(
+        store
+            .passkeys_for_user(&tenant.id, &dave.id)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(
+        store
+            .get_session(&tenant.id, &hash_secret("session-carol"))
+            .await
+            .unwrap()
+            .is_some(),
+        "the session survives"
+    );
+    assert!(
+        store
+            .peek_auth_code(&tenant.id, &hash_secret("code-carol"))
+            .await
+            .unwrap()
+            .is_some(),
+        "the code survives"
+    );
+}
+
+/// A sign-in `minutes` ago for `user`, with its session ID hash.
+async fn session_signed_in_ago(
+    store: &DynStore,
+    tenant: &TenantId,
+    user: &UserId,
+    raw: &str,
+    minutes: i64,
+) -> SecretHash {
+    let hash = hash_secret(raw);
+    store
+        .create_session(SessionRow {
+            id_hash: hash.clone(),
+            tenant_id: tenant.clone(),
+            user_id: user.clone(),
+            created_at: now() - Duration::minutes(minutes),
+            expires_at: future(),
+        })
+        .await
+        .expect("create session");
+    hash
+}
+
+/// The five-minute recent-sign-in window the account pages use, for `user`'s session `hash`.
+fn recent_window<'a>(hash: &'a SecretHash, user: &'a UserId) -> RecentSession<'a> {
+    RecentSession {
+        id_hash: hash,
+        user,
+        max_age: Duration::minutes(5),
+    }
+}
+
+async fn account_passkey_changes_need_a_recent_sign_in(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let carol = new_user_in(&store, &tenant.id, "carol").await;
+    store
+        .add_passkey(&tenant.id, passkey_for(&carol.id, "cred-c1"))
+        .await
+        .expect("first passkey");
+    let fresh = session_signed_in_ago(&store, &tenant.id, &carol.id, "fresh-session", 1).await;
+    let stale = session_signed_in_ago(&store, &tenant.id, &carol.id, "stale-session", 30).await;
+    let max_age = Duration::minutes(5);
+
+    assert_eq!(
+        store
+            .add_passkey_recent(
+                &tenant.id,
+                &recent_window(&stale, &carol.id),
+                passkey_for(&carol.id, "cred-stale"),
+                account_audit("user.passkey.add", &carol.id)
+            )
+            .await
+            .unwrap(),
+        AccountChange::ReauthRequired,
+        "a sign-in older than the window cannot add a passkey"
+    );
+    assert_eq!(
+        store
+            .add_passkey_recent(
+                &tenant.id,
+                &recent_window(&hash_secret("no-such-session"), &carol.id),
+                passkey_for(&carol.id, "cred-none"),
+                account_audit("user.passkey.add", &carol.id)
+            )
+            .await
+            .unwrap(),
+        AccountChange::ReauthRequired,
+        "a missing session cannot add a passkey"
+    );
+    let dave = new_user_in(&store, &tenant.id, "dave").await;
+    let as_dave = RecentSession {
+        id_hash: &fresh,
+        user: &dave.id,
+        max_age,
+    };
+    assert_eq!(
+        store
+            .add_passkey_recent(
+                &tenant.id,
+                &as_dave,
+                passkey_for(&dave.id, "cred-cross"),
+                account_audit("user.passkey.add", &dave.id)
+            )
+            .await
+            .unwrap(),
+        AccountChange::ReauthRequired,
+        "a session of carol cannot change dave's passkeys"
+    );
+    assert_eq!(
+        store
+            .add_passkey_recent(
+                &tenant.id,
+                &recent_window(&fresh, &carol.id),
+                passkey_for(&carol.id, "cred-c2"),
+                account_audit("user.passkey.add", &carol.id)
+            )
+            .await
+            .unwrap(),
+        AccountChange::Applied
+    );
+    assert_eq!(
+        store
+            .passkeys_for_user(&tenant.id, &carol.id)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        enrollment_events(&store, &tenant.id, "user.passkey.add")
+            .await
+            .len(),
+        1,
+        "only the applied add is audited"
+    );
+}
+
+fn account_audit(action: &str, user: &UserId) -> AuditEvent {
+    AuditEvent {
+        actor: Some(user.clone()),
+        action: action.to_owned(),
+        detail: json!({ "user_id": user.0.to_string() }),
+    }
+}
+
+async fn removal_keeps_the_last_passkey(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let carol = new_user_in(&store, &tenant.id, "carol").await;
+    store
+        .add_passkey(&tenant.id, passkey_for(&carol.id, "cred-a"))
+        .await
+        .expect("first");
+    store
+        .add_passkey(&tenant.id, passkey_for(&carol.id, "cred-b"))
+        .await
+        .expect("second");
+    let fresh = session_signed_in_ago(&store, &tenant.id, &carol.id, "fresh", 1).await;
+    let window = RecentSession {
+        id_hash: &fresh,
+        user: &carol.id,
+        max_age: Duration::minutes(5),
+    };
+    let mut ids: Vec<Uuid> = store
+        .passkeys_for_user(&tenant.id, &carol.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|p| p.id)
+        .collect();
+    let (first, second) = (ids.remove(0), ids.remove(0));
+    assert_eq!(
+        store
+            .remove_passkey_recent(
+                &tenant.id,
+                &window,
+                first,
+                account_audit("user.passkey.remove", &carol.id)
+            )
+            .await
+            .unwrap(),
+        PasskeyRemoval::Removed
+    );
+    assert_eq!(
+        store
+            .remove_passkey_recent(
+                &tenant.id,
+                &window,
+                second,
+                account_audit("user.passkey.remove", &carol.id)
+            )
+            .await
+            .unwrap(),
+        PasskeyRemoval::LastPasskey,
+        "the only remaining passkey cannot be removed"
+    );
+    assert_eq!(
+        store
+            .passkeys_for_user(&tenant.id, &carol.id)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+async fn removal_is_scoped_to_the_session_user_and_checks_recency(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let carol = new_user_in(&store, &tenant.id, "carol").await;
+    let dave = new_user_in(&store, &tenant.id, "dave").await;
+    store
+        .add_passkey(&tenant.id, passkey_for(&carol.id, "cred-c"))
+        .await
+        .expect("carol");
+    store
+        .add_passkey(&tenant.id, passkey_for(&carol.id, "cred-c2"))
+        .await
+        .expect("carol 2");
+    store
+        .add_passkey(&tenant.id, passkey_for(&dave.id, "cred-d"))
+        .await
+        .expect("dave");
+    let carol_id = store
+        .passkeys_for_user(&tenant.id, &carol.id)
+        .await
+        .unwrap()[0]
+        .id;
+    let dave_id = store.passkeys_for_user(&tenant.id, &dave.id).await.unwrap()[0].id;
+    let fresh = session_signed_in_ago(&store, &tenant.id, &carol.id, "fresh", 1).await;
+    let stale = session_signed_in_ago(&store, &tenant.id, &carol.id, "stale", 30).await;
+    let window = RecentSession {
+        id_hash: &fresh,
+        user: &carol.id,
+        max_age: Duration::minutes(5),
+    };
+    assert_eq!(
+        store
+            .remove_passkey_recent(
+                &tenant.id,
+                &window,
+                dave_id,
+                account_audit("user.passkey.remove", &carol.id)
+            )
+            .await
+            .unwrap(),
+        PasskeyRemoval::NotFound,
+        "carol cannot remove dave's passkey by its ID"
+    );
+    let old = RecentSession {
+        id_hash: &stale,
+        user: &carol.id,
+        max_age: Duration::minutes(5),
+    };
+    assert_eq!(
+        store
+            .remove_passkey_recent(
+                &tenant.id,
+                &old,
+                carol_id,
+                account_audit("user.passkey.remove", &carol.id)
+            )
+            .await
+            .unwrap(),
+        PasskeyRemoval::ReauthRequired
+    );
+    assert_eq!(
+        store
+            .passkeys_for_user(&tenant.id, &carol.id)
+            .await
+            .unwrap()
+            .len(),
+        2,
+        "nothing was removed"
+    );
+    assert_eq!(
+        store
+            .passkeys_for_user(&tenant.id, &dave.id)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+async fn concurrent_removals_leave_one_passkey(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let carol = new_user_in(&store, &tenant.id, "carol").await;
+    store
+        .add_passkey(&tenant.id, passkey_for(&carol.id, "cred-r1"))
+        .await
+        .expect("r1");
+    store
+        .add_passkey(&tenant.id, passkey_for(&carol.id, "cred-r2"))
+        .await
+        .expect("r2");
+    let fresh = session_signed_in_ago(&store, &tenant.id, &carol.id, "fresh", 1).await;
+    let ids: Vec<Uuid> = store
+        .passkeys_for_user(&tenant.id, &carol.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|p| p.id)
+        .collect();
+    let mut tasks = Vec::new();
+    for id in ids {
+        let store = store.clone();
+        let tenant = tenant.id.clone();
+        let fresh = fresh.clone();
+        let carol = carol.id.clone();
+        tasks.push(tokio::spawn(async move {
+            let window = RecentSession {
+                id_hash: &fresh,
+                user: &carol,
+                max_age: Duration::minutes(5),
+            };
+            store
+                .remove_passkey_recent(
+                    &tenant,
+                    &window,
+                    id,
+                    account_audit("user.passkey.remove", &carol),
+                )
+                .await
+        }));
+    }
+    let mut removed = 0;
+    for task in tasks {
+        if task.await.expect("join").expect("removal") == PasskeyRemoval::Removed {
+            removed += 1;
+        }
+    }
+    assert_eq!(removed, 1, "exactly one of two racing removals wins");
+    assert_eq!(
+        store
+            .passkeys_for_user(&tenant.id, &carol.id)
+            .await
+            .unwrap()
+            .len(),
+        1,
+        "one passkey always remains"
+    );
+}
+
+async fn session_bound_sign_in_refuses_a_credential_a_reset_removed(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let (carol, admin) = reset_fixture(&store, &tenant.id).await;
+    reset_issue_outcome(&store, &tenant.id, &admin, &carol.id, "reset-signin").await;
+    store
+        .complete_reset(
+            &tenant.id,
+            &SecretHash::of("reset-signin"),
+            reset_completion(&carol.id, "cred-carol-new"),
+        )
+        .await
+        .expect("reset")
+        .expect("recovered");
+    let session = SessionRow {
+        id_hash: hash_secret("late-sign-in"),
+        tenant_id: tenant.id.clone(),
+        user_id: carol.id.clone(),
+        created_at: now(),
+        expires_at: future(),
+    };
+    assert!(
+        !store
+            .create_session_with_passkey(session.clone(), "cred-carol-old", "{}", now())
+            .await
+            .expect("sign-in after a reset"),
+        "an assertion by the superseded credential starts no session"
+    );
+    assert!(
+        store
+            .get_session(&tenant.id, &session.id_hash)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .create_session_with_passkey(
+                SessionRow {
+                    id_hash: hash_secret("ok-sign-in"),
+                    ..session
+                },
+                "cred-carol-new",
+                "{}",
+                now()
+            )
+            .await
+            .expect("sign-in with the new passkey"),
+        "the replacement passkey signs in"
+    );
+}
+
+async fn auth_code_needs_a_live_session_of_its_user(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let (carol, admin) = reset_fixture(&store, &tenant.id).await;
+    let live = hash_secret("session-carol");
+    assert!(
+        store
+            .create_auth_code_for_session(auth_code_row(&tenant.id, &carol.id, "code-live"), &live)
+            .await
+            .expect("code with a live session"),
+    );
+    assert!(
+        !store
+            .create_auth_code_for_session(
+                auth_code_row(&tenant.id, &carol.id, "code-none"),
+                &hash_secret("no-such-session")
+            )
+            .await
+            .expect("code without a session"),
+        "no code is stored without a live session"
+    );
+    reset_issue_outcome(&store, &tenant.id, &admin, &carol.id, "reset-code").await;
+    store
+        .complete_reset(
+            &tenant.id,
+            &SecretHash::of("reset-code"),
+            reset_completion(&carol.id, "cred-code"),
+        )
+        .await
+        .expect("reset")
+        .expect("recovered");
+    assert!(
+        !store
+            .create_auth_code_for_session(auth_code_row(&tenant.id, &carol.id, "code-after"), &live)
+            .await
+            .expect("code after the reset ended the session"),
+        "a code cannot be issued on the session the reset ended"
+    );
+    assert!(
+        store
+            .peek_auth_code(&tenant.id, &hash_secret("code-after"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
 macro_rules! contract_cases {
     ($fresh:ident) => {
         contract_cases!(@each $fresh;
@@ -3697,6 +4546,18 @@ macro_rules! contract_cases {
             rotated_replay_revokes_the_family,
             replay_is_scoped_to_the_token_family,
             replay_of_unrotated_or_expired_token_changes_nothing,
+            reset_issuance_is_refused_for_unknown_and_unenrolled_users,
+            reissued_reset_revokes_the_earlier_link,
+            reset_replaces_credentials_and_ends_every_session_and_token,
+            reset_link_is_single_use_and_expired_links_are_refused,
+            reset_and_enrollment_links_never_cross_purposes,
+            reset_duplicate_credential_rolls_everything_back,
+            account_passkey_changes_need_a_recent_sign_in,
+            removal_keeps_the_last_passkey,
+            removal_is_scoped_to_the_session_user_and_checks_recency,
+            concurrent_removals_leave_one_passkey,
+            session_bound_sign_in_refuses_a_credential_a_reset_removed,
+            auth_code_needs_a_live_session_of_its_user,
         );
     };
     (@each $fresh:ident; $($case:ident),+ $(,)?) => {
