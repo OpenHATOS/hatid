@@ -265,7 +265,10 @@ mod tests {
         .expect("a complete access token claim set");
         let text = format!("{claims:?}");
         for secret in ["jti-secret-value", "grant-secret-value", "sid-secret-value"] {
-            assert!(!text.contains(secret), "Debug printed {secret}: {text}");
+            assert!(
+                !text.contains(secret),
+                "Debug output contains a claim value that must be redacted"
+            );
         }
     }
 }

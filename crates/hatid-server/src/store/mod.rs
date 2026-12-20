@@ -189,8 +189,9 @@ pub struct UserRow {
     /// Whether the account may sign in and use its tokens. A disabled account keeps its passkeys and
     /// groups, but holds no live session, code, refresh token or link.
     pub enabled: bool,
-    /// Bumped by every disable. An access token carries the generation it was issued under, so a
-    /// token from before a disable stays refused after a re-enable.
+    /// Bumped by every disable, by every revoke-all of the user's sessions, and by a credential reset. An
+    /// access token carries the generation it was issued under, so a token from before any of these stays
+    /// refused by the server's own endpoints after a re-enable.
     pub access_generation: i64,
 }
 

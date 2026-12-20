@@ -233,7 +233,9 @@ impl AdminClient {
     }
 
     /// Ends every session of a user, spends the user's unused codes and revokes the user's refresh tokens. The
-    /// user's access generation is bumped, so every access token the user holds is refused from now on.
+    /// user's access generation is bumped, so the admin API and `/userinfo` refuse every access token the user
+    /// holds from now on. An offline check verifies an access or ID token until it expires, so that check may
+    /// keep accepting one.
     ///
     /// # Errors
     /// Returns [`ClientError::UnsafeUrl`] if the server URL breaks the transport rules,

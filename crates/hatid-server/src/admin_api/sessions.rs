@@ -106,9 +106,9 @@ pub(crate) async fn revoke(
 }
 
 /// `POST /api/v1/users/{id}/sessions/revoke-all`: ends every session of the user, spends every unused code and
-/// revokes every current refresh token of the user. It bumps the user's access generation, so each access
-/// token the user holds is refused from now on, and it is audited on every successful call, even when nothing
-/// was live. A fresh sign-in works again.
+/// revokes every current refresh token of the user. It bumps the user's access generation, so the admin API and
+/// `/userinfo` refuse each access token the user holds from now on; an offline check still accepts one until it
+/// expires. It is audited on every successful call, even when nothing was live. A fresh sign-in works again.
 ///
 /// # Errors
 ///

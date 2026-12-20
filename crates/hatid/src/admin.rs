@@ -192,8 +192,9 @@ pub struct RevokeSessionResponse {
 }
 
 /// Response body of ending all of a user's sessions. Every successful call bumps the user's access generation
-/// and is audited, even when nothing was live, so `access_generation_bumped` is `true` on every success. Each
-/// access token the user holds is then refused, and a fresh sign-in works.
+/// and is audited, even when nothing was live, so `access_generation_bumped` is `true` on every success. The
+/// admin API and `/userinfo` then refuse each access token the user holds; a relying party that verifies a
+/// token offline keeps accepting it until it expires. A fresh sign-in works.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RevokeAllSessionsResponse {
     /// Sessions explicitly ended by this call.

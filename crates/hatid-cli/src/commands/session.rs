@@ -2,10 +2,10 @@
 //! its public ID, and the output carries no cookie value and no hash.
 
 use comfy_table::Table;
+use hatid::SessionId;
 use hatid::admin::{
-    AdminSession, RevokeAllSessionsResponse, RevokeSessionResponse, SessionRevokeOutcome, User,
+    AdminSession, RevokeAllSessionsResponse, RevokeSessionResponse, SessionRevokeOutcome,
 };
-use hatid::{SessionId, UserId};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
@@ -90,7 +90,7 @@ pub async fn revoke(
     if ctx.json {
         return print_json(&outcome);
     }
-    println!("{}", revoke_text(&user_name(&users, &user_id), &outcome));
+    println!("{}", revoke_text(&user_id.to_string(), &outcome));
     Ok(())
 }
 
@@ -110,10 +110,7 @@ pub async fn revoke_all(
     if ctx.json {
         return print_json(&outcome);
     }
-    println!(
-        "{}",
-        revoke_all_text(&user_name(&users, &user_id), &outcome)
-    );
+    println!("{}", revoke_all_text(&user_id.to_string(), &outcome));
     Ok(())
 }
 
@@ -147,30 +144,23 @@ fn session_id(text: &str) -> Result<SessionId, Failure> {
         .map_err(|_| Failure::Error(format!("not a session ID: {}", escape_control(text))))
 }
 
-/// The username of the user with `id`, escaped, or the ID when the listing does not hold it.
-fn user_name(users: &[User], id: &UserId) -> String {
-    users
-        .iter()
-        .find(|user| user.id == *id)
-        .map_or_else(|| id.to_string(), |user| escape_control(&user.username))
-}
-
-fn revoke_text(name: &str, outcome: &RevokeSessionResponse) -> String {
+/// The human lines name the user by public user ID, not by username, so the output carries no user name.
+fn revoke_text(user: &str, outcome: &RevokeSessionResponse) -> String {
     let id = outcome.id.0;
     match outcome.outcome {
         SessionRevokeOutcome::Revoked => format!(
-            "Revoked session {id} of user {name}. Ended {} unused code(s) and revoked {} refresh token(s).",
+            "Revoked session {id} of user {user}. Ended {} unused code(s) and revoked {} refresh token(s).",
             outcome.auth_codes, outcome.refresh_tokens
         ),
         SessionRevokeOutcome::AlreadyEnded => {
-            format!("Session {id} of user {name} had already ended. Nothing changed.")
+            format!("Session {id} of user {user} had already ended. Nothing changed.")
         }
     }
 }
 
-fn revoke_all_text(name: &str, outcome: &RevokeAllSessionsResponse) -> String {
+fn revoke_all_text(user: &str, outcome: &RevokeAllSessionsResponse) -> String {
     let mut text = format!(
-        "Ended {} session(s) of user {name}. Spent {} unused code(s) and revoked {} refresh token(s).",
+        "Ended {} session(s) of user {user}. Spent {} unused code(s) and revoked {} refresh token(s).",
         outcome.sessions, outcome.auth_codes, outcome.refresh_tokens
     );
     if outcome.access_generation_bumped {

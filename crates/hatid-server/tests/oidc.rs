@@ -2936,16 +2936,20 @@ async fn revoke_body(server: &TestServer, content_type: Option<&str>, body: Stri
 /// The uniform success: 200, an empty body, and no store. Every token outcome that is not a refusal
 /// has this answer, whether the token was ended, unknown, forged, expired or another client's.
 fn assert_uniform_success(answer: &Raw, what: &str) {
-    assert_eq!(answer.status, StatusCode::OK, "{what}: {}", answer.text);
+    assert_eq!(answer.status, StatusCode::OK, "{what}: unexpected status");
     assert!(answer.text.is_empty(), "{what}: the 200 body is empty");
     assert_eq!(answer.cache_control.as_deref(), Some("no-store"), "{what}");
 }
 
 /// An error answer: its status, its OAuth error code, and no store.
 fn assert_refusal(answer: &Raw, status: StatusCode, code: &str, what: &str) {
-    assert_eq!(answer.status, status, "{what}: {}", answer.text);
+    assert_eq!(answer.status, status, "{what}: unexpected status");
     assert_eq!(answer.cache_control.as_deref(), Some("no-store"), "{what}");
-    assert_eq!(answer.json()["error"], code, "{what}: {}", answer.text);
+    assert_eq!(
+        answer.json()["error"],
+        code,
+        "{what}: unexpected OAuth error"
+    );
 }
 
 /// Asserts that a refresh with `token` is refused as an invalid grant.
@@ -2960,8 +2964,7 @@ async fn assert_refresh_refused(
     assert_eq!(
         refused.status,
         StatusCode::BAD_REQUEST,
-        "{what}: {}",
-        refused.body
+        "{what}: unexpected status"
     );
     assert_eq!(refused.body["error"], "invalid_grant", "{what}");
 }
@@ -3002,7 +3005,7 @@ async fn vault_tokens(server: &TestServer, session: &reqwest::Client, secret: &s
         ],
     )
     .await;
-    assert_eq!(issued.status, StatusCode::OK, "{}", issued.body);
+    assert_eq!(issued.status, StatusCode::OK, "unexpected status");
     issued.body
 }
 
@@ -3026,7 +3029,7 @@ async fn revoke_of_a_rotated_refresh_token_ends_its_family(backend: Backend) {
     let (admin, _passkey) = register_admin_with_passkey(&server, "alice").await;
     let first = sign_in_tokens(&server, &admin).await;
     let rotated = refresh_as(&server, CLI_CLIENT_ID, None, &refresh_token_of(&first)).await;
-    assert_eq!(rotated.status, StatusCode::OK, "{}", rotated.body);
+    assert_eq!(rotated.status, StatusCode::OK, "unexpected status");
     let live_access = access_token_of(&rotated.body);
     let live_refresh = refresh_token_of(&rotated.body);
     let rotated_away = refresh_token_of(&first);
@@ -3064,7 +3067,7 @@ async fn revoke_of_the_live_refresh_token_ends_its_family(backend: Backend) {
     let (admin, _passkey) = register_admin_with_passkey(&server, "alice").await;
     let first = sign_in_tokens(&server, &admin).await;
     let rotated = refresh_as(&server, CLI_CLIENT_ID, None, &refresh_token_of(&first)).await;
-    assert_eq!(rotated.status, StatusCode::OK, "{}", rotated.body);
+    assert_eq!(rotated.status, StatusCode::OK, "unexpected status");
     let live_refresh = refresh_token_of(&rotated.body);
 
     let answer = revoke(
@@ -3121,9 +3124,9 @@ async fn revoke_leaves_an_unrelated_family_working(backend: Backend) {
         "the ended family",
     );
     let kept_access = userinfo(&server, Some(&bearer_of(&access_token_of(&kept)))).await;
-    assert_eq!(kept_access.status, StatusCode::OK, "{}", kept_access.body);
+    assert_eq!(kept_access.status, StatusCode::OK, "unexpected status");
     let rotated = refresh_as(&server, CLI_CLIENT_ID, None, &refresh_token_of(&kept)).await;
-    assert_eq!(rotated.status, StatusCode::OK, "{}", rotated.body);
+    assert_eq!(rotated.status, StatusCode::OK, "unexpected status");
 }
 
 /// An access token presented with the `access_token` hint ends that one token. Its family keeps working.
@@ -3134,7 +3137,7 @@ async fn revoke_of_an_access_token_ends_only_that_token(backend: Backend) {
     let (admin, _passkey) = register_admin_with_passkey(&server, "alice").await;
     let first = sign_in_tokens(&server, &admin).await;
     let rotated = refresh_as(&server, CLI_CLIENT_ID, None, &refresh_token_of(&first)).await;
-    assert_eq!(rotated.status, StatusCode::OK, "{}", rotated.body);
+    assert_eq!(rotated.status, StatusCode::OK, "unexpected status");
     let one = access_token_of(&first);
 
     let answer = revoke(
@@ -3153,14 +3156,14 @@ async fn revoke_of_an_access_token_ends_only_that_token(backend: Backend) {
         "the revoked access token",
     );
     let live = userinfo(&server, Some(&bearer_of(&access_token_of(&rotated.body)))).await;
-    assert_eq!(live.status, StatusCode::OK, "{}", live.body);
+    assert_eq!(live.status, StatusCode::OK, "unexpected status");
     assert_refresh_still_works(&server, &refresh_token_of(&rotated.body)).await;
 }
 
 /// Asserts that a CLI refresh token still refreshes, so its family was not ended.
 async fn assert_refresh_still_works(server: &TestServer, token: &str) {
     let refreshed = refresh_as(server, CLI_CLIENT_ID, None, token).await;
-    assert_eq!(refreshed.status, StatusCode::OK, "{}", refreshed.body);
+    assert_eq!(refreshed.status, StatusCode::OK, "unexpected status");
 }
 
 /// An access token without a `grant` claim (no `offline_access`) is revoked by its JTI alone, and another
@@ -3172,7 +3175,7 @@ async fn revoke_of_a_legacy_access_token_is_by_its_jti_only(backend: Backend) {
     let (admin, _passkey) = register_admin_with_passkey(&server, "alice").await;
     let code = code_for(&server, &admin, CLI_CLIENT_ID, REDIRECT, "openid", VERIFIER).await;
     let legacy = redeem_as(&server, CLI_CLIENT_ID, REDIRECT, &code, VERIFIER).await;
-    assert_eq!(legacy.status, StatusCode::OK, "{}", legacy.body);
+    assert_eq!(legacy.status, StatusCode::OK, "unexpected status");
     assert!(
         access_claims_of(&server, &legacy.body).await["grant"].is_null(),
         "no offline_access, so no grant claim"
@@ -3194,7 +3197,7 @@ async fn revoke_of_a_legacy_access_token_is_by_its_jti_only(backend: Backend) {
         "the legacy access token",
     );
     let kept_access = userinfo(&server, Some(&bearer_of(&access_token_of(&kept)))).await;
-    assert_eq!(kept_access.status, StatusCode::OK, "{}", kept_access.body);
+    assert_eq!(kept_access.status, StatusCode::OK, "unexpected status");
 }
 
 /// A token that belongs to another client changes nothing, whichever client presents it. The owner keeps working.
@@ -3223,7 +3226,7 @@ async fn a_token_of_another_client_changes_nothing(backend: Backend) {
     .await;
     assert_uniform_success(&by_vault, "the vault presents the CLI access token");
     let cli_access = userinfo(&server, Some(&bearer_of(&access_token_of(&cli)))).await;
-    assert_eq!(cli_access.status, StatusCode::OK, "{}", cli_access.body);
+    assert_eq!(cli_access.status, StatusCode::OK, "unexpected status");
     assert_refresh_still_works(&server, &refresh_token_of(&cli)).await;
 
     // The CLI presents the vault's access token, with its own client ID and no secret.
@@ -3238,7 +3241,7 @@ async fn a_token_of_another_client_changes_nothing(backend: Backend) {
     .await;
     assert_uniform_success(&by_cli, "the CLI presents the vault access token");
     let vault_access = userinfo(&server, Some(&bearer_of(&access_token_of(&vault)))).await;
-    assert_eq!(vault_access.status, StatusCode::OK, "{}", vault_access.body);
+    assert_eq!(vault_access.status, StatusCode::OK, "unexpected status");
 }
 
 /// A confidential client authenticates with its secret by HTTP Basic or in the form. Both at once is refused.
@@ -3310,7 +3313,7 @@ async fn revoke_authenticates_a_confidential_client_by_basic_or_form(backend: Ba
         &refresh_token_of(&both),
     )
     .await;
-    assert_eq!(untouched.status, StatusCode::OK, "{}", untouched.body);
+    assert_eq!(untouched.status, StatusCode::OK, "unexpected status");
 }
 
 /// A stale secret, an unknown client, and a secret sent by a public client are 401 `invalid_client`, with
@@ -3413,7 +3416,7 @@ async fn revoke_refuses_a_stale_or_unknown_client_secret(backend: Backend) {
         &refresh,
     )
     .await;
-    assert_eq!(refreshed.status, StatusCode::OK, "{}", refreshed.body);
+    assert_eq!(refreshed.status, StatusCode::OK, "unexpected status");
 }
 
 /// The grant can be removed after the token was issued. The client may still revoke, and its family ends.
@@ -3452,13 +3455,11 @@ async fn revoke_works_after_the_grant_is_removed(backend: Backend) {
     assert_eq!(
         refreshed.status,
         StatusCode::BAD_REQUEST,
-        "{}",
-        refreshed.body
+        "unexpected status"
     );
     assert_eq!(
         refreshed.body["error"], "unauthorized_client",
-        "{}",
-        refreshed.body
+        "unexpected OAuth error"
     );
 }
 
@@ -3585,7 +3586,7 @@ async fn revoke_answers_uniformly_for_unknown_forged_and_ended_tokens(backend: B
     .await;
     assert_uniform_success(&forged_answer, "a forged access token");
     let still = userinfo(&server, Some(&bearer_of(&access))).await;
-    assert_eq!(still.status, StatusCode::OK, "{}", still.body);
+    assert_eq!(still.status, StatusCode::OK, "unexpected status");
 
     let mut claims = access_claims_of(&server, &first).await;
     claims["exp"] = json!(now().unix_timestamp() - 60);
@@ -3615,7 +3616,7 @@ async fn revoke_answers_uniformly_for_unknown_forged_and_ended_tokens(backend: B
     .await;
     assert_uniform_success(&id_answer, "an ID token");
     let still = userinfo(&server, Some(&bearer_of(&access))).await;
-    assert_eq!(still.status, StatusCode::OK, "{}", still.body);
+    assert_eq!(still.status, StatusCode::OK, "unexpected status");
 
     for round in ["first", "second"] {
         let ended = revoke(
@@ -3719,7 +3720,7 @@ async fn revoke_refuses_malformed_and_oversize_bodies(backend: Backend) {
 
     // Refusing a bad request changes nothing: the token still works, and so does its family.
     let still = userinfo(&server, Some(&bearer_of(&access_token_of(&first)))).await;
-    assert_eq!(still.status, StatusCode::OK, "{}", still.body);
+    assert_eq!(still.status, StatusCode::OK, "unexpected status");
     assert_refresh_still_works(&server, &refresh_token_of(&first)).await;
 }
 
@@ -3740,7 +3741,11 @@ async fn revoke_is_post_only(backend: Backend) {
         ))
         .expect("revoke path with a query");
     let get = raw(plain_client().get(url).send().await.expect("send the GET")).await;
-    assert_eq!(get.status, StatusCode::METHOD_NOT_ALLOWED, "{}", get.text);
+    assert_eq!(
+        get.status,
+        StatusCode::METHOD_NOT_ALLOWED,
+        "unexpected status"
+    );
     assert_eq!(get.cache_control.as_deref(), Some("no-store"));
     assert_eq!(
         get.allow.as_deref(),
@@ -3749,7 +3754,7 @@ async fn revoke_is_post_only(backend: Backend) {
     );
 
     let still = userinfo(&server, Some(&bearer_of(&access))).await;
-    assert_eq!(still.status, StatusCode::OK, "{}", still.body);
+    assert_eq!(still.status, StatusCode::OK, "unexpected status");
 }
 
 /// Discovery names the revocation endpoint and the client authentication methods it accepts.
@@ -3992,14 +3997,9 @@ async fn revoke_authenticates_before_it_checks_the_request(backend: Backend) {
         &refresh_token_of(&vault),
     )
     .await;
-    assert_eq!(
-        vault_refresh.status,
-        StatusCode::OK,
-        "{}",
-        vault_refresh.body
-    );
+    assert_eq!(vault_refresh.status, StatusCode::OK, "unexpected status");
     let vault_access = userinfo(&server, Some(&bearer_of(&access_token_of(&vault)))).await;
-    assert_eq!(vault_access.status, StatusCode::OK, "{}", vault_access.body);
+    assert_eq!(vault_access.status, StatusCode::OK, "unexpected status");
 }
 
 /// A verified access JWT whose `grant` claim is malformed is refused, and revokes nothing else. Its
@@ -4030,6 +4030,6 @@ async fn a_malformed_grant_revokes_nothing_else(backend: Backend) {
         "the malformed-grant token itself",
     );
     let sibling = userinfo(&server, Some(&bearer_of(&access_token_of(&first)))).await;
-    assert_eq!(sibling.status, StatusCode::OK, "{}", sibling.body);
+    assert_eq!(sibling.status, StatusCode::OK, "unexpected status");
     assert_refresh_still_works(&server, &refresh_token_of(&first)).await;
 }

@@ -1610,12 +1610,7 @@ fn client_ids(list: &Value) -> Vec<String> {
 
 /// A usage error from clap exits 2 and names the problem on stderr.
 fn assert_usage_error(output: &Output, what: &str) {
-    assert_eq!(
-        output.status.code(),
-        Some(2),
-        "{what}: {}",
-        stderr_text(output)
-    );
+    assert_eq!(output.status.code(), Some(2), "{what}: the exit code is 2");
     assert!(
         stdout_text(output).is_empty(),
         "{what} prints nothing to stdout"
@@ -1624,17 +1619,11 @@ fn assert_usage_error(output: &Output, what: &str) {
 
 /// A refusal from the server: exit 1, the status named on stderr, and nothing on stdout.
 fn assert_api_refusal(output: &Output, status: u16, what: &str) {
-    assert_eq!(
-        output.status.code(),
-        Some(1),
-        "{what}: {}",
-        stderr_text(output)
-    );
+    assert_eq!(output.status.code(), Some(1), "{what}: the exit code is 1");
     let expected = format!("error: admin API error {status}:");
     assert!(
         stderr_text(output).starts_with(&expected),
-        "{what}: {}",
-        stderr_text(output)
+        "{what}: the refusal names the expected status"
     );
     assert!(
         stdout_text(output).is_empty(),
@@ -3651,7 +3640,7 @@ fn assert_session_keys(session: &Value) {
     assert_eq!(
         keys,
         ["active", "created_at", "current", "expires_at", "id"],
-        "{session}"
+        "a listed session carries only the admin API keys"
     );
 }
 
@@ -3678,7 +3667,7 @@ async fn session_lifecycle_on(backend: Backend) {
     assert_eq!(listed.status.code(), Some(0), "{}", stderr_text(&listed));
     let bob_listed = stdout_json(&listed);
     let ids = session_ids(&bob_listed);
-    assert_eq!(ids.len(), 2, "{bob_listed}");
+    assert_eq!(ids.len(), 2, "bobby holds two active sessions");
     for session in bob_listed.as_array().expect("an array") {
         assert_session_keys(session);
         assert_eq!(session["active"], true);
@@ -3690,7 +3679,10 @@ async fn session_lifecycle_on(backend: Backend) {
     ] {
         let out = run(sandbox.command(&args)).await;
         assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
-        assert_eq!(session_ids(&stdout_json(&out)), ids, "{args:?}");
+        assert!(
+            session_ids(&stdout_json(&out)) == ids,
+            "a flag selector lists the same sessions as the positional one"
+        );
     }
 
     // The table names the time, the status and the public ID, and never a secret.
@@ -3698,12 +3690,15 @@ async fn session_lifecycle_on(backend: Backend) {
     assert_eq!(table.status.code(), Some(0), "{}", stderr_text(&table));
     let text = stdout_text(&table);
     for header in ["session ID", "created", "expires", "status"] {
-        assert!(text.contains(header), "the table has {header}: {text}");
+        assert!(text.contains(header), "the table has the {header} column");
     }
     for id in &ids {
-        assert!(text.contains(id.as_str()), "the table lists {id}: {text}");
+        assert!(
+            text.contains(id.as_str()),
+            "the table lists every public session ID"
+        );
     }
-    assert!(text.contains("active"), "{text}");
+    assert!(text.contains("active"), "the table shows the active status");
     assert_no_secrets(&table, &tokens);
 
     // A username that is another user's ID names two users, so the positional form is refused. The flag
@@ -3713,20 +3708,28 @@ async fn session_lifecycle_on(backend: Backend) {
     assert_eq!(
         ambiguous.status.code(),
         Some(1),
-        "{}",
-        stderr_text(&ambiguous)
+        "a positional name that is another user's ID is refused"
     );
     assert!(
         stderr_text(&ambiguous).contains("ambiguous"),
-        "{}",
-        stderr_text(&ambiguous)
+        "the refusal names the ambiguity"
     );
     let by_id = run(sandbox.command(&["--json", "session", "list", "--id", bob_id.as_str()])).await;
-    assert_eq!(session_ids(&stdout_json(&by_id)), ids);
+    assert!(
+        session_ids(&stdout_json(&by_id)) == ids,
+        "--id lists the same sessions as the positional form"
+    );
     let by_name =
         run(sandbox.command(&["--json", "session", "list", "--username", bob_id.as_str()])).await;
-    assert_eq!(by_name.status.code(), Some(0), "{}", stderr_text(&by_name));
-    assert_eq!(session_ids(&stdout_json(&by_name)), Vec::<String>::new());
+    assert_eq!(
+        by_name.status.code(),
+        Some(0),
+        "the name matches a user with no sessions"
+    );
+    assert!(
+        session_ids(&stdout_json(&by_name)).is_empty(),
+        "that user holds no session"
+    );
 
     // Selector and session-ID refusals before any change.
     let no_selector = run(sandbox.command(&["session", "list"])).await;
@@ -3762,7 +3765,10 @@ async fn session_lifecycle_on(backend: Backend) {
     );
     let missing_session = run(sandbox.command(&["session", "revoke", "bobby"])).await;
     assert_eq!(missing_session.status.code(), Some(1));
-    assert_eq!(stdout_text(&missing_session), "");
+    assert!(
+        stdout_text(&missing_session).is_empty(),
+        "a refused revoke prints nothing"
+    );
 
     // Ending a session: the positional form, then the flag form, which takes the session as its one argument.
     let first = ids[0].clone();
@@ -3771,10 +3777,19 @@ async fn session_lifecycle_on(backend: Backend) {
         run(sandbox.command(&["--json", "session", "revoke", "bobby", first.as_str()])).await;
     assert_eq!(revoked.status.code(), Some(0), "{}", stderr_text(&revoked));
     let body = stdout_json(&revoked);
-    assert_eq!(body["id"], first.as_str());
+    assert!(
+        body["id"] == first.as_str(),
+        "the reply names the session that was revoked"
+    );
     assert_eq!(body["outcome"], "revoked");
-    assert!(body["auth_codes"].is_u64(), "{body}");
-    assert!(body["refresh_tokens"].is_u64(), "{body}");
+    assert!(
+        body["auth_codes"].is_u64(),
+        "the reply counts the spent codes"
+    );
+    assert!(
+        body["refresh_tokens"].is_u64(),
+        "the reply counts the revoked refresh tokens"
+    );
     assert_no_secrets(&revoked, &tokens);
 
     let flag_form =
@@ -3785,14 +3800,21 @@ async fn session_lifecycle_on(backend: Backend) {
         "{}",
         stderr_text(&flag_form)
     );
+    let flag_text = stdout_text(&flag_form);
     assert!(
-        stdout_text(&flag_form).contains("Revoked"),
-        "{}",
-        stdout_text(&flag_form)
+        flag_text.contains("Revoked"),
+        "the flag form reports the revoke"
+    );
+    assert!(
+        flag_text.contains(bob_id.as_str()) && !flag_text.contains("bobby"),
+        "the human output names the user by ID, not by username"
     );
 
     let after = run(sandbox.command(&["--json", "session", "list", "bobby"])).await;
-    assert_eq!(session_ids(&stdout_json(&after)), Vec::<String>::new());
+    assert!(
+        session_ids(&stdout_json(&after)).is_empty(),
+        "bobby holds no live session"
+    );
 
     // Ending the same session again changes nothing and says so, with zero counts.
     let again =
@@ -3805,8 +3827,7 @@ async fn session_lifecycle_on(backend: Backend) {
     let again_text = run(sandbox.command(&["session", "revoke", "bobby", first.as_str()])).await;
     assert!(
         stdout_text(&again_text).contains("already ended"),
-        "{}",
-        stdout_text(&again_text)
+        "a repeated revoke says it had already ended"
     );
 
     // An unknown session, and a session of another user (the administrator's own), are both not found.
@@ -3835,9 +3856,9 @@ async fn session_lifecycle_on(backend: Backend) {
         "a session of another user",
     );
     let alice_still = run(sandbox.command(&["--json", "session", "list", "alice"])).await;
-    assert_eq!(
-        session_ids(&stdout_json(&alice_still)),
-        session_ids(&stdout_json(&alice_listed))
+    assert!(
+        session_ids(&stdout_json(&alice_still)) == session_ids(&stdout_json(&alice_listed)),
+        "the other user's sessions are unchanged"
     );
 
     // Revoke-all counts the live sessions it ends. With none live it still succeeds and bumps the generation.
@@ -3854,10 +3875,19 @@ async fn session_lifecycle_on(backend: Backend) {
     let all = run(sandbox.command(&["--json", "session", "revoke-all", "bobby"])).await;
     assert_eq!(all.status.code(), Some(0), "{}", stderr_text(&all));
     let all_body = stdout_json(&all);
-    assert_eq!(all_body["sessions"], 1, "{all_body}");
+    assert_eq!(
+        all_body["sessions"], 1,
+        "revoke-all ends the one live session"
+    );
     assert_eq!(all_body["access_generation_bumped"], true);
-    assert!(all_body["auth_codes"].is_u64(), "{all_body}");
-    assert!(all_body["refresh_tokens"].is_u64(), "{all_body}");
+    assert!(
+        all_body["auth_codes"].is_u64(),
+        "revoke-all counts the spent codes"
+    );
+    assert!(
+        all_body["refresh_tokens"].is_u64(),
+        "revoke-all counts the revoked refresh tokens"
+    );
 
     // Alice is the only usable administrator, and revoking her sessions is allowed. Her stored sign-in is then
     // refused at once, and a fresh sign-in works again.
@@ -3918,11 +3948,17 @@ async fn session_lifecycle_on(backend: Backend) {
         assert_eq!(
             out.status.code(),
             Some(2),
-            "{args:?}: {}",
-            stderr_text(&out)
+            "a session command with no sign-in exits 2"
         );
-        assert_eq!(stderr_text(&out), NOT_SIGNED_IN, "{args:?}");
-        assert!(stdout_text(&out).is_empty(), "{args:?}");
+        assert_eq!(
+            stderr_text(&out),
+            NOT_SIGNED_IN,
+            "a session command with no sign-in says so"
+        );
+        assert!(
+            stdout_text(&out).is_empty(),
+            "a session command with no sign-in prints nothing"
+        );
     }
 }
 

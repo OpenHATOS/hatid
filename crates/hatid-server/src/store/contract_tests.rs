@@ -9770,13 +9770,10 @@ fn access_identity_debug_redacts_the_jti_and_the_grant() {
     };
     let shown = format!("{identity:?}");
     assert!(shown.contains("hatid-cli"), "the client stays visible");
-    assert!(
-        !shown.contains("jti-secret-1"),
-        "the JTI is redacted: {shown}"
-    );
+    assert!(!shown.contains("jti-secret-1"), "the JTI is redacted");
     assert!(
         !shown.contains(&"ab".repeat(32)),
-        "the grant reference is redacted: {shown}"
+        "the grant reference is redacted"
     );
 }
 
@@ -9800,19 +9797,16 @@ fn auth_code_row_debug_redacts_session_nonce_and_challenge() {
         session_public_id: Some(session),
     };
     let shown = format!("{code:?}");
-    assert!(
-        shown.contains("hatid-cli"),
-        "the client stays visible: {shown}"
-    );
-    assert!(shown.contains("openid"), "the scope stays visible: {shown}");
+    assert!(shown.contains("hatid-cli"), "the client stays visible");
+    assert!(shown.contains("openid"), "the scope stays visible");
     assert!(
         shown.contains("session_public_id: \"Some([redacted])\""),
-        "the session is shown only as present: {shown}"
+        "the session is shown only as present"
     );
     assert!(
         shown.contains("nonce: \"Some([redacted])\"")
             && shown.contains("code_challenge: \"Some([redacted])\""),
-        "the nonce and challenge are shown only as present: {shown}"
+        "the nonce and challenge are shown only as present"
     );
     for secret in [
         session.to_string(),
@@ -9820,10 +9814,7 @@ fn auth_code_row_debug_redacts_session_nonce_and_challenge() {
         "challenge-secret-debug".to_owned(),
         hash_secret("code-secret-debug").as_str().to_owned(),
     ] {
-        assert!(
-            !shown.contains(&secret),
-            "debug output leaks {secret}: {shown}"
-        );
+        assert!(!shown.contains(&secret), "debug output leaks a secret");
     }
     let absent = AuthCodeRow {
         nonce: None,
@@ -9834,7 +9825,7 @@ fn auth_code_row_debug_redacts_session_nonce_and_challenge() {
     let shown = format!("{absent:?}");
     assert!(
         shown.contains("session_public_id: \"None\"") && shown.contains("nonce: \"None\""),
-        "absent values are shown as absent: {shown}"
+        "absent values are shown as absent"
     );
 }
 
@@ -9855,27 +9846,21 @@ fn refresh_token_row_debug_redacts_family_and_session() {
         session_public_id: Some(session),
     };
     let shown = format!("{token:?}");
-    assert!(
-        shown.contains("hatid-cli"),
-        "the client stays visible: {shown}"
-    );
+    assert!(shown.contains("hatid-cli"), "the client stays visible");
     assert!(
         shown.contains("family_id: \"[redacted]\""),
-        "the family is redacted: {shown}"
+        "the family is redacted"
     );
     assert!(
         shown.contains("session_public_id: \"Some([redacted])\""),
-        "the session is shown only as present: {shown}"
+        "the session is shown only as present"
     );
     for secret in [
         session.to_string(),
         "family-secret-debug".to_owned(),
         hash_secret("refresh-secret-debug").as_str().to_owned(),
     ] {
-        assert!(
-            !shown.contains(&secret),
-            "debug output leaks {secret}: {shown}"
-        );
+        assert!(!shown.contains(&secret), "debug output leaks a secret");
     }
 }
 
@@ -10640,22 +10625,25 @@ fn assert_rows_are_hashed(jti_rows: &[String], grant_rows: &[String]) {
         hash_secret("legacy-raw").as_str(),
         hash_secret("jti-raw-secret").as_str(),
     ] {
-        assert!(!stored.contains(secret), "a stored row holds {secret}");
+        assert!(
+            !stored.contains(secret),
+            "a stored row holds a raw secret or a legacy family ID"
+        );
     }
     assert_ne!(
         super::jti_hash("jti-raw-secret"),
         hash_secret("jti-raw-secret").as_str(),
         "the JTI hash is domain separated from a plain digest"
     );
-    assert_eq!(jti_rows.len(), 1, "one JTI row: {jti_rows:?}");
+    assert_eq!(jti_rows.len(), 1, "one JTI row");
     assert!(
         jti_rows[0].contains(&super::jti_hash("jti-raw-secret")),
-        "the JTI row holds the domain-separated hash: {jti_rows:?}"
+        "the JTI row holds the domain-separated hash"
     );
-    assert_eq!(grant_rows.len(), 1, "one grant row: {grant_rows:?}");
+    assert_eq!(grant_rows.len(), 1, "one grant row");
     assert!(
         grant_rows[0].contains(&super::grant_ref(&legacy_family)),
-        "the grant row holds the public grant reference: {grant_rows:?}"
+        "the grant row holds the public grant reference"
     );
 }
 
