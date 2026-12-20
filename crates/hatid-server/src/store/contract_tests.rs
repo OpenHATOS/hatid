@@ -5264,7 +5264,8 @@ async fn secret_rotation_replaces_the_hash_for_confidential_clients_only(store: 
         .await;
     assert!(
         matches!(public, Err(StoreError::Conflict(_))),
-        "a public client has no secret to rotate: {public:?}"
+        "a public client has no secret to rotate; the outcome was {}",
+        outcome_kind(&public)
     );
     assert_eq!(
         client_of(&store, &tenant.id, "app-5").await.secret_hash,
@@ -6029,7 +6030,11 @@ async fn refuse_each_mutation(
             client_audit(stranger, "client.secret.rotate", "app-r"),
         )
         .await;
-    assert!(matches!(rotated, Err(StoreError::Db(_))), "{rotated:?}");
+    assert!(
+        matches!(rotated, Err(StoreError::Db(_))),
+        "the rotation fails as a database error; the outcome was {}",
+        outcome_kind(&rotated)
+    );
     let deleted = store
         .delete_client_audited(
             tenant,
@@ -6253,23 +6258,37 @@ fn client_debug_output_never_shows_a_secret_hash() {
         redirect_uri: APP_REDIRECT,
         challenge: None,
     };
+    // Each failure names the value that leaked, never the text, which is the secret's own output.
     let outputs = [
-        format!("{hash:?}"),
-        format!("{client:?}"),
-        format!("{check:?}"),
-        format!("{binding:?}"),
+        ("hash", format!("{hash:?}")),
+        ("client", format!("{client:?}")),
+        ("check", format!("{check:?}")),
+        ("binding", format!("{binding:?}")),
     ];
-    for text in &outputs {
+    for (label, text) in &outputs {
         assert!(
             !text.contains(hash.as_str()) && !text.contains("debug-secret"),
-            "debug output leaks the secret: {text}"
+            "the {label} debug output leaks the secret"
         );
     }
     assert!(
-        outputs[1].contains("Some([redacted])"),
-        "the client's debug output shows the hash is present: {}",
-        outputs[1]
+        outputs[1].1.contains("Some([redacted])"),
+        "the client's debug output does not show the hash as present"
     );
+}
+
+/// The kind of a store outcome, without its contents. A success carries a stored client's hash and
+/// an error can carry database text, so a failing assertion names only the kind.
+fn outcome_kind<T>(outcome: &Result<T, StoreError>) -> &'static str {
+    match outcome {
+        Ok(_) => "Ok",
+        Err(StoreError::Conflict(_)) => "Conflict",
+        Err(StoreError::Db(_)) => "Db",
+        Err(StoreError::NotFound) => "NotFound",
+        Err(StoreError::InvalidHash) => "InvalidHash",
+        Err(StoreError::Migrate(_)) => "Migrate",
+        Err(StoreError::InsecureConnection(_)) => "InsecureConnection",
+    }
 }
 
 /// Changes the registration of `client_id` as `admin`, which must succeed.

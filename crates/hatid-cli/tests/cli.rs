@@ -453,12 +453,7 @@ async fn run(mut command: Command) -> Output {
 }
 
 fn stdout_json(output: &Output) -> Value {
-    serde_json::from_slice(&output.stdout).unwrap_or_else(|err| {
-        panic!(
-            "stdout is JSON ({err}): {}",
-            String::from_utf8_lossy(&output.stdout)
-        )
-    })
+    serde_json::from_slice(&output.stdout).unwrap_or_else(|err| panic!("stdout is not JSON: {err}"))
 }
 
 fn stdout_text(output: &Output) -> String {
@@ -861,7 +856,10 @@ async fn user_enrollment_links_on(backend: Backend) {
         .as_str()
         .expect("JSON carries enrollment_url")
         .to_owned();
-    assert!(dave_link.starts_with(&on_issuer), "{dave_link}");
+    assert!(
+        dave_link.starts_with(&on_issuer),
+        "the JSON enrollment link is on the issuer"
+    );
     assert!(link_is_live(&dave_link).await);
 
     // `user enroll <username>` issues a fresh link and revokes the earlier one.
@@ -1291,7 +1289,7 @@ async fn user_reset_links_on(backend: Backend) {
         stderr_text(&first_run)
     );
     let first = printed_reset_link(&first_run);
-    assert!(first.starts_with(&on_reset), "{first}");
+    assert!(first.starts_with(&on_reset), "reset link off issuer");
     assert!(stdout_text(&first_run).contains("It works once"));
     assert!(stdout_text(&first_run).contains("It expires at"));
     assert!(stdout_text(&first_run).contains("replaces every passkey"));
@@ -1310,7 +1308,7 @@ async fn user_reset_links_on(backend: Backend) {
         .expect("JSON carries reset_url")
         .to_owned();
     assert!(json["expires_at"].is_string(), "{json}");
-    assert!(second.starts_with(&on_reset), "{second}");
+    assert!(second.starts_with(&on_reset), "new reset link off issuer");
     assert!(
         !link_is_live(&first).await,
         "the earlier reset link stops working"
@@ -1452,7 +1450,7 @@ const FLOW_SCOPE: &str = "openid offline_access";
 fn line_value(text: &str, prefix: &str) -> String {
     text.lines()
         .find_map(|line| line.strip_prefix(prefix).map(str::to_owned))
-        .unwrap_or_else(|| panic!("no line starts with {prefix:?} in {text:?}"))
+        .unwrap_or_else(|| panic!("no line starts with {prefix:?}"))
 }
 
 /// A home whose stored sign-in is an administrator's sign-in to `server`.
@@ -1561,9 +1559,12 @@ async fn create_apps(sandbox: &Sandbox, tokens: &TokenSet) -> Apps {
     assert_eq!(
         vault_text.matches(&vault_secret).count(),
         1,
-        "the secret is printed once: {vault_text}"
+        "the secret is printed once"
     );
-    assert!(vault_text.contains("shown once"), "{vault_text}");
+    assert!(
+        vault_text.contains("shown once"),
+        "the output says the secret is shown once"
+    );
     assert_no_secrets(&vault, tokens);
 
     // A public application with explicit lists. Its JSON carries no secret, and skip_consent is true.
@@ -1595,7 +1596,10 @@ async fn create_apps(sandbox: &Sandbox, tokens: &TokenSet) -> Apps {
         .expect("the new client's ID")
         .to_owned();
     assert_eq!(notes_body["client"]["client_type"], "public");
-    assert!(notes_body["client_secret"].is_null(), "{notes_body}");
+    assert!(
+        notes_body["client_secret"].is_null(),
+        "the public application's JSON carries no secret"
+    );
     assert_eq!(
         notes_body["client"]["redirect_uris"],
         json!([APP_REDIRECT, "http://127.0.0.1/callback"])
@@ -1854,8 +1858,7 @@ async fn refuse_invalid_registrations(sandbox: &Sandbox) {
             .expect("scopes")
             .iter()
             .any(|scope| scope == "hatid:admin"),
-        "{}",
-        stdout_text(&ops)
+        "the new application lists the hatid:admin scope"
     );
 
     let strict = run(sandbox.command(&[
@@ -1870,8 +1873,7 @@ async fn refuse_invalid_registrations(sandbox: &Sandbox) {
     assert_eq!(strict.status.code(), Some(0), "{}", stderr_text(&strict));
     assert!(
         stdout_text(&strict).contains("#19"),
-        "{}",
-        stdout_text(&strict)
+        "the strict application output names #19"
     );
 }
 
@@ -2111,13 +2113,17 @@ async fn public_client_flow(server: &TestServer, browser: &reqwest::Client, sand
         ],
     )
     .await;
-    assert_eq!(status, reqwest::StatusCode::OK, "{issued}");
+    assert_eq!(
+        status,
+        reqwest::StatusCode::OK,
+        "the public client code redeems"
+    );
     assert!(issued["access_token"].is_string());
     let refresh_token = issued["refresh_token"]
         .as_str()
         .expect("offline_access grants a refresh token")
         .to_owned();
-    let (status, renewed) = token_at(
+    let (status, _) = token_at(
         server,
         None,
         &[
@@ -2127,7 +2133,7 @@ async fn public_client_flow(server: &TestServer, browser: &reqwest::Client, sand
         ],
     )
     .await;
-    assert_eq!(status, reqwest::StatusCode::OK, "{renewed}");
+    assert_eq!(status, reqwest::StatusCode::OK, "the refresh token redeems");
 
     assert!(
         code_for(
@@ -2169,7 +2175,7 @@ async fn confidential_client_flow(
     let code = code_for(server, browser, &vault_id, APP_REDIRECT, FLOW_SCOPE)
         .await
         .expect("the confidential client gets a code");
-    let (status, issued) = token_at(
+    let (status, _) = token_at(
         server,
         Some(basic_for(&vault_id, &old_secret)),
         &[
@@ -2180,7 +2186,11 @@ async fn confidential_client_flow(
         ],
     )
     .await;
-    assert_eq!(status, reqwest::StatusCode::OK, "{issued}");
+    assert_eq!(
+        status,
+        reqwest::StatusCode::OK,
+        "the confidential client code redeems with the old secret"
+    );
 
     let rotated =
         run(sandbox.command(&["--json", "app", "rotate-secret", vault_id.as_str()])).await;
@@ -2204,9 +2214,16 @@ async fn confidential_client_flow(
         ],
     )
     .await;
-    assert_eq!(status, reqwest::StatusCode::UNAUTHORIZED, "{refused}");
-    assert_eq!(refused["error"], "invalid_client", "{refused}");
-    let (status, issued) = token_at(
+    assert_eq!(
+        status,
+        reqwest::StatusCode::UNAUTHORIZED,
+        "the old secret is refused after rotation"
+    );
+    assert_eq!(
+        refused["error"], "invalid_client",
+        "the refusal names invalid_client"
+    );
+    let (status, _) = token_at(
         server,
         Some(basic_for(&vault_id, &new_secret)),
         &[
@@ -2217,7 +2234,11 @@ async fn confidential_client_flow(
         ],
     )
     .await;
-    assert_eq!(status, reqwest::StatusCode::OK, "{issued}");
+    assert_eq!(
+        status,
+        reqwest::StatusCode::OK,
+        "the new secret redeems the code"
+    );
 }
 
 #[tokio::test]

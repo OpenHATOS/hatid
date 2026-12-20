@@ -152,7 +152,7 @@ async fn authorize(
 
 /// The code a successful `/authorize` redirect to `redirect` carries.
 fn code_of(server: &TestServer, reply: &Reply) -> String {
-    assert_eq!(reply.status, StatusCode::FOUND, "{}", reply.body);
+    assert_eq!(reply.status, StatusCode::FOUND);
     let location = reply
         .location
         .as_deref()
@@ -161,7 +161,7 @@ fn code_of(server: &TestServer, reply: &Reply) -> String {
     target
         .query_pairs()
         .find_map(|(key, value)| (key == "code").then(|| value.into_owned()))
-        .unwrap_or_else(|| panic!("the redirect carries a code: {location}"))
+        .unwrap_or_else(|| panic!("the redirect carries no code parameter"))
 }
 
 /// Redeems `code` at `/token`. A public client is named in the form. A confidential client authenticates
@@ -211,7 +211,7 @@ async fn bearer_for(server: &TestServer, session: &reqwest::Client, scope: &str)
     let granted = authorize(server, session, CLI_CLIENT_ID, CLI_REDIRECT, scope).await;
     let code = code_of(server, &granted);
     let issued = redeem(server, CLI_CLIENT_ID, None, CLI_REDIRECT, &code, VERIFIER).await;
-    assert_eq!(issued.status, StatusCode::OK, "{}", issued.body);
+    assert_eq!(issued.status, StatusCode::OK);
     format!(
         "Bearer {}",
         issued.body["access_token"]
@@ -282,7 +282,7 @@ async fn create(server: &TestServer, auth: &str, body: Value) -> Reply {
 
 /// The ID the create response reports for the new client.
 fn id_of_created(reply: &Reply) -> String {
-    assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
+    assert_eq!(reply.status, StatusCode::CREATED);
     reply.body["client"]["id"]
         .as_str()
         .expect("the created client has an ID")
@@ -293,7 +293,7 @@ fn id_of_created(reply: &Reply) -> String {
 fn secret_of(reply: &Reply) -> String {
     reply.body["client_secret"]
         .as_str()
-        .unwrap_or_else(|| panic!("the response carries a secret: {}", reply.body))
+        .unwrap_or_else(|| panic!("the response carries no client_secret string"))
         .to_owned()
 }
 
@@ -321,16 +321,20 @@ async fn stored(server: &TestServer, client_id: &str) -> Option<hatid_server::st
 }
 
 /// Asserts that the admin API's bodies carry neither the raw secret nor its hash, in any field.
+/// The messages name only what is missing: a failing check must not print the text it searched.
 fn assert_no_secret_material(text: &str, secret: &str) {
     let hash = SecretHash::of(secret);
-    assert!(!text.contains(secret), "the raw secret is absent: {text}");
+    assert!(
+        !text.contains(secret),
+        "the raw secret appears in an admin API body"
+    );
     assert!(
         !text.contains(hash.as_str()),
-        "the stored hash is absent: {text}"
+        "the stored hash appears in an admin API body"
     );
     assert!(
         !text.contains("secret_hash"),
-        "no hash field is named: {text}"
+        "a secret_hash field appears in an admin API body"
     );
 }
 
@@ -342,13 +346,13 @@ async fn client_routes_refuse_missing_or_non_admin_credentials(backend: Backend)
     let auth = bearer_for(&server, &admin, ADMIN_REQUEST).await;
 
     let missing = api(&server, Method::GET, "/api/v1/clients", None, None).await;
-    assert_eq!(missing.status, StatusCode::UNAUTHORIZED, "{}", missing.body);
+    assert_eq!(missing.status, StatusCode::UNAUTHORIZED);
     assert_eq!(missing.body["error"], "unauthorized");
     assert_eq!(missing.www_authenticate.as_deref(), Some("Bearer"));
 
     let plain = bearer_for(&server, &admin, PLAIN_REQUEST).await;
     let no_scope = create(&server, &plain, public_body("app")).await;
-    assert_eq!(no_scope.status, StatusCode::FORBIDDEN, "{}", no_scope.body);
+    assert_eq!(no_scope.status, StatusCode::FORBIDDEN);
     assert_eq!(no_scope.body["error"], "forbidden");
 
     let carol = api(
@@ -359,15 +363,15 @@ async fn client_routes_refuse_missing_or_non_admin_credentials(backend: Backend)
         Some(json!({"username": "carol"})),
     )
     .await;
-    assert_eq!(carol.status, StatusCode::CREATED, "{}", carol.body);
+    assert_eq!(carol.status, StatusCode::CREATED);
     let carol_id = carol.body["user"]["id"].as_str().expect("carol's ID");
     let not_member = sign_access_token(&server, carol_id, ADMIN_SCOPE);
     let refused = create(&server, &not_member, public_body("app")).await;
-    assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
+    assert_eq!(refused.status, StatusCode::FORBIDDEN);
 
     let ghost = sign_access_token(&server, &Uuid::new_v4().to_string(), ADMIN_SCOPE);
     let unknown = create(&server, &ghost, public_body("app")).await;
-    assert_eq!(unknown.status, StatusCode::UNAUTHORIZED, "{}", unknown.body);
+    assert_eq!(unknown.status, StatusCode::UNAUTHORIZED);
 
     let forged_delete = api(
         &server,
@@ -377,24 +381,18 @@ async fn client_routes_refuse_missing_or_non_admin_credentials(backend: Backend)
         None,
     )
     .await;
-    assert_eq!(
-        forged_delete.status,
-        StatusCode::FORBIDDEN,
-        "{}",
-        forged_delete.body
-    );
+    assert_eq!(forged_delete.status, StatusCode::FORBIDDEN);
 
     assert!(
         events(&server, "client.create").await.is_empty(),
         "a refused request writes nothing"
     );
     let listed = api(&server, Method::GET, "/api/v1/clients", Some(&auth), None).await;
-    assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
+    assert_eq!(listed.status, StatusCode::OK);
     assert_eq!(
         listed.body.as_array().map(Vec::len),
         Some(1),
-        "only the built-in client is registered: {}",
-        listed.body
+        "only the built-in client is registered"
     );
 }
 
@@ -448,7 +446,7 @@ async fn public_and_confidential_clients_are_registered_and_never_echo_secrets(b
     assert_eq!(public_row.secret_hash, None);
 
     let listed = api(&server, Method::GET, "/api/v1/clients", Some(&auth), None).await;
-    assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
+    assert_eq!(listed.status, StatusCode::OK);
     assert_eq!(listed.body.as_array().map(Vec::len), Some(3));
     assert_no_secret_material(&listed.body.to_string(), &secret);
 
@@ -460,7 +458,7 @@ async fn public_and_confidential_clients_are_registered_and_never_echo_secrets(b
         None,
     )
     .await;
-    assert_eq!(shown.status, StatusCode::OK, "{}", shown.body);
+    assert_eq!(shown.status, StatusCode::OK);
     assert_eq!(shown.body["id"], confidential_id.as_str());
     assert_no_secret_material(&shown.body.to_string(), &secret);
 
@@ -548,11 +546,10 @@ async fn create_validation_refusals_write_nothing(backend: Backend) {
     ];
     for (label, body, expected) in cases {
         let refused = create(&server, &auth, body).await;
-        assert_eq!(refused.status, expected, "{label}: {}", refused.body);
+        assert_eq!(refused.status, expected, "{label}");
         assert!(
             refused.body["error"].is_string() && refused.body["message"].is_string(),
-            "{label} answers with the API error body: {}",
-            refused.body
+            "{label} answers with the API error fields"
         );
         assert_eq!(refused.cache_control, None, "{label} carries no secret");
     }
@@ -573,7 +570,7 @@ async fn patch_refused(
     status: StatusCode,
 ) -> Reply {
     let refused = api(server, Method::PATCH, path, Some(auth), Some(body)).await;
-    assert_eq!(refused.status, status, "{}", refused.body);
+    assert_eq!(refused.status, status);
     refused
 }
 
@@ -593,7 +590,7 @@ async fn create_defaults_grant_standard_scopes_without_admin(backend: Backend) {
         json!({"name": "defaults", "client_type": "public", "redirect_uris": [APP_REDIRECT]}),
     )
     .await;
-    assert_eq!(defaults.status, StatusCode::CREATED, "{}", defaults.body);
+    assert_eq!(defaults.status, StatusCode::CREATED);
     assert_eq!(
         defaults.body["client"]["grant_types"],
         json!(["authorization_code", "refresh_token"])
@@ -611,7 +608,7 @@ async fn create_defaults_grant_standard_scopes_without_admin(backend: Backend) {
         json!({"name": "admin tool", "client_type": "confidential", "redirect_uris": ["http://127.0.0.1/cb"], "scopes": ["openid", ADMIN_SCOPE]}),
     )
     .await;
-    assert_eq!(explicit.status, StatusCode::CREATED, "{}", explicit.body);
+    assert_eq!(explicit.status, StatusCode::CREATED);
 }
 
 async fn built_in_client_is_refused_on_every_mutation(backend: Backend) {
@@ -633,7 +630,7 @@ async fn built_in_client_is_refused_on_every_mutation(backend: Backend) {
         Some(json!({"name": "Renamed"})),
     )
     .await;
-    assert_eq!(update.status, StatusCode::CONFLICT, "{}", update.body);
+    assert_eq!(update.status, StatusCode::CONFLICT);
     assert_eq!(update.body["error"], "conflict");
 
     let rotate = api(
@@ -644,17 +641,17 @@ async fn built_in_client_is_refused_on_every_mutation(backend: Backend) {
         None,
     )
     .await;
-    assert_eq!(rotate.status, StatusCode::CONFLICT, "{}", rotate.body);
+    assert_eq!(rotate.status, StatusCode::CONFLICT);
     assert!(
         rotate.body.get("client_secret").is_none(),
         "no secret is issued"
     );
 
     let delete = api(&server, Method::DELETE, &path, Some(&auth), None).await;
-    assert_eq!(delete.status, StatusCode::CONFLICT, "{}", delete.body);
+    assert_eq!(delete.status, StatusCode::CONFLICT);
 
     let shown = api(&server, Method::GET, &path, Some(&auth), None).await;
-    assert_eq!(shown.status, StatusCode::OK, "{}", shown.body);
+    assert_eq!(shown.status, StatusCode::OK);
     assert_eq!(shown.body["id"], CLI_CLIENT_ID);
 
     assert_eq!(
@@ -689,7 +686,7 @@ async fn update_changes_only_the_named_fields_and_is_audited(backend: Backend) {
         Some(json!({"name": "Vault two"})),
     )
     .await;
-    assert_eq!(renamed.status, StatusCode::OK, "{}", renamed.body);
+    assert_eq!(renamed.status, StatusCode::OK);
     assert_eq!(renamed.body["name"], "Vault two");
     assert_eq!(renamed.body["client_type"], "confidential");
     assert_eq!(renamed.body["redirect_uris"], json!([APP_REDIRECT]));
@@ -716,7 +713,7 @@ async fn update_changes_only_the_named_fields_and_is_audited(backend: Backend) {
         Some(json!({"skip_consent": false})),
     )
     .await;
-    assert_eq!(consent.status, StatusCode::OK, "{}", consent.body);
+    assert_eq!(consent.status, StatusCode::OK);
     assert_eq!(consent.body["name"], "Vault two", "the name is kept");
     assert_eq!(consent.body["skip_consent"], false);
 
@@ -752,7 +749,7 @@ async fn update_changes_only_the_named_fields_and_is_audited(backend: Backend) {
         Some(json!({"name": "nobody"})),
     )
     .await;
-    assert_eq!(missing.status, StatusCode::NOT_FOUND, "{}", missing.body);
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
     assert_eq!(missing.body["error"], "not_found");
 
     let audited = events(&server, "client.update").await;
@@ -785,7 +782,7 @@ async fn rotation_replaces_the_secret_and_refuses_public_clients(backend: Backen
         None,
     )
     .await;
-    assert_eq!(rotated.status, StatusCode::OK, "{}", rotated.body);
+    assert_eq!(rotated.status, StatusCode::OK);
     assert_eq!(rotated.cache_control.as_deref(), Some("no-store"));
     let new = secret_of(&rotated);
     assert_ne!(new, old, "the new secret differs from the old one");
@@ -811,7 +808,7 @@ async fn rotation_replaces_the_secret_and_refuses_public_clients(backend: Backen
         None,
     )
     .await;
-    assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.body);
+    assert_eq!(refused.status, StatusCode::CONFLICT);
     assert!(refused.body.get("client_secret").is_none());
 
     let missing = api(
@@ -822,7 +819,7 @@ async fn rotation_replaces_the_secret_and_refuses_public_clients(backend: Backen
         None,
     )
     .await;
-    assert_eq!(missing.status, StatusCode::NOT_FOUND, "{}", missing.body);
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
 
     let audited = events(&server, "client.secret.rotate").await;
     assert_eq!(audited.len(), 1, "only the successful rotation is audited");
@@ -842,12 +839,12 @@ async fn delete_removes_the_client_and_refuses_a_second_delete(backend: Backend)
     let path = format!("/api/v1/clients/{id}");
 
     let deleted = api(&server, Method::DELETE, &path, Some(&auth), None).await;
-    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.body);
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT);
 
     let shown = api(&server, Method::GET, &path, Some(&auth), None).await;
-    assert_eq!(shown.status, StatusCode::NOT_FOUND, "{}", shown.body);
+    assert_eq!(shown.status, StatusCode::NOT_FOUND);
     let again = api(&server, Method::DELETE, &path, Some(&auth), None).await;
-    assert_eq!(again.status, StatusCode::NOT_FOUND, "{}", again.body);
+    assert_eq!(again.status, StatusCode::NOT_FOUND);
     let rotate = api(
         &server,
         Method::POST,
@@ -856,7 +853,7 @@ async fn delete_removes_the_client_and_refuses_a_second_delete(backend: Backend)
         None,
     )
     .await;
-    assert_eq!(rotate.status, StatusCode::NOT_FOUND, "{}", rotate.body);
+    assert_eq!(rotate.status, StatusCode::NOT_FOUND);
     assert!(stored(&server, &id).await.is_none());
 
     let audited = events(&server, "client.delete").await;
@@ -880,7 +877,7 @@ async fn api_public_client_completes_code_pkce_and_refresh(backend: Backend) {
     let granted = authorize(&server, &admin, &id, APP_REDIRECT, scope).await;
     let code = code_of(&server, &granted);
     let issued = redeem(&server, &id, None, APP_REDIRECT, &code, VERIFIER).await;
-    assert_eq!(issued.status, StatusCode::OK, "{}", issued.body);
+    assert_eq!(issued.status, StatusCode::OK);
     assert!(issued.body["access_token"].is_string());
     assert!(
         issued.body["id_token"].is_string(),
@@ -892,7 +889,7 @@ async fn api_public_client_completes_code_pkce_and_refresh(backend: Backend) {
         .to_owned();
 
     let renewed = refresh(&server, &id, None, &refresh_token).await;
-    assert_eq!(renewed.status, StatusCode::OK, "{}", renewed.body);
+    assert_eq!(renewed.status, StatusCode::OK);
     assert!(renewed.body["access_token"].is_string());
     assert_ne!(renewed.body["refresh_token"], json!(refresh_token));
 
@@ -907,16 +904,11 @@ async fn api_public_client_completes_code_pkce_and_refresh(backend: Backend) {
         "a-verifier-that-does-not-match-the-challenge-at-all-123",
     )
     .await;
-    assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{}", refused.body);
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST);
     assert_eq!(refused.body["error"], "invalid_grant");
 
     let unregistered = authorize(&server, &admin, &id, "https://evil.example.test/cb", scope).await;
-    assert_ne!(
-        unregistered.status,
-        StatusCode::FOUND,
-        "{}",
-        unregistered.body
-    );
+    assert_ne!(unregistered.status, StatusCode::FOUND);
     assert!(
         unregistered.location.is_none(),
         "an unregistered redirect is never followed"
@@ -954,7 +946,7 @@ async fn api_confidential_client_rotation_refuses_the_old_secret(backend: Backen
         VERIFIER,
     )
     .await;
-    assert_eq!(wrong.status, StatusCode::UNAUTHORIZED, "{}", wrong.body);
+    assert_eq!(wrong.status, StatusCode::UNAUTHORIZED);
     assert_eq!(wrong.body["error"], "invalid_client");
 
     let first = redeem(
@@ -966,7 +958,7 @@ async fn api_confidential_client_rotation_refuses_the_old_secret(backend: Backen
         VERIFIER,
     )
     .await;
-    assert_eq!(first.status, StatusCode::OK, "{}", first.body);
+    assert_eq!(first.status, StatusCode::OK);
     let refresh_token = first.body["refresh_token"]
         .as_str()
         .expect("a refresh token")
@@ -980,30 +972,20 @@ async fn api_confidential_client_rotation_refuses_the_old_secret(backend: Backen
         None,
     )
     .await;
-    assert_eq!(rotated.status, StatusCode::OK, "{}", rotated.body);
+    assert_eq!(rotated.status, StatusCode::OK);
     let new = secret_of(&rotated);
 
     let stale_code = redeem(&server, &id, Some(&old), APP_REDIRECT, &held_code, VERIFIER).await;
-    assert_eq!(
-        stale_code.status,
-        StatusCode::UNAUTHORIZED,
-        "{}",
-        stale_code.body
-    );
+    assert_eq!(stale_code.status, StatusCode::UNAUTHORIZED);
     assert_eq!(stale_code.body["error"], "invalid_client");
     let stale_refresh = refresh(&server, &id, Some(&old), &refresh_token).await;
-    assert_eq!(
-        stale_refresh.status,
-        StatusCode::UNAUTHORIZED,
-        "{}",
-        stale_refresh.body
-    );
+    assert_eq!(stale_refresh.status, StatusCode::UNAUTHORIZED);
     assert_eq!(stale_refresh.body["error"], "invalid_client");
 
     let redeemed = redeem(&server, &id, Some(&new), APP_REDIRECT, &held_code, VERIFIER).await;
-    assert_eq!(redeemed.status, StatusCode::OK, "{}", redeemed.body);
+    assert_eq!(redeemed.status, StatusCode::OK);
     let renewed = refresh(&server, &id, Some(&new), &refresh_token).await;
-    assert_eq!(renewed.status, StatusCode::OK, "{}", renewed.body);
+    assert_eq!(renewed.status, StatusCode::OK);
 }
 
 /// A deleted client refuses its pending codes and its refresh tokens, and a new sign-in through it is a
@@ -1023,7 +1005,7 @@ async fn api_deleted_client_refuses_its_codes_and_tokens(backend: Backend) {
         &authorize(&server, &admin, &id, APP_REDIRECT, scope).await,
     );
     let issued = redeem(&server, &id, None, APP_REDIRECT, &first, VERIFIER).await;
-    assert_eq!(issued.status, StatusCode::OK, "{}", issued.body);
+    assert_eq!(issued.status, StatusCode::OK);
     let refresh_token = issued.body["refresh_token"]
         .as_str()
         .expect("a refresh token")
@@ -1041,32 +1023,17 @@ async fn api_deleted_client_refuses_its_codes_and_tokens(backend: Backend) {
         None,
     )
     .await;
-    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.body);
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT);
 
     let refused_code = redeem(&server, &id, None, APP_REDIRECT, &pending, VERIFIER).await;
-    assert_eq!(
-        refused_code.status,
-        StatusCode::UNAUTHORIZED,
-        "{}",
-        refused_code.body
-    );
+    assert_eq!(refused_code.status, StatusCode::UNAUTHORIZED);
     assert_eq!(refused_code.body["error"], "invalid_client");
     let refused_refresh = refresh(&server, &id, None, &refresh_token).await;
-    assert_eq!(
-        refused_refresh.status,
-        StatusCode::UNAUTHORIZED,
-        "{}",
-        refused_refresh.body
-    );
+    assert_eq!(refused_refresh.status, StatusCode::UNAUTHORIZED);
     assert_eq!(refused_refresh.body["error"], "invalid_client");
 
     let new_sign_in = authorize(&server, &admin, &id, APP_REDIRECT, scope).await;
-    assert_ne!(
-        new_sign_in.status,
-        StatusCode::FOUND,
-        "{}",
-        new_sign_in.body
-    );
+    assert_ne!(new_sign_in.status, StatusCode::FOUND);
     assert!(new_sign_in.location.is_none());
 
     // The built-in client still signs in, and its own refresh works.
@@ -1091,15 +1058,11 @@ async fn api_omitted_skip_consent_defaults_to_skipping_and_false_is_kept(backend
     )
     .await;
     let defaulted_id = id_of_created(&defaulted);
-    assert_eq!(
-        defaulted.body["client"]["skip_consent"], true,
-        "{}",
-        defaulted.body
-    );
+    assert_eq!(defaulted.body["client"]["skip_consent"], true);
     let granted = authorize(&server, &admin, &defaulted_id, APP_REDIRECT, scope).await;
     let code = code_of(&server, &granted);
     let issued = redeem(&server, &defaulted_id, None, APP_REDIRECT, &code, VERIFIER).await;
-    assert_eq!(issued.status, StatusCode::OK, "{}", issued.body);
+    assert_eq!(issued.status, StatusCode::OK);
 
     let strict = create(
         &server,
@@ -1108,11 +1071,7 @@ async fn api_omitted_skip_consent_defaults_to_skipping_and_false_is_kept(backend
     )
     .await;
     let strict_id = id_of_created(&strict);
-    assert_eq!(
-        strict.body["client"]["skip_consent"], false,
-        "{}",
-        strict.body
-    );
+    assert_eq!(strict.body["client"]["skip_consent"], false);
     let refused = authorize(&server, &admin, &strict_id, APP_REDIRECT, scope).await;
     let no_code = refused
         .location
@@ -1159,12 +1118,7 @@ async fn rotation_refuses_a_malformed_stored_row_before_writing(backend: Backend
         None,
     )
     .await;
-    assert_eq!(
-        rotated.status,
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "{}",
-        rotated.body
-    );
+    assert_eq!(rotated.status, StatusCode::INTERNAL_SERVER_ERROR);
     assert_eq!(rotated.body["error"], "server_error");
     assert!(
         rotated.body.get("client_secret").is_none(),
@@ -1206,9 +1160,9 @@ async fn api_update_removing_a_grant_refuses_then_restores(backend: Backend) {
         Some(json!({"grant_types": ["refresh_token"]})),
     )
     .await;
-    assert_eq!(narrowed.status, StatusCode::OK, "{}", narrowed.body);
+    assert_eq!(narrowed.status, StatusCode::OK);
     let refused = redeem(&server, &id, None, APP_REDIRECT, &held, VERIFIER).await;
-    assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{}", refused.body);
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST);
     assert_eq!(
         refused.body["error"], "unauthorized_client",
         "a client that lost the grant is not authorized for it"
@@ -1222,9 +1176,9 @@ async fn api_update_removing_a_grant_refuses_then_restores(backend: Backend) {
         Some(json!({"grant_types": ["authorization_code", "refresh_token"]})),
     )
     .await;
-    assert_eq!(restored.status, StatusCode::OK, "{}", restored.body);
+    assert_eq!(restored.status, StatusCode::OK);
     let redeemed = redeem(&server, &id, None, APP_REDIRECT, &held, VERIFIER).await;
-    assert_eq!(redeemed.status, StatusCode::OK, "{}", redeemed.body);
+    assert_eq!(redeemed.status, StatusCode::OK);
 }
 
 macro_rules! on_both_backends {

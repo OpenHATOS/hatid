@@ -218,17 +218,30 @@ mod tests {
             client: sample_client(),
             client_secret: Some("created-secret-value".to_owned()),
         };
+        // A failing check names the response it found, never its Debug text, which holds the secret.
         let debug = format!("{created:?}");
-        assert!(!debug.contains("created-secret-value"), "{debug}");
-        assert!(debug.contains("Some([redacted])"), "{debug}");
+        assert!(
+            !debug.contains("created-secret-value"),
+            "a create response's Debug output shows its secret"
+        );
+        assert!(
+            debug.contains("Some([redacted])"),
+            "a create response's Debug output does not show the secret as present"
+        );
 
         let rotated = RotateSecretResponse {
             client: sample_client(),
             client_secret: "rotated-secret-value".to_owned(),
         };
         let debug = format!("{rotated:?}");
-        assert!(!debug.contains("rotated-secret-value"), "{debug}");
-        assert!(debug.contains("[redacted]"), "{debug}");
+        assert!(
+            !debug.contains("rotated-secret-value"),
+            "a rotate response's Debug output shows its secret"
+        );
+        assert!(
+            debug.contains("[redacted]"),
+            "a rotate response's Debug output does not show the secret as redacted"
+        );
     }
 
     #[test]

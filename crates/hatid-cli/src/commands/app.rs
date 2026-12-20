@@ -375,9 +375,19 @@ mod tests {
             client_secret: Some("one-time-secret-value".to_owned()),
         };
         let text = render_created(&created);
-        assert_eq!(text.matches("one-time-secret-value").count(), 1, "{text}");
-        assert!(text.contains("shown once"), "{text}");
-        assert!(text.contains("Client ID: 8f3c2a1e"), "{text}");
+        assert_eq!(
+            text.matches("one-time-secret-value").count(),
+            1,
+            "the one-time secret is printed exactly once"
+        );
+        assert!(
+            text.contains("shown once"),
+            "the output says the secret is shown once"
+        );
+        assert!(
+            text.contains("Client ID: 8f3c2a1e"),
+            "the output names the client ID"
+        );
     }
 
     #[test]
@@ -387,8 +397,14 @@ mod tests {
             client_secret: None,
         };
         let text = render_created(&created);
-        assert!(!text.contains("Client secret:"), "{text}");
-        assert!(text.contains("PKCE"), "{text}");
+        assert!(
+            !text.contains("Client secret:"),
+            "a public application prints no secret"
+        );
+        assert!(
+            text.contains("PKCE"),
+            "the output points a public application at PKCE"
+        );
     }
 
     #[test]
@@ -406,8 +422,18 @@ mod tests {
             client_secret: "rotated-secret-value".to_owned(),
         };
         let text = render_rotated(&rotated);
-        assert_eq!(text.matches("rotated-secret-value").count(), 1, "{text}");
-        assert!(text.contains("Client ID: 8f3c2a1e"), "{text}");
-        assert!(text.contains("no longer works"), "{text}");
+        assert_eq!(
+            text.matches("rotated-secret-value").count(),
+            1,
+            "the rotated secret is printed exactly once"
+        );
+        assert!(
+            text.contains("Client ID: 8f3c2a1e"),
+            "the output names the client ID"
+        );
+        assert!(
+            text.contains("no longer works"),
+            "the output says the old secret no longer works"
+        );
     }
 }

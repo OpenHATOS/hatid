@@ -342,7 +342,14 @@ mod tests {
     fn debug_hides_the_access_token() {
         let client = AdminClient::new(url("https://id.example.test"), "bearer-secret".to_owned());
         let debug = format!("{client:?}");
-        assert!(!debug.contains("bearer-secret"), "{debug}");
-        assert!(debug.contains("[redacted]"), "{debug}");
+        // The message names the check only: a failing check must not print the Debug text it searched.
+        assert!(
+            !debug.contains("bearer-secret"),
+            "the client's Debug output shows the access token"
+        );
+        assert!(
+            debug.contains("[redacted]"),
+            "the client's Debug output does not show the access token as redacted"
+        );
     }
 }
