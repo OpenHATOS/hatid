@@ -16,6 +16,7 @@ pub mod cli_support;
 pub mod config;
 pub mod crypto;
 pub mod data_dir;
+pub mod enrollment;
 pub mod oidc;
 pub mod session;
 pub mod store;

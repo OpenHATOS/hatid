@@ -356,6 +356,43 @@ pub trait Store: Send + Sync {
         user: NewUser,
         audit: AuditEvent,
     ) -> Result<UserRow, StoreError>;
+    /// Creates the user, its principal, an enrollment link for it, and `audit`, in one transaction.
+    /// Any failure rolls all of it back.
+    async fn create_user_with_enrollment(
+        &self,
+        tenant: &TenantId,
+        id: UserId,
+        user: NewUser,
+        enrollment: NewEnrollment,
+        audit: AuditEvent,
+    ) -> Result<UserRow, StoreError>;
+    /// Issues a new enrollment link to an existing user. In one transaction, every earlier unspent
+    /// link for the user is revoked and the new one is stored, with `audit`. Nothing is written
+    /// unless the outcome is [`EnrollmentIssue::Issued`].
+    async fn issue_enrollment(
+        &self,
+        tenant: &TenantId,
+        user: &UserId,
+        enrollment: NewEnrollment,
+        audit: AuditEvent,
+    ) -> Result<EnrollmentIssue, StoreError>;
+    /// Returns the user a link enrolls, if the link is unspent, unrevoked and unexpired and the user
+    /// has no passkey. Changes nothing.
+    async fn peek_enrollment(
+        &self,
+        tenant: &TenantId,
+        token_hash: &SecretHash,
+    ) -> Result<Option<UserRow>, StoreError>;
+    /// Spends a link and stores the passkey, in one transaction. The link is spent only if it is
+    /// unspent, unrevoked, unexpired (checked after any lock wait), belongs to the passkey's user,
+    /// and that user has no passkey. Otherwise this returns `None` and writes nothing. A failure
+    /// (such as a credential already registered) rolls back and leaves the link usable.
+    async fn complete_enrollment(
+        &self,
+        tenant: &TenantId,
+        token_hash: &SecretHash,
+        completion: EnrollmentCompletion,
+    ) -> Result<Option<UserRow>, StoreError>;
     /// Returns the user with this ID in this tenant.
     async fn get_user(
         &self,
@@ -593,6 +630,38 @@ pub struct CodeBinding<'a> {
     /// challenge exactly: `None` matches only a code issued without a challenge, and a challenge
     /// never matches such a code.
     pub challenge: Option<&'a str>,
+}
+
+/// An enrollment link to store. Only its token's hash is kept, and the link stops being usable at
+/// `expires_at`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewEnrollment {
+    /// SHA-256 of the link's token.
+    pub token_hash: SecretHash,
+    /// When the link stops being usable.
+    pub expires_at: OffsetDateTime,
+}
+
+/// The outcome of issuing an enrollment link to an existing user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnrollmentIssue {
+    /// The link is stored, and every earlier unspent link for the user is revoked.
+    Issued,
+    /// No user with that ID exists in the tenant.
+    NoSuchUser,
+    /// The user already has a passkey. Enrollment never adds a second one: account reset and extra
+    /// credentials belong to issue #13.
+    AlreadyEnrolled,
+}
+
+/// What completes an enrollment: the passkey to store, and the audit event to append in the same
+/// transaction. The passkey's user is the only user the link may enroll.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EnrollmentCompletion {
+    /// The passkey to store.
+    pub passkey: PasskeyRow,
+    /// The audit event that records the enrollment.
+    pub audit: AuditEvent,
 }
 
 /// An audit event written in the same transaction as the change it records.

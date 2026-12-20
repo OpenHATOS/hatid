@@ -5,7 +5,7 @@
   <p>Create the first administrator. Their passkey will be bound to the issuer below, and the issuer locks once the passkey is saved.</p>
   <p class="issuer">Issuer: <strong>{{ issuer }}</strong></p>
   {% if warn_localhost %}
-  <p class="warning" role="alert">This issuer is <code>localhost</code>, but this page was opened from another host. A passkey bound to <code>localhost</code> cannot be used from here. Open the setup link on the server itself, or set the public issuer and restart.</p>
+  <p class="warning" role="alert">This issuer is <code>localhost</code>, but this page was opened from another host. A passkey bound to <code>localhost</code> cannot be used from here. Open the setup link on the server itself, at <code>localhost</code>. The issuer was fixed when this database was first started (issue #10), and a restart with a different issuer is refused.</p>
   {% endif %}
   {% if script_needed %}
   <p class="warning" role="alert">Passkey registration needs JavaScript. Turn JavaScript on, then try again.</p>

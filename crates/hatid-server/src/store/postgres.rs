@@ -459,6 +459,44 @@ async fn setup_audit_tx(
     Ok(())
 }
 
+/// Writes an enrollment link inside the caller's transaction. Only the hash of its token is stored.
+async fn insert_enrollment_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tenant: Uuid,
+    user: Uuid,
+    enrollment: &super::NewEnrollment,
+    created: OffsetDateTime,
+) -> Result<(), StoreError> {
+    sqlx::query(
+        "INSERT INTO enrollment_tokens (token_hash, tenant_id, user_id, created_at, expires_at, \
+         used_at, revoked_at) VALUES ($1, $2, $3, $4, $5, NULL, NULL)",
+    )
+    .bind(enrollment.token_hash.as_str())
+    .bind(tenant)
+    .bind(user)
+    .bind(created)
+    .bind(enrollment.expires_at)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// Locks the user row before anything else in an enrollment write is read. Reissue and completion
+/// both take this lock first, so they cannot deadlock on the link rows. Returns `false` when the
+/// user is not in the tenant.
+async fn lock_user_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tenant: Uuid,
+    user: Uuid,
+) -> Result<bool, StoreError> {
+    let found = sqlx::query("SELECT id FROM users WHERE tenant_id = $1 AND id = $2 FOR UPDATE")
+        .bind(tenant)
+        .bind(user)
+        .fetch_optional(&mut **tx)
+        .await?;
+    Ok(found.is_some())
+}
+
 #[async_trait]
 impl Store for PgStore {
     async fn default_tenant(&self) -> Result<Option<TenantRow>, StoreError> {
@@ -530,6 +568,160 @@ impl Store for PgStore {
         audit_tx(&mut tx, tenant.0, &audit, row.created_at).await?;
         tx.commit().await?;
         Ok(row)
+    }
+
+    async fn create_user_with_enrollment(
+        &self,
+        tenant: &TenantId,
+        id: UserId,
+        user: NewUser,
+        enrollment: super::NewEnrollment,
+        audit: AuditEvent,
+    ) -> Result<UserRow, StoreError> {
+        let row = new_user_row(tenant, id, user);
+        let mut tx = self.pool.begin().await?;
+        // READ COMMITTED is set before any statement runs, so each statement sees the rows committed
+        // by the time it starts. A stricter session default would fix the snapshot before a row lock
+        // wait.
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .execute(&mut *tx)
+            .await?;
+        insert_user_tx(&mut tx, &row).await?;
+        insert_enrollment_tx(&mut tx, tenant.0, row.id.0, &enrollment, row.created_at).await?;
+        audit_tx(&mut tx, tenant.0, &audit, row.created_at).await?;
+        tx.commit().await?;
+        Ok(row)
+    }
+
+    async fn issue_enrollment(
+        &self,
+        tenant: &TenantId,
+        user: &UserId,
+        enrollment: super::NewEnrollment,
+        audit: AuditEvent,
+    ) -> Result<super::EnrollmentIssue, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        // READ COMMITTED is set before any statement runs, so each statement sees the rows committed
+        // by the time it starts. A stricter session default would fix the snapshot before a row lock
+        // wait.
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .execute(&mut *tx)
+            .await?;
+        if !lock_user_tx(&mut tx, tenant.0, user.0).await? {
+            return Ok(super::EnrollmentIssue::NoSuchUser);
+        }
+        let enrolled: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM passkeys WHERE tenant_id = $1 AND user_id = $2)",
+        )
+        .bind(tenant.0)
+        .bind(user.0)
+        .fetch_one(&mut *tx)
+        .await?;
+        if enrolled {
+            return Ok(super::EnrollmentIssue::AlreadyEnrolled);
+        }
+        // Read after the lock, so the time stamps reflect any wait.
+        let at = now();
+        sqlx::query(
+            "UPDATE enrollment_tokens SET revoked_at = $1 WHERE tenant_id = $2 AND user_id = $3 \
+             AND used_at IS NULL AND revoked_at IS NULL",
+        )
+        .bind(at)
+        .bind(tenant.0)
+        .bind(user.0)
+        .execute(&mut *tx)
+        .await?;
+        insert_enrollment_tx(&mut tx, tenant.0, user.0, &enrollment, at).await?;
+        audit_tx(&mut tx, tenant.0, &audit, at).await?;
+        tx.commit().await?;
+        Ok(super::EnrollmentIssue::Issued)
+    }
+
+    async fn peek_enrollment(
+        &self,
+        tenant: &TenantId,
+        token_hash: &SecretHash,
+    ) -> Result<Option<UserRow>, StoreError> {
+        let row = sqlx::query(
+            "SELECT u.id, u.tenant_id, u.username, u.email, u.email_verified, u.display_name, \
+             u.created_at FROM enrollment_tokens e \
+             JOIN users u ON u.tenant_id = e.tenant_id AND u.id = e.user_id \
+             WHERE e.tenant_id = $1 AND e.token_hash = $2 AND e.used_at IS NULL \
+             AND e.revoked_at IS NULL AND e.expires_at > $3 \
+             AND NOT EXISTS (SELECT 1 FROM passkeys p \
+                 WHERE p.tenant_id = u.tenant_id AND p.user_id = u.id)",
+        )
+        .bind(tenant.0)
+        .bind(token_hash.as_str())
+        .bind(now())
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.as_ref().map(user_from_row).transpose()?)
+    }
+
+    async fn complete_enrollment(
+        &self,
+        tenant: &TenantId,
+        token_hash: &SecretHash,
+        completion: super::EnrollmentCompletion,
+    ) -> Result<Option<UserRow>, StoreError> {
+        let user = completion.passkey.user_id.0;
+        let mut tx = self.pool.begin().await?;
+        // READ COMMITTED is set before any statement runs, so each statement sees the rows committed
+        // by the time it starts. A stricter session default would fix the snapshot before a row lock
+        // wait.
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .execute(&mut *tx)
+            .await?;
+        if !lock_user_tx(&mut tx, tenant.0, user).await? {
+            return Ok(None);
+        }
+        let enrolled: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM passkeys WHERE tenant_id = $1 AND user_id = $2)",
+        )
+        .bind(tenant.0)
+        .bind(user)
+        .fetch_one(&mut *tx)
+        .await?;
+        if enrolled {
+            return Ok(None);
+        }
+        // The UPDATE may wait for the link's row lock, and the clock read before it is then stale. The
+        // link is spent only if it is still unexpired after the lock is held, as redeem_auth_code
+        // does: the expiry is returned by the update and checked again below.
+        let stale = now();
+        let expires_at: Option<OffsetDateTime> = sqlx::query_scalar(
+            "UPDATE enrollment_tokens SET used_at = $1 WHERE tenant_id = $2 AND token_hash = $3 \
+             AND user_id = $4 AND used_at IS NULL AND revoked_at IS NULL AND expires_at > $1 \
+             RETURNING expires_at",
+        )
+        .bind(stale)
+        .bind(tenant.0)
+        .bind(token_hash.as_str())
+        .bind(user)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(expires_at) = expires_at else {
+            return Ok(None);
+        };
+        let at = now();
+        if expires_at <= at {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+        let row = sqlx::query(
+            "SELECT id, tenant_id, username, email, email_verified, display_name, created_at \
+             FROM users WHERE tenant_id = $1 AND id = $2",
+        )
+        .bind(tenant.0)
+        .bind(user)
+        .fetch_one(&mut *tx)
+        .await?;
+        let found = user_from_row(&row)?;
+        insert_passkey_tx(&mut tx, tenant.0, user, &completion.passkey).await?;
+        audit_tx(&mut tx, tenant.0, &completion.audit, at).await?;
+        tx.commit().await?;
+        Ok(Some(found))
     }
 
     async fn list_audit(&self, tenant: &TenantId) -> Result<Vec<AuditRow>, StoreError> {

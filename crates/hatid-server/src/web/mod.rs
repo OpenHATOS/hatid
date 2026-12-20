@@ -6,6 +6,7 @@
 
 pub mod assets;
 pub mod csp;
+pub mod enroll;
 pub mod setup;
 pub mod signin;
 
@@ -86,6 +87,9 @@ pub fn router(state: AppState) -> Router {
         .route("/setup", get(setup::page).post(setup::form_fallback))
         .route("/setup/passkey/start", post(setup::start))
         .route("/setup/passkey/finish", post(setup::finish))
+        .route("/enroll", get(enroll::page).post(enroll::form_fallback))
+        .route("/enroll/passkey/start", post(enroll::start))
+        .route("/enroll/passkey/finish", post(enroll::finish))
         .route("/signin", get(signin::page))
         .route("/signin/passkey/start", post(signin::start))
         .route("/signin/passkey/finish", post(signin::finish))

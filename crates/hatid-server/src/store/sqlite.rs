@@ -5,7 +5,7 @@ use std::str::FromStr;
 
 use async_trait::async_trait;
 use hatid::{GroupId, TenantId, UserId};
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions, SqliteRow};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection, SqlitePool, SqlitePoolOptions, SqliteRow};
 use sqlx::{Connection, Row};
 use time::format_description::well_known::Rfc3339;
 use time::macros::format_description;
@@ -379,7 +379,7 @@ async fn join_admin_group_tx(
 
 /// Stores the administrator's passkey.
 async fn insert_passkey_tx(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut SqliteConnection,
     tenant: &str,
     user: &str,
     passkey: &PasskeyRow,
@@ -396,7 +396,7 @@ async fn insert_passkey_tx(
     .bind(&passkey.name)
     .bind(encode_ts(passkey.created_at))
     .bind(passkey.last_used_at.map(encode_ts))
-    .execute(&mut **tx)
+    .execute(&mut *tx)
     .await
     .map_err(|err| unique_violation(err, CREDENTIAL_REGISTERED))?;
     Ok(())
@@ -506,7 +506,7 @@ async fn revoke_replayed_family_tx(
 
 /// Appends an audit event inside a transaction.
 async fn audit_tx(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut SqliteConnection,
     tenant: &str,
     audit: &AuditEvent,
     at: &str,
@@ -521,9 +521,128 @@ async fn audit_tx(
     .bind(audit.actor.as_ref().map(|user| user.0.to_string()))
     .bind(&audit.action)
     .bind(audit.detail.to_string())
-    .execute(&mut **tx)
+    .execute(&mut *tx)
     .await?;
     Ok(())
+}
+
+
+/// Writes an enrollment link inside the caller's write transaction. Only the hash of its token is
+/// stored.
+async fn insert_enrollment_tx(
+    tx: &mut SqliteConnection,
+    tenant: &str,
+    user: &UserId,
+    enrollment: &super::NewEnrollment,
+    created: &str,
+) -> Result<(), StoreError> {
+    sqlx::query(
+        "INSERT INTO enrollment_tokens (token_hash, tenant_id, user_id, created_at, expires_at, \
+         used_at, revoked_at) VALUES (?1, ?2, ?3, ?4, ?5, NULL, NULL)",
+    )
+    .bind(enrollment.token_hash.as_str())
+    .bind(tenant)
+    .bind(user.0.to_string())
+    .bind(created)
+    .bind(encode_ts(enrollment.expires_at))
+    .execute(&mut *tx)
+    .await?;
+    Ok(())
+}
+
+/// Reissues a link under the write lock: refuses an unknown or already-enrolled user before any
+/// write, then revokes the user's earlier unspent links and stores the new one.
+async fn issue_enrollment_locked(
+    conn: &mut SqliteConnection,
+    tenant: &str,
+    user: &UserId,
+    enrollment: &super::NewEnrollment,
+    audit: &AuditEvent,
+) -> Result<super::EnrollmentIssue, StoreError> {
+    let user_text = user.0.to_string();
+    let known: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM users WHERE tenant_id = ?1 AND id = ?2)",
+    )
+    .bind(tenant)
+    .bind(&user_text)
+    .fetch_one(&mut *conn)
+    .await?;
+    if !known {
+        return Ok(super::EnrollmentIssue::NoSuchUser);
+    }
+    let enrolled: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM passkeys WHERE tenant_id = ?1 AND user_id = ?2)",
+    )
+    .bind(tenant)
+    .bind(&user_text)
+    .fetch_one(&mut *conn)
+    .await?;
+    if enrolled {
+        return Ok(super::EnrollmentIssue::AlreadyEnrolled);
+    }
+    // Read after the lock, so the time stamps reflect any wait.
+    let at = encode_ts(now());
+    sqlx::query(
+        "UPDATE enrollment_tokens SET revoked_at = ?1 WHERE tenant_id = ?2 AND user_id = ?3 \
+         AND used_at IS NULL AND revoked_at IS NULL",
+    )
+    .bind(&at)
+    .bind(tenant)
+    .bind(&user_text)
+    .execute(&mut *conn)
+    .await?;
+    insert_enrollment_tx(conn, tenant, user, enrollment, &at).await?;
+    audit_tx(conn, tenant, audit, &at).await?;
+    Ok(super::EnrollmentIssue::Issued)
+}
+
+/// Spends a link and stores the passkey under the write lock. A link that is spent, revoked,
+/// expired (checked after the wait), or for another user matches nothing and writes nothing. A user
+/// who already has a passkey is refused before the link is touched.
+async fn complete_enrollment_locked(
+    conn: &mut SqliteConnection,
+    tenant: &str,
+    token_hash: &SecretHash,
+    completion: &super::EnrollmentCompletion,
+) -> Result<Option<UserRow>, StoreError> {
+    let user_text = completion.passkey.user_id.0.to_string();
+    let enrolled: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM passkeys WHERE tenant_id = ?1 AND user_id = ?2)",
+    )
+    .bind(tenant)
+    .bind(&user_text)
+    .fetch_one(&mut *conn)
+    .await?;
+    if enrolled {
+        return Ok(None);
+    }
+    let at = encode_ts(now());
+    let spent = sqlx::query(
+        "UPDATE enrollment_tokens SET used_at = ?1 WHERE tenant_id = ?2 AND token_hash = ?3 \
+         AND user_id = ?4 AND used_at IS NULL AND revoked_at IS NULL AND expires_at > ?1",
+    )
+    .bind(&at)
+    .bind(tenant)
+    .bind(token_hash.as_str())
+    .bind(&user_text)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    if spent != 1 {
+        return Ok(None);
+    }
+    let row = sqlx::query(
+        "SELECT id, tenant_id, username, email, email_verified, display_name, created_at \
+         FROM users WHERE tenant_id = ?1 AND id = ?2",
+    )
+    .bind(tenant)
+    .bind(&user_text)
+    .fetch_one(&mut *conn)
+    .await?;
+    let user = user_from_row(&row)?;
+    insert_passkey_tx(conn, tenant, &user_text, &completion.passkey).await?;
+    audit_tx(conn, tenant, &completion.audit, &at).await?;
+    Ok(Some(user))
 }
 
 #[async_trait]
@@ -603,6 +722,91 @@ impl Store for SqliteStore {
         .await?;
         tx.commit().await?;
         Ok(row)
+    }
+
+    async fn create_user_with_enrollment(
+        &self,
+        tenant: &TenantId,
+        id: UserId,
+        user: NewUser,
+        enrollment: super::NewEnrollment,
+        audit: AuditEvent,
+    ) -> Result<UserRow, StoreError> {
+        let row = new_user_row(tenant, id, user);
+        let tenant_text = tenant.0.to_string();
+        let created = encode_ts(row.created_at);
+        let mut tx = self.pool.begin().await?;
+        insert_user_tx(&mut tx, &row).await?;
+        insert_enrollment_tx(&mut tx, &tenant_text, &row.id, &enrollment, &created).await?;
+        audit_tx(&mut tx, &tenant_text, &audit, &created).await?;
+        tx.commit().await?;
+        Ok(row)
+    }
+
+    async fn issue_enrollment(
+        &self,
+        tenant: &TenantId,
+        user: &UserId,
+        enrollment: super::NewEnrollment,
+        audit: AuditEvent,
+    ) -> Result<super::EnrollmentIssue, StoreError> {
+        // BEGIN IMMEDIATE takes the write lock before the checks below. The transaction rolls back
+        // when it is dropped, so a refusal, an error, a cancelled call or a panic releases the lock
+        // and leaves nothing written.
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let outcome = issue_enrollment_locked(
+            &mut tx,
+            &tenant.0.to_string(),
+            user,
+            &enrollment,
+            &audit,
+        )
+        .await?;
+        if outcome == super::EnrollmentIssue::Issued {
+            tx.commit().await?;
+        }
+        Ok(outcome)
+    }
+
+    async fn peek_enrollment(
+        &self,
+        tenant: &TenantId,
+        token_hash: &SecretHash,
+    ) -> Result<Option<UserRow>, StoreError> {
+        let row = sqlx::query(
+            "SELECT u.id, u.tenant_id, u.username, u.email, u.email_verified, u.display_name, \
+             u.created_at FROM enrollment_tokens e \
+             JOIN users u ON u.tenant_id = e.tenant_id AND u.id = e.user_id \
+             WHERE e.tenant_id = ?1 AND e.token_hash = ?2 AND e.used_at IS NULL \
+             AND e.revoked_at IS NULL AND e.expires_at > ?3 \
+             AND NOT EXISTS (SELECT 1 FROM passkeys p \
+                 WHERE p.tenant_id = u.tenant_id AND p.user_id = u.id)",
+        )
+        .bind(tenant.0.to_string())
+        .bind(token_hash.as_str())
+        .bind(encode_ts(now()))
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.as_ref().map(user_from_row).transpose()?)
+    }
+
+    async fn complete_enrollment(
+        &self,
+        tenant: &TenantId,
+        token_hash: &SecretHash,
+        completion: super::EnrollmentCompletion,
+    ) -> Result<Option<UserRow>, StoreError> {
+        // The write lock is taken before the passkey and link checks, and the transaction rolls back
+        // on drop, as in issue_enrollment.
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let Some(user) =
+            complete_enrollment_locked(&mut tx, &tenant.0.to_string(), token_hash, &completion)
+                .await?
+        else {
+            return Ok(None);
+        };
+        tx.commit().await?;
+        Ok(Some(user))
     }
 
     async fn list_audit(&self, tenant: &TenantId) -> Result<Vec<AuditRow>, StoreError> {
