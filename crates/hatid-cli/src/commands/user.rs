@@ -64,7 +64,7 @@ pub fn render_users(users: &[User]) -> String {
     table.to_string()
 }
 
-fn yes_no(flag: bool) -> &'static str {
+pub(super) fn yes_no(flag: bool) -> &'static str {
     if flag { "yes" } else { "no" }
 }
 
@@ -194,8 +194,8 @@ pub async fn enable(
     set_enabled(ctx, target, username, id, true).await
 }
 
-/// Enables or disables the user a selector names. The state the listing showed decides whether the
-/// call changed anything, so a repeated call is reported as unchanged.
+/// Enables or disables the user a selector names. The reply states the state the server returned, so
+/// it never compares with an earlier listing; a repeated call still succeeds and reports that state.
 async fn set_enabled(
     ctx: &Context,
     target: Option<String>,
@@ -205,7 +205,7 @@ async fn set_enabled(
 ) -> Result<(), Failure> {
     let selector = selector(target, username, id)?;
     let client = admin_client(ctx).await?;
-    let (id, before) = named(&client, &selector).await?;
+    let id = resolve_user(&client.list_users().await?, &selector)?;
     let user = if enable {
         client.enable_user(&id).await?
     } else {
@@ -214,15 +214,8 @@ async fn set_enabled(
     if ctx.json {
         return print_json(&user);
     }
-    let name = escape_control(&user.username);
-    let changed = before.is_none_or(|listed| listed.enabled != user.enabled);
-    let word = if enable { "enabled" } else { "disabled" };
-    if changed {
-        let verb = if enable { "Enabled" } else { "Disabled" };
-        println!("{verb} user {name}.");
-    } else {
-        println!("User {name} is already {word}. Nothing changed.");
-    }
+    let state = if user.enabled { "enabled" } else { "disabled" };
+    println!("User {} is {state}.", escape_control(&user.username));
     println!("{}", render_user(&user));
     Ok(())
 }
@@ -355,7 +348,7 @@ pub async fn reset(
 }
 
 /// The selector the command's arguments name. Exactly one form must be given.
-fn selector(
+pub(super) fn selector(
     target: Option<String>,
     username: Option<String>,
     id: Option<String>,

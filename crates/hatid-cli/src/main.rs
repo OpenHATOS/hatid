@@ -12,7 +12,7 @@ mod transaction;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use clap::{ArgGroup, Parser, Subcommand};
+use clap::{ArgGroup, Args, Parser, Subcommand};
 use hatid::client::{
     ClientError, FileStore, ScopedKeyringStore, TokenStore, keyring_available, validate_profile,
 };
@@ -55,6 +55,95 @@ enum Command {
     App {
         #[command(subcommand)]
         command: AppCommand,
+    },
+    /// Manage groups and their members. Requires an administrator's sign-in.
+    Group {
+        #[command(subcommand)]
+        command: GroupCommand,
+    },
+}
+
+/// Names a group: its name or group ID as a positional argument, or with `--group-name` or `--group-id`.
+#[derive(Args)]
+struct GroupTarget {
+    /// A group name, or a group ID when no group has that name.
+    group: Option<String>,
+    /// Name the group by name only.
+    #[arg(long = "group-name", value_name = "NAME", conflicts_with_all = ["group", "group_id"])]
+    group_name: Option<String>,
+    /// Name the group by group ID only.
+    #[arg(long = "group-id", value_name = "GROUP_ID", conflicts_with_all = ["group", "group_name"])]
+    group_id: Option<String>,
+}
+
+/// Names a user the way `hatid user show` does: a username or user ID as a positional argument, or with
+/// `--username` or `--id`.
+#[derive(Args)]
+struct MemberTarget {
+    /// A username, or a user ID when no username has that text.
+    user: Option<String>,
+    /// Name the user by username only.
+    #[arg(long, value_name = "USERNAME", conflicts_with_all = ["user", "id"])]
+    username: Option<String>,
+    /// Name the user by user ID only.
+    #[arg(long, value_name = "USER_ID", conflicts_with_all = ["user", "username"])]
+    id: Option<String>,
+}
+
+#[derive(Subcommand)]
+enum GroupCommand {
+    /// List the groups, including the built-in `hatid-admins` group.
+    List,
+    /// Create a group. The name is 1 to 64 characters with no control characters and no leading or trailing
+    /// whitespace, and it must be unused. `hatid-admins` is reserved for the built-in group.
+    Add {
+        /// The group name.
+        name: String,
+    },
+    /// Show one group. Name it by its name or group ID, for example `hatid group show Engineering`, or with
+    /// `--group-name` or `--group-id`.
+    Show {
+        #[command(flatten)]
+        group: GroupTarget,
+    },
+    /// Rename a group, and keep its ID. The built-in group cannot be renamed. Name the group as `show` does.
+    Update {
+        #[command(flatten)]
+        group: GroupTarget,
+        /// The new name, with the same rules as `add`.
+        #[arg(long, value_name = "NAME", required = true)]
+        name: String,
+    },
+    /// Delete a group and its memberships. The users are kept. The built-in group cannot be deleted. Name the
+    /// group as `show` does.
+    Delete {
+        #[command(flatten)]
+        group: GroupTarget,
+    },
+    /// List the members of a group. Name the group as `show` does.
+    Members {
+        #[command(flatten)]
+        group: GroupTarget,
+    },
+    /// Add a user to a group. Adding a member who already belongs changes nothing, and the reply says so. Name
+    /// the group as `show` does, and the user as `hatid user show` does, for example
+    /// `hatid group add-member Engineering carol`. With `--group-name` or `--group-id`, the first positional
+    /// argument is the user, so name the user with `--username` or `--id`. A user with no passkey does not
+    /// count as a usable administrator of the built-in group.
+    AddMember {
+        #[command(flatten)]
+        group: GroupTarget,
+        #[command(flatten)]
+        user: MemberTarget,
+    },
+    /// Remove a user from a group. Removing a user who is not a member changes nothing, and the reply says so.
+    /// The last usable administrator cannot be removed from the built-in group. Name the group and the user as
+    /// `add-member` does.
+    RemoveMember {
+        #[command(flatten)]
+        group: GroupTarget,
+        #[command(flatten)]
+        user: MemberTarget,
     },
 }
 
@@ -491,6 +580,70 @@ async fn run(cli: Cli) -> Result<(), Failure> {
                 },
         } => commands::user::delete(&ctx, target, username, id).await,
         Command::App { command } => run_app(&ctx, command).await,
+        Command::Group { command } => run_group(&ctx, command).await,
+    }
+}
+
+async fn run_group(ctx: &Context, command: GroupCommand) -> Result<(), Failure> {
+    use commands::group;
+    match command {
+        GroupCommand::List => group::list(ctx).await,
+        GroupCommand::Add { name } => group::add(ctx, name).await,
+        GroupCommand::Show {
+            group:
+                GroupTarget {
+                    group,
+                    group_name,
+                    group_id,
+                },
+        } => group::show(ctx, group, group_name, group_id).await,
+        GroupCommand::Update {
+            group:
+                GroupTarget {
+                    group,
+                    group_name,
+                    group_id,
+                },
+            name,
+        } => group::update(ctx, group, group_name, group_id, name).await,
+        GroupCommand::Delete {
+            group:
+                GroupTarget {
+                    group,
+                    group_name,
+                    group_id,
+                },
+        } => group::delete(ctx, group, group_name, group_id).await,
+        GroupCommand::Members {
+            group:
+                GroupTarget {
+                    group,
+                    group_name,
+                    group_id,
+                },
+        } => group::members(ctx, group, group_name, group_id).await,
+        GroupCommand::AddMember { group, user } => {
+            group::add_member(ctx, group_args(group), user_args(user)).await
+        }
+        GroupCommand::RemoveMember { group, user } => {
+            group::remove_member(ctx, group_args(group), user_args(user)).await
+        }
+    }
+}
+
+fn group_args(target: GroupTarget) -> commands::group::GroupArgs {
+    commands::group::GroupArgs {
+        target: target.group,
+        name: target.group_name,
+        id: target.group_id,
+    }
+}
+
+fn user_args(target: MemberTarget) -> commands::group::UserArgs {
+    commands::group::UserArgs {
+        target: target.user,
+        username: target.username,
+        id: target.id,
     }
 }
 

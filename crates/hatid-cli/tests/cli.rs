@@ -3188,6 +3188,12 @@ async fn group_membership_on(
     names.sort();
     assert_eq!(names, ["bob", "carol"]);
 
+    group_removal_on(sandbox, engineering_id, carol_id).await;
+    group_membership_refusals_on(sandbox).await;
+}
+
+/// Removal: the JSON reply, the idempotent status, and the text replies for both members.
+async fn group_removal_on(sandbox: &Sandbox, engineering_id: &str, carol_id: &str) {
     let carol_removed = run(sandbox.command(&[
         "--json",
         "group",
@@ -3229,7 +3235,10 @@ async fn group_membership_on(
         stderr_text(&bob_removed)
     );
     assert!(stdout_text(&bob_removed).starts_with("Removed bob from Platform.\n"));
+}
 
+/// The refusals of a membership change: an unknown user or group, a user or group named twice, and no user.
+async fn group_membership_refusals_on(sandbox: &Sandbox) {
     let unknown_user = run(sandbox.command(&["group", "add-member", "Platform", "nobody"])).await;
     assert_eq!(
         unknown_user.status.code(),
@@ -3251,7 +3260,15 @@ async fn group_membership_on(
         "an unknown user ID",
     );
     assert_api_refusal(
-        &run(sandbox.command(&["group", "add-member", "--group-id", UNKNOWN_GROUP, "bob"])).await,
+        &run(sandbox.command(&[
+            "group",
+            "add-member",
+            "--group-id",
+            UNKNOWN_GROUP,
+            "--username",
+            "bob",
+        ]))
+        .await,
         404,
         "an unknown group ID",
     );
@@ -3294,12 +3311,12 @@ async fn group_delete_on(sandbox: &Sandbox, engineering_id: &str, holder_id: &st
     );
 
     let sales_id = listed_group_id(sandbox, "Sales").await;
-    let carol_in = run(sandbox.command(&["group", "add-member", "Sales", "carol"])).await;
+    let sales_joined = run(sandbox.command(&["group", "add-member", "Sales", "carol"])).await;
     assert_eq!(
-        carol_in.status.code(),
+        sales_joined.status.code(),
         Some(0),
         "{}",
-        stderr_text(&carol_in)
+        stderr_text(&sales_joined)
     );
     let sales = run(sandbox.command(&["group", "delete", "Sales"])).await;
     assert_eq!(sales.status.code(), Some(0), "{}", stderr_text(&sales));
@@ -3352,6 +3369,8 @@ async fn group_last_admin_on(server: &TestServer, sandbox: &Sandbox, bob_id: &st
     let bob: UserId = serde_json::from_value(json!(bob_id)).expect("a user ID");
     let _passkey = enroll_user_passkey(server, bob).await;
 
+    // Read the built-in group's ID before alice leaves it: after that her sign-in no longer lists groups.
+    let admins_id = listed_group_id(sandbox, "hatid-admins").await;
     let removed = run(sandbox.command(&[
         "--json",
         "group",
@@ -3364,7 +3383,7 @@ async fn group_last_admin_on(server: &TestServer, sandbox: &Sandbox, bob_id: &st
     assert_eq!(removed.status.code(), Some(0), "{}", stderr_text(&removed));
     assert_eq!(
         stdout_json(&removed),
-        json!({"group_id": listed_group_id(sandbox, "hatid-admins").await, "user_id": alice_id, "member": false, "changed": true})
+        json!({"group_id": admins_id, "user_id": alice_id, "member": false, "changed": true})
     );
 
     // Alice's sign-in still carries the administrator scope, but the admin API checks current membership.
