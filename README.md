@@ -74,11 +74,12 @@ Every reset link is a secret, like an enrollment link. Send it only to the user 
 
 ### Token lifetimes after a reset
 
-hatid issues access tokens and ID tokens that it does not check against the database, so a reset cannot revoke them early. Their lifetime is 10 minutes, and that is the most a token minted before a reset stays usable:
+hatid's access tokens and ID tokens are signed and last 10 minutes. The server checks an access token against the user's current state only at its own endpoints: the user info endpoint and the admin API. There the user must be enabled, and the token's access generation must equal the user's current generation. A reset does not change the access generation, so the server does not refuse a token minted before a reset while the user stays enabled. A relying party that verifies a token offline, by its signature and expiry, does not consult the server at all. Revoking such tokens before they expire is tracked in issue #16.
 
 - After a reset, the user's sessions and refresh tokens end at once. The user cannot get a new access token by refreshing, and cannot sign in with the old passkey.
-- An access token or ID token minted before the reset still verifies for up to 10 minutes. The user info endpoint reads the user's account, not the passkeys, so such a token still returns the profile until it expires.
-- An administrator's token minted before a reset still reaches the admin API until it expires, since the admin API checks the user and the `hatid-admins` membership, not the passkeys. Revoking such tokens before they expire is tracked in issue #16.
+- An access token minted before the reset stays valid at the user info endpoint and the admin API until its 10-minute expiry, while the user remains enabled and at the same generation. The admin API also requires the `hatid:admin` scope in the token and the user's current `hatid-admins` membership, so a reset does not by itself remove administrator access.
+- An ID token minted before the reset is not checked by the server against the user's state. It stays valid for relying parties that verify it offline until its 10-minute expiry.
+- A token with no access generation claim, which is one issued before generations existed, counts as generation 0. The server accepts it only for a user whose generation is 0.
 
 ## Showing, changing, disabling and deleting users
 
@@ -121,7 +122,7 @@ The last usable administrator cannot be disabled, and the server refuses with 40
 Two different checks apply, and the difference matters for relying parties:
 
 - **Immediately, at the server's own endpoints.** A disabled user cannot start or complete a browser sign-in, get or use an enrollment or reset link, change the account, create or redeem an authorization code, or refresh. The server's admin API and its user info endpoint check the user's current state on every call, so an access token the user already holds is refused there at once.
-- **Offline, at a relying party that verifies the token itself.** An access token and an ID token are signed JWTs that last 10 minutes. A relying party that checks only the signature and the expiry keeps accepting them until they expire. hatid does not check such tokens against the database, so the disable cannot revoke them early. Revoking them before they expire is tracked in issue #16.
+- **Offline, at a relying party that verifies the token itself.** An access token and an ID token are signed JWTs that last 10 minutes. A relying party that checks only the signature and the expiry keeps accepting them until they expire, and that check does not consult the database. The disable therefore cannot revoke them early. Revoking them before they expire is tracked in issue #16. The generation rule above applies only to the server's own endpoints, which is why the server refuses at once while an offline check does not.
 
 The same split applies to a deletion, and to removing a user from a group: the server's own endpoints refuse at once, while an offline check accepts the token until it expires.
 
@@ -140,7 +141,15 @@ hatid group add-member <group> <username or user ID>
 hatid group remove-member <group> <username or user ID>
 ```
 
-A group is named by its name, or by its ID when no group has that name. `--group-name <name>` and `--group-id <group ID>` name one kind each. A positional argument that is one group's name and another group's ID is refused, so it never picks the wrong group. Give `--group-name` or `--group-id` to pick the one you mean. Because the first positional argument is then the group, name the user with `--username` or `--id` in `add-member` and `remove-member`.
+A group is named by its name, or by its ID when no group has that name. `--group-name <name>` and `--group-id <group ID>` name one kind each. A positional argument that is one group's name and another group's ID is refused, so it never picks the wrong group.
+
+In `add-member` and `remove-member` the first positional argument is the group. So when you name the group with `--group-name` or `--group-id`, the user must be named with `--username` or `--id`:
+
+```
+hatid group add-member --group-name Engineering --username carol
+hatid group remove-member --group-id <group ID> --id <user ID>
+hatid group add-member Engineering carol
+```
 
 - **Names.** A group name is 1 to 64 characters, with no control characters and no leading or trailing whitespace. It must be unique within the tenant. A name the rules refuse is 422, and a name another group holds is 409.
 - **Rename.** `update` keeps the group's ID and its members. Only the name changes.
@@ -151,7 +160,11 @@ A group is named by its name, or by its ID when no group has that name. `--group
 
 ### What group changes take effect
 
-A token issued after a membership change carries the groups the user is in at that time, in the `groups` claim of its ID token, its access token and the user info response. The admin API does not rely on the claim: it checks the user's current membership of `hatid-admins` and the user's enabled state on every call. So an administrator removed from `hatid-admins` is refused by the admin API at once, even with a token that still names the group. A relying party that reads the `groups` claim from a token it verifies offline keeps the old claim until that token expires, which is at most 10 minutes.
+The `groups` claim is written only when the token's scope includes `groups`. It goes into the ID token, which also needs `openid`, when the token is issued or refreshed. It goes into the user info response, which reads the user's current groups at each call. The access token has no `groups` claim.
+
+A user removed from `hatid-admins` therefore sees the change in the user info response at once. The user info endpoint keeps answering that user, as long as the user is enabled and the token is at the current generation, because it does not require administrator rights. A relying party that reads the `groups` claim from an ID token it verifies offline keeps the old claim until that token expires, which is at most 10 minutes.
+
+The admin API does not read the claim. On each call it checks that the access token carries `hatid:admin`, that the user is enabled and the token's generation is current, and that the user is a current member of `hatid-admins`. So an administrator removed from `hatid-admins` is refused by the admin API at once, even with an access token that still carries the administrator scope.
 
 ### Scope of this release
 
