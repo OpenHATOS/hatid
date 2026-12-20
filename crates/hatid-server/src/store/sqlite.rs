@@ -43,6 +43,12 @@ impl SqliteStore {
         Self::migrated(pool).await
     }
 
+    /// The pool, so a contract test can hold its only connection while a call waits for one.
+    #[cfg(test)]
+    pub(super) fn pool_for_tests(&self) -> &SqlitePool {
+        &self.pool
+    }
+
     /// Opens a private in-memory database. It uses one connection, because every connection
     /// to `:memory:` would otherwise see its own empty database.
     #[cfg(test)]
@@ -770,19 +776,26 @@ impl Store for SqliteStore {
     ) -> Result<Option<UserRow>, StoreError> {
         let row = sqlx::query(
             "SELECT u.id, u.tenant_id, u.username, u.email, u.email_verified, u.display_name, \
-             u.created_at FROM enrollment_tokens e \
+             u.created_at, e.expires_at FROM enrollment_tokens e \
              JOIN users u ON u.tenant_id = e.tenant_id AND u.id = e.user_id \
              WHERE e.tenant_id = ?1 AND e.token_hash = ?2 AND e.used_at IS NULL \
-             AND e.revoked_at IS NULL AND e.expires_at > ?3 \
+             AND e.revoked_at IS NULL \
              AND NOT EXISTS (SELECT 1 FROM passkeys p \
                  WHERE p.tenant_id = u.tenant_id AND p.user_id = u.id)",
         )
         .bind(tenant.0.to_string())
         .bind(token_hash.as_str())
-        .bind(encode_ts(now()))
         .fetch_optional(&self.pool)
         .await?;
-        Ok(row.as_ref().map(user_from_row).transpose()?)
+        // The clock is read after the query, because the query may have waited for a connection
+        // and a clock read before that wait would be stale.
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        if col_ts(&row, "expires_at")? <= now() {
+            return Ok(None);
+        }
+        Ok(Some(user_from_row(&row)?))
     }
 
     async fn complete_enrollment(

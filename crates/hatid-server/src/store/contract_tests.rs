@@ -3308,6 +3308,96 @@ async fn sqlite_enrollment_expiry_is_rechecked_after_waiting_for_the_write_lock(
     );
 }
 
+/// A link that expires while `peek_enrollment` waits for a pool connection is not returned. The
+/// lookup must read the clock after its query returns, not before it waited.
+#[tokio::test]
+async fn sqlite_peek_refuses_a_link_that_expires_while_waiting_for_a_connection() {
+    let concrete = Arc::new(
+        super::sqlite::SqliteStore::in_memory()
+            .await
+            .expect("open in-memory SQLite"),
+    );
+    let store: DynStore = concrete.clone();
+    let tenant = new_tenant(&store, "default").await;
+    let raw = "held-pool-peek-link";
+    enrollment_expiring_in_one_second(&store, &tenant.id, raw).await;
+
+    // The in-memory pool has one connection, so the lookup must wait for this one.
+    let hold = concrete
+        .pool_for_tests()
+        .acquire()
+        .await
+        .expect("hold the only connection");
+    let task = {
+        let store = store.clone();
+        let tenant_id = tenant.id.clone();
+        let hash = SecretHash::of(raw);
+        tokio::spawn(async move { store.peek_enrollment(&tenant_id, &hash).await })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(1_300)).await;
+    drop(hold);
+
+    let outcome = task.await.expect("join").expect("peek the link");
+    assert!(
+        outcome.is_none(),
+        "a link that expired while the lookup waited for a connection is not returned"
+    );
+}
+
+/// The PostgreSQL counterpart: a table lock held by another connection delays the lookup past the
+/// link's expiry. The lookup must recheck expiry after its query returns.
+#[tokio::test]
+async fn postgres_peek_refuses_a_link_that_expires_while_waiting_for_a_lock() {
+    let Ok(url) = std::env::var("HATID_TEST_POSTGRES_URL") else {
+        eprintln!("skipping PostgreSQL enrollment peek test: HATID_TEST_POSTGRES_URL is not set");
+        return;
+    };
+    let schema = create_postgres_schema(&url).await;
+    let options = PgConnectOptions::from_str(&url)
+        .expect("valid test PostgreSQL URL")
+        .options([("search_path", schema.as_str())]);
+    let app = format!("hatid-peek-lock-{}", Uuid::new_v4().simple());
+    let store: DynStore = Arc::new(
+        super::postgres::PgStore::connect_with(options.clone().application_name(&app))
+            .await
+            .expect("open PostgreSQL store"),
+    );
+    let tenant = new_tenant(&store, "default").await;
+    let raw = "held-peek-lock-link";
+    enrollment_expiring_in_one_second(&store, &tenant.id, raw).await;
+
+    let mut rival = PgConnection::connect_with(&options)
+        .await
+        .expect("rival connection");
+    let mut observer = PgConnection::connect_with(&options)
+        .await
+        .expect("observer connection");
+    let mut rival_tx = rival.begin().await.expect("begin rival transaction");
+    sqlx::query("LOCK TABLE enrollment_tokens IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *rival_tx)
+        .await
+        .expect("rival locks the enrollment table");
+
+    let task = {
+        let store = store.clone();
+        let tenant_id = tenant.id.clone();
+        let hash = SecretHash::of(raw);
+        tokio::spawn(async move { store.peek_enrollment(&tenant_id, &hash).await })
+    };
+    wait_for_lock_waiters(&mut observer, &app, 1).await;
+    tokio::time::sleep(std::time::Duration::from_millis(1_300)).await;
+    rival_tx
+        .commit()
+        .await
+        .expect("release the enrollment table");
+
+    let outcome = task.await.expect("join").expect("peek the link");
+    assert!(
+        outcome.is_none(),
+        "a link that expired while the lookup waited for a lock is not returned"
+    );
+}
+
 /// A second connection that takes the write lock without waiting. If a store call left its
 /// transaction open, this fails at once instead of waiting out the busy timeout.
 async fn assert_write_lock_is_free(url: &str) {

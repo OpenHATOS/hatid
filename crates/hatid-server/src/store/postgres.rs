@@ -644,19 +644,27 @@ impl Store for PgStore {
     ) -> Result<Option<UserRow>, StoreError> {
         let row = sqlx::query(
             "SELECT u.id, u.tenant_id, u.username, u.email, u.email_verified, u.display_name, \
-             u.created_at FROM enrollment_tokens e \
+             u.created_at, e.expires_at FROM enrollment_tokens e \
              JOIN users u ON u.tenant_id = e.tenant_id AND u.id = e.user_id \
              WHERE e.tenant_id = $1 AND e.token_hash = $2 AND e.used_at IS NULL \
-             AND e.revoked_at IS NULL AND e.expires_at > $3 \
+             AND e.revoked_at IS NULL \
              AND NOT EXISTS (SELECT 1 FROM passkeys p \
                  WHERE p.tenant_id = u.tenant_id AND p.user_id = u.id)",
         )
         .bind(tenant.0)
         .bind(token_hash.as_str())
-        .bind(now())
         .fetch_optional(&self.pool)
         .await?;
-        Ok(row.as_ref().map(user_from_row).transpose()?)
+        // The clock is read after the query, because the query may have waited for a connection or
+        // a lock and a clock read before that wait would be stale.
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let expires_at: OffsetDateTime = row.try_get("expires_at")?;
+        if expires_at <= now() {
+            return Ok(None);
+        }
+        Ok(Some(user_from_row(&row)?))
     }
 
     async fn complete_enrollment(
