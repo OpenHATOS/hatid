@@ -46,7 +46,7 @@ url = { version = "2", features = ["serde"] }
 # Database and store
 async-trait = "0.1"
 sha2 = "0.10"
-sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite", "postgres", "migrate", "uuid", "time", "tls-rustls-ring-webpki"] }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite", "postgres", "migrate", "uuid", "time", "tls-rustls-aws-lc-rs"] }
 # Keys, sealing and tokens
 subtle = "2"
 aes-gcm = "0.11"

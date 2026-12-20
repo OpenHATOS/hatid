@@ -686,6 +686,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn verify_ca_accepts_a_trusted_ca_whatever_the_host_name() {
+        let (Some(url), Some(ca)) = (
+            env_value("HATID_TEST_POSTGRES_TLS_URL"),
+            env_value("HATID_TEST_POSTGRES_TLS_CA"),
+        ) else {
+            return;
+        };
+        // verify-ca checks the chain only: the name the certificate does not cover is accepted.
+        let options = options(&format!(
+            "{url}?sslmode=verify-ca&host=hatid-mismatch.test&hostaddr=127.0.0.1"
+        ))
+        .ssl_root_cert(&ca);
+        let mut conn = PgConnection::connect_with(&options)
+            .await
+            .expect("verify-ca with a trusted CA must connect");
+        assert!(session_uses_tls(&mut conn).await);
+    }
+
+    #[tokio::test]
+    async fn verify_ca_refuses_an_untrusted_ca() {
+        let (Some(url), Some(wrong_ca)) = (
+            env_value("HATID_TEST_POSTGRES_TLS_URL"),
+            env_value("HATID_TEST_POSTGRES_TLS_WRONG_CA"),
+        ) else {
+            return;
+        };
+        let options = options(&format!("{url}?sslmode=verify-ca")).ssl_root_cert(&wrong_ca);
+        let err = PgConnection::connect_with(&options)
+            .await
+            .expect_err("verify-ca must refuse a certificate from an untrusted CA");
+        assert!(
+            err.to_string().contains("invalid peer certificate"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
     async fn verify_full_does_not_fall_back_to_cleartext() {
         let Some(url) = env_value("HATID_TEST_POSTGRES_PLAIN_URL") else {
             return;
