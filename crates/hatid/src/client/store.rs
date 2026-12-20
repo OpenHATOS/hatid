@@ -26,8 +26,12 @@
 //! through that handle and never through the path again, so a directory replaced after the check
 //! is not followed. A missing directory is created `0700` (whatever the umask) inside a parent that
 //! is owned by the current user and closed to group and others, and is refused otherwise. Files are
-//! written `0600`. An existing parent is opened by path and not checked unless something must be
-//! created in it. Other platforms have no equivalent
+//! written `0600`. Owner-only modes are read back from the open handle, not trusted from the chmod
+//! call: a directory that does not read back `0700`, or a file that does not read back `0600`
+//! before its secret is written, is refused with [`ClientError::OwnerOnlyNotEnforced`]. That is how
+//! FAT and exFAT mounts, which report fixed modes and ignore chmod, are caught. An existing parent
+//! is opened by path and not checked unless something must be created in it. Other platforms have
+//! no equivalent
 //! that this crate can set, so [`FileStore::save`] returns [`ClientError::PermissionsUnavailable`]
 //! there, rather than writing a file that inherits the directory's access list. Loading and
 //! deleting still work.
@@ -280,6 +284,87 @@ impl TokenStore for FileStore {
     }
 }
 
+/// Asks the file system to give the open entry `mode`. The request is not proof that it was
+/// granted: a file system that synthesizes modes may accept it and change nothing, so callers read
+/// the mode back with [`reported_mode`] before relying on it.
+#[cfg(unix)]
+fn request_mode(entry: &impl std::os::fd::AsFd, mode: rustix::fs::Mode) -> std::io::Result<()> {
+    #[cfg(test)]
+    if test_faults::synthetic_mode(entry)?.is_some() {
+        return Ok(());
+    }
+    rustix::fs::fchmod(entry, mode).map_err(std::io::Error::from)
+}
+
+/// The permission bits the file system reports for the open entry.
+#[cfg(unix)]
+fn reported_mode(entry: &impl std::os::fd::AsFd) -> std::io::Result<rustix::fs::RawMode> {
+    #[cfg(test)]
+    if let Some(mode) = test_faults::synthetic_mode(entry)? {
+        return Ok(mode);
+    }
+    let stat = rustix::fs::fstat(entry).map_err(std::io::Error::from)?;
+    Ok(stat.st_mode & 0o7777)
+}
+
+/// Test fault injection: a file system whose reported modes are fixed, as FAT and exFAT mounts
+/// report them. While a [`test_faults::synthesize`] guard lives, entries of that kind report the
+/// given mode and ignore chmod requests.
+#[cfg(all(test, unix))]
+mod test_faults {
+    use rustix::fs::{FileType, RawMode, fstat};
+    use std::cell::Cell;
+    use std::os::fd::AsFd;
+    use std::thread::LocalKey;
+
+    thread_local! {
+        static SYNTHETIC_DIR: Cell<Option<RawMode>> = const { Cell::new(None) };
+        static SYNTHETIC_FILE: Cell<Option<RawMode>> = const { Cell::new(None) };
+        static SECRET_WRITES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Clears the synthetic modes when dropped.
+    pub struct Synthetic;
+
+    /// Makes directories report `dir` and files report `file` (`None` leaves that kind alone). Also
+    /// starts the secret-write count from zero.
+    pub fn synthesize(dir: Option<RawMode>, file: Option<RawMode>) -> Synthetic {
+        SYNTHETIC_DIR.with(|cell| cell.set(dir));
+        SYNTHETIC_FILE.with(|cell| cell.set(file));
+        SECRET_WRITES.with(|cell| cell.set(0));
+        Synthetic
+    }
+
+    /// Records one attempt to write secret bytes into a token file.
+    pub fn note_secret_write() {
+        SECRET_WRITES.with(|cell| cell.set(cell.get() + 1));
+    }
+
+    /// How many secret writes were attempted since the last [`synthesize`].
+    pub fn secret_writes() -> usize {
+        SECRET_WRITES.with(Cell::get)
+    }
+
+    impl Drop for Synthetic {
+        fn drop(&mut self) {
+            SYNTHETIC_DIR.with(|cell| cell.set(None));
+            SYNTHETIC_FILE.with(|cell| cell.set(None));
+        }
+    }
+
+    /// The synthetic mode for `entry`'s kind, if one is set.
+    pub fn synthetic_mode(entry: &impl AsFd) -> std::io::Result<Option<RawMode>> {
+        let stat = fstat(entry).map_err(std::io::Error::from)?;
+        let cell: &LocalKey<Cell<Option<RawMode>>> =
+            if FileType::from_raw_mode(stat.st_mode).is_dir() {
+                &SYNTHETIC_DIR
+            } else {
+                &SYNTHETIC_FILE
+            };
+        Ok(cell.with(Cell::get))
+    }
+}
+
 /// A token directory, opened and checked through a handle.
 ///
 /// Each operation opens the directory afresh with [`TokenDir::open`], and then does everything
@@ -320,13 +405,18 @@ impl TokenDir {
         Ok(Some(dir))
     }
 
-    /// Sets the open, already checked directory to `0700` if it is any other mode. A privileged
-    /// process can open a directory whatever its mode, so the mode is never assumed from the open.
+    /// Sets the open, already checked directory to `0700` if it is any other mode, then reads the
+    /// mode back. A privileged process can open a directory whatever its mode, so the mode is never
+    /// assumed from the open. A file system that ignores the request (FAT, exFAT) is refused.
     fn make_owner_only(&self) -> Result<(), ClientError> {
-        use rustix::fs::{Mode, fchmod, fstat};
-        let stat = fstat(&self.fd).map_err(std::io::Error::from)?;
-        if stat.st_mode & 0o7777 != 0o700 {
-            fchmod(&self.fd, Mode::RWXU).map_err(std::io::Error::from)?;
+        use rustix::fs::Mode;
+        if reported_mode(&self.fd)? != 0o700 {
+            request_mode(&self.fd, Mode::RWXU)?;
+        }
+        if reported_mode(&self.fd)? != 0o700 {
+            return Err(ClientError::OwnerOnlyNotEnforced {
+                path: self.path.clone(),
+            });
         }
         Ok(())
     }
@@ -372,7 +462,7 @@ impl TokenDir {
         target: &std::ffi::OsStr,
         bytes: &[u8],
     ) -> Result<(), ClientError> {
-        use rustix::fs::{AtFlags, Mode, OFlags, fchmod, openat, renameat, unlinkat};
+        use rustix::fs::{AtFlags, Mode, OFlags, openat, renameat, unlinkat};
         use std::io::Write as _;
         let owner_only = Mode::RUSR | Mode::WUSR;
         let flags =
@@ -381,16 +471,26 @@ impl TokenDir {
 
         // This call created `temp`, so it is the only one that may remove it.
         let mut file = fs::File::from(fd);
-        let written: std::io::Result<()> = (|| {
-            fchmod(&file, owner_only).map_err(std::io::Error::from)?;
+        let written: Result<(), ClientError> = (|| -> Result<(), ClientError> {
+            request_mode(&file, owner_only)?;
+            // Read the mode back before any secret is written: a file system that ignores chmod
+            // (FAT, exFAT) reports its fixed mode here and the file is never filled.
+            if reported_mode(&file)? != 0o600 {
+                return Err(ClientError::OwnerOnlyNotEnforced {
+                    path: self.path.clone(),
+                });
+            }
+            #[cfg(test)]
+            test_faults::note_secret_write();
             file.write_all(bytes)?;
             file.sync_all()?;
-            renameat(&self.fd, temp, &self.fd, target).map_err(std::io::Error::from)
+            renameat(&self.fd, temp, &self.fd, target).map_err(std::io::Error::from)?;
+            Ok(())
         })();
         drop(file);
         if let Err(err) = written {
             let _ = unlinkat(&self.fd, temp, AtFlags::empty());
-            return Err(err.into());
+            return Err(err);
         }
         Ok(())
     }
@@ -1181,6 +1281,77 @@ mod tests {
             "someone else's file"
         );
         assert!(!dir.join("work.json").exists(), "nothing was saved");
+    }
+
+    /// A FAT or exFAT mount reports `0755` for every directory and `0644` for every file and ignores
+    /// chmod. Its directory must be refused before anything is written there.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_that_keeps_no_owner_only_mode_is_refused_before_writing() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let dir = root.path().join("tokens");
+        owner_only_dir(&dir);
+        let _mount = test_faults::synthesize(Some(0o755), None);
+
+        let err = FileStore::new(&dir)
+            .save("work", &sample())
+            .expect_err("a directory that is not owner-only is refused");
+        assert!(
+            matches!(err, ClientError::OwnerOnlyNotEnforced { .. }),
+            "{err:?}"
+        );
+        assert!(
+            fs::read_dir(&dir).expect("list").next().is_none(),
+            "nothing was written"
+        );
+        assert_eq!(
+            test_faults::secret_writes(),
+            0,
+            "no secret bytes were written"
+        );
+    }
+
+    /// On the same mount, a token file must not be written: its mode reads back `0644`, so the save
+    /// fails, leaves no temporary file, and keeps the token set saved earlier on a real file system.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_keeps_no_owner_only_mode_is_refused_and_the_old_token_is_kept() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let dir = root.path().join("tokens");
+        owner_only_dir(&dir);
+        let store = FileStore::new(&dir);
+        store
+            .save("work", &sample())
+            .expect("the first save works on a real file system");
+
+        let mut rotated = sample();
+        rotated.access_token = "at-rotated".to_owned();
+        {
+            let _mount = test_faults::synthesize(None, Some(0o644));
+            let err = store
+                .save("work", &rotated)
+                .expect_err("a file that is not owner-only is refused");
+            assert!(
+                matches!(err, ClientError::OwnerOnlyNotEnforced { .. }),
+                "{err:?}"
+            );
+            assert_eq!(
+                test_faults::secret_writes(),
+                0,
+                "no secret bytes were written"
+            );
+        }
+
+        assert_eq!(
+            store.load("work").expect("load"),
+            Some(sample()),
+            "the earlier token set is kept"
+        );
+        let names: Vec<_> = fs::read_dir(&dir)
+            .expect("list")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect();
+        assert_eq!(names, ["work.json"], "no temporary file is left behind");
     }
 
     #[test]
