@@ -2,7 +2,9 @@
 
 use comfy_table::Table;
 use hatid::UserId;
-use hatid::admin::{CreateUserRequest, User};
+use hatid::admin::{CreateUserRequest, UpdateUserRequest, User};
+use hatid::client::AdminClient;
+use serde::Serialize;
 use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 
@@ -29,12 +31,22 @@ pub async fn list(ctx: &Context) -> Result<(), Failure> {
 #[must_use]
 pub fn render_users(users: &[User]) -> String {
     let mut table = Table::new();
-    table.set_header(["username", "email", "display name", "admin", "created"]);
+    table.set_header([
+        "username",
+        "email",
+        "email verified",
+        "display name",
+        "admin",
+        "enabled",
+        "created",
+    ]);
     for user in users {
         let username = escape_control(&user.username);
         let email = escape_control(user.email.as_deref().unwrap_or("-"));
+        let verified = yes_no(user.email_verified);
         let display_name = escape_control(user.display_name.as_deref().unwrap_or("-"));
-        let admin = if user.is_admin { "yes" } else { "no" };
+        let admin = yes_no(user.is_admin);
+        let enabled = yes_no(user.enabled);
         let created = user
             .created_at
             .format(&Rfc3339)
@@ -42,12 +54,218 @@ pub fn render_users(users: &[User]) -> String {
         table.add_row([
             username.as_str(),
             email.as_str(),
+            verified,
             display_name.as_str(),
             admin,
+            enabled,
             created.as_str(),
         ]);
     }
     table.to_string()
+}
+
+fn yes_no(flag: bool) -> &'static str {
+    if flag { "yes" } else { "no" }
+}
+
+/// One user as labelled lines, for `show` and for the reply to a change. Every value from the server is
+/// escaped, and an absent field reads `-`.
+#[must_use]
+pub fn render_user(user: &User) -> String {
+    let created = user
+        .created_at
+        .format(&Rfc3339)
+        .unwrap_or_else(|_| user.created_at.to_string());
+    [
+        format!("Username: {}", escape_control(&user.username)),
+        format!("ID: {}", escape_control(&user.id.to_string())),
+        format!(
+            "Display name: {}",
+            escape_control(user.display_name.as_deref().unwrap_or("-"))
+        ),
+        format!(
+            "Email: {}",
+            escape_control(user.email.as_deref().unwrap_or("-"))
+        ),
+        format!("Email verified: {}", yes_no(user.email_verified)),
+        format!("Enabled: {}", yes_no(user.enabled)),
+        format!("Admin: {}", yes_no(user.is_admin)),
+        format!("Created: {}", escape_control(&created)),
+    ]
+    .join("\n")
+}
+
+/// `hatid user show`: one user, as labelled lines, or as the user JSON.
+pub async fn show(
+    ctx: &Context,
+    target: Option<String>,
+    username: Option<String>,
+    id: Option<String>,
+) -> Result<(), Failure> {
+    let selector = selector(target, username, id)?;
+    let client = admin_client(ctx).await?;
+    let (id, _) = named(&client, &selector).await?;
+    let user = client.show_user(&id).await?;
+    if ctx.json {
+        return print_json(&user);
+    }
+    println!("{}", render_user(&user));
+    Ok(())
+}
+
+/// The fields `hatid user update` changes, as its flags name them. A field no flag names stays as it is.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag is one switch of the command line, carried here from the parser"
+)]
+pub struct Changes {
+    pub new_username: Option<String>,
+    pub email: Option<String>,
+    pub clear_email: bool,
+    pub name: Option<String>,
+    pub clear_name: bool,
+    pub verify_email: bool,
+    pub unverify_email: bool,
+}
+
+/// The patch for `hatid user update`. A flag that names no field leaves it out, so the server keeps it. A
+/// `--clear-*` flag sends an explicit null, and the verification flags are sent only when one is given.
+/// Clap refuses the pairs that conflict, so a field is never named twice.
+#[must_use]
+pub fn update_request(changes: &Changes) -> UpdateUserRequest {
+    UpdateUserRequest {
+        username: changes.new_username.clone(),
+        display_name: if changes.clear_name {
+            Some(None)
+        } else {
+            changes.name.clone().map(Some)
+        },
+        email: if changes.clear_email {
+            Some(None)
+        } else {
+            changes.email.clone().map(Some)
+        },
+        email_verified: match (changes.verify_email, changes.unverify_email) {
+            (true, _) => Some(true),
+            (_, true) => Some(false),
+            (false, false) => None,
+        },
+    }
+}
+
+/// `hatid user update`: changes the fields the flags name, and prints the user as it now is.
+pub async fn update(
+    ctx: &Context,
+    target: Option<String>,
+    username: Option<String>,
+    id: Option<String>,
+    changes: Changes,
+) -> Result<(), Failure> {
+    let selector = selector(target, username, id)?;
+    let client = admin_client(ctx).await?;
+    let (id, _) = named(&client, &selector).await?;
+    let user = client.update_user(&id, &update_request(&changes)).await?;
+    if ctx.json {
+        return print_json(&user);
+    }
+    println!("Updated user {}.", escape_control(&user.username));
+    println!("{}", render_user(&user));
+    Ok(())
+}
+
+/// `hatid user disable`. Disabling a disabled user changes nothing, and the output says so.
+pub async fn disable(
+    ctx: &Context,
+    target: Option<String>,
+    username: Option<String>,
+    id: Option<String>,
+) -> Result<(), Failure> {
+    set_enabled(ctx, target, username, id, false).await
+}
+
+/// `hatid user enable`. Enabling an enabled user changes nothing, and the output says so.
+pub async fn enable(
+    ctx: &Context,
+    target: Option<String>,
+    username: Option<String>,
+    id: Option<String>,
+) -> Result<(), Failure> {
+    set_enabled(ctx, target, username, id, true).await
+}
+
+/// Enables or disables the user a selector names. The state the listing showed decides whether the
+/// call changed anything, so a repeated call is reported as unchanged.
+async fn set_enabled(
+    ctx: &Context,
+    target: Option<String>,
+    username: Option<String>,
+    id: Option<String>,
+    enable: bool,
+) -> Result<(), Failure> {
+    let selector = selector(target, username, id)?;
+    let client = admin_client(ctx).await?;
+    let (id, before) = named(&client, &selector).await?;
+    let user = if enable {
+        client.enable_user(&id).await?
+    } else {
+        client.disable_user(&id).await?
+    };
+    if ctx.json {
+        return print_json(&user);
+    }
+    let name = escape_control(&user.username);
+    let changed = before.is_none_or(|listed| listed.enabled != user.enabled);
+    let word = if enable { "enabled" } else { "disabled" };
+    if changed {
+        let verb = if enable { "Enabled" } else { "Disabled" };
+        println!("{verb} user {name}.");
+    } else {
+        println!("User {name} is already {word}. Nothing changed.");
+    }
+    println!("{}", render_user(&user));
+    Ok(())
+}
+
+/// The JSON reply to a delete. The server answers 204, so the reply is built from the selected user.
+#[derive(Serialize)]
+struct Deleted {
+    id: String,
+    deleted: bool,
+}
+
+/// `hatid user delete`: removes the user and what depends on it. The audit trail is kept.
+pub async fn delete(
+    ctx: &Context,
+    target: Option<String>,
+    username: Option<String>,
+    id: Option<String>,
+) -> Result<(), Failure> {
+    let selector = selector(target, username, id)?;
+    let client = admin_client(ctx).await?;
+    let (id, before) = named(&client, &selector).await?;
+    client.delete_user(&id).await?;
+    if ctx.json {
+        return print_json(&Deleted {
+            id: id.to_string(),
+            deleted: true,
+        });
+    }
+    let name = before.map_or_else(|| id.to_string(), |listed| listed.username);
+    println!("Deleted user {}.", escape_control(&name));
+    Ok(())
+}
+
+/// The ID a selector names, with the user as the listing showed it. The listing is `None` for an ID that no
+/// listed user has, and the server then decides.
+async fn named(
+    client: &AdminClient,
+    selector: &Selector,
+) -> Result<(UserId, Option<User>), Failure> {
+    let users = client.list_users().await?;
+    let id = resolve_user(&users, selector)?;
+    let listed = users.into_iter().find(|user| user.id == id);
+    Ok((id, listed))
 }
 
 pub async fn add(
@@ -309,6 +527,39 @@ mod tests {
             panic!("a usage error");
         };
         assert!(message.contains("no user named nobody"), "{message}");
+    }
+
+    #[test]
+    fn an_update_sends_only_the_fields_its_flags_name() {
+        let none = update_request(&Changes::default());
+        assert_eq!(
+            serde_json::to_value(&none).expect("serialize"),
+            serde_json::json!({}),
+            "no flag names a field, so the body is empty"
+        );
+
+        let cleared = update_request(&Changes {
+            clear_email: true,
+            clear_name: true,
+            unverify_email: true,
+            ..Changes::default()
+        });
+        assert_eq!(cleared.email, Some(None));
+        assert_eq!(cleared.display_name, Some(None));
+        assert_eq!(cleared.email_verified, Some(false));
+        assert_eq!(cleared.username, None);
+
+        let set = update_request(&Changes {
+            new_username: Some("bobby".to_owned()),
+            email: Some("b@example.test".to_owned()),
+            name: Some("Bobby".to_owned()),
+            verify_email: true,
+            ..Changes::default()
+        });
+        assert_eq!(set.username.as_deref(), Some("bobby"));
+        assert_eq!(set.email, Some(Some("b@example.test".to_owned())));
+        assert_eq!(set.display_name, Some(Some("Bobby".to_owned())));
+        assert_eq!(set.email_verified, Some(true));
     }
 
     #[test]

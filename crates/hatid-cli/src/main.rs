@@ -181,6 +181,97 @@ enum UserCommand {
         #[arg(long, value_name = "USER_ID", conflicts_with_all = ["target", "username"])]
         id: Option<String>,
     },
+    /// Show one user: the username, the address and whether it is verified, the display name, whether the
+    /// user is enabled, and whether the user is an administrator. Name the user by username or user ID, for
+    /// example `hatid user show carol`, or with `--username` or `--id`.
+    Show {
+        /// A username, or a user ID when no username has that text.
+        target: Option<String>,
+        /// Name the user by username only.
+        #[arg(long, value_name = "USERNAME", conflicts_with_all = ["target", "id"])]
+        username: Option<String>,
+        /// Name the user by user ID only.
+        #[arg(long, value_name = "USER_ID", conflicts_with_all = ["target", "username"])]
+        id: Option<String>,
+    },
+    /// Change the fields you name, and keep the rest. `--clear-email` and `--clear-name` remove a field.
+    /// A new address is verified unless `--unverify-email` says otherwise. Removing the address also
+    /// unverifies it, and `--verify-email` with `--clear-email` is refused. Name the user as `show` does.
+    #[command(group(
+        ArgGroup::new("change")
+            .required(true)
+            .multiple(true)
+            .args(["new_username", "email", "clear_email", "name", "clear_name", "verify_email", "unverify_email"])
+    ))]
+    Update {
+        /// A username, or a user ID when no username has that text.
+        target: Option<String>,
+        /// Name the user by username only.
+        #[arg(long, value_name = "USERNAME", conflicts_with_all = ["target", "id"])]
+        username: Option<String>,
+        /// Name the user by user ID only.
+        #[arg(long, value_name = "USER_ID", conflicts_with_all = ["target", "username"])]
+        id: Option<String>,
+        /// A new login name for the user.
+        #[arg(long = "new-username", value_name = "NAME")]
+        new_username: Option<String>,
+        /// A new email address. It is verified unless `--unverify-email` is given, and an unchanged address keeps
+        /// its state.
+        #[arg(long, value_name = "ADDRESS", conflicts_with = "clear_email")]
+        email: Option<String>,
+        /// Remove the email address. A removed address is not verified.
+        #[arg(long, conflicts_with = "email")]
+        clear_email: bool,
+        /// A new display name.
+        #[arg(long, value_name = "NAME", conflicts_with = "clear_name")]
+        name: Option<String>,
+        /// Remove the display name.
+        #[arg(long, conflicts_with = "name")]
+        clear_name: bool,
+        /// Mark the email address as verified.
+        #[arg(long, conflicts_with = "unverify_email")]
+        verify_email: bool,
+        /// Mark the email address as not verified.
+        #[arg(long, conflicts_with = "verify_email")]
+        unverify_email: bool,
+    },
+    /// Disable a user. The user's sessions, codes, refresh tokens and links end at once, and the user cannot
+    /// sign in until enabled. The last usable administrator cannot be disabled. Name the user as `show` does.
+    Disable {
+        /// A username, or a user ID when no username has that text.
+        target: Option<String>,
+        /// Name the user by username only.
+        #[arg(long, value_name = "USERNAME", conflicts_with_all = ["target", "id"])]
+        username: Option<String>,
+        /// Name the user by user ID only.
+        #[arg(long, value_name = "USER_ID", conflicts_with_all = ["target", "username"])]
+        id: Option<String>,
+    },
+    /// Enable a user again. Sign-in is restored, but no session, code, refresh token or link that the
+    /// disable ended comes back. Name the user as `show` does.
+    Enable {
+        /// A username, or a user ID when no username has that text.
+        target: Option<String>,
+        /// Name the user by username only.
+        #[arg(long, value_name = "USERNAME", conflicts_with_all = ["target", "id"])]
+        username: Option<String>,
+        /// Name the user by user ID only.
+        #[arg(long, value_name = "USER_ID", conflicts_with_all = ["target", "username"])]
+        id: Option<String>,
+    },
+    /// Delete a user, with the passkeys, sessions, codes, refresh tokens, links and group memberships that
+    /// depend on it. The audit trail is kept. The last usable administrator cannot be deleted. Name the
+    /// user as `show` does.
+    Delete {
+        /// A username, or a user ID when no username has that text.
+        target: Option<String>,
+        /// Name the user by username only.
+        #[arg(long, value_name = "USERNAME", conflicts_with_all = ["target", "id"])]
+        username: Option<String>,
+        /// Name the user by user ID only.
+        #[arg(long, value_name = "USER_ID", conflicts_with_all = ["target", "username"])]
+        id: Option<String>,
+    },
 }
 
 /// Why a command stopped. `NotSignedIn` exits 2, and `Error` exits 1.
@@ -341,6 +432,64 @@ async fn run(cli: Cli) -> Result<(), Failure> {
                     id,
                 },
         } => commands::user::reset(&ctx, target, username, id).await,
+        Command::User {
+            command:
+                UserCommand::Show {
+                    target,
+                    username,
+                    id,
+                },
+        } => commands::user::show(&ctx, target, username, id).await,
+        Command::User {
+            command:
+                UserCommand::Update {
+                    target,
+                    username,
+                    id,
+                    new_username,
+                    email,
+                    clear_email,
+                    name,
+                    clear_name,
+                    verify_email,
+                    unverify_email,
+                },
+        } => {
+            let changes = commands::user::Changes {
+                new_username,
+                email,
+                clear_email,
+                name,
+                clear_name,
+                verify_email,
+                unverify_email,
+            };
+            commands::user::update(&ctx, target, username, id, changes).await
+        }
+        Command::User {
+            command:
+                UserCommand::Disable {
+                    target,
+                    username,
+                    id,
+                },
+        } => commands::user::disable(&ctx, target, username, id).await,
+        Command::User {
+            command:
+                UserCommand::Enable {
+                    target,
+                    username,
+                    id,
+                },
+        } => commands::user::enable(&ctx, target, username, id).await,
+        Command::User {
+            command:
+                UserCommand::Delete {
+                    target,
+                    username,
+                    id,
+                },
+        } => commands::user::delete(&ctx, target, username, id).await,
         Command::App { command } => run_app(&ctx, command).await,
     }
 }
