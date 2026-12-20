@@ -197,9 +197,13 @@ Server-only logic (storage, crypto key management, flows, templates) stays in
   (run locally against the same database) mints a fresh one.
 - **Issuer and passkeys.** Passkeys are bound to the issuer's host. The setup
   page shows the issuer prominently and warns when it is `localhost` but the
-  page was opened from another host. Once the first passkey exists the issuer
-  is locked; `hatid-server change-issuer` changes it and marks every passkey
-  for re-enrolment (users fall back to admin-issued reset links).
+  page was opened from another host. The first start fixes the issuer that
+  the default tenant stores in the database. Every later start must configure
+  the same issuer: a differing one is refused before any write, so no key,
+  setup token or issuer change happens. The first passkey still sets
+  `issuer_locked`, which marks first setup apart from recovery. Changing the
+  issuer of an existing database is a pending explicit migration (issue #27),
+  not part of ordinary startup.
   *(Builder's call.)*
 - This removes the chicken-and-egg problem: the CLI can only sign in once an
   admin exists, and the setup link is how the first admin comes to exist.

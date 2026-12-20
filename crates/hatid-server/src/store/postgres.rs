@@ -501,20 +501,6 @@ impl Store for PgStore {
         Ok(())
     }
 
-    async fn set_issuer_if_unlocked(
-        &self,
-        tenant: &TenantId,
-        issuer: &str,
-    ) -> Result<bool, StoreError> {
-        let result =
-            sqlx::query("UPDATE tenants SET issuer = $1 WHERE id = $2 AND issuer_locked = FALSE")
-                .bind(issuer)
-                .bind(tenant.0)
-                .execute(&self.pool)
-                .await?;
-        Ok(result.rows_affected() == 1)
-    }
-
     async fn lock_issuer(&self, tenant: &TenantId) -> Result<(), StoreError> {
         sqlx::query("UPDATE tenants SET issuer_locked = TRUE WHERE id = $1")
             .bind(tenant.0)

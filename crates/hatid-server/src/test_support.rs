@@ -178,6 +178,44 @@ async fn postgres_schema_url(base: &str) -> (String, String) {
     (url.into(), schema)
 }
 
+/// A database for a startup test. Dropping it drops its PostgreSQL schema, so a test can open the
+/// same database more than once and clean it up at the end.
+pub struct TestDatabase {
+    /// The database URL to put in the configuration.
+    pub url: String,
+    schema: Option<PostgresSchema>,
+}
+
+impl Drop for TestDatabase {
+    fn drop(&mut self) {
+        if let Some(schema) = self.schema.take() {
+            schema.drop_best_effort();
+        }
+    }
+}
+
+/// A fresh database on `backend`: a SQLite file under `data_dir`, or a new PostgreSQL schema.
+/// Returns `None` for [`Backend::Postgres`] when `HATID_TEST_POSTGRES_URL` is unset.
+pub async fn test_database(backend: Backend, data_dir: &std::path::Path) -> Option<TestDatabase> {
+    match backend {
+        Backend::Sqlite => Some(TestDatabase {
+            url: format!("sqlite://{}/hatid.db?mode=rwc", data_dir.display()),
+            schema: None,
+        }),
+        Backend::Postgres => {
+            let base = std::env::var("HATID_TEST_POSTGRES_URL").ok()?;
+            let (url, name) = postgres_schema_url(&base).await;
+            Some(TestDatabase {
+                url,
+                schema: Some(PostgresSchema {
+                    admin_url: base,
+                    name,
+                }),
+            })
+        }
+    }
+}
+
 /// The token from the server's setup link.
 pub fn setup_token(server: &TestServer) -> String {
     let link = server
