@@ -6910,6 +6910,21 @@ async fn listed(
         .expect("list sessions")
 }
 
+/// The public ID of the session that `current_raw` names, as the list marks it current.
+async fn current_session_of(
+    store: &DynStore,
+    tenant: &TenantId,
+    user: &UserId,
+    current_raw: &str,
+) -> Uuid {
+    listed(store, tenant, user, current_raw)
+        .await
+        .into_iter()
+        .find(|session| session.current)
+        .expect("the cookie's session is listed as current")
+        .public_id
+}
+
 /// The public ID of the one listed session that is not `current_raw`.
 async fn other_public_id(
     store: &DynStore,
@@ -19846,22 +19861,22 @@ async fn admin_authority_session_must_be_live_and_its_own(store: DynStore) {
         .create_session(session_row(&tenant, &carol, "cookie-carol"))
         .await
         .expect("carol session");
-    let root_sid = listed(&store, &tenant, &root, "cookie-root")
-        .await
-        .remove(0)
-        .public_id;
-    let carol_sid = listed(&store, &tenant, &carol, "cookie-carol")
-        .await
-        .remove(0)
-        .public_id;
+    let root_sid = current_session_of(&store, &tenant, &root, "cookie-root").await;
+    let carol_sid = current_session_of(&store, &tenant, &carol, "cookie-carol").await;
     let mut short = session_row(&tenant, &root, "cookie-short");
     short.expires_at = now() + Duration::seconds(3);
+    let short_expires = short.expires_at;
     store.create_session(short).await.expect("short session");
-    let short_sid = listed(&store, &tenant, &root, "cookie-short")
-        .await
-        .remove(0)
-        .public_id;
+    let short_sid = current_session_of(&store, &tenant, &root, "cookie-short").await;
+    assert!(
+        root_sid != carol_sid && root_sid != short_sid && carol_sid != short_sid,
+        "each session has its own public ID"
+    );
     tokio::time::sleep(std::time::Duration::from_millis(3500)).await;
+    assert!(
+        now() >= short_expires,
+        "the short session has expired before it is used"
+    );
     let mut targets = Vec::new();
     for name in ["erin", "frank", "gwen", "hugo", "ivy"] {
         targets.push(new_user_in(&store, &tenant, name).await.id);

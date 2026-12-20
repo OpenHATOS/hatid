@@ -346,39 +346,49 @@ async fn finish(state: &AppState, headers: &HeaderMap, id: &str) -> Reply {
 /// Ends the session `user` holds, then answers. The redirect is built only after the session change, from a fresh
 /// read of the registration. If the URI was removed meanwhile, the browser gets the signed-out page.
 async fn end_now(state: &AppState, user: &SessionUser, target: Option<Target>) -> Reply {
-    if let Some(public_id) = current_session(state, user).await? {
-        let audit = AuditEvent {
-            actor: Some(user.user_id.clone()),
-            action: "user.session.revoke".to_owned(),
-            detail: serde_json::json!({
-                "user_id": user.user_id.0.to_string(),
-                "session_id": public_id.to_string(),
-            }),
-        };
-        let ended = state
-            .store
-            .revoke_session_audited(
-                &state.tenant.id,
-                &user.user_id,
-                public_id,
-                SessionActor::SelfSession {
-                    current: &user.session_hash,
-                },
-                audit,
-            )
-            .await
-            .map_err(crate::web::internal_error)?;
-        match ended {
-            SessionRevocation::Revoked(_)
-            | SessionRevocation::AlreadyEnded
-            | SessionRevocation::NotFound => {}
-            SessionRevocation::Refused => return Err(changed()),
-        }
-    }
-    // The session is already ended. If the registration cannot be read now, the browser gets the local signed-out
-    // page, with the cookie cleared, and no redirect.
+    // The session was live when the hint or the confirmation was checked. If it is no longer listed, it expired in
+    // between, and the answer is the changed page: no session is claimed ended and no redirect is made.
+    let public_id = listed_session(current_session(state, user).await?)?;
+    let audit = AuditEvent {
+        actor: Some(user.user_id.clone()),
+        action: "user.session.revoke".to_owned(),
+        detail: serde_json::json!({
+            "user_id": user.user_id.0.to_string(),
+            "session_id": public_id.to_string(),
+        }),
+    };
+    let ended = state
+        .store
+        .revoke_session_audited(
+            &state.tenant.id,
+            &user.user_id,
+            public_id,
+            SessionActor::SelfSession {
+                current: &user.session_hash,
+            },
+            audit,
+        )
+        .await
+        .map_err(crate::web::internal_error)?;
+    revocation_ended(&ended)?;
     let location = final_location(state, target.as_ref()).await.unwrap_or(None);
     Ok(leave(state, location.as_deref()))
+}
+
+/// The session a logout ends, when the lookup still lists it. An unlisted session is a changed one.
+fn listed_session(listed: Option<Uuid>) -> Result<Uuid, Response> {
+    listed.ok_or_else(changed)
+}
+
+/// Checks the store's answer for the session a logout asked to end. Only a revocation counts as the change, so any
+/// other answer is the changed page, and no redirect or cookie change is claimed.
+fn revocation_ended(ended: &SessionRevocation) -> Result<(), Response> {
+    match ended {
+        SessionRevocation::Revoked(_) => Ok(()),
+        SessionRevocation::AlreadyEnded
+        | SessionRevocation::NotFound
+        | SessionRevocation::Refused => Err(changed()),
+    }
 }
 
 /// The answer to a method the logout routes do not take. It is a local page, never cached.
@@ -668,7 +678,176 @@ fn confirm_response(mut response: Response, policy: HeaderValue) -> Response {
 
 #[cfg(test)]
 mod tests {
-    use super::callback_origin;
+    use axum::http::{StatusCode, header};
+    use hatid::TenantId;
+    use sqlx::Connection as _;
+    use time::Duration;
+    use time::format_description::well_known::Rfc3339;
+    use uuid::Uuid;
+
+    use super::{Target, callback_origin, end_now, listed_session, revocation_ended};
+    use crate::AppState;
+    use crate::session::SessionUser;
+    use crate::store::{
+        NewUser, RefreshTokenRow, SecretHash, SessionEnd, SessionRevocation, SessionRow,
+        hash_secret, now,
+    };
+
+    /// Expires the stored session row for `session_hash` on the test database in `dir`, without waiting.
+    async fn expire_session_row(dir: &std::path::Path, session_hash: &SecretHash) {
+        let mut conn = sqlx::SqliteConnection::connect(&format!(
+            "sqlite://{}/hatid.db?mode=rw",
+            dir.display()
+        ))
+        .await
+        .expect("open the test database");
+        let past = (now() - Duration::minutes(1))
+            .format(&Rfc3339)
+            .expect("a time formats");
+        sqlx::query("UPDATE sessions SET expires_at = ? WHERE id_hash = ?")
+            .bind(past)
+            .bind(session_hash.as_str())
+            .execute(&mut conn)
+            .await
+            .expect("expire the session row");
+    }
+
+    async fn revoke_audit_count(state: &AppState, tenant: &TenantId) -> usize {
+        state
+            .store
+            .list_audit(tenant)
+            .await
+            .expect("list the audit")
+            .iter()
+            .filter(|row| row.action == "user.session.revoke")
+            .count()
+    }
+
+    #[tokio::test]
+    async fn a_stale_logout_of_a_session_expired_with_a_live_linked_grant_changes_nothing() {
+        let (state, dir) = crate::test_state().await;
+        let tenant = state.tenant.id.clone();
+        let user = state
+            .store
+            .create_user(
+                &tenant,
+                NewUser {
+                    username: "alice".to_owned(),
+                    email: None,
+                    email_verified: false,
+                    display_name: None,
+                },
+            )
+            .await
+            .expect("a user");
+        // The browser's session is live, and a refresh token is linked to it.
+        let session_hash = hash_secret("session-linked-raw");
+        state
+            .store
+            .create_session(SessionRow {
+                id_hash: session_hash.clone(),
+                tenant_id: tenant.clone(),
+                user_id: user.id.clone(),
+                created_at: now() - Duration::hours(1),
+                expires_at: now() + Duration::hours(1),
+            })
+            .await
+            .expect("a live session");
+        let public_id = state
+            .store
+            .list_sessions(&tenant, &user.id, Some(&session_hash))
+            .await
+            .expect("list the sessions")
+            .into_iter()
+            .find(|session| session.current)
+            .expect("the live session is current")
+            .public_id;
+        let refresh_hash = hash_secret("refresh-linked-raw");
+        state
+            .store
+            .create_refresh_token(RefreshTokenRow {
+                token_hash: refresh_hash.clone(),
+                tenant_id: tenant.clone(),
+                client_id: "hatid-cli".to_owned(),
+                user_id: user.id.clone(),
+                family_id: "family-linked".to_owned(),
+                scope: "openid offline_access".to_owned(),
+                auth_time: now() - Duration::hours(1),
+                expires_at: now() + Duration::days(1),
+                revoked_at: None,
+                session_public_id: Some(public_id),
+            })
+            .await
+            .expect("a linked refresh token");
+        let browser = SessionUser {
+            user_id: user.id.clone(),
+            username: "alice".to_owned(),
+            auth_time: now() - Duration::hours(1),
+            session_hash: session_hash.clone(),
+        };
+        // The session expires after the browser saw it live. Its linked grant stays live.
+        expire_session_row(dir.path(), &session_hash).await;
+        let audit_before = revoke_audit_count(&state, &tenant).await;
+        let target = Some(Target {
+            client: "hatid-cli".to_owned(),
+            uri: "http://127.0.0.1/callback".to_owned(),
+            state: Some("s".to_owned()),
+        });
+
+        let Err(response) = end_now(&state, &browser, target).await else {
+            panic!("an expired session is not reported as ended");
+        };
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert!(
+            response.headers().get(header::LOCATION).is_none(),
+            "no redirect to the registered URI is claimed"
+        );
+        assert!(
+            response.headers().get(header::SET_COOKIE).is_none(),
+            "no cookie change is claimed"
+        );
+        let refresh = state
+            .store
+            .peek_refresh_token(&tenant, &refresh_hash)
+            .await
+            .expect("read the refresh token")
+            .expect("the linked refresh token is still stored");
+        assert_eq!(refresh.revoked_at, None, "the linked grant stays live");
+        assert_eq!(
+            revoke_audit_count(&state, &tenant).await,
+            audit_before,
+            "no session end is audited"
+        );
+    }
+
+    #[test]
+    fn an_unlisted_session_is_a_changed_session_not_a_success() {
+        let id = Uuid::from_u128(7);
+        assert_eq!(listed_session(Some(id)).ok(), Some(id));
+        let Err(response) = listed_session(None) else {
+            panic!("an unlisted session is refused");
+        };
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+    }
+
+    #[test]
+    fn only_a_revocation_counts_as_the_logout_change() {
+        let revoked = SessionRevocation::Revoked(SessionEnd {
+            auth_codes: 0,
+            refresh_tokens: 0,
+        });
+        assert!(revocation_ended(&revoked).is_ok());
+        for other in [
+            SessionRevocation::AlreadyEnded,
+            SessionRevocation::NotFound,
+            SessionRevocation::Refused,
+        ] {
+            let Err(response) = revocation_ended(&other) else {
+                panic!("a non-revocation is not a success: {other:?}");
+            };
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+        }
+    }
 
     fn serialized(uri: &str) -> Option<String> {
         callback_origin(uri).map(|origin| origin.ascii_serialization())

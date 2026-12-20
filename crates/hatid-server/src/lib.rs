@@ -161,3 +161,28 @@ fn build_webauthn(config: &Config) -> Result<Webauthn, WebauthnError> {
         .rp_name("hatid")
         .build()
 }
+
+/// A server built on a fresh SQLite file, for in-crate tests of the production paths that read the store. The
+/// directory lives as long as the returned guard.
+#[cfg(test)]
+pub(crate) async fn test_state() -> (AppState, tempfile::TempDir) {
+    let dir = tempfile::tempdir().expect("a temporary data directory");
+    let data = dir.path().display().to_string();
+    let env = std::collections::HashMap::from([
+        ("HATID_DATA_DIR".to_owned(), data.clone()),
+        (
+            "HATID_ISSUER".to_owned(),
+            "http://localhost:9000".to_owned(),
+        ),
+        (
+            "HATID_DATABASE_URL".to_owned(),
+            format!("sqlite://{data}/hatid.db?mode=rwc"),
+        ),
+    ]);
+    let config = Config::load(None, &env).expect("test configuration");
+    let master = MasterKey::load_or_create(dir.path(), None).expect("master key");
+    let (state, _boot) = build_state(config, master)
+        .await
+        .expect("the test server builds");
+    (state, dir)
+}

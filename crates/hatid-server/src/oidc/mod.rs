@@ -151,14 +151,29 @@ fn is_grant_ref(value: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-/// Whether a live tombstone revokes this access token: its JTI, or its grant reference, for its subject and
-/// client. Reads the store at the current time. A token with no tombstone is not revoked here, whatever its expiry.
+/// Whether an access token must be refused: a live tombstone revokes it, for its JTI or its grant reference, its
+/// subject and its client, or its verified expiry has passed. The expiry is judged at the time of the lookup and again
+/// after it, so a token that expires while the store is read is refused too. Shared by userinfo and the admin API.
 pub(crate) async fn access_is_revoked(
     state: &AppState,
     user: &UserId,
     identity: &AccessIdentity,
 ) -> Result<bool, StoreError> {
-    state
+    access_is_revoked_with_clock(state, user, identity, now).await
+}
+
+/// [`access_is_revoked`] with its clock injected: read once before the lookup and once after it.
+async fn access_is_revoked_with_clock(
+    state: &AppState,
+    user: &UserId,
+    identity: &AccessIdentity,
+    clock: impl Fn() -> OffsetDateTime,
+) -> Result<bool, StoreError> {
+    let looked_up = clock();
+    if expired_at(identity, looked_up) {
+        return Ok(true);
+    }
+    let revoked = state
         .store
         .access_token_revoked(
             &state.tenant.id,
@@ -166,9 +181,21 @@ pub(crate) async fn access_is_revoked(
             &identity.client_id,
             &identity.jti,
             identity.grant_ref.as_deref(),
-            now(),
+            looked_up,
         )
-        .await
+        .await?;
+    Ok(refused_after_lookup(revoked, identity, clock()))
+}
+
+/// Whether the token's verified expiry has passed at `at`.
+fn expired_at(identity: &AccessIdentity, at: OffsetDateTime) -> bool {
+    at >= identity.expires_at
+}
+
+/// The refusal for a lookup that returned `revoked`, when the clock reads `checked` after it: a live tombstone, or an
+/// expiry that has passed by `checked`.
+fn refused_after_lookup(revoked: bool, identity: &AccessIdentity, checked: OffsetDateTime) -> bool {
+    revoked || expired_at(identity, checked)
 }
 
 /// Whether the space-separated `scope` contains `name`.
@@ -245,8 +272,104 @@ fn found(location: &str) -> Response {
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+    use time::{Duration, OffsetDateTime};
 
-    use super::AccessClaims;
+    use super::{
+        AccessClaims, AccessIdentity, access_is_revoked, access_is_revoked_with_clock,
+        refused_after_lookup,
+    };
+    use crate::store::now;
+
+    #[tokio::test]
+    async fn an_access_token_that_expires_during_the_lookup_is_refused_by_the_real_check() {
+        let (state, _dir) = crate::test_state().await;
+        let user = hatid::UserId(uuid::Uuid::new_v4());
+        let expires_at = now() + Duration::minutes(10);
+        let identity = AccessIdentity {
+            client_id: "hatid-cli".to_owned(),
+            jti: "jti-crossing".to_owned(),
+            grant_ref: None,
+            expires_at,
+        };
+        // Before the lookup the token is live; after it the clock has passed the expiry. No tombstone exists, so
+        // only the post-lookup expiry check refuses it.
+        let reads = std::cell::Cell::new(0);
+        let clock = || {
+            let read = reads.get();
+            reads.set(read + 1);
+            if read == 0 {
+                expires_at - Duration::seconds(1)
+            } else {
+                expires_at + Duration::seconds(1)
+            }
+        };
+        assert!(
+            access_is_revoked_with_clock(&state, &user, &identity, clock)
+                .await
+                .expect("the check runs"),
+            "the expiry passed during the lookup"
+        );
+        assert_eq!(reads.get(), 2, "the clock is read again after the lookup");
+    }
+
+    #[tokio::test]
+    async fn the_shared_access_check_refuses_an_expired_token_with_no_tombstone() {
+        let (state, _dir) = crate::test_state().await;
+        let user = hatid::UserId(uuid::Uuid::new_v4());
+        let expired = AccessIdentity {
+            client_id: "hatid-cli".to_owned(),
+            jti: "jti-expired".to_owned(),
+            grant_ref: None,
+            expires_at: now() - Duration::minutes(1),
+        };
+        assert!(
+            access_is_revoked(&state, &user, &expired)
+                .await
+                .expect("the check runs"),
+            "an expired token is refused without any tombstone"
+        );
+        let live = AccessIdentity {
+            expires_at: now() + Duration::minutes(10),
+            jti: "jti-live".to_owned(),
+            ..expired
+        };
+        assert!(
+            !access_is_revoked(&state, &user, &live)
+                .await
+                .expect("the check runs"),
+            "a live token with no tombstone is not refused by the check"
+        );
+    }
+
+    #[test]
+    fn a_token_that_expires_during_the_lookup_is_refused_even_without_a_tombstone() {
+        let expires_at = OffsetDateTime::from_unix_timestamp(1_767_000_000).expect("a time");
+        let identity = AccessIdentity {
+            client_id: "hatid-cli".to_owned(),
+            jti: "jti".to_owned(),
+            grant_ref: None,
+            expires_at,
+        };
+        assert!(!refused_after_lookup(
+            false,
+            &identity,
+            expires_at - Duration::seconds(1)
+        ));
+        assert!(
+            refused_after_lookup(false, &identity, expires_at),
+            "the expiry passes during the lookup"
+        );
+        assert!(refused_after_lookup(
+            false,
+            &identity,
+            expires_at + Duration::seconds(5)
+        ));
+        assert!(refused_after_lookup(
+            true,
+            &identity,
+            expires_at - Duration::seconds(1)
+        ));
+    }
 
     #[test]
     fn access_claims_debug_redacts_the_jti_the_grant_and_the_session() {
