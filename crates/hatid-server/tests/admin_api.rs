@@ -10,7 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use common::*;
-use hatid::admin::{CreateUserRequest, UpdateUserRequest};
+use hatid::admin::{CreateGroupRequest, CreateUserRequest, RenameGroupRequest, UpdateUserRequest};
 use hatid::client::ClientError;
 use hatid::{ADMIN_SCOPE, ADMINS_GROUP, CLI_CLIENT_ID, GroupId, UserId};
 use hatid_server::store::{AdminAuthority, AuditEvent, AuditRow};
@@ -1601,6 +1601,942 @@ async fn fresh_id_tokens_and_refreshes_carry_the_current_groups(backend: Backend
     );
 }
 
+/// The group route for `group`, with an optional tail such as `members`.
+fn group_path(group: &GroupId, tail: Option<&str>) -> String {
+    match tail {
+        Some(tail) => format!("/api/v1/groups/{group}/{tail}"),
+        None => format!("/api/v1/groups/{group}"),
+    }
+}
+
+/// The route that adds or removes `user` in `group`.
+fn member_path(group: &GroupId, user: &UserId) -> String {
+    format!("/api/v1/groups/{group}/members/{user}")
+}
+
+/// Creates a group through the admin API, with the caller's credential `auth`.
+async fn create_group(server: &TestServer, auth: &str, name: &str) -> Reply {
+    api(
+        server,
+        Method::POST,
+        "/api/v1/groups",
+        Some(auth),
+        Some(json!({ "name": name })),
+    )
+    .await
+}
+
+/// The group ID that a group reply's body carries.
+fn group_id_of(reply: &Reply) -> GroupId {
+    let text = reply.body["id"].as_str().expect("the group carries an ID");
+    GroupId(Uuid::parse_str(text).expect("a UUID"))
+}
+
+/// The user ID of a UUID string, such as the ID a create-user reply names.
+fn user_of(text: &str) -> UserId {
+    UserId(Uuid::parse_str(text).expect("a UUID"))
+}
+
+/// The names of the tenant's groups, in the order the store lists them.
+async fn group_names(server: &TestServer) -> Vec<String> {
+    let tenant = server.app_state.tenant.id.clone();
+    server
+        .app_state
+        .store
+        .list_groups(&tenant)
+        .await
+        .expect("list groups")
+        .into_iter()
+        .map(|group| group.name)
+        .collect()
+}
+
+/// The usernames a members reply lists, in the order the server gave them.
+fn usernames_of(reply: &Reply) -> Vec<String> {
+    reply
+        .body
+        .as_array()
+        .expect("an array of users")
+        .iter()
+        .map(|user| user["username"].as_str().expect("a username").to_owned())
+        .collect()
+}
+
+/// The `groups` claim of a userinfo reply.
+fn groups_claim(reply: &Reply) -> Vec<String> {
+    reply.body["groups"]
+        .as_array()
+        .map_or_else(Vec::new, |groups| {
+            groups
+                .iter()
+                .filter_map(|group| group.as_str().map(str::to_owned))
+                .collect()
+        })
+}
+
+/// Asserts that an audit event's detail names only the given keys, so no other value reaches the log.
+fn assert_detail_keys(event: &AuditRow, allowed: &[&str]) {
+    let object = event.detail.as_object().expect("an object detail");
+    for key in object.keys() {
+        assert!(
+            allowed.contains(&key.as_str()),
+            "{} carries an unexpected detail key {key}",
+            event.action
+        );
+    }
+}
+
+async fn group_routes_refuse_non_administrators(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (_alice, alice_auth) = alice_setup(&server).await;
+    let (_bob, bob_auth) = plain_member_auth(&server, &alice_auth, "bob").await;
+    let created = create_group(&server, &alice_auth, "engineering").await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let engineering = group_id_of(&created);
+    let carol = user_of(&create_plain_user(&server, &alice_auth, "carol").await);
+
+    let attempts = [
+        (Method::GET, "/api/v1/groups".to_owned(), None),
+        (
+            Method::POST,
+            "/api/v1/groups".to_owned(),
+            Some(json!({"name": "ops"})),
+        ),
+        (Method::GET, group_path(&engineering, None), None),
+        (
+            Method::PATCH,
+            group_path(&engineering, None),
+            Some(json!({"name": "hacked"})),
+        ),
+        (Method::DELETE, group_path(&engineering, None), None),
+        (Method::GET, group_path(&engineering, Some("members")), None),
+        (Method::PUT, member_path(&engineering, &carol), None),
+        (Method::DELETE, member_path(&engineering, &carol), None),
+    ];
+    for (method, path, body) in attempts {
+        let label = format!("{method} {path}");
+        let reply = api(&server, method, &path, Some(&bob_auth), body).await;
+        assert_eq!(
+            reply.status,
+            StatusCode::FORBIDDEN,
+            "{label}: {}",
+            reply.body
+        );
+        assert_eq!(reply.body["error"], "forbidden", "{label}");
+    }
+    let anonymous = api(&server, Method::GET, "/api/v1/groups", None, None).await;
+    assert_eq!(
+        anonymous.status,
+        StatusCode::UNAUTHORIZED,
+        "{}",
+        anonymous.body
+    );
+
+    assert_eq!(group_names(&server).await, ["engineering", ADMINS_GROUP]);
+    assert_eq!(events_named(&server, "group.create").await.len(), 1);
+    assert_eq!(events_named(&server, "group.rename").await.len(), 0);
+    assert_eq!(events_named(&server, "group.delete").await.len(), 0);
+    assert_eq!(events_named(&server, "group.member.add").await.len(), 0);
+    assert_eq!(events_named(&server, "group.member.remove").await.len(), 0);
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "one walk through the group lifecycle, in order"
+)]
+async fn admin_creates_renames_and_deletes_groups(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (_alice, auth) = alice_setup(&server).await;
+    let admins = admins_group(&server).await;
+
+    let created = create_group(&server, &auth, "engineering").await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    assert_eq!(created.body["name"], "engineering");
+    assert_eq!(created.body["built_in"], false);
+    let engineering = group_id_of(&created);
+
+    let listed = api(&server, Method::GET, "/api/v1/groups", Some(&auth), None).await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
+    let groups = listed.body.as_array().expect("an array of groups");
+    assert_eq!(groups.len(), 2, "{}", listed.body);
+    let built_in = groups
+        .iter()
+        .find(|group| group["name"] == ADMINS_GROUP)
+        .expect("the built-in group is listed");
+    assert_eq!(built_in["built_in"], true);
+    assert_eq!(built_in["id"], admins.to_string());
+
+    let shown = api(
+        &server,
+        Method::GET,
+        &group_path(&engineering, None),
+        Some(&auth),
+        None,
+    )
+    .await;
+    assert_eq!(shown.status, StatusCode::OK, "{}", shown.body);
+    assert_eq!(group_id_of(&shown), engineering);
+
+    let renamed = api(
+        &server,
+        Method::PATCH,
+        &group_path(&engineering, None),
+        Some(&auth),
+        Some(json!({"name": "platform"})),
+    )
+    .await;
+    assert_eq!(renamed.status, StatusCode::OK, "{}", renamed.body);
+    assert_eq!(renamed.body["name"], "platform");
+    assert_eq!(group_id_of(&renamed), engineering, "a rename keeps the ID");
+
+    let same_name = api(
+        &server,
+        Method::PATCH,
+        &group_path(&engineering, None),
+        Some(&auth),
+        Some(json!({"name": "platform"})),
+    )
+    .await;
+    assert_eq!(same_name.status, StatusCode::OK, "{}", same_name.body);
+
+    let design_reply = create_group(&server, &auth, "design").await;
+    assert_eq!(
+        design_reply.status,
+        StatusCode::CREATED,
+        "{}",
+        design_reply.body
+    );
+    let design = group_id_of(&design_reply);
+
+    let taken_by_rename = api(
+        &server,
+        Method::PATCH,
+        &group_path(&design, None),
+        Some(&auth),
+        Some(json!({"name": "platform"})),
+    )
+    .await;
+    assert_eq!(taken_by_rename.status, StatusCode::CONFLICT);
+    assert_eq!(taken_by_rename.body["error"], "conflict");
+
+    let taken_by_create = create_group(&server, &auth, "platform").await;
+    assert_eq!(taken_by_create.status, StatusCode::CONFLICT);
+    assert_eq!(taken_by_create.body["error"], "conflict");
+
+    let reserved = api(
+        &server,
+        Method::PATCH,
+        &group_path(&design, None),
+        Some(&auth),
+        Some(json!({"name": ADMINS_GROUP})),
+    )
+    .await;
+    assert_eq!(reserved.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(reserved.body["error"], "validation");
+
+    let built_in_rename = api(
+        &server,
+        Method::PATCH,
+        &group_path(&admins, None),
+        Some(&auth),
+        Some(json!({"name": "ops"})),
+    )
+    .await;
+    assert_eq!(built_in_rename.status, StatusCode::CONFLICT);
+    assert_eq!(built_in_rename.body["error"], "conflict");
+
+    let built_in_delete = api(
+        &server,
+        Method::DELETE,
+        &group_path(&admins, None),
+        Some(&auth),
+        None,
+    )
+    .await;
+    assert_eq!(built_in_delete.status, StatusCode::CONFLICT);
+    assert_eq!(built_in_delete.body["error"], "conflict");
+
+    let deleted = api(
+        &server,
+        Method::DELETE,
+        &group_path(&engineering, None),
+        Some(&auth),
+        None,
+    )
+    .await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.body);
+    let gone = api(
+        &server,
+        Method::GET,
+        &group_path(&engineering, None),
+        Some(&auth),
+        None,
+    )
+    .await;
+    assert_eq!(gone.status, StatusCode::NOT_FOUND);
+    assert_eq!(gone.body["error"], "not_found");
+
+    assert_eq!(group_names(&server).await, ["design", ADMINS_GROUP]);
+    let create_events = events_named(&server, "group.create").await;
+    assert_eq!(
+        create_events.len(),
+        2,
+        "engineering and design were created"
+    );
+    for event in &create_events {
+        assert_detail_keys(event, &["group_id", "name"]);
+    }
+    assert_eq!(
+        events_named(&server, "group.rename").await.len(),
+        1,
+        "only the real rename writes an event"
+    );
+    assert_eq!(events_named(&server, "group.delete").await.len(), 1);
+}
+
+async fn group_names_are_validated_before_any_write(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (_alice, auth) = alice_setup(&server).await;
+    let before = group_names(&server).await;
+
+    let too_long = "g".repeat(65);
+    let refused: [(&str, &str); 9] = [
+        ("", "an empty name"),
+        ("   ", "a whitespace-only name"),
+        (" engineering", "a leading space"),
+        ("engineering ", "a trailing space"),
+        (too_long.as_str(), "65 characters"),
+        ("line\nbreak", "a newline"),
+        ("tab\there", "a tab"),
+        ("bell\u{7}", "a control character"),
+        (ADMINS_GROUP, "the reserved built-in name"),
+    ];
+    for (name, label) in refused {
+        let reply = create_group(&server, &auth, name).await;
+        assert_eq!(
+            reply.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{label}: {}",
+            reply.body
+        );
+        assert_eq!(reply.body["error"], "validation", "{label}");
+    }
+
+    let shapes = [
+        (json!({"name": 7}), "a non-string name"),
+        (json!({"name": "ops", "owner": "alice"}), "an unknown field"),
+        (json!({}), "no name"),
+    ];
+    for (body, label) in shapes {
+        let reply = api(
+            &server,
+            Method::POST,
+            "/api/v1/groups",
+            Some(&auth),
+            Some(body),
+        )
+        .await;
+        assert_eq!(
+            reply.status,
+            StatusCode::BAD_REQUEST,
+            "{label}: {}",
+            reply.body
+        );
+        assert_eq!(reply.body["error"], "invalid_request", "{label}");
+    }
+    assert_eq!(
+        group_names(&server).await,
+        before,
+        "a refused name writes nothing"
+    );
+    assert_eq!(events_named(&server, "group.create").await.len(), 0);
+
+    // The longest name the server accepts is 64 characters.
+    let longest = "g".repeat(64);
+    let accepted = create_group(&server, &auth, &longest).await;
+    assert_eq!(accepted.status, StatusCode::CREATED, "{}", accepted.body);
+    assert_eq!(events_named(&server, "group.create").await.len(), 1);
+}
+
+async fn unknown_and_malformed_group_ids_are_refused(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (_alice, auth) = alice_setup(&server).await;
+    let admins = admins_group(&server).await;
+    let carol = user_of(&create_plain_user(&server, &auth, "carol").await);
+    let missing = GroupId(Uuid::new_v4());
+    let stranger = UserId(Uuid::new_v4());
+
+    let attempts = [
+        (Method::GET, group_path(&missing, None), None),
+        (
+            Method::PATCH,
+            group_path(&missing, None),
+            Some(json!({"name": "ghost"})),
+        ),
+        (Method::DELETE, group_path(&missing, None), None),
+        (Method::GET, group_path(&missing, Some("members")), None),
+        (Method::PUT, member_path(&missing, &carol), None),
+        (Method::DELETE, member_path(&missing, &carol), None),
+        (Method::PUT, member_path(&admins, &stranger), None),
+    ];
+    for (method, path, body) in attempts {
+        let label = format!("{method} {path}");
+        let reply = api(&server, method, &path, Some(&auth), body).await;
+        assert_eq!(
+            reply.status,
+            StatusCode::NOT_FOUND,
+            "{label}: {}",
+            reply.body
+        );
+        assert_eq!(reply.body["error"], "not_found", "{label}");
+    }
+
+    let malformed = [
+        (Method::GET, "/api/v1/groups/not-a-uuid".to_owned()),
+        (
+            Method::PUT,
+            format!("/api/v1/groups/{admins}/members/not-a-uuid"),
+        ),
+        (
+            Method::DELETE,
+            format!("/api/v1/groups/{admins}/members/not-a-uuid"),
+        ),
+    ];
+    for (method, path) in malformed {
+        let label = format!("{method} {path}");
+        let reply = api(&server, method, &path, Some(&auth), None).await;
+        assert_eq!(
+            reply.status,
+            StatusCode::BAD_REQUEST,
+            "{label}: {}",
+            reply.body
+        );
+        assert_eq!(reply.body["error"], "invalid_request", "{label}");
+    }
+
+    assert_eq!(group_names(&server).await, [ADMINS_GROUP]);
+    assert_eq!(events_named(&server, "group.member.add").await.len(), 0);
+    assert_eq!(events_named(&server, "group.delete").await.len(), 0);
+}
+
+async fn groups_are_scoped_to_their_tenant(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (alice, auth) = alice_setup(&server).await;
+    let admins = admins_group(&server).await;
+
+    // A positive control: a group of this tenant is reachable, so the 404s below are about the tenant.
+    let local = create_group(&server, &auth, "local").await;
+    assert_eq!(local.status, StatusCode::CREATED, "{}", local.body);
+    let local_id = group_id_of(&local);
+    let shown = api(
+        &server,
+        Method::GET,
+        &group_path(&local_id, None),
+        Some(&auth),
+        None,
+    )
+    .await;
+    assert_eq!(shown.status, StatusCode::OK, "{}", shown.body);
+
+    let store = server.app_state.store.clone();
+    let other = store
+        .create_tenant("other", "https://other.example.test")
+        .await
+        .expect("create a second tenant");
+    let outside = store
+        .ensure_group(&other.id, "outside")
+        .await
+        .expect("a group of the second tenant");
+    let outsider = store
+        .create_user(
+            &other.id,
+            hatid_server::store::NewUser {
+                username: "mallory".to_owned(),
+                email: None,
+                email_verified: false,
+                display_name: None,
+            },
+        )
+        .await
+        .expect("a user of the second tenant");
+
+    let attempts = [
+        (Method::GET, group_path(&outside, None), None),
+        (
+            Method::PATCH,
+            group_path(&outside, None),
+            Some(json!({"name": "renamed"})),
+        ),
+        (Method::DELETE, group_path(&outside, None), None),
+        (Method::GET, group_path(&outside, Some("members")), None),
+        (Method::PUT, member_path(&outside, &alice), None),
+        (Method::PUT, member_path(&admins, &outsider.id), None),
+    ];
+    for (method, path, body) in attempts {
+        let label = format!("{method} {path}");
+        let reply = api(&server, method, &path, Some(&auth), body).await;
+        assert_eq!(
+            reply.status,
+            StatusCode::NOT_FOUND,
+            "{label}: {}",
+            reply.body
+        );
+    }
+
+    let other_names: Vec<String> = store
+        .list_groups(&other.id)
+        .await
+        .expect("list the second tenant's groups")
+        .into_iter()
+        .map(|group| group.name)
+        .collect();
+    assert_eq!(
+        other_names,
+        ["outside"],
+        "the other tenant's group is untouched"
+    );
+    assert_eq!(events_named(&server, "group.rename").await.len(), 0);
+    assert_eq!(events_named(&server, "group.member.add").await.len(), 0);
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "one walk through the group lifecycle, in order"
+)]
+async fn group_membership_is_idempotent_and_listed(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (_alice, auth) = alice_setup(&server).await;
+    let created = create_group(&server, &auth, "engineering").await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let engineering = group_id_of(&created);
+    let carol = user_of(&create_plain_user(&server, &auth, "carol").await);
+    let bob = user_of(&create_plain_user(&server, &auth, "bob").await);
+
+    let added = api(
+        &server,
+        Method::PUT,
+        &member_path(&engineering, &carol),
+        Some(&auth),
+        None,
+    )
+    .await;
+    assert_eq!(added.status, StatusCode::OK, "{}", added.body);
+    assert_eq!(added.body["changed"], true);
+    assert_eq!(added.body["member"], true);
+    assert_eq!(added.body["group_id"], engineering.to_string());
+    assert_eq!(added.body["user_id"], carol.to_string());
+
+    let again = api(
+        &server,
+        Method::PUT,
+        &member_path(&engineering, &carol),
+        Some(&auth),
+        None,
+    )
+    .await;
+    assert_eq!(again.status, StatusCode::OK, "{}", again.body);
+    assert_eq!(
+        again.body["changed"], false,
+        "adding a member twice changes nothing"
+    );
+    assert_eq!(again.body["member"], true);
+
+    let bob_added = api(
+        &server,
+        Method::PUT,
+        &member_path(&engineering, &bob),
+        Some(&auth),
+        None,
+    )
+    .await;
+    assert_eq!(bob_added.status, StatusCode::OK, "{}", bob_added.body);
+
+    let members = api(
+        &server,
+        Method::GET,
+        &group_path(&engineering, Some("members")),
+        Some(&auth),
+        None,
+    )
+    .await;
+    assert_eq!(members.status, StatusCode::OK, "{}", members.body);
+    assert_eq!(
+        usernames_of(&members),
+        ["bob", "carol"],
+        "ordered by username"
+    );
+    assert!(
+        members
+            .body
+            .as_array()
+            .is_some_and(|users| users.iter().all(|user| user["is_admin"] == false)),
+        "neither member is an administrator: {}",
+        members.body
+    );
+
+    let adds = events_named(&server, "group.member.add").await;
+    assert_eq!(adds.len(), 2, "only the two real additions write an event");
+    for event in &adds {
+        assert_detail_keys(event, &["group_id", "user_id"]);
+    }
+
+    let removed = api(
+        &server,
+        Method::DELETE,
+        &member_path(&engineering, &carol),
+        Some(&auth),
+        None,
+    )
+    .await;
+    assert_eq!(removed.status, StatusCode::OK, "{}", removed.body);
+    assert_eq!(removed.body["changed"], true);
+    assert_eq!(removed.body["member"], false);
+
+    let removed_again = api(
+        &server,
+        Method::DELETE,
+        &member_path(&engineering, &carol),
+        Some(&auth),
+        None,
+    )
+    .await;
+    assert_eq!(
+        removed_again.status,
+        StatusCode::OK,
+        "{}",
+        removed_again.body
+    );
+    assert_eq!(removed_again.body["changed"], false);
+
+    let after = api(
+        &server,
+        Method::GET,
+        &group_path(&engineering, Some("members")),
+        Some(&auth),
+        None,
+    )
+    .await;
+    assert_eq!(usernames_of(&after), ["bob"]);
+    assert_eq!(events_named(&server, "group.member.remove").await.len(), 1);
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "one walk through the group lifecycle, in order"
+)]
+async fn group_membership_reaches_tokens_and_admin_authority(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (alice, alice_auth) = alice_setup(&server).await;
+    let admins = admins_group(&server).await;
+    let engineering = group_id_of(&create_group(&server, &alice_auth, "engineering").await);
+    let (carol, mut passkey) = enrolled_user(&server, &alice_auth, "carol").await;
+
+    let joined = api(
+        &server,
+        Method::PUT,
+        &member_path(&engineering, &carol),
+        Some(&alice_auth),
+        None,
+    )
+    .await;
+    assert_eq!(joined.status, StatusCode::OK, "{}", joined.body);
+    let with_group = signin(&server, &mut passkey).await;
+    let fresh = userinfo(
+        &server,
+        &bearer_header(&token_response(&server, &with_group, PLAIN_REQUEST).await),
+    )
+    .await;
+    assert_eq!(fresh.status, StatusCode::OK, "{}", fresh.body);
+    assert!(
+        groups_claim(&fresh).contains(&"engineering".to_owned()),
+        "a token issued after the join carries the group: {}",
+        fresh.body
+    );
+
+    let left = api(
+        &server,
+        Method::DELETE,
+        &member_path(&engineering, &carol),
+        Some(&alice_auth),
+        None,
+    )
+    .await;
+    assert_eq!(left.status, StatusCode::OK, "{}", left.body);
+    let without_group = signin(&server, &mut passkey).await;
+    let after = userinfo(
+        &server,
+        &bearer_header(&token_response(&server, &without_group, PLAIN_REQUEST).await),
+    )
+    .await;
+    assert!(
+        !groups_claim(&after).contains(&"engineering".to_owned()),
+        "a token issued after the removal drops the group: {}",
+        after.body
+    );
+
+    // Explicit membership of hatid-admins grants administration on the next token. Nothing else does.
+    let granted = api(
+        &server,
+        Method::PUT,
+        &member_path(&admins, &carol),
+        Some(&alice_auth),
+        None,
+    )
+    .await;
+    assert_eq!(granted.status, StatusCode::OK, "{}", granted.body);
+    assert_eq!(granted.body["changed"], true);
+    let admin_client = signin(&server, &mut passkey).await;
+    let carol_auth = bearer_header(&token_response(&server, &admin_client, ADMIN_REQUEST).await);
+    let as_admin = api(
+        &server,
+        Method::GET,
+        "/api/v1/users",
+        Some(&carol_auth),
+        None,
+    )
+    .await;
+    assert_eq!(as_admin.status, StatusCode::OK, "{}", as_admin.body);
+
+    // Carol removes alice, so alice's administrator token stops working at once.
+    let demoted = api(
+        &server,
+        Method::DELETE,
+        &member_path(&admins, &alice),
+        Some(&carol_auth),
+        None,
+    )
+    .await;
+    assert_eq!(demoted.status, StatusCode::OK, "{}", demoted.body);
+    assert_eq!(demoted.body["member"], false);
+    let old_alice = api(
+        &server,
+        Method::GET,
+        "/api/v1/users",
+        Some(&alice_auth),
+        None,
+    )
+    .await;
+    assert_eq!(
+        old_alice.status,
+        StatusCode::FORBIDDEN,
+        "{}",
+        old_alice.body
+    );
+
+    // Carol is now the last usable administrator, so she cannot remove herself.
+    let self_removal = api(
+        &server,
+        Method::DELETE,
+        &member_path(&admins, &carol),
+        Some(&carol_auth),
+        None,
+    )
+    .await;
+    assert_eq!(
+        self_removal.status,
+        StatusCode::CONFLICT,
+        "{}",
+        self_removal.body
+    );
+    let members = api(
+        &server,
+        Method::GET,
+        &group_path(&admins, Some("members")),
+        Some(&carol_auth),
+        None,
+    )
+    .await;
+    assert_eq!(usernames_of(&members), ["carol"]);
+}
+
+async fn the_last_usable_administrator_cannot_leave_the_admins_group(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (alice, auth) = alice_setup(&server).await;
+    let admins = admins_group(&server).await;
+    let carol = user_of(&create_plain_user(&server, &auth, "carol").await);
+
+    // Carol is enabled and a member, but has no passkey, so she is not a usable administrator.
+    let added = api(
+        &server,
+        Method::PUT,
+        &member_path(&admins, &carol),
+        Some(&auth),
+        None,
+    )
+    .await;
+    assert_eq!(added.status, StatusCode::OK, "{}", added.body);
+    let refused = api(
+        &server,
+        Method::DELETE,
+        &member_path(&admins, &alice),
+        Some(&auth),
+        None,
+    )
+    .await;
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.body);
+    assert_eq!(refused.body["error"], "conflict");
+    assert!(
+        events_named(&server, "group.member.remove")
+            .await
+            .is_empty(),
+        "a refused removal writes no event"
+    );
+
+    // Once carol holds a passkey she is usable, and alice may leave.
+    enroll_user_passkey(&server, carol).await;
+    let allowed = api(
+        &server,
+        Method::DELETE,
+        &member_path(&admins, &alice),
+        Some(&auth),
+        None,
+    )
+    .await;
+    assert_eq!(allowed.status, StatusCode::OK, "{}", allowed.body);
+    assert_eq!(allowed.body["changed"], true);
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "one walk through the group lifecycle, in order"
+)]
+async fn typed_client_drives_the_group_lifecycle(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (alice, alice_auth) = alice_setup(&server).await;
+    let admins = admins_group(&server).await;
+    let token = alice_auth.trim_start_matches("Bearer ").to_owned();
+    let client = hatid::client::AdminClient::new(server.base.clone(), token);
+
+    let engineering = client
+        .create_group(&CreateGroupRequest {
+            name: "engineering".to_owned(),
+        })
+        .await
+        .expect("create engineering");
+    assert_eq!(engineering.name, "engineering");
+    assert!(!engineering.built_in, "a new group is not built in");
+    let shown = client
+        .show_group(&engineering.id)
+        .await
+        .expect("show engineering");
+    assert_eq!(shown, engineering);
+
+    let renamed = client
+        .rename_group(
+            &engineering.id,
+            &RenameGroupRequest {
+                name: "platform".to_owned(),
+            },
+        )
+        .await
+        .expect("rename engineering");
+    assert_eq!(renamed.id, engineering.id, "a rename keeps the ID");
+    assert_eq!(renamed.name, "platform");
+
+    let groups = client.list_groups().await.expect("list groups");
+    assert!(
+        groups
+            .iter()
+            .any(|group| group.built_in && group.name == ADMINS_GROUP && group.id == admins),
+        "the built-in group is listed as built in"
+    );
+    assert!(
+        groups
+            .iter()
+            .any(|group| group.id == engineering.id && group.name == "platform"),
+        "the renamed group is listed"
+    );
+
+    let carol = client
+        .create_user(&CreateUserRequest {
+            username: "carol".to_owned(),
+            email: None,
+            display_name: None,
+        })
+        .await
+        .expect("create carol")
+        .user
+        .id;
+    let added = client
+        .add_group_member(&engineering.id, &carol)
+        .await
+        .expect("add carol");
+    assert!(added.changed && added.member, "{added:?}");
+    let added_again = client
+        .add_group_member(&engineering.id, &carol)
+        .await
+        .expect("add carol again");
+    assert!(!added_again.changed, "a second add changes nothing");
+    let members = client
+        .list_group_members(&engineering.id)
+        .await
+        .expect("list members");
+    let names: Vec<&str> = members.iter().map(|user| user.username.as_str()).collect();
+    assert_eq!(names, ["carol"]);
+    let removed = client
+        .remove_group_member(&engineering.id, &carol)
+        .await
+        .expect("remove carol");
+    assert!(removed.changed && !removed.member, "{removed:?}");
+
+    let clash = client
+        .create_group(&CreateGroupRequest {
+            name: "platform".to_owned(),
+        })
+        .await;
+    assert!(
+        matches!(clash, Err(ClientError::Api { status: 409, .. })),
+        "a taken name is a 409: {clash:?}"
+    );
+    let reserved = client
+        .create_group(&CreateGroupRequest {
+            name: ADMINS_GROUP.to_owned(),
+        })
+        .await;
+    assert!(
+        matches!(reserved, Err(ClientError::Api { status: 422, .. })),
+        "the reserved name is a 422: {reserved:?}"
+    );
+    let built_in_delete = client.delete_group(&admins).await;
+    assert!(
+        matches!(built_in_delete, Err(ClientError::Api { status: 409, .. })),
+        "the built-in group cannot be deleted: {built_in_delete:?}"
+    );
+    let last_admin = client.remove_group_member(&admins, &alice).await;
+    assert!(
+        matches!(last_admin, Err(ClientError::Api { status: 409, .. })),
+        "the last usable administrator cannot leave: {last_admin:?}"
+    );
+
+    client
+        .delete_group(&engineering.id)
+        .await
+        .expect("delete platform");
+    let gone = client.show_group(&engineering.id).await;
+    assert!(
+        matches!(gone, Err(ClientError::Api { status: 404, .. })),
+        "a deleted group is not found: {gone:?}"
+    );
+}
+
 macro_rules! on_both_backends {
     ($($case:ident),+ $(,)?) => {
         mod sqlite {
@@ -1658,6 +2594,15 @@ on_both_backends!(
     a_reenabled_user_keeps_no_token_from_before_the_disable_over_http,
     lifecycle_changes_are_audited_once_and_never_carry_an_email,
     typed_client_drives_the_user_lifecycle,
+    group_routes_refuse_non_administrators,
+    admin_creates_renames_and_deletes_groups,
+    group_names_are_validated_before_any_write,
+    unknown_and_malformed_group_ids_are_refused,
+    groups_are_scoped_to_their_tenant,
+    group_membership_is_idempotent_and_listed,
+    group_membership_reaches_tokens_and_admin_authority,
+    the_last_usable_administrator_cannot_leave_the_admins_group,
+    typed_client_drives_the_group_lifecycle,
 );
 
 /// The user route for `id`, with an optional action segment such as `disable`.

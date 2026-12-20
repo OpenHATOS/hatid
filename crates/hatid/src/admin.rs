@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
-use crate::ids::{ClientId, UserId};
+use crate::ids::{ClientId, GroupId, UserId};
 
 /// Request body for creating a user.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -167,6 +167,43 @@ pub struct WhoAmI {
 pub struct ApiError {
     pub error: String,
     pub message: String,
+}
+
+/// A group of the tenant, as the admin API reports it. Its ID is stable across renames.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Group {
+    pub id: GroupId,
+    /// Name, unique within the tenant.
+    pub name: String,
+    /// True for the built-in administrators group, which cannot be renamed or deleted.
+    pub built_in: bool,
+}
+
+/// Request body for creating a group. The name is 1 to 64 characters with no control characters and
+/// no leading or trailing whitespace. The built-in name `hatid-admins` is refused.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateGroupRequest {
+    pub name: String,
+}
+
+/// Request body for renaming a group. The same rules as [`CreateGroupRequest`] apply to the new name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RenameGroupRequest {
+    pub name: String,
+}
+
+/// The outcome of adding a user to a group, or removing the user from it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MembershipChange {
+    pub group_id: GroupId,
+    pub user_id: UserId,
+    /// Whether the user belongs to the group once the call returns.
+    pub member: bool,
+    /// Whether this call changed the membership. Adding a member twice, or removing a non-member, changes
+    /// nothing and writes no audit event.
+    pub changed: bool,
 }
 
 /// Request body for registering an OAuth client. The server generates the client ID, and for a

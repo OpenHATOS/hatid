@@ -11,6 +11,7 @@
 pub mod auth;
 pub mod client_validation;
 pub mod clients;
+pub mod groups;
 pub mod users;
 
 use std::fmt::Display;
@@ -19,7 +20,7 @@ use axum::Json;
 use axum::Router;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use hatid::admin::ApiError;
 
 use crate::AppState;
@@ -50,6 +51,18 @@ pub fn router() -> Router<AppState> {
         .route(
             "/api/v1/clients/{id}/rotate-secret",
             post(clients::rotate_secret),
+        )
+        .route("/api/v1/groups", get(groups::list).post(groups::create))
+        .route(
+            "/api/v1/groups/{id}",
+            get(groups::show)
+                .patch(groups::rename)
+                .delete(groups::delete),
+        )
+        .route("/api/v1/groups/{id}/members", get(groups::members))
+        .route(
+            "/api/v1/groups/{id}/members/{user}",
+            put(groups::add_member).delete(groups::remove_member),
         )
 }
 

@@ -8,11 +8,12 @@ use serde::de::DeserializeOwned;
 use url::Url;
 
 use crate::admin::{
-    ApiError, Client, CreateClientRequest, CreateClientResponse, CreateUserRequest,
-    CreateUserResponse, EnrollmentLink, ResetLink, RotateSecretResponse, UpdateClientRequest,
-    UpdateUserRequest, User, WhoAmI,
+    ApiError, Client, CreateClientRequest, CreateClientResponse, CreateGroupRequest,
+    CreateUserRequest, CreateUserResponse, EnrollmentLink, Group, MembershipChange,
+    RenameGroupRequest, ResetLink, RotateSecretResponse, UpdateClientRequest, UpdateUserRequest,
+    User, WhoAmI,
 };
-use crate::{ClientId, UserId};
+use crate::{ClientId, GroupId, UserId};
 
 use super::{ClientError, HttpClients, http_client, is_loopback, join_path, unsafe_url};
 
@@ -187,6 +188,126 @@ impl AdminClient {
         decode(response).await
     }
 
+    /// Every group of the tenant, ordered by name. The built-in administrators group is included.
+    ///
+    /// # Errors
+    /// Returns [`ClientError::UnsafeUrl`] if the server URL breaks the transport rules,
+    /// [`ClientError::Api`] when the server refuses the call, and transport errors otherwise.
+    pub async fn list_groups(&self) -> Result<Vec<Group>, ClientError> {
+        let response = self
+            .request(Method::GET, &["api", "v1", "groups"])?
+            .send()
+            .await?;
+        decode(response).await
+    }
+
+    /// Creates a group with the name `request` gives.
+    ///
+    /// # Errors
+    /// Returns [`ClientError::UnsafeUrl`] if the server URL breaks the transport rules,
+    /// [`ClientError::Api`] for a name another group holds (409), a name the rules refuse, such as the
+    /// built-in name or a blank one (422), or a refused token, and transport errors otherwise.
+    pub async fn create_group(&self, request: &CreateGroupRequest) -> Result<Group, ClientError> {
+        let response = self
+            .request(Method::POST, &["api", "v1", "groups"])?
+            .json(request)
+            .send()
+            .await?;
+        decode(response).await
+    }
+
+    /// The group with this ID.
+    ///
+    /// # Errors
+    /// Returns [`ClientError::UnsafeUrl`] if the server URL breaks the transport rules,
+    /// [`ClientError::Api`] for an unknown group (404) or a refused token, and transport errors otherwise.
+    pub async fn show_group(&self, group: &GroupId) -> Result<Group, ClientError> {
+        let id = group.to_string();
+        let response = self
+            .request(Method::GET, &["api", "v1", "groups", &id])?
+            .send()
+            .await?;
+        decode(response).await
+    }
+
+    /// Renames a group. Its ID is kept.
+    ///
+    /// # Errors
+    /// Returns [`ClientError::UnsafeUrl`] if the server URL breaks the transport rules,
+    /// [`ClientError::Api`] for an unknown group (404), a name another group holds (409), the built-in
+    /// group (409), a name the rules refuse (422), or a refused token, and transport errors otherwise.
+    pub async fn rename_group(
+        &self,
+        group: &GroupId,
+        request: &RenameGroupRequest,
+    ) -> Result<Group, ClientError> {
+        let id = group.to_string();
+        let response = self
+            .request(Method::PATCH, &["api", "v1", "groups", &id])?
+            .json(request)
+            .send()
+            .await?;
+        decode(response).await
+    }
+
+    /// Deletes a group and its memberships. The users are kept.
+    ///
+    /// # Errors
+    /// Returns [`ClientError::UnsafeUrl`] if the server URL breaks the transport rules,
+    /// [`ClientError::Api`] for an unknown group (404), the built-in group (409), or a refused token, and
+    /// transport errors otherwise.
+    pub async fn delete_group(&self, group: &GroupId) -> Result<(), ClientError> {
+        let id = group.to_string();
+        let response = self
+            .request(Method::DELETE, &["api", "v1", "groups", &id])?
+            .send()
+            .await?;
+        ensure_success(response).await
+    }
+
+    /// The members of a group, ordered by username.
+    ///
+    /// # Errors
+    /// Returns [`ClientError::UnsafeUrl`] if the server URL breaks the transport rules,
+    /// [`ClientError::Api`] for an unknown group (404) or a refused token, and transport errors otherwise.
+    pub async fn list_group_members(&self, group: &GroupId) -> Result<Vec<User>, ClientError> {
+        let id = group.to_string();
+        let response = self
+            .request(Method::GET, &["api", "v1", "groups", &id, "members"])?
+            .send()
+            .await?;
+        decode(response).await
+    }
+
+    /// Adds a user to a group. Adding a member who already belongs changes nothing.
+    ///
+    /// # Errors
+    /// Returns [`ClientError::UnsafeUrl`] if the server URL breaks the transport rules,
+    /// [`ClientError::Api`] for an unknown group or user (404) or a refused token, and transport errors
+    /// otherwise.
+    pub async fn add_group_member(
+        &self,
+        group: &GroupId,
+        user: &UserId,
+    ) -> Result<MembershipChange, ClientError> {
+        self.membership(Method::PUT, group, user).await
+    }
+
+    /// Removes a user from a group. Removing a user who is not a member changes nothing. Removing the last
+    /// usable administrator from the built-in group is refused.
+    ///
+    /// # Errors
+    /// Returns [`ClientError::UnsafeUrl`] if the server URL breaks the transport rules,
+    /// [`ClientError::Api`] for an unknown group or user (404), the last usable administrator (409), or a
+    /// refused token, and transport errors otherwise.
+    pub async fn remove_group_member(
+        &self,
+        group: &GroupId,
+        user: &UserId,
+    ) -> Result<MembershipChange, ClientError> {
+        self.membership(Method::DELETE, group, user).await
+    }
+
     /// Every registered client of the tenant, including the built-in `hatid-cli` client.
     ///
     /// # Errors
@@ -293,6 +414,25 @@ impl AdminClient {
         }
         let built = http_client()?;
         Ok(self.http.get_or_init(|| built))
+    }
+
+    /// Adds or removes one membership, by `method`, and decodes the change it reports.
+    async fn membership(
+        &self,
+        method: Method,
+        group: &GroupId,
+        user: &UserId,
+    ) -> Result<MembershipChange, ClientError> {
+        let group_id = group.to_string();
+        let user_id = user.to_string();
+        let response = self
+            .request(
+                method,
+                &["api", "v1", "groups", &group_id, "members", &user_id],
+            )?
+            .send()
+            .await?;
+        decode(response).await
     }
 
     /// POSTs the enable or disable action of one user and decodes the user it returns.

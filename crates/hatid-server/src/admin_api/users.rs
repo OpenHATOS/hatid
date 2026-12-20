@@ -36,13 +36,13 @@ const VERIFIED_WITHOUT_EMAIL: &str =
     "email_verified is true, but the user has no email address after this change";
 
 /// Shown when a change would leave no usable administrator.
-const LAST_ADMINISTRATOR: &str = "this change would leave no usable administrator: keep at least one enabled administrator with a passkey";
+pub(super) const LAST_ADMINISTRATOR: &str = "this change would leave no usable administrator: keep at least one enabled administrator with a passkey";
 
 /// Shown when the store refuses a change because the administrator no longer holds the rights it needs.
 const FORBIDDEN_CHANGE: &str = "this administrator may no longer make this change; sign in again";
 
 /// Shown when a reissue names no user of the tenant.
-const NO_SUCH_USER: &str = "no user of this tenant has that ID";
+pub(super) const NO_SUCH_USER: &str = "no user of this tenant has that ID";
 
 /// Shown when a reissue names a user who already has a passkey.
 const ALREADY_ENROLLED: &str = "this user already has a passkey, so no enrollment link is needed";
