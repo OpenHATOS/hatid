@@ -5947,7 +5947,8 @@ async fn deleted_client_is_refused_as_changed_whatever_the_session(store: DynSto
             .await;
         assert!(
             matches!(deleted, Err(StoreError::Conflict(_))),
-            "a deleted client is a changed client, whatever the session: {deleted:?}"
+            "a deleted client is a changed client, whatever the session: {}",
+            outcome_kind(&deleted)
         );
         assert!(
             store
@@ -6192,7 +6193,11 @@ async fn refuse_each_mutation(
             client_audit(stranger, "client.update", "app-r"),
         )
         .await;
-    assert!(matches!(updated, Err(StoreError::Db(_))), "{updated:?}");
+    assert!(
+        matches!(updated, Err(StoreError::Db(_))),
+        "the update is refused as a database error: {}",
+        outcome_kind(&updated)
+    );
     let rotated = store
         .rotate_client_secret_audited(
             tenant,
@@ -6213,7 +6218,11 @@ async fn refuse_each_mutation(
             client_audit(stranger, "client.delete", "app-r"),
         )
         .await;
-    assert!(matches!(deleted, Err(StoreError::Db(_))), "{deleted:?}");
+    assert!(
+        matches!(deleted, Err(StoreError::Db(_))),
+        "the delete is refused as a database error: {}",
+        outcome_kind(&deleted)
+    );
 }
 
 /// After refused mutations the client, its code and its refresh token are as they were, and only the
@@ -6581,7 +6590,8 @@ async fn code_issue_refuses_a_deleted_client(store: DynStore) {
         .await;
     assert!(
         matches!(deleted, Err(StoreError::Conflict(_))),
-        "a deleted client issues no code: {deleted:?}"
+        "a deleted client issues no code: {}",
+        outcome_kind(&deleted)
     );
     assert!(
         store
@@ -6735,6 +6745,7 @@ macro_rules! contract_cases {
             user_update_verifies_a_new_address_unless_the_patch_says_otherwise,
             user_update_keeps_verification_while_the_address_is_unchanged,
             user_update_never_verifies_a_blank_address,
+            user_update_refuses_verifying_a_blank_stored_address,
             disabled_user_is_given_no_new_live_rows,
             reenable_does_not_revive_rows_refused_while_disabled,
             disabled_user_refresh_token_cannot_rotate_replay_or_be_consumed,
@@ -9219,6 +9230,87 @@ async fn user_update_never_verifies_a_blank_address(store: DynStore) {
         !row.email_verified,
         "a whitespace-only address is unverified"
     );
+}
+
+/// Creates a user whose stored address is `email`, as the raw creation path allows, blank or not.
+async fn new_user_with_address(
+    store: &DynStore,
+    tenant: &TenantId,
+    username: &str,
+    email: &str,
+    verified: bool,
+) -> UserRow {
+    store
+        .create_user(
+            tenant,
+            NewUser {
+                username: username.to_owned(),
+                email: Some(email.to_owned()),
+                email_verified: verified,
+                display_name: None,
+            },
+        )
+        .await
+        .expect("create user")
+}
+
+/// The creation path stores an address without checking it, so a blank one can already be on a row.
+/// Verifying that stored blank address is refused and writes nothing. A nonblank address still verifies.
+/// An unrelated patch leaves a blank row unverified, even one written verified, and stores no address.
+async fn user_update_refuses_verifying_a_blank_stored_address(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await.id;
+    let root = new_user_in(&store, &tenant, "root").await;
+    make_enrolled_admin(&store, &tenant, &root.id, "cred-root").await;
+    let verify = UserPatch {
+        email_verified: Some(true),
+        ..UserPatch::default()
+    };
+    for (name, stored) in [("empty", ""), ("spaces", " "), ("tabs", " \t")] {
+        let user = new_user_with_address(&store, &tenant, name, stored, false).await;
+        let before = store
+            .get_user(&tenant, &user.id)
+            .await
+            .expect("get")
+            .expect("user");
+        let audit_before = audit_actions(&store, &tenant).await;
+        let refused = patch_user(&store, &tenant, &root.id, &user.id, verify.clone()).await;
+        assert_eq!(
+            refused,
+            UserWrite::VerifiedWithoutEmail,
+            "a stored blank address {stored:?} is no address"
+        );
+        let after = store
+            .get_user(&tenant, &user.id)
+            .await
+            .expect("get")
+            .expect("user");
+        assert_eq!(
+            after, before,
+            "a refused patch writes nothing to {stored:?}"
+        );
+        assert_eq!(
+            audit_actions(&store, &tenant).await,
+            audit_before,
+            "a refused patch writes no audit event for {stored:?}"
+        );
+    }
+
+    let alice = new_user_with_address(&store, &tenant, "alice", "alice@example.test", false).await;
+    let row = updated(patch_user(&store, &tenant, &root.id, &alice.id, verify).await);
+    assert!(row.email_verified, "a nonblank address still verifies");
+
+    let dan = new_user_with_address(&store, &tenant, "dan", " ", true).await;
+    let display = UserPatch {
+        display_name: Some(Some("Dan".to_owned())),
+        ..UserPatch::default()
+    };
+    let row = updated(patch_user(&store, &tenant, &root.id, &dan.id, display).await);
+    assert!(
+        !row.email_verified,
+        "an unrelated patch never leaves a blank address verified"
+    );
+    assert_eq!(row.email, None, "a blank address is stored as no address");
+    assert_eq!(row.display_name.as_deref(), Some("Dan"));
 }
 
 async fn disabled_user_is_given_no_new_live_rows(store: DynStore) {
@@ -13506,7 +13598,8 @@ fn assert_forbidden<T: std::fmt::Debug>(
     assert_eq!(
         outcome_kind(outcome),
         "Forbidden",
-        "{what} as {actor:?} must be refused: {outcome:?}"
+        "{what} as {actor:?} must be refused: {}",
+        outcome_kind(outcome)
     );
 }
 

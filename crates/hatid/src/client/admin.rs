@@ -120,8 +120,10 @@ impl AdminClient {
         decode(response).await
     }
 
-    /// Disables a user, ending the user's live sessions, codes, refresh tokens and links. A disabled
-    /// user's tokens stop working at once. Disabling a disabled user changes nothing.
+    /// Disables a user, ending the user's live sessions, codes, refresh tokens and links. The server's
+    /// admin API and `/userinfo` refuse the user's access tokens at once. An offline check verifies an
+    /// access or ID token until it expires, so that check may keep accepting one. Disabling a disabled
+    /// user changes nothing.
     ///
     /// # Errors
     /// Returns [`ClientError::UnsafeUrl`] if the server URL breaks the transport rules,

@@ -304,8 +304,9 @@ pub(crate) async fn disable(
 }
 
 /// `POST /api/v1/users/{id}/enable`: enables a user. Sign-in is restored, and no credential that a disable
-/// ended comes back: every token from before the disable stays refused. Enabling an enabled user changes
-/// nothing.
+/// ended comes back. The server's admin API and `/userinfo` keep refusing every access token from before
+/// the disable. An offline check verifies such a token, and an ID token, until it expires. Enabling an
+/// enabled user changes nothing.
 ///
 /// # Errors
 ///

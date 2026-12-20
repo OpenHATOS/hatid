@@ -214,6 +214,8 @@ impl UserPatch {
     /// Applies the patch to `current` and returns the row it leaves. Both backends call this, so the
     /// email rule is one contract:
     ///
+    /// - A blank or whitespace-only address is no address, whether the patch sets it or the row already
+    ///   holds it. It is stored as a clear.
     /// - A new, non-blank address is verified unless `email_verified` says otherwise.
     /// - An unchanged address keeps its verification unless `email_verified` says otherwise.
     /// - A cleared or blank address is unverified. Verifying one is refused.
@@ -229,10 +231,11 @@ impl UserPatch {
             next.display_name.clone_from(name);
         }
         if let Some(address) = &self.email {
-            // A blank or whitespace-only address is no address. It is stored as a clear, so it is never
-            // verified.
-            next.email = address.clone().filter(|text| !text.trim().is_empty());
+            next.email.clone_from(address);
         }
+        // The resolved address is checked whether the patch sets it or the row already holds it. The
+        // creation path does not check addresses, so a stored blank one is possible. It is no address.
+        next.email = next.email.take().filter(|text| !text.trim().is_empty());
         let address_changed = self.email.is_some() && next.email != current.email;
         let has_address = next.email.is_some();
         if has_address {
