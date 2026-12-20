@@ -947,10 +947,12 @@ mod tests {
                 let body = body.clone();
                 let signal = signal.clone();
                 tokio::spawn(async move {
-                    let mut buffer = [0_u8; 4096];
-                    let read = stream.read(&mut buffer).await.unwrap_or(0);
-                    let discovery =
-                        buffer[..read].starts_with(b"GET /.well-known/openid-configuration");
+                    // The whole head, however many reads it takes, as the callback listener does.
+                    let read = tokio::time::timeout(CONNECTION_TIMEOUT, read_head(&mut stream));
+                    let Ok(Ok(head)) = read.await else {
+                        return;
+                    };
+                    let discovery = head.starts_with(b"GET /.well-known/openid-configuration");
                     let stalled = if discovery {
                         stall == Stall::Discovery
                     } else {
@@ -1090,5 +1092,34 @@ mod tests {
         fire.send(()).expect("the sign-in is still waiting");
         let result = sign_in.await.expect("the sign-in task finishes");
         assert!(matches!(result, Err(ClientError::Timeout)), "{result:?}");
+    }
+
+    /// A discovery request whose head arrives in two pieces. The first piece is read on its own,
+    /// so a provider that treats one read as the whole head does not see the discovery path.
+    #[tokio::test]
+    async fn a_discovery_head_split_across_reads_is_still_answered() {
+        let idp = idp(Stall::Nothing).await;
+        let addr: SocketAddr = format!("127.0.0.1:{}", idp.url.port().expect("a port"))
+            .parse()
+            .expect("address");
+        let mut stream = TcpStream::connect(addr).await.expect("connect");
+        stream
+            .write_all(b"GET /.well-known/openid-")
+            .await
+            .expect("the first piece");
+        // Give the provider time to read the first piece by itself.
+        tokio::time::sleep(StdDuration::from_millis(100)).await;
+        // The provider may already have given up on the first piece; its reply decides the test.
+        let _ = stream
+            .write_all(b"configuration HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await;
+        let mut reply = Vec::new();
+        tokio::time::timeout(CONNECTION_TIMEOUT, stream.read_to_end(&mut reply))
+            .await
+            .expect("the provider answers in time")
+            .expect("read the reply");
+        let reply = String::from_utf8_lossy(&reply).into_owned();
+        assert!(status_line(&reply).contains("200"), "{reply}");
+        assert!(reply.contains("\"issuer\""), "{reply}");
     }
 }
