@@ -4089,6 +4089,13 @@ async fn reset_replaces_credentials_and_ends_every_session_and_token(store: DynS
     assert_eq!(outcome.revoked_sessions, 1);
     assert_eq!(outcome.revoked_refresh_tokens, 1);
     assert_eq!(outcome.revoked_auth_codes, 1);
+    assert_eq!(
+        user_row(&store, &tenant.id, &carol.id)
+            .await
+            .access_generation,
+        carol.access_generation + 1,
+        "a successful reset bumps the generation once"
+    );
 
     let passkeys = store
         .passkeys_for_user(&tenant.id, &carol.id)
@@ -7217,6 +7224,1422 @@ async fn admin_session_revoke_refuses_stale_authority(store: DynStore) {
     );
 }
 
+/// A session that lapses three seconds from now. A test links grants while it is live, then waits for it to
+/// lapse, so the lapsed session keeps its linked grants.
+async fn lapsing_session(
+    store: &DynStore,
+    tenant: &TenantId,
+    user: &UserId,
+    raw: &str,
+) -> OffsetDateTime {
+    let expires_at = now() + Duration::seconds(3);
+    store
+        .create_session(SessionRow {
+            expires_at,
+            ..session_row(tenant, user, raw)
+        })
+        .await
+        .expect("a session that lapses soon");
+    expires_at
+}
+
+/// Links a code to the live session `session_raw`, redeems it, and returns the refresh token the redemption
+/// starts. The link comes from the code, so no test supplies it by hand.
+async fn redeem_linked_code(
+    store: &DynStore,
+    tenant: &TenantId,
+    user: &UserId,
+    session_raw: &str,
+    code_raw: &str,
+    refresh_raw: &str,
+) -> RefreshTokenRow {
+    assert!(
+        store
+            .create_auth_code_for_session(
+                auth_code(tenant, user, code_raw, future()),
+                &hash_secret(session_raw),
+            )
+            .await
+            .expect("link the code"),
+        "a live session takes the code"
+    );
+    let code = store
+        .peek_auth_code(tenant, &hash_secret(code_raw))
+        .await
+        .expect("peek the code")
+        .expect("the code is live");
+    let binding = CodeBinding {
+        client_id: "hatid-cli",
+        grant: "authorization_code",
+        secret_hash: None,
+        redirect_uri: REDIRECT,
+        challenge: Some("challenge-1"),
+    };
+    store
+        .redeem_auth_code(
+            tenant,
+            &hash_secret(code_raw),
+            binding,
+            Some(code_continuation(&code, refresh_raw)),
+            issued_audit(user),
+        )
+        .await
+        .expect("redeem")
+        .expect("the linked code redeems");
+    stored_refresh(store, tenant, refresh_raw).await
+}
+
+/// Self-service revoke of `public_id` by the cookie `acting`, with `audit_actor` on the event.
+async fn self_revoke(
+    store: &DynStore,
+    tenant: &TenantId,
+    user: &UserId,
+    public_id: Uuid,
+    acting: &str,
+    audit_actor: &UserId,
+) -> Result<super::SessionRevocation, StoreError> {
+    let current = hash_secret(acting);
+    store
+        .revoke_session_audited(
+            tenant,
+            user,
+            public_id,
+            super::SessionActor::SelfSession { current: &current },
+            lifecycle_audit(audit_actor, "session.revoke", json!({})),
+        )
+        .await
+}
+
+/// Administrator revoke of `public_id`, authorized by `by`, with `audit_actor` on the event.
+async fn admin_revoke(
+    store: &DynStore,
+    tenant: &TenantId,
+    user: &UserId,
+    public_id: Uuid,
+    by: &AdminAuthority,
+    audit_actor: &UserId,
+) -> Result<super::SessionRevocation, StoreError> {
+    store
+        .revoke_session_audited(
+            tenant,
+            user,
+            public_id,
+            super::SessionActor::Admin(by),
+            lifecycle_audit(audit_actor, "session.revoke", json!({})),
+        )
+        .await
+}
+
+/// The owner and the administrator see the same lapsed sessions differently: a session whose linked grant is
+/// still live after it lapses is listed inactive and never current. A lapsed session with no grant, a revoked
+/// session, another user's session and another tenant's sessions are all omitted.
+#[expect(
+    clippy::too_many_lines,
+    reason = "a case states each step of one sequence in order"
+)]
+async fn session_list_shows_lapsed_grant_sessions_and_omits_the_rest(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    let bob = new_user_in(&store, &tenant.id, "bob").await;
+    let root = new_user_in(&store, &tenant.id, "root").await;
+    make_enrolled_admin(&store, &tenant.id, &root.id, "cred-root").await;
+    new_client(&store, &tenant.id, "hatid-cli").await;
+    store
+        .create_session(session_row(&tenant.id, &alice.id, "cookie-live"))
+        .await
+        .expect("live");
+    store
+        .create_session(session_row(&tenant.id, &bob.id, "bob-live"))
+        .await
+        .expect("bob");
+    store
+        .create_session(session_row(&tenant.id, &alice.id, "cookie-ended"))
+        .await
+        .expect("ended");
+    let ended = other_public_id(&store, &tenant.id, &alice.id, "cookie-live").await;
+    let revoked = self_revoke(
+        &store,
+        &tenant.id,
+        &alice.id,
+        ended,
+        "cookie-live",
+        &alice.id,
+    )
+    .await
+    .expect("revoke");
+    assert!(
+        matches!(revoked, super::SessionRevocation::Revoked(_)),
+        "{revoked:?}"
+    );
+    store
+        .create_session(SessionRow {
+            expires_at: past(),
+            ..session_row(&tenant.id, &alice.id, "cookie-bare")
+        })
+        .await
+        .expect("a lapsed session with no grant");
+    let code_lapses = lapsing_session(&store, &tenant.id, &alice.id, "cookie-code").await;
+    assert!(
+        store
+            .create_auth_code_for_session(
+                auth_code(&tenant.id, &alice.id, "code-lapsing", future()),
+                &hash_secret("cookie-code"),
+            )
+            .await
+            .expect("link the code"),
+        "a live session takes the code"
+    );
+    let refresh_lapses = lapsing_session(&store, &tenant.id, &alice.id, "cookie-refresh").await;
+    redeem_linked_code(
+        &store,
+        &tenant.id,
+        &alice.id,
+        "cookie-refresh",
+        "code-redeemed",
+        "refresh-lapsing",
+    )
+    .await;
+    wait_past_expiry(code_lapses).await;
+    wait_past_expiry(refresh_lapses).await;
+
+    let own = listed(&store, &tenant.id, &alice.id, "cookie-live").await;
+    assert_eq!(
+        own.len(),
+        3,
+        "the live session and the two lapsed sessions holding grants are listed"
+    );
+    assert_eq!(
+        own.iter().filter(|session| session.current).count(),
+        1,
+        "exactly one session is current"
+    );
+    assert_eq!(
+        own.iter().filter(|session| session.active).count(),
+        1,
+        "only the live session is active"
+    );
+    assert!(
+        own.iter()
+            .filter(|session| !session.active)
+            .all(|session| !session.current),
+        "a lapsed session is never current"
+    );
+
+    let admin_view = store
+        .list_sessions(&tenant.id, &alice.id, None)
+        .await
+        .expect("administrator listing");
+    assert_eq!(admin_view.len(), 3, "the administrator sees the same three");
+    assert!(
+        admin_view.iter().all(|session| !session.current),
+        "an administrator's listing marks no session current"
+    );
+    let lapsed_cookie = store
+        .list_sessions(&tenant.id, &alice.id, Some(&hash_secret("cookie-code")))
+        .await
+        .expect("listing from a lapsed cookie");
+    assert_eq!(
+        lapsed_cookie
+            .iter()
+            .filter(|session| session.current)
+            .count(),
+        0,
+        "a lapsed cookie's session is not current"
+    );
+    let bob_view = listed(&store, &tenant.id, &bob.id, "bob-live").await;
+    assert_eq!(bob_view.len(), 1, "bob lists only his own session");
+    assert!(bob_view[0].current && bob_view[0].active);
+    // A real user of another tenant with a live session. Listing them under this tenant must find nothing,
+    // and listing them under their own tenant must find exactly their session.
+    let other_tenant = new_tenant(&store, "other").await;
+    let mallory = new_user_in(&store, &other_tenant.id, "mallory").await;
+    store
+        .create_session(session_row(&other_tenant.id, &mallory.id, "mallory-cookie"))
+        .await
+        .expect("mallory");
+    let mallory_listed = listed(&store, &other_tenant.id, &mallory.id, "mallory-cookie").await;
+    assert_eq!(
+        mallory_listed.len(),
+        1,
+        "a real user lists their own session in their own tenant"
+    );
+    assert!(mallory_listed[0].current && mallory_listed[0].active);
+    assert!(
+        store
+            .list_sessions(&tenant.id, &mallory.id, None)
+            .await
+            .expect("wrong tenant listing")
+            .is_empty(),
+        "a real user of another tenant lists nothing in this tenant"
+    );
+    assert_eq!(
+        listed(&store, &tenant.id, &alice.id, "cookie-live")
+            .await
+            .len(),
+        3,
+        "alice's listing has her own three sessions and no other tenant's"
+    );
+
+    // Each lapsed session, once ended by an administrator, reports the grant it held: one ends a refresh
+    // token and the other ends a code. Which is which follows from the counts, not from the ID order.
+    let by = authority(&root.id);
+    let mut ends = Vec::new();
+    for session in own.iter().filter(|session| !session.active) {
+        let outcome = admin_revoke(
+            &store,
+            &tenant.id,
+            &alice.id,
+            session.public_id,
+            &by,
+            &root.id,
+        )
+        .await
+        .expect("an administrator ends a lapsed session");
+        let super::SessionRevocation::Revoked(end) = outcome else {
+            panic!("a lapsed session that holds a grant is revoked: {outcome:?}");
+        };
+        ends.push((end.auth_codes, end.refresh_tokens));
+    }
+    ends.sort_unstable();
+    assert_eq!(
+        ends,
+        [(0, 1), (1, 0)],
+        "each lapsed session ends the grant it held"
+    );
+    assert!(!code_is_unspent(&store, &tenant.id, "code-lapsing").await);
+    assert!(!token_is_current(&store, &tenant.id, "refresh-lapsing").await);
+    assert_eq!(
+        listed(&store, &tenant.id, &alice.id, "cookie-live")
+            .await
+            .len(),
+        1,
+        "once ended, the lapsed sessions are no longer listed"
+    );
+}
+
+/// An expired browser session does not stop its refresh token rotating. The successor inherits the link, so an
+/// administrator who then ends the lapsed session ends the successor too.
+async fn lapsed_session_refresh_rotates_and_successor_keeps_the_link(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let root = new_user_in(&store, &tenant.id, "root").await;
+    make_enrolled_admin(&store, &tenant.id, &root.id, "cred-root").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    new_client(&store, &tenant.id, "hatid-cli").await;
+    let lapses = lapsing_session(&store, &tenant.id, &alice.id, "cookie-a").await;
+    redeem_linked_code(
+        &store,
+        &tenant.id,
+        &alice.id,
+        "cookie-a",
+        "code-a",
+        "refresh-a1",
+    )
+    .await;
+    wait_past_expiry(lapses).await;
+
+    rotate_to(&store, &tenant.id, &alice.id, "refresh-a1", "refresh-a2").await;
+    assert!(
+        token_is_current(&store, &tenant.id, "refresh-a2").await,
+        "the successor is current"
+    );
+    assert!(
+        !token_is_current(&store, &tenant.id, "refresh-a1").await,
+        "the rotated token is no longer current"
+    );
+    let held = store
+        .list_sessions(&tenant.id, &alice.id, None)
+        .await
+        .expect("list");
+    assert_eq!(held.len(), 1, "the lapsed session still holds a live grant");
+    assert!(!held[0].active);
+
+    let by = authority(&root.id);
+    let outcome = admin_revoke(
+        &store,
+        &tenant.id,
+        &alice.id,
+        held[0].public_id,
+        &by,
+        &root.id,
+    )
+    .await
+    .expect("revoke the lapsed session");
+    let super::SessionRevocation::Revoked(end) = outcome else {
+        panic!("a lapsed session is ended by its administrator: {outcome:?}");
+    };
+    assert_eq!(
+        (end.auth_codes, end.refresh_tokens),
+        (0, 1),
+        "the successor inherited the link"
+    );
+    assert!(
+        !token_is_current(&store, &tenant.id, "refresh-a2").await,
+        "ending the lapsed session ends the successor"
+    );
+}
+
+/// Revoking one session ends its own linked successor and its unspent linked code. Another session's linked
+/// grants and unlinked legacy grants stay live.
+async fn revoke_ends_only_its_own_linked_successor_and_code(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    new_client(&store, &tenant.id, "hatid-cli").await;
+    store
+        .create_session(session_row(&tenant.id, &alice.id, "cookie-a"))
+        .await
+        .expect("a");
+    store
+        .create_session(session_row(&tenant.id, &alice.id, "cookie-b"))
+        .await
+        .expect("b");
+    redeem_linked_code(
+        &store,
+        &tenant.id,
+        &alice.id,
+        "cookie-a",
+        "code-a-done",
+        "refresh-a1",
+    )
+    .await;
+    rotate_to(&store, &tenant.id, &alice.id, "refresh-a1", "refresh-a2").await;
+    redeem_linked_code(
+        &store,
+        &tenant.id,
+        &alice.id,
+        "cookie-b",
+        "code-b-done",
+        "refresh-b1",
+    )
+    .await;
+    rotate_to(&store, &tenant.id, &alice.id, "refresh-b1", "refresh-b2").await;
+    for (session, code) in [("cookie-a", "code-a-open"), ("cookie-b", "code-b-open")] {
+        assert!(
+            store
+                .create_auth_code_for_session(
+                    auth_code(&tenant.id, &alice.id, code, future()),
+                    &hash_secret(session),
+                )
+                .await
+                .expect("link the code"),
+            "a live session takes the code"
+        );
+    }
+    store
+        .create_auth_code(auth_code(&tenant.id, &alice.id, "code-legacy", future()))
+        .await
+        .expect("legacy code");
+    store
+        .create_refresh_token(refresh_token(&tenant.id, &alice.id, "refresh-legacy"))
+        .await
+        .expect("legacy refresh token");
+
+    let target = other_public_id(&store, &tenant.id, &alice.id, "cookie-a").await;
+    let outcome = self_revoke(&store, &tenant.id, &alice.id, target, "cookie-a", &alice.id)
+        .await
+        .expect("revoke b");
+    let super::SessionRevocation::Revoked(end) = outcome else {
+        panic!("session b is revoked: {outcome:?}");
+    };
+    assert_eq!(
+        (end.auth_codes, end.refresh_tokens),
+        (1, 1),
+        "b's open code and b's successor"
+    );
+    assert!(!code_is_unspent(&store, &tenant.id, "code-b-open").await);
+    assert!(!token_is_current(&store, &tenant.id, "refresh-b2").await);
+    assert!(
+        code_is_unspent(&store, &tenant.id, "code-a-open").await,
+        "a's open code survives"
+    );
+    assert!(
+        token_is_current(&store, &tenant.id, "refresh-a2").await,
+        "a's successor survives"
+    );
+    assert!(
+        code_is_unspent(&store, &tenant.id, "code-legacy").await,
+        "an unlinked legacy code survives"
+    );
+    assert!(
+        token_is_current(&store, &tenant.id, "refresh-legacy").await,
+        "an unlinked legacy refresh token survives"
+    );
+}
+
+/// Each successful revoke-all bumps the user's access generation and writes its own audit event, even when the
+/// second call has nothing left to end.
+async fn repeated_revoke_all_bumps_generation_and_audits_each_call(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let root = new_user_in(&store, &tenant.id, "root").await;
+    make_enrolled_admin(&store, &tenant.id, &root.id, "cred-root").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    new_client(&store, &tenant.id, "hatid-cli").await;
+    store
+        .create_session(session_row(&tenant.id, &alice.id, "cookie-a"))
+        .await
+        .expect("session");
+    store
+        .create_refresh_token(refresh_token(&tenant.id, &alice.id, "refresh-legacy"))
+        .await
+        .expect("refresh token");
+    let before = user_row(&store, &tenant.id, &alice.id)
+        .await
+        .access_generation;
+    let by = authority(&root.id);
+    let revoke_all = || {
+        let audit = lifecycle_audit(&root.id, "session.revoke_all", json!({}));
+        let store = store.clone();
+        let tenant = tenant.id.clone();
+        let alice = alice.id.clone();
+        let by = by.clone();
+        async move {
+            store
+                .revoke_user_sessions_audited(
+                    &tenant,
+                    &alice,
+                    super::SessionActor::Admin(&by),
+                    audit,
+                )
+                .await
+                .expect("revoke all")
+                .expect("an administrator's call is not refused")
+        }
+    };
+    let first = revoke_all().await;
+    assert_eq!(
+        (first.sessions, first.auth_codes, first.refresh_tokens),
+        (1, 0, 1)
+    );
+    let second = revoke_all().await;
+    assert_eq!(
+        (second.sessions, second.auth_codes, second.refresh_tokens),
+        (0, 0, 0),
+        "nothing is left to end"
+    );
+    assert_eq!(
+        user_row(&store, &tenant.id, &alice.id)
+            .await
+            .access_generation,
+        before + 2,
+        "each call bumps the generation"
+    );
+    assert_eq!(
+        audit_count(&store, &tenant.id, "session.revoke_all").await,
+        2,
+        "each successful call is audited"
+    );
+}
+
+/// A refused revoke-all changes nothing. A stale administrator is Forbidden, and a self actor whose cookie
+/// belongs to another user gets `None`. Neither bumps the generation nor writes an event.
+async fn refused_revoke_all_bumps_nothing_and_writes_no_event(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let root = new_user_in(&store, &tenant.id, "root").await;
+    make_enrolled_admin(&store, &tenant.id, &root.id, "cred-root").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    let bob = new_user_in(&store, &tenant.id, "bob").await;
+    store
+        .create_session(session_row(&tenant.id, &alice.id, "cookie-a"))
+        .await
+        .expect("alice");
+    store
+        .create_session(session_row(&tenant.id, &bob.id, "bob-cookie"))
+        .await
+        .expect("bob");
+    let before = user_row(&store, &tenant.id, &alice.id)
+        .await
+        .access_generation;
+
+    let stale = AdminAuthority {
+        admin: root.id.clone(),
+        access_generation: 99,
+    };
+    let stale_outcome = store
+        .revoke_user_sessions_audited(
+            &tenant.id,
+            &alice.id,
+            super::SessionActor::Admin(&stale),
+            lifecycle_audit(&root.id, "session.revoke_all", json!({})),
+        )
+        .await;
+    assert!(
+        matches!(stale_outcome, Err(StoreError::Forbidden)),
+        "{stale_outcome:?}"
+    );
+    let foreign = store
+        .revoke_user_sessions_audited(
+            &tenant.id,
+            &alice.id,
+            super::SessionActor::SelfSession {
+                current: &hash_secret("bob-cookie"),
+            },
+            lifecycle_audit(&alice.id, "session.revoke_all", json!({})),
+        )
+        .await
+        .expect("a refused self actor is not an error");
+    assert_eq!(foreign, None, "another user's cookie is refused");
+    assert_eq!(
+        user_row(&store, &tenant.id, &alice.id)
+            .await
+            .access_generation,
+        before,
+        "a refusal does not bump the generation"
+    );
+    assert_eq!(
+        audit_count(&store, &tenant.id, "session.revoke_all").await,
+        0,
+        "a refusal writes no event"
+    );
+    assert!(
+        store
+            .get_session(&tenant.id, &hash_secret("cookie-a"))
+            .await
+            .expect("get alice")
+            .is_some(),
+        "alice's session is untouched"
+    );
+}
+
+/// A self actor is checked before the target is looked up. A cookie that is revoked, lapsed, not yet begun,
+/// unknown or another user's is Refused even for a target that does not exist. A live actor whose audit names
+/// someone else is Forbidden. A disabled user's cookie is Refused. No refusal writes an event.
+#[expect(
+    clippy::too_many_lines,
+    reason = "a case states each step of one sequence in order"
+)]
+async fn self_actor_is_refused_before_the_target_is_looked_up(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let root = new_user_in(&store, &tenant.id, "root").await;
+    make_enrolled_admin(&store, &tenant.id, &root.id, "cred-root").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    let bob = new_user_in(&store, &tenant.id, "bob").await;
+    store
+        .create_session(session_row(&tenant.id, &alice.id, "cookie-a"))
+        .await
+        .expect("a");
+    store
+        .create_session(session_row(&tenant.id, &alice.id, "cookie-ended"))
+        .await
+        .expect("ended");
+    let ended = other_public_id(&store, &tenant.id, &alice.id, "cookie-a").await;
+    let ended_outcome = self_revoke(&store, &tenant.id, &alice.id, ended, "cookie-a", &alice.id)
+        .await
+        .expect("end one session");
+    assert!(
+        matches!(ended_outcome, super::SessionRevocation::Revoked(_)),
+        "{ended_outcome:?}"
+    );
+    store
+        .create_session(session_row(&tenant.id, &alice.id, "cookie-c"))
+        .await
+        .expect("c");
+    store
+        .create_session(SessionRow {
+            expires_at: past(),
+            ..session_row(&tenant.id, &alice.id, "cookie-lapsed")
+        })
+        .await
+        .expect("lapsed");
+    store
+        .create_session(SessionRow {
+            created_at: now() + Duration::hours(1),
+            ..session_row(&tenant.id, &alice.id, "cookie-future")
+        })
+        .await
+        .expect("not yet begun");
+    store
+        .create_session(session_row(&tenant.id, &bob.id, "bob-cookie"))
+        .await
+        .expect("bob");
+    let valid = other_public_id(&store, &tenant.id, &alice.id, "cookie-a").await;
+    let missing = Uuid::new_v4();
+
+    let contrast = self_revoke(
+        &store, &tenant.id, &alice.id, missing, "cookie-a", &alice.id,
+    )
+    .await
+    .expect("a live actor");
+    assert_eq!(
+        contrast,
+        super::SessionRevocation::NotFound,
+        "a live actor reaches the lookup, which finds nothing"
+    );
+    for cookie in [
+        "bob-cookie",
+        "cookie-ended",
+        "cookie-lapsed",
+        "cookie-future",
+        "cookie-ghost",
+    ] {
+        let refused = self_revoke(&store, &tenant.id, &alice.id, missing, cookie, &alice.id)
+            .await
+            .expect("a refused actor is not an error");
+        assert_eq!(
+            refused,
+            super::SessionRevocation::Refused,
+            "{cookie} is refused before the target is looked up"
+        );
+    }
+    let mismatch = self_revoke(&store, &tenant.id, &alice.id, valid, "cookie-a", &bob.id).await;
+    assert!(
+        matches!(mismatch, Err(StoreError::Forbidden)),
+        "an audit naming another user is refused: {mismatch:?}"
+    );
+    assert_eq!(
+        audit_count(&store, &tenant.id, "session.revoke").await,
+        1,
+        "only the first revoke wrote an event"
+    );
+    assert!(
+        store
+            .get_session(&tenant.id, &hash_secret("cookie-c"))
+            .await
+            .expect("get c")
+            .is_some(),
+        "no refusal ended a session"
+    );
+
+    store
+        .set_user_enabled_audited(
+            &tenant.id,
+            &alice.id,
+            false,
+            &authority(&root.id),
+            lifecycle_audit(&root.id, "user.disable", json!({})),
+        )
+        .await
+        .expect("disable alice");
+    let disabled = self_revoke(
+        &store, &tenant.id, &alice.id, missing, "cookie-c", &alice.id,
+    )
+    .await
+    .expect("a refused actor is not an error");
+    assert_eq!(
+        disabled,
+        super::SessionRevocation::Refused,
+        "a disabled user's cookie is refused"
+    );
+}
+
+/// An administrator is checked before the target is looked up. A stale generation, a demoted administrator, a
+/// disabled administrator and an audit naming someone else are each Forbidden for a target that does not exist.
+/// An administrator still reaches a disabled user's sessions: disabling ended them, so the answer is `AlreadyEnded`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "a case states each step of one sequence in order"
+)]
+async fn admin_actor_is_refused_before_the_target_is_looked_up(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let root = new_user_in(&store, &tenant.id, "root").await;
+    make_enrolled_admin(&store, &tenant.id, &root.id, "cred-root").await;
+    let helper = new_user_in(&store, &tenant.id, "helper").await;
+    make_enrolled_admin(&store, &tenant.id, &helper.id, "cred-helper").await;
+    let third = new_user_in(&store, &tenant.id, "third").await;
+    make_enrolled_admin(&store, &tenant.id, &third.id, "cred-third").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    store
+        .create_session(session_row(&tenant.id, &alice.id, "cookie-a"))
+        .await
+        .expect("alice");
+    let live = other_public_id(&store, &tenant.id, &alice.id, "cookie-x").await;
+    let missing = Uuid::new_v4();
+
+    let stale = AdminAuthority {
+        admin: third.id.clone(),
+        access_generation: 99,
+    };
+    let stale_outcome =
+        admin_revoke(&store, &tenant.id, &alice.id, missing, &stale, &third.id).await;
+    assert!(
+        matches!(stale_outcome, Err(StoreError::Forbidden)),
+        "a stale administrator: {stale_outcome:?}"
+    );
+
+    let admins = admins_group(&store, &tenant.id).await;
+    store
+        .set_membership_audited(
+            &tenant.id,
+            &admins,
+            &root.id,
+            false,
+            &authority(&helper.id),
+            lifecycle_audit(&helper.id, "group.membership", json!({})),
+        )
+        .await
+        .expect("helper demotes root");
+    assert!(
+        !store
+            .is_member(&tenant.id, ADMINS_GROUP, &root.id)
+            .await
+            .expect("membership"),
+        "root is demoted"
+    );
+    let root_authority = authority(&root.id);
+    let demoted = admin_revoke(
+        &store,
+        &tenant.id,
+        &alice.id,
+        missing,
+        &root_authority,
+        &root.id,
+    )
+    .await;
+    assert!(
+        matches!(demoted, Err(StoreError::Forbidden)),
+        "a demoted administrator: {demoted:?}"
+    );
+
+    let mismatch = admin_revoke(
+        &store,
+        &tenant.id,
+        &alice.id,
+        live,
+        &authority(&helper.id),
+        &third.id,
+    )
+    .await;
+    assert!(
+        matches!(mismatch, Err(StoreError::Forbidden)),
+        "an audit naming another administrator is refused: {mismatch:?}"
+    );
+
+    store
+        .set_user_enabled_audited(
+            &tenant.id,
+            &helper.id,
+            false,
+            &authority(&third.id),
+            lifecycle_audit(&third.id, "user.disable", json!({})),
+        )
+        .await
+        .expect("third disables helper");
+    let helper_generation = user_row(&store, &tenant.id, &helper.id)
+        .await
+        .access_generation;
+    let disabled_admin = AdminAuthority {
+        admin: helper.id.clone(),
+        access_generation: helper_generation,
+    };
+    let disabled = admin_revoke(
+        &store,
+        &tenant.id,
+        &alice.id,
+        missing,
+        &disabled_admin,
+        &helper.id,
+    )
+    .await;
+    assert!(
+        matches!(disabled, Err(StoreError::Forbidden)),
+        "a disabled administrator, even at the current generation: {disabled:?}"
+    );
+    assert_eq!(
+        audit_count(&store, &tenant.id, "session.revoke").await,
+        0,
+        "no refusal writes an event"
+    );
+    assert!(
+        store
+            .get_session(&tenant.id, &hash_secret("cookie-a"))
+            .await
+            .expect("get alice")
+            .is_some(),
+        "alice's session survives every refusal"
+    );
+
+    store
+        .set_user_enabled_audited(
+            &tenant.id,
+            &alice.id,
+            false,
+            &authority(&third.id),
+            lifecycle_audit(&third.id, "user.disable", json!({})),
+        )
+        .await
+        .expect("disable alice");
+    let third_authority = authority(&third.id);
+    let ended = admin_revoke(
+        &store,
+        &tenant.id,
+        &alice.id,
+        live,
+        &third_authority,
+        &third.id,
+    )
+    .await
+    .expect("an administrator reaches a disabled user's session");
+    assert_eq!(
+        ended,
+        super::SessionRevocation::AlreadyEnded,
+        "disabling ended the session, and the target is still found"
+    );
+    let before = user_row(&store, &tenant.id, &alice.id)
+        .await
+        .access_generation;
+    let all = store
+        .revoke_user_sessions_audited(
+            &tenant.id,
+            &alice.id,
+            super::SessionActor::Admin(&third_authority),
+            lifecycle_audit(&third.id, "session.revoke_all", json!({})),
+        )
+        .await
+        .expect("revoke all of a disabled user")
+        .expect("an administrator's call is not refused");
+    assert_eq!(all.sessions, 0, "disabling already ended every session");
+    assert_eq!(
+        user_row(&store, &tenant.id, &alice.id)
+            .await
+            .access_generation,
+        before + 1,
+        "revoke-all still bumps the disabled user's generation"
+    );
+}
+
+/// The liveness check for a session behind a bearer token: it is false only when the session was explicitly
+/// revoked. Expiry is never read, so a lapsed, never-revoked session is still not revoked. A missing, foreign or
+/// revoked session is false.
+#[expect(
+    clippy::too_many_lines,
+    reason = "a case states each step of one sequence in order"
+)]
+async fn session_not_revoked_ignores_expiry_and_is_false_for_missing_foreign_or_revoked(
+    store: DynStore,
+) {
+    let tenant = new_tenant(&store, "default").await;
+    let root = new_user_in(&store, &tenant.id, "root").await;
+    make_enrolled_admin(&store, &tenant.id, &root.id, "cred-root").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    let bob = new_user_in(&store, &tenant.id, "bob").await;
+    new_client(&store, &tenant.id, "hatid-cli").await;
+    store
+        .create_session(session_row(&tenant.id, &alice.id, "cookie-live"))
+        .await
+        .expect("live");
+    store
+        .create_session(session_row(&tenant.id, &alice.id, "cookie-ended"))
+        .await
+        .expect("ended");
+    store
+        .create_session(session_row(&tenant.id, &bob.id, "bob-cookie"))
+        .await
+        .expect("bob");
+    let live = listed(&store, &tenant.id, &alice.id, "cookie-live")
+        .await
+        .into_iter()
+        .find(|session| session.current)
+        .expect("the acting session is listed")
+        .public_id;
+    let ended = other_public_id(&store, &tenant.id, &alice.id, "cookie-live").await;
+    let bobs = listed(&store, &tenant.id, &bob.id, "bob-cookie").await[0].public_id;
+    self_revoke(
+        &store,
+        &tenant.id,
+        &alice.id,
+        ended,
+        "cookie-live",
+        &alice.id,
+    )
+    .await
+    .expect("end one session");
+
+    let lapses = lapsing_session(&store, &tenant.id, &alice.id, "cookie-lapsing").await;
+    assert!(
+        store
+            .create_auth_code_for_session(
+                auth_code(&tenant.id, &alice.id, "code-lapsing", future()),
+                &hash_secret("cookie-lapsing"),
+            )
+            .await
+            .expect("link the code"),
+        "a live session takes the code"
+    );
+    let lapsing = other_public_id(&store, &tenant.id, &alice.id, "cookie-live").await;
+    wait_past_expiry(lapses).await;
+
+    let check = |user: &UserId, id: Uuid| {
+        let store = store.clone();
+        let tenant = tenant.id.clone();
+        let user = user.clone();
+        async move {
+            store
+                .session_not_revoked(&tenant, &user, id)
+                .await
+                .expect("check")
+        }
+    };
+    assert!(
+        check(&alice.id, lapsing).await,
+        "a lapsed, never-revoked session is not revoked"
+    );
+    assert!(
+        check(&alice.id, live).await,
+        "a live session is not revoked"
+    );
+    assert!(
+        !check(&alice.id, ended).await,
+        "a revoked session is revoked"
+    );
+    assert!(
+        !check(&alice.id, bobs).await,
+        "another user's session is not this user's"
+    );
+    assert!(
+        !check(&alice.id, Uuid::new_v4()).await,
+        "a missing session is revoked"
+    );
+    assert!(
+        check(&bob.id, bobs).await,
+        "bob's own session is not revoked"
+    );
+    let other_tenant = new_tenant(&store, "other").await;
+    let mallory = new_user_in(&store, &other_tenant.id, "mallory").await;
+    store
+        .create_session(session_row(&other_tenant.id, &mallory.id, "mallory-cookie"))
+        .await
+        .expect("mallory");
+    let mallorys =
+        listed(&store, &other_tenant.id, &mallory.id, "mallory-cookie").await[0].public_id;
+    assert!(
+        store
+            .session_not_revoked(&other_tenant.id, &mallory.id, mallorys)
+            .await
+            .expect("check"),
+        "a live session of another tenant is not revoked for its own user"
+    );
+    assert!(
+        !store
+            .session_not_revoked(&tenant.id, &mallory.id, mallorys)
+            .await
+            .expect("check"),
+        "another tenant's user is not found in this tenant"
+    );
+    assert!(
+        !store
+            .session_not_revoked(&tenant.id, &alice.id, mallorys)
+            .await
+            .expect("check"),
+        "another tenant's session is not alice's in this tenant"
+    );
+
+    let by = authority(&root.id);
+    let outcome = admin_revoke(&store, &tenant.id, &alice.id, lapsing, &by, &root.id)
+        .await
+        .expect("end the lapsed session");
+    assert!(
+        matches!(outcome, super::SessionRevocation::Revoked(_)),
+        "{outcome:?}"
+    );
+    assert!(
+        !check(&alice.id, lapsing).await,
+        "an explicitly ended lapsed session is revoked"
+    );
+}
+
+/// Deleting a user removes the grants linked to their sessions before the sessions. The delete succeeds, leaves
+/// no session, code or refresh token behind, and keeps its audit event.
+async fn delete_user_with_linked_grants_removes_them_and_keeps_the_audit(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let root = new_user_in(&store, &tenant.id, "root").await;
+    make_enrolled_admin(&store, &tenant.id, &root.id, "cred-root").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    new_client(&store, &tenant.id, "hatid-cli").await;
+    store
+        .create_session(session_row(&tenant.id, &alice.id, "cookie-a"))
+        .await
+        .expect("a");
+    store
+        .create_session(session_row(&tenant.id, &alice.id, "cookie-b"))
+        .await
+        .expect("b");
+    redeem_linked_code(
+        &store,
+        &tenant.id,
+        &alice.id,
+        "cookie-a",
+        "code-a-done",
+        "refresh-a1",
+    )
+    .await;
+    assert!(
+        store
+            .create_auth_code_for_session(
+                auth_code(&tenant.id, &alice.id, "code-b-open", future()),
+                &hash_secret("cookie-b"),
+            )
+            .await
+            .expect("link the code"),
+    );
+    store
+        .create_refresh_token(refresh_token(&tenant.id, &alice.id, "refresh-legacy"))
+        .await
+        .expect("legacy refresh token");
+
+    let by = authority(&root.id);
+    store
+        .delete_user_audited(
+            &tenant.id,
+            &alice.id,
+            &by,
+            lifecycle_audit(&root.id, "user.delete", json!({})),
+        )
+        .await
+        .expect("delete alice with linked grants");
+    assert!(
+        store
+            .get_user(&tenant.id, &alice.id)
+            .await
+            .expect("get")
+            .is_none(),
+        "alice is gone"
+    );
+    for session in ["cookie-a", "cookie-b"] {
+        assert!(
+            store
+                .get_session(&tenant.id, &hash_secret(session))
+                .await
+                .expect("get")
+                .is_none(),
+            "{session} is gone"
+        );
+    }
+    assert!(!token_is_current(&store, &tenant.id, "refresh-a1").await);
+    assert!(!token_is_current(&store, &tenant.id, "refresh-legacy").await);
+    assert!(!code_is_unspent(&store, &tenant.id, "code-b-open").await);
+    assert_eq!(
+        audit_count(&store, &tenant.id, "user.delete").await,
+        1,
+        "the delete is audited"
+    );
+}
+
+/// Installs the injected audit failure on SQLite, then runs the shared case.
+#[tokio::test]
+async fn sqlite_session_revocation_rolls_back_when_audit_fails() {
+    let store = super::sqlite::SqliteStore::in_memory()
+        .await
+        .expect("open in-memory SQLite");
+    sqlx::query(SQLITE_AUDIT_FAILURE)
+        .execute(store.pool_for_tests())
+        .await
+        .expect("install the audit failure");
+    session_revocation_rolls_back_when_its_audit_fails(Arc::new(store)).await;
+}
+
+/// Installs the injected audit failure on PostgreSQL, then runs the shared case.
+#[tokio::test]
+async fn postgres_session_revocation_rolls_back_when_audit_fails() {
+    let app = format!("hatid-session-audit-{}", Uuid::new_v4().simple());
+    let Some((store, options)) = pg_lock_fixture(&app).await else {
+        return;
+    };
+    let mut conn = PgConnection::connect_with(&options)
+        .await
+        .expect("connection for the audit failure");
+    for statement in [POSTGRES_AUDIT_FAILURE_FUNCTION, POSTGRES_AUDIT_FAILURE] {
+        sqlx::query(statement)
+            .execute(&mut conn)
+            .await
+            .expect("install the audit failure");
+    }
+    session_revocation_rolls_back_when_its_audit_fails(store).await;
+}
+
+/// A session revocation, single or all, whose audit event cannot be stored changes nothing: the session, the
+/// linked code and refresh token, the generation and the audit log are as they were. The same revocations then
+/// succeed. Each backend installs the failure before calling this.
+#[expect(
+    clippy::too_many_lines,
+    reason = "a case states each step of one sequence in order"
+)]
+async fn session_revocation_rolls_back_when_its_audit_fails(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    new_client(&store, &tenant.id, "hatid-cli").await;
+    store
+        .create_session(session_row(&tenant.id, &alice.id, "cookie-a"))
+        .await
+        .expect("a");
+    store
+        .create_session(session_row(&tenant.id, &alice.id, "cookie-b"))
+        .await
+        .expect("b");
+    redeem_linked_code(
+        &store,
+        &tenant.id,
+        &alice.id,
+        "cookie-b",
+        "code-b-done",
+        "refresh-b1",
+    )
+    .await;
+    assert!(
+        store
+            .create_auth_code_for_session(
+                auth_code(&tenant.id, &alice.id, "code-b-open", future()),
+                &hash_secret("cookie-b"),
+            )
+            .await
+            .expect("link the code"),
+    );
+    store
+        .create_refresh_token(refresh_token(&tenant.id, &alice.id, "refresh-legacy"))
+        .await
+        .expect("legacy refresh token");
+    let target = other_public_id(&store, &tenant.id, &alice.id, "cookie-a").await;
+    let generation = user_row(&store, &tenant.id, &alice.id)
+        .await
+        .access_generation;
+    let audits = store.list_audit(&tenant.id).await.expect("audit").len();
+    let acting = hash_secret("cookie-a");
+    let injected = || lifecycle_audit(&alice.id, INJECTED_FAILURE, json!({}));
+
+    let single = store
+        .revoke_session_audited(
+            &tenant.id,
+            &alice.id,
+            target,
+            super::SessionActor::SelfSession { current: &acting },
+            injected(),
+        )
+        .await;
+    assert!(
+        matches!(single, Err(StoreError::Db(_)))
+            && format!("{single:?}").contains("injected audit failure"),
+        "the injected trigger, not another error, refuses a single revoke: {single:?}"
+    );
+    let all = store
+        .revoke_user_sessions_audited(
+            &tenant.id,
+            &alice.id,
+            super::SessionActor::SelfSession { current: &acting },
+            injected(),
+        )
+        .await;
+    assert!(
+        matches!(all, Err(StoreError::Db(_)))
+            && format!("{all:?}").contains("injected audit failure"),
+        "the injected trigger, not another error, refuses revoke-all: {all:?}"
+    );
+
+    assert!(
+        store
+            .get_session(&tenant.id, &acting)
+            .await
+            .expect("get a")
+            .is_some(),
+        "the acting session is still live"
+    );
+    assert!(
+        store
+            .get_session(&tenant.id, &hash_secret("cookie-b"))
+            .await
+            .expect("get b")
+            .is_some(),
+        "the target session is still live"
+    );
+    assert!(code_is_unspent(&store, &tenant.id, "code-b-open").await);
+    assert!(token_is_current(&store, &tenant.id, "refresh-b1").await);
+    assert!(token_is_current(&store, &tenant.id, "refresh-legacy").await);
+    assert_eq!(
+        user_row(&store, &tenant.id, &alice.id)
+            .await
+            .access_generation,
+        generation,
+        "the generation is not bumped by a rolled-back revoke-all"
+    );
+    assert_eq!(
+        store.list_audit(&tenant.id).await.expect("audit").len(),
+        audits,
+        "no event was stored"
+    );
+
+    let revoked = self_revoke(&store, &tenant.id, &alice.id, target, "cookie-a", &alice.id)
+        .await
+        .expect("retry the single revoke");
+    let super::SessionRevocation::Revoked(end) = revoked else {
+        panic!("the retry ends session b: {revoked:?}");
+    };
+    assert_eq!((end.auth_codes, end.refresh_tokens), (1, 1));
+    assert!(!code_is_unspent(&store, &tenant.id, "code-b-open").await);
+    assert!(!token_is_current(&store, &tenant.id, "refresh-b1").await);
+    let retried = store
+        .revoke_user_sessions_audited(
+            &tenant.id,
+            &alice.id,
+            super::SessionActor::SelfSession { current: &acting },
+            lifecycle_audit(&alice.id, "session.revoke_all", json!({})),
+        )
+        .await
+        .expect("retry revoke-all")
+        .expect("the acting session is live");
+    assert_eq!(
+        (retried.sessions, retried.auth_codes, retried.refresh_tokens),
+        (1, 0, 1),
+        "the retry ends the acting session and the legacy refresh token"
+    );
+    assert_eq!(
+        user_row(&store, &tenant.id, &alice.id)
+            .await
+            .access_generation,
+        generation + 1,
+        "the retried revoke-all bumps the generation once"
+    );
+}
+
+/// Revoke-all ends every grant of one user together: a live linked code, a rotated chain's live successor,
+/// an unlinked code and an unlinked refresh token, across both of the user's sessions. Another user's
+/// sessions, grants and generation are untouched.
+#[expect(
+    clippy::too_many_lines,
+    reason = "a case states each step of one sequence in order"
+)]
+async fn revoke_all_ends_mixed_linked_and_unlinked_grants_and_spares_other_users(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    let bob = new_user_in(&store, &tenant.id, "bob").await;
+    new_client(&store, &tenant.id, "hatid-cli").await;
+    store
+        .create_session(session_row(&tenant.id, &alice.id, "cookie-a"))
+        .await
+        .expect("a");
+    store
+        .create_session(session_row(&tenant.id, &alice.id, "cookie-b"))
+        .await
+        .expect("b");
+    store
+        .create_session(session_row(&tenant.id, &bob.id, "bob-cookie"))
+        .await
+        .expect("bob");
+    redeem_linked_code(
+        &store,
+        &tenant.id,
+        &alice.id,
+        "cookie-b",
+        "code-b-done",
+        "refresh-b1",
+    )
+    .await;
+    rotate_to(&store, &tenant.id, &alice.id, "refresh-b1", "refresh-b2").await;
+    redeem_linked_code(
+        &store,
+        &tenant.id,
+        &bob.id,
+        "bob-cookie",
+        "code-bob-done",
+        "refresh-bob1",
+    )
+    .await;
+    rotate_to(&store, &tenant.id, &bob.id, "refresh-bob1", "refresh-bob2").await;
+    for (user, session, code) in [
+        (&alice.id, "cookie-a", "code-a-open"),
+        (&alice.id, "cookie-b", "code-b-open"),
+        (&bob.id, "bob-cookie", "code-bob-open"),
+    ] {
+        assert!(
+            store
+                .create_auth_code_for_session(
+                    auth_code(&tenant.id, user, code, future()),
+                    &hash_secret(session),
+                )
+                .await
+                .expect("link the code"),
+            "a live session takes the code"
+        );
+    }
+    store
+        .create_auth_code(auth_code(&tenant.id, &alice.id, "code-legacy", future()))
+        .await
+        .expect("alice's unlinked code");
+    store
+        .create_refresh_token(refresh_token(&tenant.id, &alice.id, "refresh-legacy"))
+        .await
+        .expect("alice's unlinked refresh token");
+    store
+        .create_refresh_token(refresh_token(&tenant.id, &bob.id, "refresh-bob-legacy"))
+        .await
+        .expect("bob's unlinked refresh token");
+    let alice_before = user_row(&store, &tenant.id, &alice.id)
+        .await
+        .access_generation;
+    let bob_before = user_row(&store, &tenant.id, &bob.id)
+        .await
+        .access_generation;
+
+    let acting = hash_secret("cookie-a");
+    let end = store
+        .revoke_user_sessions_audited(
+            &tenant.id,
+            &alice.id,
+            super::SessionActor::SelfSession { current: &acting },
+            lifecycle_audit(&alice.id, "session.revoke_all", json!({})),
+        )
+        .await
+        .expect("revoke all")
+        .expect("the acting session is live");
+    assert_eq!(
+        (end.sessions, end.auth_codes, end.refresh_tokens),
+        (2, 3, 2),
+        "two sessions, three unspent codes (linked and unlinked), two current refresh tokens"
+    );
+    for session in ["cookie-a", "cookie-b"] {
+        assert!(
+            store
+                .get_session(&tenant.id, &hash_secret(session))
+                .await
+                .expect("get")
+                .is_none(),
+            "{session} is ended"
+        );
+    }
+    for code in ["code-a-open", "code-b-open", "code-legacy"] {
+        assert!(
+            !code_is_unspent(&store, &tenant.id, code).await,
+            "{code} is spent"
+        );
+    }
+    for token in ["refresh-b2", "refresh-legacy"] {
+        assert!(
+            !token_is_current(&store, &tenant.id, token).await,
+            "{token} is revoked"
+        );
+    }
+    assert_eq!(
+        user_row(&store, &tenant.id, &alice.id)
+            .await
+            .access_generation,
+        alice_before + 1,
+        "alice's generation is bumped once"
+    );
+
+    assert!(
+        store
+            .get_session(&tenant.id, &hash_secret("bob-cookie"))
+            .await
+            .expect("get bob")
+            .is_some(),
+        "bob's session is untouched"
+    );
+    assert!(
+        code_is_unspent(&store, &tenant.id, "code-bob-open").await,
+        "bob's linked code is unspent"
+    );
+    assert!(
+        token_is_current(&store, &tenant.id, "refresh-bob2").await,
+        "bob's successor is current"
+    );
+    assert!(
+        token_is_current(&store, &tenant.id, "refresh-bob-legacy").await,
+        "bob's unlinked refresh token is current"
+    );
+    assert_eq!(
+        user_row(&store, &tenant.id, &bob.id)
+            .await
+            .access_generation,
+        bob_before,
+        "bob's generation is unchanged"
+    );
+}
+
 macro_rules! contract_cases {
     ($fresh:ident) => {
         contract_cases!(@each $fresh;
@@ -7275,6 +8698,16 @@ macro_rules! contract_cases {
             session_revoke_revokes_linked_family_and_keeps_unlinked,
             revoke_all_ends_every_grant_including_current_and_bumps_generation,
             admin_session_revoke_refuses_stale_authority,
+            session_list_shows_lapsed_grant_sessions_and_omits_the_rest,
+            lapsed_session_refresh_rotates_and_successor_keeps_the_link,
+            revoke_ends_only_its_own_linked_successor_and_code,
+            repeated_revoke_all_bumps_generation_and_audits_each_call,
+            revoke_all_ends_mixed_linked_and_unlinked_grants_and_spares_other_users,
+            refused_revoke_all_bumps_nothing_and_writes_no_event,
+            self_actor_is_refused_before_the_target_is_looked_up,
+            admin_actor_is_refused_before_the_target_is_looked_up,
+            session_not_revoked_ignores_expiry_and_is_false_for_missing_foreign_or_revoked,
+            delete_user_with_linked_grants_removes_them_and_keeps_the_audit,
             ceremony_take_removes_it,
             user_update_changes_details_and_audits_changed_fields_only,
             user_update_refuses_verifying_without_an_address,
@@ -12436,6 +13869,7 @@ async fn failed_reset_leaves_every_prior_state_and_the_link(store: DynStore) {
     let (carol, admin) = reset_fixture(&store, &tenant.id).await;
     let dave = enrolled_with_live_tokens(&store, &tenant.id, "dave", "cred-dave").await;
     reset_issue_outcome(&store, &tenant.id, &admin, &carol.id, "failing-link").await;
+    let generation = carol.access_generation;
     assert!(
         store
             .complete_reset(
@@ -12478,6 +13912,13 @@ async fn failed_reset_leaves_every_prior_state_and_the_link(store: DynStore) {
         .map(|p| p.credential_id)
         .collect();
     assert_eq!(ids, ["cred-carol-old"], "the passkey survives");
+    assert_eq!(
+        user_row(&store, &tenant.id, &carol.id)
+            .await
+            .access_generation,
+        generation,
+        "a failed reset leaves the generation unchanged"
+    );
     assert!(
         store
             .get_session(&tenant.id, &hash_secret("session-carol"))
