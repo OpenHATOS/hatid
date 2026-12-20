@@ -1,14 +1,19 @@
-//! End-to-end checks for the admin API: bearer authentication, the whoami and user routes, and the
-//! authorization rules. Every case runs on SQLite, and on PostgreSQL when `HATID_TEST_POSTGRES_URL`
+//! End-to-end checks for the admin API: bearer authentication, the whoami and user routes, the
+//! authorization rules, and the access-token rules that follow a user's live state (enabled flag and
+//! access generation). Every case runs on SQLite, and on PostgreSQL when `HATID_TEST_POSTGRES_URL`
 //! is set.
 
 mod common;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use common::*;
-use hatid::{ADMIN_SCOPE, CLI_CLIENT_ID, UserId};
-use hatid_server::store::AuditRow;
+use hatid::admin::{CreateGroupRequest, CreateUserRequest, RenameGroupRequest, UpdateUserRequest};
+use hatid::client::ClientError;
+use hatid::{ADMIN_SCOPE, ADMINS_GROUP, CLI_CLIENT_ID, GroupId, UserId};
+use hatid_server::store::{AdminAuthority, AuditEvent, AuditRow};
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, LOCATION, WWW_AUTHENTICATE};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
@@ -936,6 +941,1602 @@ async fn reset_requires_an_administrator(backend: Backend) {
     );
 }
 
+// ---- Access tokens against live user state -------------------------------------------------------
+
+/// `GET /userinfo` with the bearer credential `auth`.
+async fn userinfo(server: &TestServer, auth: &str) -> Reply {
+    let response = plain_client()
+        .get(server.base.join("userinfo").expect("userinfo path"))
+        .header(AUTHORIZATION, auth)
+        .send()
+        .await
+        .expect("send GET /userinfo");
+    reply(response).await
+}
+
+/// The statuses of the admin user list and of userinfo, for the bearer credential `auth`.
+async fn admin_and_userinfo(server: &TestServer, auth: &str) -> (StatusCode, StatusCode) {
+    let admin = api(server, Method::GET, "/api/v1/users", Some(auth), None).await;
+    (admin.status, userinfo(server, auth).await.status)
+}
+
+/// An access token for `subject` whose generation claim is `generation`, signed by this server's key.
+fn sign_access_token_at_generation(
+    server: &TestServer,
+    subject: &str,
+    scope: &str,
+    generation: i64,
+) -> String {
+    let now = i64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("the clock is after 1970")
+            .as_secs(),
+    )
+    .expect("the clock fits an i64");
+    let claims = json!({
+        "iss": issuer(server),
+        "sub": subject,
+        "aud": CLI_CLIENT_ID,
+        "exp": now + 600,
+        "iat": now,
+        "scope": scope,
+        "client_id": CLI_CLIENT_ID,
+        "jti": "forged",
+        "access_generation": generation,
+    });
+    server
+        .app_state
+        .keyring
+        .sign(&claims)
+        .expect("sign the test token")
+}
+
+/// The `Authorization` header value for a token that was minted without a generation claim.
+fn legacy_bearer(server: &TestServer, subject: &UserId) -> String {
+    format!(
+        "Bearer {}",
+        sign_access_token(server, &subject.to_string(), ADMIN_REQUEST)
+    )
+}
+
+/// The access generation the store holds for `user`.
+async fn generation_of(server: &TestServer, user: &UserId) -> i64 {
+    let tenant = server.app_state.tenant.id.clone();
+    server
+        .app_state
+        .store
+        .get_user(&tenant, user)
+        .await
+        .expect("read the user")
+        .expect("the user exists")
+        .access_generation
+}
+
+/// The tenant's `hatid-admins` group ID.
+async fn admins_group(server: &TestServer) -> GroupId {
+    let tenant = server.app_state.tenant.id.clone();
+    server
+        .app_state
+        .store
+        .list_groups(&tenant)
+        .await
+        .expect("list groups")
+        .into_iter()
+        .find(|group| group.name == ADMINS_GROUP)
+        .expect("the tenant has hatid-admins")
+        .id
+}
+
+/// The authority `admin` acts with. Only alice is an administrator who acts in these cases, and she
+/// is never disabled, so she is at generation 0.
+fn authority_of(admin: &UserId) -> AdminAuthority {
+    AdminAuthority {
+        admin: admin.clone(),
+        access_generation: 0,
+    }
+}
+
+/// The audit event for a change `admin` makes through the store.
+fn audit_of(admin: &UserId, action: &str) -> AuditEvent {
+    AuditEvent {
+        actor: Some(admin.clone()),
+        action: action.to_owned(),
+        detail: json!({}),
+    }
+}
+
+/// Disables or enables `user` as `admin`, through the store.
+async fn set_enabled(server: &TestServer, admin: &UserId, user: &UserId, enabled: bool) {
+    let tenant = server.app_state.tenant.id.clone();
+    let action = if enabled {
+        "user.enable"
+    } else {
+        "user.disable"
+    };
+    server
+        .app_state
+        .store
+        .set_user_enabled_audited(
+            &tenant,
+            user,
+            enabled,
+            &authority_of(admin),
+            audit_of(admin, action),
+        )
+        .await
+        .expect("change the user's state");
+}
+
+/// Adds `user` to `hatid-admins`, or removes it, as `admin`, through the store.
+async fn set_admin(server: &TestServer, admin: &UserId, user: &UserId, present: bool) {
+    let tenant = server.app_state.tenant.id.clone();
+    let group = admins_group(server).await;
+    server
+        .app_state
+        .store
+        .set_membership_audited(
+            &tenant,
+            &group,
+            user,
+            present,
+            &authority_of(admin),
+            audit_of(admin, "group.membership"),
+        )
+        .await
+        .expect("change the membership");
+}
+
+/// Sets up alice, the first administrator, and returns her ID with a bearer credential for her admin
+/// token.
+async fn alice_setup(server: &TestServer) -> (UserId, String) {
+    let (client, _passkey) = register_admin_with_passkey(server, "alice").await;
+    let alice = id_of(server, "alice").await;
+    let auth = bearer_header(&token_response(server, &client, ADMIN_REQUEST).await);
+    (alice, auth)
+}
+
+/// Creates `name` through the admin API, enrolls its passkey, and returns the user and the passkey.
+async fn enrolled_user(server: &TestServer, auth: &str, name: &str) -> (UserId, TestPasskey) {
+    let id = UserId(Uuid::parse_str(&create_plain_user(server, auth, name).await).expect("a UUID"));
+    let passkey = enroll_user_passkey(server, id.clone()).await;
+    (id, passkey)
+}
+
+/// Alice, plus carol: an enrolled user made an administrator through the store. Returns alice's ID,
+/// carol's ID and carol's passkey.
+async fn administrator_setup(server: &TestServer) -> (UserId, UserId, TestPasskey) {
+    let (alice, alice_auth) = alice_setup(server).await;
+    let (carol, passkey) = enrolled_user(server, &alice_auth, "carol").await;
+    set_admin(server, &alice, &carol, true).await;
+    (alice, carol, passkey)
+}
+
+/// Whether the `groups` claim of a userinfo reply names `hatid-admins`.
+fn lists_admins_group(reply: &Reply) -> bool {
+    reply.body["groups"]
+        .as_array()
+        .is_some_and(|groups| groups.iter().any(|group| group == ADMINS_GROUP))
+}
+
+/// The usernames the tenant holds, as an administrator's user list shows them.
+async fn usernames(server: &TestServer) -> Vec<String> {
+    let tenant = server.app_state.tenant.id.clone();
+    server
+        .app_state
+        .store
+        .list_users(&tenant)
+        .await
+        .expect("list users")
+        .into_iter()
+        .map(|user| user.username)
+        .collect()
+}
+
+/// Posts `pairs` as a form to `/token`.
+async fn token_form(server: &TestServer, pairs: &[(&str, &str)]) -> Reply {
+    let response = plain_client()
+        .post(server.base.join("token").expect("token path"))
+        .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(form_body(pairs))
+        .send()
+        .await
+        .expect("send /token");
+    reply(response).await
+}
+
+/// Exchanges `code` at `/token`, as the CLI client.
+async fn exchange_code(server: &TestServer, code: &str) -> Reply {
+    token_form(
+        server,
+        &[
+            ("grant_type", "authorization_code"),
+            ("code", code),
+            ("redirect_uri", REDIRECT),
+            ("client_id", CLI_CLIENT_ID),
+            ("code_verifier", VERIFIER),
+        ],
+    )
+    .await
+}
+
+/// Exchanges `refresh` at `/token`, as the CLI client.
+async fn exchange_refresh(server: &TestServer, refresh: &str) -> Reply {
+    token_form(
+        server,
+        &[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh),
+            ("client_id", CLI_CLIENT_ID),
+        ],
+    )
+    .await
+}
+
+/// Asserts that `reply` is the OAuth refusal `invalid_grant`.
+fn assert_invalid_grant(reply: &Reply, what: &str) {
+    assert_eq!(
+        reply.status,
+        StatusCode::BAD_REQUEST,
+        "{what}: {}",
+        reply.body
+    );
+    assert_eq!(reply.body["error"], "invalid_grant", "{what}");
+}
+
+/// The code `/authorize` sends back for `scope` in `session`, or `None` when the redirect carries
+/// none, as it does for a session that is no longer live.
+async fn authorization_code_for(
+    server: &TestServer,
+    session: &reqwest::Client,
+    scope: &str,
+) -> Option<String> {
+    let mut target = server.base.join("authorize").expect("authorize path");
+    target.query_pairs_mut().extend_pairs([
+        ("response_type", "code"),
+        ("client_id", CLI_CLIENT_ID),
+        ("redirect_uri", REDIRECT),
+        ("scope", scope),
+        ("code_challenge", CHALLENGE),
+        ("code_challenge_method", "S256"),
+    ]);
+    let response = session.get(target).send().await.expect("send /authorize");
+    let location = response
+        .headers()
+        .get(LOCATION)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned)?;
+    let redirect = server.base.join(&location).expect("Location is a URL");
+    redirect
+        .query_pairs()
+        .find_map(|(key, value)| (key == "code").then(|| value.into_owned()))
+}
+
+/// A user with a live passkey session, an unused authorization code and a refresh token, all issued
+/// before the test changes the user's state.
+struct LiveCredentials {
+    alice: UserId,
+    bob: UserId,
+    passkey: TestPasskey,
+    session: reqwest::Client,
+    code: String,
+    refresh: String,
+}
+
+async fn live_credentials(server: &TestServer) -> LiveCredentials {
+    let (alice, alice_auth) = alice_setup(server).await;
+    let (bob, mut passkey) = enrolled_user(server, &alice_auth, "bob").await;
+    let session = signin(server, &mut passkey).await;
+    let tokens = token_response(server, &session, "openid profile offline_access").await;
+    let refresh = tokens["refresh_token"]
+        .as_str()
+        .expect("offline_access returns a refresh token")
+        .to_owned();
+    let code = authorization_code_for(server, &session, PLAIN_REQUEST)
+        .await
+        .expect("an enabled user's session gets a code");
+    LiveCredentials {
+        alice,
+        bob,
+        passkey,
+        session,
+        code,
+        refresh,
+    }
+}
+
+/// An enabled administrator's current and legacy tokens work at the admin API and at userinfo. A
+/// disabled administrator's tokens of both kinds are refused at both, at once.
+async fn disabled_administrator_tokens_are_refused(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (alice, carol, mut passkey) = administrator_setup(&server).await;
+    let carol_client = signin(&server, &mut passkey).await;
+    let current = bearer_header(&token_response(&server, &carol_client, ADMIN_REQUEST).await);
+    let legacy = legacy_bearer(&server, &carol);
+    assert_eq!(
+        admin_and_userinfo(&server, &current).await,
+        (StatusCode::OK, StatusCode::OK),
+        "an enabled administrator's token works"
+    );
+    assert_eq!(
+        admin_and_userinfo(&server, &legacy).await,
+        (StatusCode::OK, StatusCode::OK),
+        "an enabled administrator's legacy token works"
+    );
+
+    set_enabled(&server, &alice, &carol, false).await;
+    assert_eq!(
+        admin_and_userinfo(&server, &current).await,
+        (StatusCode::UNAUTHORIZED, StatusCode::UNAUTHORIZED),
+        "a token issued before the disable is refused at once"
+    );
+    assert_eq!(
+        admin_and_userinfo(&server, &legacy).await,
+        (StatusCode::UNAUTHORIZED, StatusCode::UNAUTHORIZED),
+        "a legacy token of a disabled administrator is refused at once"
+    );
+
+    // The generation alone is not enough: a token that claims the generation the disabled user holds
+    // is refused too, because the enabled flag is checked as well.
+    let held = generation_of(&server, &carol).await;
+    assert_eq!(held, 1, "a disable raises the generation once");
+    let at_held = format!(
+        "Bearer {}",
+        sign_access_token_at_generation(&server, &carol.to_string(), ADMIN_REQUEST, held)
+    );
+    assert_eq!(
+        admin_and_userinfo(&server, &at_held).await,
+        (StatusCode::UNAUTHORIZED, StatusCode::UNAUTHORIZED),
+        "a token claiming the disabled user's generation is refused"
+    );
+}
+
+/// Re-enabling does not revive a token issued before the disable, legacy or current. A sign-in after
+/// the re-enable gets a token that works.
+async fn reenabling_does_not_revive_tokens_from_before_the_disable(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (alice, carol, mut passkey) = administrator_setup(&server).await;
+    let carol_client = signin(&server, &mut passkey).await;
+    let before = bearer_header(&token_response(&server, &carol_client, ADMIN_REQUEST).await);
+    let legacy = legacy_bearer(&server, &carol);
+
+    set_enabled(&server, &alice, &carol, false).await;
+    set_enabled(&server, &alice, &carol, true).await;
+    assert_eq!(
+        admin_and_userinfo(&server, &before).await,
+        (StatusCode::UNAUTHORIZED, StatusCode::UNAUTHORIZED),
+        "a current token from before the disable stays dead after the re-enable"
+    );
+    assert_eq!(
+        admin_and_userinfo(&server, &legacy).await,
+        (StatusCode::UNAUTHORIZED, StatusCode::UNAUTHORIZED),
+        "a legacy token from before the disable stays dead after the re-enable"
+    );
+
+    let fresh_client = signin(&server, &mut passkey).await;
+    let fresh = bearer_header(&token_response(&server, &fresh_client, ADMIN_REQUEST).await);
+    assert_eq!(
+        admin_and_userinfo(&server, &fresh).await,
+        (StatusCode::OK, StatusCode::OK),
+        "a sign-in after the re-enable gets a working token"
+    );
+}
+
+/// A token claiming a generation its user does not hold is refused. The generation the user holds
+/// is accepted.
+async fn a_token_claiming_a_generation_its_user_does_not_hold_is_refused(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (_alice, carol, _passkey) = administrator_setup(&server).await;
+    let subject = carol.to_string();
+    let held = format!(
+        "Bearer {}",
+        sign_access_token_at_generation(&server, &subject, ADMIN_REQUEST, 0)
+    );
+    let ahead = format!(
+        "Bearer {}",
+        sign_access_token_at_generation(&server, &subject, ADMIN_REQUEST, 1)
+    );
+    assert_eq!(
+        admin_and_userinfo(&server, &held).await,
+        (StatusCode::OK, StatusCode::OK),
+        "generation 0 is the generation carol holds"
+    );
+    assert_eq!(
+        admin_and_userinfo(&server, &ahead).await,
+        (StatusCode::UNAUTHORIZED, StatusCode::UNAUTHORIZED),
+        "generation 1 is not the generation carol holds"
+    );
+}
+
+/// A disabled user's authorization code and refresh token are refused at `/token`, and its passkey
+/// no longer starts a session.
+async fn a_disabled_users_code_and_refresh_token_are_refused(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let mut live = live_credentials(&server).await;
+    set_enabled(&server, &live.alice, &live.bob, false).await;
+
+    assert_invalid_grant(
+        &exchange_code(&server, &live.code).await,
+        "a code issued before the disable",
+    );
+    assert_invalid_grant(
+        &exchange_refresh(&server, &live.refresh).await,
+        "a refresh token issued before the disable",
+    );
+    assert!(
+        authorization_code_for(&server, &live.session, PLAIN_REQUEST)
+            .await
+            .is_none(),
+        "a session from before the disable gets no code"
+    );
+    let (session, status, body) =
+        signin_attempt(&server, &mut live.passkey, "/", UserHandle::Owner).await;
+    assert_ne!(
+        status,
+        StatusCode::OK,
+        "a disabled user's passkey does not sign in: {body}"
+    );
+    assert!(
+        authorization_code_for(&server, &session, PLAIN_REQUEST)
+            .await
+            .is_none(),
+        "a refused sign-in gives no session"
+    );
+}
+
+/// Re-enabling a user does not revive its code, refresh token or session from before the disable. A
+/// new sign-in still works.
+async fn reenabling_does_not_revive_a_code_refresh_token_or_session(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let mut live = live_credentials(&server).await;
+    set_enabled(&server, &live.alice, &live.bob, false).await;
+    set_enabled(&server, &live.alice, &live.bob, true).await;
+
+    assert_invalid_grant(
+        &exchange_code(&server, &live.code).await,
+        "a code issued before the disable",
+    );
+    assert_invalid_grant(
+        &exchange_refresh(&server, &live.refresh).await,
+        "a refresh token issued before the disable",
+    );
+    assert!(
+        authorization_code_for(&server, &live.session, PLAIN_REQUEST)
+            .await
+            .is_none(),
+        "a session from before the disable stays dead"
+    );
+    let fresh = signin(&server, &mut live.passkey).await;
+    assert!(
+        authorization_code_for(&server, &fresh, PLAIN_REQUEST)
+            .await
+            .is_some(),
+        "a sign-in after the re-enable gets a code"
+    );
+}
+
+/// A disabled user's enrollment link and reset link both stop working: each start is refused as
+/// gone, and neither is spent.
+async fn disabled_users_enrollment_and_reset_links_cannot_complete(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (alice, alice_auth) = alice_setup(&server).await;
+    let created = create_user(&server, &alice_auth, json!({"username": "carol"})).await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let carol = UserId(
+        serde_json::from_value(created.body["user"]["id"].clone()).expect("carol's user ID"),
+    );
+    let enrollment = created.body["enrollment_url"]
+        .as_str()
+        .expect("the response carries enrollment_url")
+        .to_owned();
+    let (dave, _passkey) = enrolled_user(&server, &alice_auth, "dave").await;
+    let reset = admin_reset(&server, &alice_auth, &dave.to_string()).await;
+    assert_eq!(reset.status, StatusCode::CREATED, "{}", reset.body);
+    let reset_link = reset.body["reset_url"]
+        .as_str()
+        .expect("the response carries reset_url")
+        .to_owned();
+
+    set_enabled(&server, &alice, &carol, false).await;
+    set_enabled(&server, &alice, &dave, false).await;
+
+    let (status, body) = post_json(
+        &plain_client(),
+        &server,
+        "/enroll/passkey/start",
+        json!({ "token": reset_token(&enrollment) }),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::GONE,
+        "a disabled user's enrollment link: {body}"
+    );
+    let (status, body) = post_json(
+        &plain_client(),
+        &server,
+        "/reset/passkey/start",
+        json!({ "token": reset_token(&reset_link) }),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::GONE,
+        "a disabled user's reset link: {body}"
+    );
+}
+
+/// An administrator removed from `hatid-admins` cannot mutate, and her token's administrator
+/// status follows the store, not the token. Her userinfo still answers, because she is an enabled
+/// user.
+async fn a_demoted_administrators_token_cannot_mutate(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (alice, carol, mut passkey) = administrator_setup(&server).await;
+    let carol_client = signin(&server, &mut passkey).await;
+    let carol_auth = bearer_header(&token_response(&server, &carol_client, ADMIN_REQUEST).await);
+
+    set_admin(&server, &alice, &carol, false).await;
+    let created = create_user(&server, &carol_auth, json!({"username": "dave"})).await;
+    assert_eq!(created.status, StatusCode::FORBIDDEN, "{}", created.body);
+    assert_eq!(
+        admin_and_userinfo(&server, &carol_auth).await,
+        (StatusCode::FORBIDDEN, StatusCode::OK),
+        "a demoted administrator's token is no longer an admin token"
+    );
+    assert!(
+        !usernames(&server).await.contains(&"dave".to_owned()),
+        "a refused create writes nothing"
+    );
+}
+
+/// Userinfo's `groups` claim reads current membership, so it follows a membership change that happens
+/// after the token was issued.
+async fn userinfo_groups_follow_current_membership(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (alice, carol, mut passkey) = administrator_setup(&server).await;
+    let carol_client = signin(&server, &mut passkey).await;
+    let carol_auth = bearer_header(&token_response(&server, &carol_client, ADMIN_REQUEST).await);
+    let before = userinfo(&server, &carol_auth).await;
+    assert_eq!(before.status, StatusCode::OK, "{}", before.body);
+    assert!(
+        lists_admins_group(&before),
+        "carol is in hatid-admins: {}",
+        before.body
+    );
+
+    set_admin(&server, &alice, &carol, false).await;
+    let after = userinfo(&server, &carol_auth).await;
+    assert_eq!(after.status, StatusCode::OK, "{}", after.body);
+    assert!(
+        !lists_admins_group(&after),
+        "userinfo reads the membership as it is now: {}",
+        after.body
+    );
+}
+
+/// The claims of the ID token in a token response. The test has just received the token from the
+/// server, so the payload is read without verifying the signature again.
+fn id_token_claims(tokens: &Value) -> Value {
+    let token = tokens["id_token"]
+        .as_str()
+        .expect("the response carries an id_token");
+    let payload = token.split('.').nth(1).expect("a JWT has a payload");
+    let bytes = URL_SAFE_NO_PAD
+        .decode(payload)
+        .expect("the payload is base64url");
+    serde_json::from_slice(&bytes).expect("the payload is JSON")
+}
+
+/// Whether the `groups` claim of a token response's ID token names `hatid-admins`.
+fn id_token_lists_admins(tokens: &Value) -> bool {
+    id_token_claims(tokens)["groups"]
+        .as_array()
+        .is_some_and(|groups| groups.iter().any(|group| group == ADMINS_GROUP))
+}
+
+/// The ID token from a fresh sign-in and from a refresh grant carry the groups the user holds when
+/// the token is issued. A membership change therefore shows on the next sign-in and the next
+/// refresh, and not before.
+async fn fresh_id_tokens_and_refreshes_carry_the_current_groups(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (alice, carol, mut passkey) = administrator_setup(&server).await;
+    let scope = "openid profile groups offline_access hatid:admin";
+    let carol_client = signin(&server, &mut passkey).await;
+    let first = token_response(&server, &carol_client, scope).await;
+    assert!(
+        id_token_lists_admins(&first),
+        "carol is in hatid-admins at her first sign-in: {}",
+        id_token_claims(&first)
+    );
+    let refresh = first["refresh_token"]
+        .as_str()
+        .expect("offline_access gives a refresh token")
+        .to_owned();
+
+    set_admin(&server, &alice, &carol, false).await;
+
+    let refreshed = exchange_refresh(&server, &refresh).await;
+    assert_eq!(refreshed.status, StatusCode::OK, "{}", refreshed.body);
+    assert!(
+        !id_token_lists_admins(&refreshed.body),
+        "a refresh after the removal carries the current groups: {}",
+        id_token_claims(&refreshed.body)
+    );
+
+    let fresh_client = signin(&server, &mut passkey).await;
+    let fresh = token_response(&server, &fresh_client, scope).await;
+    let claims = id_token_claims(&fresh);
+    assert!(
+        !id_token_lists_admins(&fresh),
+        "a sign-in after the removal carries the current groups: {claims}"
+    );
+    assert_eq!(claims["sub"], json!(carol.to_string()));
+    assert_eq!(claims["aud"], json!(CLI_CLIENT_ID));
+
+    set_admin(&server, &alice, &carol, true).await;
+    let readded_client = signin(&server, &mut passkey).await;
+    let readded = token_response(&server, &readded_client, scope).await;
+    assert!(
+        id_token_lists_admins(&readded),
+        "a sign-in after the re-add carries hatid-admins: {}",
+        id_token_claims(&readded)
+    );
+}
+
+/// The group route for `group`, with an optional tail such as `members`.
+fn group_path(group: &GroupId, tail: Option<&str>) -> String {
+    match tail {
+        Some(tail) => format!("/api/v1/groups/{group}/{tail}"),
+        None => format!("/api/v1/groups/{group}"),
+    }
+}
+
+/// The route that adds or removes `user` in `group`.
+fn member_path(group: &GroupId, user: &UserId) -> String {
+    format!("/api/v1/groups/{group}/members/{user}")
+}
+
+/// Creates a group through the admin API, with the caller's credential `auth`.
+async fn create_group(server: &TestServer, auth: &str, name: &str) -> Reply {
+    api(
+        server,
+        Method::POST,
+        "/api/v1/groups",
+        Some(auth),
+        Some(json!({ "name": name })),
+    )
+    .await
+}
+
+/// The group ID that a group reply's body carries.
+fn group_id_of(reply: &Reply) -> GroupId {
+    let text = reply.body["id"].as_str().expect("the group carries an ID");
+    GroupId(Uuid::parse_str(text).expect("a UUID"))
+}
+
+/// The user ID of a UUID string, such as the ID a create-user reply names.
+fn user_of(text: &str) -> UserId {
+    UserId(Uuid::parse_str(text).expect("a UUID"))
+}
+
+/// The names of the tenant's groups, in the order the store lists them.
+async fn group_names(server: &TestServer) -> Vec<String> {
+    let tenant = server.app_state.tenant.id.clone();
+    server
+        .app_state
+        .store
+        .list_groups(&tenant)
+        .await
+        .expect("list groups")
+        .into_iter()
+        .map(|group| group.name)
+        .collect()
+}
+
+/// The usernames a members reply lists, in the order the server gave them.
+fn usernames_of(reply: &Reply) -> Vec<String> {
+    reply
+        .body
+        .as_array()
+        .expect("an array of users")
+        .iter()
+        .map(|user| user["username"].as_str().expect("a username").to_owned())
+        .collect()
+}
+
+/// The `groups` claim of a userinfo reply.
+fn groups_claim(reply: &Reply) -> Vec<String> {
+    reply.body["groups"]
+        .as_array()
+        .map_or_else(Vec::new, |groups| {
+            groups
+                .iter()
+                .filter_map(|group| group.as_str().map(str::to_owned))
+                .collect()
+        })
+}
+
+/// Asserts that an audit event's detail names only the given keys, so no other value reaches the log.
+fn assert_detail_keys(event: &AuditRow, allowed: &[&str]) {
+    let object = event.detail.as_object().expect("an object detail");
+    for key in object.keys() {
+        assert!(
+            allowed.contains(&key.as_str()),
+            "{} carries an unexpected detail key {key}",
+            event.action
+        );
+    }
+}
+
+async fn group_routes_refuse_non_administrators(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (_alice, alice_auth) = alice_setup(&server).await;
+    let (_bob, bob_auth) = plain_member_auth(&server, &alice_auth, "bob").await;
+    let created = create_group(&server, &alice_auth, "engineering").await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let engineering = group_id_of(&created);
+    let carol = user_of(&create_plain_user(&server, &alice_auth, "carol").await);
+
+    let attempts = [
+        (Method::GET, "/api/v1/groups".to_owned(), None),
+        (
+            Method::POST,
+            "/api/v1/groups".to_owned(),
+            Some(json!({"name": "ops"})),
+        ),
+        (Method::GET, group_path(&engineering, None), None),
+        (
+            Method::PATCH,
+            group_path(&engineering, None),
+            Some(json!({"name": "hacked"})),
+        ),
+        (Method::DELETE, group_path(&engineering, None), None),
+        (Method::GET, group_path(&engineering, Some("members")), None),
+        (Method::PUT, member_path(&engineering, &carol), None),
+        (Method::DELETE, member_path(&engineering, &carol), None),
+    ];
+    for (method, path, body) in attempts {
+        let label = format!("{method} {path}");
+        let reply = api(&server, method, &path, Some(&bob_auth), body).await;
+        assert_eq!(
+            reply.status,
+            StatusCode::FORBIDDEN,
+            "{label}: {}",
+            reply.body
+        );
+        assert_eq!(reply.body["error"], "forbidden", "{label}");
+    }
+    let anonymous = api(&server, Method::GET, "/api/v1/groups", None, None).await;
+    assert_eq!(
+        anonymous.status,
+        StatusCode::UNAUTHORIZED,
+        "{}",
+        anonymous.body
+    );
+
+    assert_eq!(group_names(&server).await, ["engineering", ADMINS_GROUP]);
+    assert_eq!(events_named(&server, "group.create").await.len(), 1);
+    assert_eq!(events_named(&server, "group.rename").await.len(), 0);
+    assert_eq!(events_named(&server, "group.delete").await.len(), 0);
+    assert_eq!(events_named(&server, "group.member.add").await.len(), 0);
+    assert_eq!(events_named(&server, "group.member.remove").await.len(), 0);
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "one walk through the group lifecycle, in order"
+)]
+async fn admin_creates_renames_and_deletes_groups(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (_alice, auth) = alice_setup(&server).await;
+    let admins = admins_group(&server).await;
+
+    let created = create_group(&server, &auth, "engineering").await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    assert_eq!(created.body["name"], "engineering");
+    assert_eq!(created.body["built_in"], false);
+    let engineering = group_id_of(&created);
+
+    let listed = api(&server, Method::GET, "/api/v1/groups", Some(&auth), None).await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
+    let groups = listed.body.as_array().expect("an array of groups");
+    assert_eq!(groups.len(), 2, "{}", listed.body);
+    let built_in = groups
+        .iter()
+        .find(|group| group["name"] == ADMINS_GROUP)
+        .expect("the built-in group is listed");
+    assert_eq!(built_in["built_in"], true);
+    assert_eq!(built_in["id"], admins.to_string());
+
+    let shown = api(
+        &server,
+        Method::GET,
+        &group_path(&engineering, None),
+        Some(&auth),
+        None,
+    )
+    .await;
+    assert_eq!(shown.status, StatusCode::OK, "{}", shown.body);
+    assert_eq!(group_id_of(&shown), engineering);
+
+    let renamed = api(
+        &server,
+        Method::PATCH,
+        &group_path(&engineering, None),
+        Some(&auth),
+        Some(json!({"name": "platform"})),
+    )
+    .await;
+    assert_eq!(renamed.status, StatusCode::OK, "{}", renamed.body);
+    assert_eq!(renamed.body["name"], "platform");
+    assert_eq!(group_id_of(&renamed), engineering, "a rename keeps the ID");
+
+    let same_name = api(
+        &server,
+        Method::PATCH,
+        &group_path(&engineering, None),
+        Some(&auth),
+        Some(json!({"name": "platform"})),
+    )
+    .await;
+    assert_eq!(same_name.status, StatusCode::OK, "{}", same_name.body);
+
+    let design_reply = create_group(&server, &auth, "design").await;
+    assert_eq!(
+        design_reply.status,
+        StatusCode::CREATED,
+        "{}",
+        design_reply.body
+    );
+    let design = group_id_of(&design_reply);
+
+    let taken_by_rename = api(
+        &server,
+        Method::PATCH,
+        &group_path(&design, None),
+        Some(&auth),
+        Some(json!({"name": "platform"})),
+    )
+    .await;
+    assert_eq!(taken_by_rename.status, StatusCode::CONFLICT);
+    assert_eq!(taken_by_rename.body["error"], "conflict");
+
+    let taken_by_create = create_group(&server, &auth, "platform").await;
+    assert_eq!(taken_by_create.status, StatusCode::CONFLICT);
+    assert_eq!(taken_by_create.body["error"], "conflict");
+
+    let reserved = api(
+        &server,
+        Method::PATCH,
+        &group_path(&design, None),
+        Some(&auth),
+        Some(json!({"name": ADMINS_GROUP})),
+    )
+    .await;
+    assert_eq!(reserved.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(reserved.body["error"], "validation");
+
+    let built_in_rename = api(
+        &server,
+        Method::PATCH,
+        &group_path(&admins, None),
+        Some(&auth),
+        Some(json!({"name": "ops"})),
+    )
+    .await;
+    assert_eq!(built_in_rename.status, StatusCode::CONFLICT);
+    assert_eq!(built_in_rename.body["error"], "conflict");
+
+    let built_in_delete = api(
+        &server,
+        Method::DELETE,
+        &group_path(&admins, None),
+        Some(&auth),
+        None,
+    )
+    .await;
+    assert_eq!(built_in_delete.status, StatusCode::CONFLICT);
+    assert_eq!(built_in_delete.body["error"], "conflict");
+
+    let deleted = api(
+        &server,
+        Method::DELETE,
+        &group_path(&engineering, None),
+        Some(&auth),
+        None,
+    )
+    .await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.body);
+    let gone = api(
+        &server,
+        Method::GET,
+        &group_path(&engineering, None),
+        Some(&auth),
+        None,
+    )
+    .await;
+    assert_eq!(gone.status, StatusCode::NOT_FOUND);
+    assert_eq!(gone.body["error"], "not_found");
+
+    assert_eq!(group_names(&server).await, ["design", ADMINS_GROUP]);
+    let create_events = events_named(&server, "group.create").await;
+    assert_eq!(
+        create_events.len(),
+        2,
+        "engineering and design were created"
+    );
+    for event in &create_events {
+        assert_detail_keys(event, &["group_id", "name"]);
+    }
+    assert_eq!(
+        events_named(&server, "group.rename").await.len(),
+        1,
+        "only the real rename writes an event"
+    );
+    assert_eq!(events_named(&server, "group.delete").await.len(), 1);
+}
+
+async fn group_names_are_validated_before_any_write(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (_alice, auth) = alice_setup(&server).await;
+    let before = group_names(&server).await;
+
+    let too_long = "g".repeat(65);
+    let refused: [(&str, &str); 9] = [
+        ("", "an empty name"),
+        ("   ", "a whitespace-only name"),
+        (" engineering", "a leading space"),
+        ("engineering ", "a trailing space"),
+        (too_long.as_str(), "65 characters"),
+        ("line\nbreak", "a newline"),
+        ("tab\there", "a tab"),
+        ("bell\u{7}", "a control character"),
+        (ADMINS_GROUP, "the reserved built-in name"),
+    ];
+    for (name, label) in refused {
+        let reply = create_group(&server, &auth, name).await;
+        assert_eq!(
+            reply.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{label}: {}",
+            reply.body
+        );
+        assert_eq!(reply.body["error"], "validation", "{label}");
+    }
+
+    let shapes = [
+        (json!({"name": 7}), "a non-string name"),
+        (json!({"name": "ops", "owner": "alice"}), "an unknown field"),
+        (json!({}), "no name"),
+    ];
+    for (body, label) in shapes {
+        let reply = api(
+            &server,
+            Method::POST,
+            "/api/v1/groups",
+            Some(&auth),
+            Some(body),
+        )
+        .await;
+        assert_eq!(
+            reply.status,
+            StatusCode::BAD_REQUEST,
+            "{label}: {}",
+            reply.body
+        );
+        assert_eq!(reply.body["error"], "invalid_request", "{label}");
+    }
+    assert_eq!(
+        group_names(&server).await,
+        before,
+        "a refused name writes nothing"
+    );
+    assert_eq!(events_named(&server, "group.create").await.len(), 0);
+
+    // The longest name the server accepts is 64 characters.
+    let longest = "g".repeat(64);
+    let accepted = create_group(&server, &auth, &longest).await;
+    assert_eq!(accepted.status, StatusCode::CREATED, "{}", accepted.body);
+    assert_eq!(events_named(&server, "group.create").await.len(), 1);
+}
+
+async fn unknown_and_malformed_group_ids_are_refused(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (_alice, auth) = alice_setup(&server).await;
+    let admins = admins_group(&server).await;
+    let carol = user_of(&create_plain_user(&server, &auth, "carol").await);
+    let missing = GroupId(Uuid::new_v4());
+    let stranger = UserId(Uuid::new_v4());
+
+    let attempts = [
+        (Method::GET, group_path(&missing, None), None),
+        (
+            Method::PATCH,
+            group_path(&missing, None),
+            Some(json!({"name": "ghost"})),
+        ),
+        (Method::DELETE, group_path(&missing, None), None),
+        (Method::GET, group_path(&missing, Some("members")), None),
+        (Method::PUT, member_path(&missing, &carol), None),
+        (Method::DELETE, member_path(&missing, &carol), None),
+        (Method::PUT, member_path(&admins, &stranger), None),
+    ];
+    for (method, path, body) in attempts {
+        let label = format!("{method} {path}");
+        let reply = api(&server, method, &path, Some(&auth), body).await;
+        assert_eq!(
+            reply.status,
+            StatusCode::NOT_FOUND,
+            "{label}: {}",
+            reply.body
+        );
+        assert_eq!(reply.body["error"], "not_found", "{label}");
+    }
+
+    let malformed = [
+        (Method::GET, "/api/v1/groups/not-a-uuid".to_owned()),
+        (
+            Method::PUT,
+            format!("/api/v1/groups/{admins}/members/not-a-uuid"),
+        ),
+        (
+            Method::DELETE,
+            format!("/api/v1/groups/{admins}/members/not-a-uuid"),
+        ),
+    ];
+    for (method, path) in malformed {
+        let label = format!("{method} {path}");
+        let reply = api(&server, method, &path, Some(&auth), None).await;
+        assert_eq!(
+            reply.status,
+            StatusCode::BAD_REQUEST,
+            "{label}: {}",
+            reply.body
+        );
+        assert_eq!(reply.body["error"], "invalid_request", "{label}");
+    }
+
+    assert_eq!(group_names(&server).await, [ADMINS_GROUP]);
+    assert_eq!(events_named(&server, "group.member.add").await.len(), 0);
+    assert_eq!(events_named(&server, "group.delete").await.len(), 0);
+}
+
+async fn groups_are_scoped_to_their_tenant(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (alice, auth) = alice_setup(&server).await;
+    let admins = admins_group(&server).await;
+
+    // A positive control: a group of this tenant is reachable, so the 404s below are about the tenant.
+    let local = create_group(&server, &auth, "local").await;
+    assert_eq!(local.status, StatusCode::CREATED, "{}", local.body);
+    let local_id = group_id_of(&local);
+    let shown = api(
+        &server,
+        Method::GET,
+        &group_path(&local_id, None),
+        Some(&auth),
+        None,
+    )
+    .await;
+    assert_eq!(shown.status, StatusCode::OK, "{}", shown.body);
+
+    let store = server.app_state.store.clone();
+    let other = store
+        .create_tenant("other", "https://other.example.test")
+        .await
+        .expect("create a second tenant");
+    let outside = store
+        .ensure_group(&other.id, "outside")
+        .await
+        .expect("a group of the second tenant");
+    let outsider = store
+        .create_user(
+            &other.id,
+            hatid_server::store::NewUser {
+                username: "mallory".to_owned(),
+                email: None,
+                email_verified: false,
+                display_name: None,
+            },
+        )
+        .await
+        .expect("a user of the second tenant");
+
+    let attempts = [
+        (Method::GET, group_path(&outside, None), None),
+        (
+            Method::PATCH,
+            group_path(&outside, None),
+            Some(json!({"name": "renamed"})),
+        ),
+        (Method::DELETE, group_path(&outside, None), None),
+        (Method::GET, group_path(&outside, Some("members")), None),
+        (Method::PUT, member_path(&outside, &alice), None),
+        (Method::PUT, member_path(&admins, &outsider.id), None),
+    ];
+    for (method, path, body) in attempts {
+        let label = format!("{method} {path}");
+        let reply = api(&server, method, &path, Some(&auth), body).await;
+        assert_eq!(
+            reply.status,
+            StatusCode::NOT_FOUND,
+            "{label}: {}",
+            reply.body
+        );
+    }
+
+    let other_names: Vec<String> = store
+        .list_groups(&other.id)
+        .await
+        .expect("list the second tenant's groups")
+        .into_iter()
+        .map(|group| group.name)
+        .collect();
+    assert_eq!(
+        other_names,
+        ["outside"],
+        "the other tenant's group is untouched"
+    );
+    assert_eq!(events_named(&server, "group.rename").await.len(), 0);
+    assert_eq!(events_named(&server, "group.member.add").await.len(), 0);
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "one walk through the group lifecycle, in order"
+)]
+async fn group_membership_is_idempotent_and_listed(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (_alice, auth) = alice_setup(&server).await;
+    let created = create_group(&server, &auth, "engineering").await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let engineering = group_id_of(&created);
+    let carol = user_of(&create_plain_user(&server, &auth, "carol").await);
+    let bob = user_of(&create_plain_user(&server, &auth, "bob").await);
+
+    let added = api(
+        &server,
+        Method::PUT,
+        &member_path(&engineering, &carol),
+        Some(&auth),
+        None,
+    )
+    .await;
+    assert_eq!(added.status, StatusCode::OK, "{}", added.body);
+    assert_eq!(added.body["changed"], true);
+    assert_eq!(added.body["member"], true);
+    assert_eq!(added.body["group_id"], engineering.to_string());
+    assert_eq!(added.body["user_id"], carol.to_string());
+
+    let again = api(
+        &server,
+        Method::PUT,
+        &member_path(&engineering, &carol),
+        Some(&auth),
+        None,
+    )
+    .await;
+    assert_eq!(again.status, StatusCode::OK, "{}", again.body);
+    assert_eq!(
+        again.body["changed"], false,
+        "adding a member twice changes nothing"
+    );
+    assert_eq!(again.body["member"], true);
+
+    let bob_added = api(
+        &server,
+        Method::PUT,
+        &member_path(&engineering, &bob),
+        Some(&auth),
+        None,
+    )
+    .await;
+    assert_eq!(bob_added.status, StatusCode::OK, "{}", bob_added.body);
+
+    let members = api(
+        &server,
+        Method::GET,
+        &group_path(&engineering, Some("members")),
+        Some(&auth),
+        None,
+    )
+    .await;
+    assert_eq!(members.status, StatusCode::OK, "{}", members.body);
+    assert_eq!(
+        usernames_of(&members),
+        ["bob", "carol"],
+        "ordered by username"
+    );
+    assert!(
+        members
+            .body
+            .as_array()
+            .is_some_and(|users| users.iter().all(|user| user["is_admin"] == false)),
+        "neither member is an administrator: {}",
+        members.body
+    );
+
+    let adds = events_named(&server, "group.member.add").await;
+    assert_eq!(adds.len(), 2, "only the two real additions write an event");
+    for event in &adds {
+        assert_detail_keys(event, &["group_id", "user_id"]);
+    }
+
+    let removed = api(
+        &server,
+        Method::DELETE,
+        &member_path(&engineering, &carol),
+        Some(&auth),
+        None,
+    )
+    .await;
+    assert_eq!(removed.status, StatusCode::OK, "{}", removed.body);
+    assert_eq!(removed.body["changed"], true);
+    assert_eq!(removed.body["member"], false);
+
+    let removed_again = api(
+        &server,
+        Method::DELETE,
+        &member_path(&engineering, &carol),
+        Some(&auth),
+        None,
+    )
+    .await;
+    assert_eq!(
+        removed_again.status,
+        StatusCode::OK,
+        "{}",
+        removed_again.body
+    );
+    assert_eq!(removed_again.body["changed"], false);
+
+    let after = api(
+        &server,
+        Method::GET,
+        &group_path(&engineering, Some("members")),
+        Some(&auth),
+        None,
+    )
+    .await;
+    assert_eq!(usernames_of(&after), ["bob"]);
+    assert_eq!(events_named(&server, "group.member.remove").await.len(), 1);
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "one walk through the group lifecycle, in order"
+)]
+async fn group_membership_reaches_tokens_and_admin_authority(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (alice, alice_auth) = alice_setup(&server).await;
+    let admins = admins_group(&server).await;
+    let engineering = group_id_of(&create_group(&server, &alice_auth, "engineering").await);
+    let (carol, mut passkey) = enrolled_user(&server, &alice_auth, "carol").await;
+
+    let joined = api(
+        &server,
+        Method::PUT,
+        &member_path(&engineering, &carol),
+        Some(&alice_auth),
+        None,
+    )
+    .await;
+    assert_eq!(joined.status, StatusCode::OK, "{}", joined.body);
+    let with_group = signin(&server, &mut passkey).await;
+    let fresh = userinfo(
+        &server,
+        &bearer_header(&token_response(&server, &with_group, PLAIN_REQUEST).await),
+    )
+    .await;
+    assert_eq!(fresh.status, StatusCode::OK, "{}", fresh.body);
+    assert!(
+        groups_claim(&fresh).contains(&"engineering".to_owned()),
+        "a token issued after the join carries the group: {}",
+        fresh.body
+    );
+
+    let left = api(
+        &server,
+        Method::DELETE,
+        &member_path(&engineering, &carol),
+        Some(&alice_auth),
+        None,
+    )
+    .await;
+    assert_eq!(left.status, StatusCode::OK, "{}", left.body);
+    let without_group = signin(&server, &mut passkey).await;
+    let after = userinfo(
+        &server,
+        &bearer_header(&token_response(&server, &without_group, PLAIN_REQUEST).await),
+    )
+    .await;
+    assert!(
+        !groups_claim(&after).contains(&"engineering".to_owned()),
+        "a token issued after the removal drops the group: {}",
+        after.body
+    );
+
+    // Explicit membership of hatid-admins grants administration on the next token. Nothing else does.
+    let granted = api(
+        &server,
+        Method::PUT,
+        &member_path(&admins, &carol),
+        Some(&alice_auth),
+        None,
+    )
+    .await;
+    assert_eq!(granted.status, StatusCode::OK, "{}", granted.body);
+    assert_eq!(granted.body["changed"], true);
+    let admin_client = signin(&server, &mut passkey).await;
+    let carol_auth = bearer_header(&token_response(&server, &admin_client, ADMIN_REQUEST).await);
+    let as_admin = api(
+        &server,
+        Method::GET,
+        "/api/v1/users",
+        Some(&carol_auth),
+        None,
+    )
+    .await;
+    assert_eq!(as_admin.status, StatusCode::OK, "{}", as_admin.body);
+
+    // Carol removes alice, so alice's administrator token stops working at once.
+    let demoted = api(
+        &server,
+        Method::DELETE,
+        &member_path(&admins, &alice),
+        Some(&carol_auth),
+        None,
+    )
+    .await;
+    assert_eq!(demoted.status, StatusCode::OK, "{}", demoted.body);
+    assert_eq!(demoted.body["member"], false);
+    let old_alice = api(
+        &server,
+        Method::GET,
+        "/api/v1/users",
+        Some(&alice_auth),
+        None,
+    )
+    .await;
+    assert_eq!(
+        old_alice.status,
+        StatusCode::FORBIDDEN,
+        "{}",
+        old_alice.body
+    );
+
+    // Carol is now the last usable administrator, so she cannot remove herself.
+    let self_removal = api(
+        &server,
+        Method::DELETE,
+        &member_path(&admins, &carol),
+        Some(&carol_auth),
+        None,
+    )
+    .await;
+    assert_eq!(
+        self_removal.status,
+        StatusCode::CONFLICT,
+        "{}",
+        self_removal.body
+    );
+    let members = api(
+        &server,
+        Method::GET,
+        &group_path(&admins, Some("members")),
+        Some(&carol_auth),
+        None,
+    )
+    .await;
+    assert_eq!(usernames_of(&members), ["carol"]);
+}
+
+async fn the_last_usable_administrator_cannot_leave_the_admins_group(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (alice, auth) = alice_setup(&server).await;
+    let admins = admins_group(&server).await;
+    let carol = user_of(&create_plain_user(&server, &auth, "carol").await);
+
+    // Carol is enabled and a member, but has no passkey, so she is not a usable administrator.
+    let added = api(
+        &server,
+        Method::PUT,
+        &member_path(&admins, &carol),
+        Some(&auth),
+        None,
+    )
+    .await;
+    assert_eq!(added.status, StatusCode::OK, "{}", added.body);
+    let refused = api(
+        &server,
+        Method::DELETE,
+        &member_path(&admins, &alice),
+        Some(&auth),
+        None,
+    )
+    .await;
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.body);
+    assert_eq!(refused.body["error"], "conflict");
+    assert!(
+        events_named(&server, "group.member.remove")
+            .await
+            .is_empty(),
+        "a refused removal writes no event"
+    );
+
+    // Once carol holds a passkey she is usable, and alice may leave.
+    enroll_user_passkey(&server, carol).await;
+    let allowed = api(
+        &server,
+        Method::DELETE,
+        &member_path(&admins, &alice),
+        Some(&auth),
+        None,
+    )
+    .await;
+    assert_eq!(allowed.status, StatusCode::OK, "{}", allowed.body);
+    assert_eq!(allowed.body["changed"], true);
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "one walk through the group lifecycle, in order"
+)]
+async fn typed_client_drives_the_group_lifecycle(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (alice, alice_auth) = alice_setup(&server).await;
+    let admins = admins_group(&server).await;
+    let token = alice_auth.trim_start_matches("Bearer ").to_owned();
+    let client = hatid::client::AdminClient::new(server.base.clone(), token);
+
+    let engineering = client
+        .create_group(&CreateGroupRequest {
+            name: "engineering".to_owned(),
+        })
+        .await
+        .expect("create engineering");
+    assert_eq!(engineering.name, "engineering");
+    assert!(!engineering.built_in, "a new group is not built in");
+    let shown = client
+        .show_group(&engineering.id)
+        .await
+        .expect("show engineering");
+    assert_eq!(shown, engineering);
+
+    let renamed = client
+        .rename_group(
+            &engineering.id,
+            &RenameGroupRequest {
+                name: "platform".to_owned(),
+            },
+        )
+        .await
+        .expect("rename engineering");
+    assert_eq!(renamed.id, engineering.id, "a rename keeps the ID");
+    assert_eq!(renamed.name, "platform");
+
+    let groups = client.list_groups().await.expect("list groups");
+    assert!(
+        groups
+            .iter()
+            .any(|group| group.built_in && group.name == ADMINS_GROUP && group.id == admins),
+        "the built-in group is listed as built in"
+    );
+    assert!(
+        groups
+            .iter()
+            .any(|group| group.id == engineering.id && group.name == "platform"),
+        "the renamed group is listed"
+    );
+
+    let carol = client
+        .create_user(&CreateUserRequest {
+            username: "carol".to_owned(),
+            email: None,
+            display_name: None,
+        })
+        .await
+        .expect("create carol")
+        .user
+        .id;
+    let added = client
+        .add_group_member(&engineering.id, &carol)
+        .await
+        .expect("add carol");
+    assert!(added.changed && added.member, "{added:?}");
+    let added_again = client
+        .add_group_member(&engineering.id, &carol)
+        .await
+        .expect("add carol again");
+    assert!(!added_again.changed, "a second add changes nothing");
+    let members = client
+        .list_group_members(&engineering.id)
+        .await
+        .expect("list members");
+    let names: Vec<&str> = members.iter().map(|user| user.username.as_str()).collect();
+    assert_eq!(names, ["carol"]);
+    let removed = client
+        .remove_group_member(&engineering.id, &carol)
+        .await
+        .expect("remove carol");
+    assert!(removed.changed && !removed.member, "{removed:?}");
+
+    let clash = client
+        .create_group(&CreateGroupRequest {
+            name: "platform".to_owned(),
+        })
+        .await;
+    assert!(
+        matches!(clash, Err(ClientError::Api { status: 409, .. })),
+        "a taken name is a 409: {clash:?}"
+    );
+    let reserved = client
+        .create_group(&CreateGroupRequest {
+            name: ADMINS_GROUP.to_owned(),
+        })
+        .await;
+    assert!(
+        matches!(reserved, Err(ClientError::Api { status: 422, .. })),
+        "the reserved name is a 422: {reserved:?}"
+    );
+    let built_in_delete = client.delete_group(&admins).await;
+    assert!(
+        matches!(built_in_delete, Err(ClientError::Api { status: 409, .. })),
+        "the built-in group cannot be deleted: {built_in_delete:?}"
+    );
+    let last_admin = client.remove_group_member(&admins, &alice).await;
+    assert!(
+        matches!(last_admin, Err(ClientError::Api { status: 409, .. })),
+        "the last usable administrator cannot leave: {last_admin:?}"
+    );
+
+    client
+        .delete_group(&engineering.id)
+        .await
+        .expect("delete platform");
+    let gone = client.show_group(&engineering.id).await;
+    assert!(
+        matches!(gone, Err(ClientError::Api { status: 404, .. })),
+        "a deleted group is not found: {gone:?}"
+    );
+}
+
 macro_rules! on_both_backends {
     ($($case:ident),+ $(,)?) => {
         mod sqlite {
@@ -971,4 +2572,916 @@ on_both_backends!(
     a_reissued_admin_reset_link_replaces_the_earlier_one,
     reset_refuses_a_malformed_or_unknown_user,
     reset_requires_an_administrator,
+    disabled_administrator_tokens_are_refused,
+    reenabling_does_not_revive_tokens_from_before_the_disable,
+    a_token_claiming_a_generation_its_user_does_not_hold_is_refused,
+    a_disabled_users_code_and_refresh_token_are_refused,
+    reenabling_does_not_revive_a_code_refresh_token_or_session,
+    disabled_users_enrollment_and_reset_links_cannot_complete,
+    a_demoted_administrators_token_cannot_mutate,
+    userinfo_groups_follow_current_membership,
+    fresh_id_tokens_and_refreshes_carry_the_current_groups,
+    user_lifecycle_routes_refuse_non_administrators,
+    a_disabled_administrator_cannot_use_the_lifecycle_routes,
+    user_show_reports_the_user_state,
+    user_update_clears_and_keeps_fields_by_their_presence,
+    user_update_refuses_blank_and_invalid_values,
+    user_update_refuses_a_taken_username,
+    user_update_of_an_unknown_user_is_not_found,
+    disable_and_enable_report_the_state_and_are_idempotent,
+    the_last_usable_administrator_cannot_be_disabled_or_deleted,
+    deleting_a_user_removes_it_and_keeps_the_audit_trail,
+    a_reenabled_user_keeps_no_token_from_before_the_disable_over_http,
+    lifecycle_changes_are_audited_once_and_never_carry_an_email,
+    typed_client_drives_the_user_lifecycle,
+    group_routes_refuse_non_administrators,
+    admin_creates_renames_and_deletes_groups,
+    group_names_are_validated_before_any_write,
+    unknown_and_malformed_group_ids_are_refused,
+    groups_are_scoped_to_their_tenant,
+    group_membership_is_idempotent_and_listed,
+    group_membership_reaches_tokens_and_admin_authority,
+    the_last_usable_administrator_cannot_leave_the_admins_group,
+    typed_client_drives_the_group_lifecycle,
 );
+
+/// The user route for `id`, with an optional action segment such as `disable`.
+fn user_path(id: &UserId, action: Option<&str>) -> String {
+    match action {
+        Some(action) => format!("/api/v1/users/{id}/{action}"),
+        None => format!("/api/v1/users/{id}"),
+    }
+}
+
+/// The stored row of `id`, read through the store.
+async fn stored_user(server: &TestServer, id: &UserId) -> hatid_server::store::UserRow {
+    let tenant = server.app_state.tenant.id.clone();
+    server
+        .app_state
+        .store
+        .get_user(&tenant, id)
+        .await
+        .expect("read the user")
+        .expect("the user exists")
+}
+
+/// The audit events named `action` that the server holds for its tenant, oldest first.
+async fn events_named(server: &TestServer, action: &str) -> Vec<AuditRow> {
+    server
+        .app_state
+        .store
+        .list_audit(&server.app_state.tenant.id)
+        .await
+        .expect("list audit events")
+        .into_iter()
+        .filter(|event| event.action == action)
+        .collect()
+}
+
+/// A non-administrator, enrolled and signed in, with a bearer credential that carries no admin scope.
+async fn plain_member_auth(server: &TestServer, alice_auth: &str, name: &str) -> (UserId, String) {
+    let (user, mut passkey) = enrolled_user(server, alice_auth, name).await;
+    let client = signin(server, &mut passkey).await;
+    let auth = bearer_header(&token_response(server, &client, PLAIN_REQUEST).await);
+    (user, auth)
+}
+
+async fn user_lifecycle_routes_refuse_non_administrators(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (alice, alice_auth) = alice_setup(&server).await;
+    let (_bob, bob_auth) = plain_member_auth(&server, &alice_auth, "bob").await;
+    let (carol, _passkey) = enrolled_user(&server, &alice_auth, "carol").await;
+    let before = stored_user(&server, &carol).await;
+
+    let attempts = [
+        (Method::GET, user_path(&carol, None), None),
+        (
+            Method::PATCH,
+            user_path(&carol, None),
+            Some(json!({"display_name": "Hacked"})),
+        ),
+        (Method::POST, user_path(&carol, Some("disable")), None),
+        (Method::POST, user_path(&carol, Some("enable")), None),
+        (Method::DELETE, user_path(&carol, None), None),
+    ];
+    for (method, path, body) in attempts {
+        let label = format!("{method} {path}");
+        let reply = api(&server, method, &path, Some(&bob_auth), body).await;
+        assert_eq!(
+            reply.status,
+            StatusCode::FORBIDDEN,
+            "{label}: {}",
+            reply.body
+        );
+    }
+    assert_eq!(
+        stored_user(&server, &carol).await,
+        before,
+        "a refused non-administrator changes nothing"
+    );
+    assert_eq!(events_named(&server, "user.update").await.len(), 0);
+    assert_eq!(events_named(&server, "user.disable").await.len(), 0);
+    assert_eq!(events_named(&server, "user.delete").await.len(), 0);
+    let _ = alice;
+}
+
+async fn a_disabled_administrator_cannot_use_the_lifecycle_routes(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (alice, alice_auth) = alice_setup(&server).await;
+    let (carol, mut passkey) = enrolled_user(&server, &alice_auth, "carol").await;
+    set_admin(&server, &alice, &carol, true).await;
+    let carol_client = signin(&server, &mut passkey).await;
+    let carol_auth = bearer_header(&token_response(&server, &carol_client, ADMIN_REQUEST).await);
+    let (dave, _passkey) = enrolled_user(&server, &alice_auth, "dave").await;
+
+    let disabled = api(
+        &server,
+        Method::POST,
+        &user_path(&carol, Some("disable")),
+        Some(&alice_auth),
+        None,
+    )
+    .await;
+    assert_eq!(disabled.status, StatusCode::OK, "{}", disabled.body);
+
+    let attempts = [
+        (
+            Method::PATCH,
+            user_path(&dave, None),
+            Some(json!({"display_name": "Changed"})),
+        ),
+        (Method::POST, user_path(&dave, Some("disable")), None),
+        (Method::DELETE, user_path(&dave, None), None),
+    ];
+    for (method, path, body) in attempts {
+        let label = format!("{method} {path}");
+        let reply = api(&server, method, &path, Some(&carol_auth), body).await;
+        assert_eq!(
+            reply.status,
+            StatusCode::UNAUTHORIZED,
+            "{label}: {}",
+            reply.body
+        );
+    }
+    assert!(
+        stored_user(&server, &dave).await.enabled,
+        "dave is still enabled"
+    );
+    assert_eq!(stored_user(&server, &dave).await.display_name, None);
+    assert_eq!(events_named(&server, "user.delete").await.len(), 0);
+}
+
+async fn user_show_reports_the_user_state(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (_alice, auth) = alice_setup(&server).await;
+    let created = create_user(
+        &server,
+        &auth,
+        json!({"username": "carol", "email": "carol@example.test", "display_name": "Carol"}),
+    )
+    .await;
+    let carol = UserId(
+        Uuid::parse_str(created.body["user"]["id"].as_str().expect("an ID")).expect("a UUID"),
+    );
+
+    let shown = api(
+        &server,
+        Method::GET,
+        &user_path(&carol, None),
+        Some(&auth),
+        None,
+    )
+    .await;
+    assert_eq!(shown.status, StatusCode::OK, "{}", shown.body);
+    assert_eq!(shown.body["username"], "carol");
+    assert_eq!(shown.body["email"], "carol@example.test");
+    assert_eq!(
+        shown.body["email_verified"], true,
+        "an administrator's address is verified"
+    );
+    assert_eq!(shown.body["display_name"], "Carol");
+    assert_eq!(shown.body["enabled"], true, "a new user is enabled");
+    assert_eq!(shown.body["is_admin"], false);
+
+    let malformed = api(
+        &server,
+        Method::GET,
+        "/api/v1/users/not-a-uuid",
+        Some(&auth),
+        None,
+    )
+    .await;
+    assert_eq!(
+        malformed.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        malformed.body
+    );
+
+    let unknown = api(
+        &server,
+        Method::GET,
+        &user_path(&UserId(Uuid::new_v4()), None),
+        Some(&auth),
+        None,
+    )
+    .await;
+    assert_eq!(unknown.status, StatusCode::NOT_FOUND, "{}", unknown.body);
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "one walk through each field rule, in order"
+)]
+async fn user_update_clears_and_keeps_fields_by_their_presence(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (_alice, auth) = alice_setup(&server).await;
+    let created = create_user(
+        &server,
+        &auth,
+        json!({"username": "carol", "email": "carol@example.test", "display_name": "Carol"}),
+    )
+    .await;
+    let carol = UserId(
+        Uuid::parse_str(created.body["user"]["id"].as_str().expect("an ID")).expect("a UUID"),
+    );
+    let path = user_path(&carol, None);
+
+    // An omitted field is kept.
+    let renamed = api(
+        &server,
+        Method::PATCH,
+        &path,
+        Some(&auth),
+        Some(json!({"username": "carol2"})),
+    )
+    .await;
+    assert_eq!(renamed.status, StatusCode::OK, "{}", renamed.body);
+    assert_eq!(renamed.body["username"], "carol2");
+    assert_eq!(
+        renamed.body["email"], "carol@example.test",
+        "an omitted email is kept"
+    );
+    assert_eq!(
+        renamed.body["display_name"], "Carol",
+        "an omitted display name is kept"
+    );
+
+    // A null clears a field.
+    let cleared_name = api(
+        &server,
+        Method::PATCH,
+        &path,
+        Some(&auth),
+        Some(json!({"display_name": null})),
+    )
+    .await;
+    assert_eq!(cleared_name.status, StatusCode::OK, "{}", cleared_name.body);
+    assert!(
+        cleared_name.body["display_name"].is_null(),
+        "null clears the display name"
+    );
+    assert_eq!(cleared_name.body["email"], "carol@example.test");
+
+    // A new address is verified by default.
+    let new_address = api(
+        &server,
+        Method::PATCH,
+        &path,
+        Some(&auth),
+        Some(json!({"email": "new@example.test"})),
+    )
+    .await;
+    assert_eq!(new_address.status, StatusCode::OK, "{}", new_address.body);
+    assert_eq!(new_address.body["email"], "new@example.test");
+    assert_eq!(
+        new_address.body["email_verified"], true,
+        "a new address is verified by default"
+    );
+
+    // An explicit false unverifies an unchanged address.
+    let unverified = api(
+        &server,
+        Method::PATCH,
+        &path,
+        Some(&auth),
+        Some(json!({"email_verified": false})),
+    )
+    .await;
+    assert_eq!(unverified.status, StatusCode::OK, "{}", unverified.body);
+    assert_eq!(unverified.body["email"], "new@example.test");
+    assert_eq!(unverified.body["email_verified"], false);
+
+    // Verifying needs an address: a null clears it and clears verification with it.
+    let cleared_email = api(
+        &server,
+        Method::PATCH,
+        &path,
+        Some(&auth),
+        Some(json!({"email": null})),
+    )
+    .await;
+    assert_eq!(
+        cleared_email.status,
+        StatusCode::OK,
+        "{}",
+        cleared_email.body
+    );
+    assert!(
+        cleared_email.body["email"].is_null(),
+        "null clears the address"
+    );
+    assert_eq!(cleared_email.body["email_verified"], false);
+
+    let verified_without_address = api(
+        &server,
+        Method::PATCH,
+        &path,
+        Some(&auth),
+        Some(json!({"email_verified": true})),
+    )
+    .await;
+    assert_eq!(
+        verified_without_address.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        verified_without_address.body
+    );
+    assert_eq!(verified_without_address.body["error"], "validation");
+
+    let back = api(
+        &server,
+        Method::PATCH,
+        &path,
+        Some(&auth),
+        Some(json!({"email": "back@example.test", "email_verified": true})),
+    )
+    .await;
+    assert_eq!(back.status, StatusCode::OK, "{}", back.body);
+    assert_eq!(back.body["email_verified"], true);
+
+    let empty = api(&server, Method::PATCH, &path, Some(&auth), Some(json!({}))).await;
+    assert_eq!(
+        empty.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "an update that names no field: {}",
+        empty.body
+    );
+
+    let stored = stored_user(&server, &carol).await;
+    assert_eq!(stored.username, "carol2");
+    assert_eq!(stored.email.as_deref(), Some("back@example.test"));
+    assert!(stored.email_verified);
+    assert_eq!(stored.display_name, None);
+}
+
+async fn user_update_refuses_blank_and_invalid_values(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (_alice, auth) = alice_setup(&server).await;
+    let created = create_user(
+        &server,
+        &auth,
+        json!({"username": "carol", "email": "carol@example.test", "display_name": "Carol"}),
+    )
+    .await;
+    let carol = UserId(
+        Uuid::parse_str(created.body["user"]["id"].as_str().expect("an ID")).expect("a UUID"),
+    );
+    let path = user_path(&carol, None);
+    let before = stored_user(&server, &carol).await;
+
+    let refused_422 = [
+        json!({"email": "   "}),
+        json!({"email": ""}),
+        json!({"display_name": "  "}),
+        json!({"display_name": ""}),
+        json!({"username": ""}),
+        json!({"username": "Bad Name"}),
+        json!({"username": "a".repeat(65)}),
+    ];
+    for body in refused_422 {
+        let label = body.to_string();
+        let reply = api(&server, Method::PATCH, &path, Some(&auth), Some(body)).await;
+        assert_eq!(
+            reply.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{label}: {}",
+            reply.body
+        );
+    }
+    // A null username cannot clear the name, a null verification flag is not read as omitted, and an
+    // unknown field is refused. All three are bad requests.
+    for body in [
+        json!({"username": null}),
+        json!({"email_verified": null}),
+        json!({"role": "admin"}),
+    ] {
+        let label = body.to_string();
+        let reply = api(&server, Method::PATCH, &path, Some(&auth), Some(body)).await;
+        assert_eq!(
+            reply.status,
+            StatusCode::BAD_REQUEST,
+            "{label}: {}",
+            reply.body
+        );
+    }
+    assert_eq!(
+        stored_user(&server, &carol).await,
+        before,
+        "a refused update changes nothing"
+    );
+}
+
+async fn user_update_of_an_unknown_user_is_not_found(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (alice, auth) = alice_setup(&server).await;
+    let missing = UserId(Uuid::new_v4());
+    let alice_before = stored_user(&server, &alice).await;
+
+    let patched = api(
+        &server,
+        Method::PATCH,
+        &user_path(&missing, None),
+        Some(&auth),
+        Some(json!({"display_name": "Ghost"})),
+    )
+    .await;
+    assert_eq!(patched.status, StatusCode::NOT_FOUND, "{}", patched.body);
+    assert_eq!(patched.body["error"], "not_found");
+    assert!(
+        events_named(&server, "user.update").await.is_empty(),
+        "a refused change writes no event"
+    );
+    assert_eq!(
+        stored_user(&server, &alice).await,
+        alice_before,
+        "alice is unchanged"
+    );
+}
+
+async fn user_update_refuses_a_taken_username(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (_alice, auth) = alice_setup(&server).await;
+    let carol =
+        UserId(Uuid::parse_str(&create_plain_user(&server, &auth, "carol").await).expect("a UUID"));
+    let dave =
+        UserId(Uuid::parse_str(&create_plain_user(&server, &auth, "dave").await).expect("a UUID"));
+
+    let to_dave = api(
+        &server,
+        Method::PATCH,
+        &user_path(&carol, None),
+        Some(&auth),
+        Some(json!({"username": "dave"})),
+    )
+    .await;
+    assert_eq!(to_dave.status, StatusCode::CONFLICT, "{}", to_dave.body);
+    assert_eq!(to_dave.body["error"], "conflict");
+
+    let to_alice = api(
+        &server,
+        Method::PATCH,
+        &user_path(&carol, None),
+        Some(&auth),
+        Some(json!({"username": "alice"})),
+    )
+    .await;
+    assert_eq!(to_alice.status, StatusCode::CONFLICT, "{}", to_alice.body);
+
+    let own = api(
+        &server,
+        Method::PATCH,
+        &user_path(&carol, None),
+        Some(&auth),
+        Some(json!({"username": "carol"})),
+    )
+    .await;
+    assert_eq!(
+        own.status,
+        StatusCode::OK,
+        "keeping one's own name is no clash: {}",
+        own.body
+    );
+
+    assert_eq!(stored_user(&server, &carol).await.username, "carol");
+    assert_eq!(stored_user(&server, &dave).await.username, "dave");
+}
+
+async fn disable_and_enable_report_the_state_and_are_idempotent(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (_alice, auth) = alice_setup(&server).await;
+    let carol =
+        UserId(Uuid::parse_str(&create_plain_user(&server, &auth, "carol").await).expect("a UUID"));
+
+    for expected in [StatusCode::OK, StatusCode::OK] {
+        let reply = api(
+            &server,
+            Method::POST,
+            &user_path(&carol, Some("disable")),
+            Some(&auth),
+            None,
+        )
+        .await;
+        assert_eq!(reply.status, expected, "{}", reply.body);
+        assert_eq!(reply.body["enabled"], false);
+    }
+    let listed = api(&server, Method::GET, "/api/v1/users", Some(&auth), None).await;
+    let carol_row = listed
+        .body
+        .as_array()
+        .expect("a list")
+        .iter()
+        .find(|user| user["username"] == "carol")
+        .expect("carol is listed")
+        .clone();
+    assert_eq!(
+        carol_row["enabled"], false,
+        "the list reports the disabled state"
+    );
+
+    for _ in 0..2 {
+        let reply = api(
+            &server,
+            Method::POST,
+            &user_path(&carol, Some("enable")),
+            Some(&auth),
+            None,
+        )
+        .await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        assert_eq!(reply.body["enabled"], true);
+    }
+
+    let unknown = api(
+        &server,
+        Method::POST,
+        &user_path(&UserId(Uuid::new_v4()), Some("disable")),
+        Some(&auth),
+        None,
+    )
+    .await;
+    assert_eq!(unknown.status, StatusCode::NOT_FOUND, "{}", unknown.body);
+    let malformed = api(
+        &server,
+        Method::POST,
+        "/api/v1/users/not-a-uuid/enable",
+        Some(&auth),
+        None,
+    )
+    .await;
+    assert_eq!(
+        malformed.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        malformed.body
+    );
+
+    assert_eq!(
+        events_named(&server, "user.disable").await.len(),
+        1,
+        "a repeated disable writes no event"
+    );
+    assert_eq!(
+        events_named(&server, "user.enable").await.len(),
+        1,
+        "a repeated enable writes no event"
+    );
+}
+
+async fn the_last_usable_administrator_cannot_be_disabled_or_deleted(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (alice, auth) = alice_setup(&server).await;
+
+    let disable = api(
+        &server,
+        Method::POST,
+        &user_path(&alice, Some("disable")),
+        Some(&auth),
+        None,
+    )
+    .await;
+    assert_eq!(disable.status, StatusCode::CONFLICT, "{}", disable.body);
+    assert_eq!(disable.body["error"], "conflict");
+
+    let delete = api(
+        &server,
+        Method::DELETE,
+        &user_path(&alice, None),
+        Some(&auth),
+        None,
+    )
+    .await;
+    assert_eq!(delete.status, StatusCode::CONFLICT, "{}", delete.body);
+
+    let whoami = api(&server, Method::GET, "/api/v1/whoami", Some(&auth), None).await;
+    assert_eq!(
+        whoami.status,
+        StatusCode::OK,
+        "the refused change leaves alice an administrator: {}",
+        whoami.body
+    );
+    assert!(stored_user(&server, &alice).await.enabled);
+    assert_eq!(events_named(&server, "user.disable").await.len(), 0);
+    assert_eq!(events_named(&server, "user.delete").await.len(), 0);
+}
+
+async fn deleting_a_user_removes_it_and_keeps_the_audit_trail(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (alice, auth) = alice_setup(&server).await;
+    let carol =
+        UserId(Uuid::parse_str(&create_plain_user(&server, &auth, "carol").await).expect("a UUID"));
+
+    let deleted = api(
+        &server,
+        Method::DELETE,
+        &user_path(&carol, None),
+        Some(&auth),
+        None,
+    )
+    .await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.body);
+
+    let shown = api(
+        &server,
+        Method::GET,
+        &user_path(&carol, None),
+        Some(&auth),
+        None,
+    )
+    .await;
+    assert_eq!(shown.status, StatusCode::NOT_FOUND, "{}", shown.body);
+    let again = api(
+        &server,
+        Method::DELETE,
+        &user_path(&carol, None),
+        Some(&auth),
+        None,
+    )
+    .await;
+    assert_eq!(again.status, StatusCode::NOT_FOUND, "{}", again.body);
+    let listed = api(&server, Method::GET, "/api/v1/users", Some(&auth), None).await;
+    assert!(
+        listed
+            .body
+            .as_array()
+            .expect("a list")
+            .iter()
+            .all(|user| user["username"] != "carol"),
+        "carol is no longer listed"
+    );
+
+    let created = user_create_events(&server).await;
+    assert!(
+        created
+            .iter()
+            .any(|event| event.actor.as_ref() == Some(&alice)
+                && event.detail["user_id"] == carol.to_string()),
+        "the creation event, naming alice as its actor, is kept after the delete"
+    );
+    let removals = events_named(&server, "user.delete").await;
+    assert_eq!(removals.len(), 1, "one delete event");
+    assert_eq!(removals[0].actor.as_ref(), Some(&alice));
+}
+
+async fn a_reenabled_user_keeps_no_token_from_before_the_disable_over_http(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (alice, alice_auth) = alice_setup(&server).await;
+    let (carol, mut passkey) = enrolled_user(&server, &alice_auth, "carol").await;
+    set_admin(&server, &alice, &carol, true).await;
+    let carol_client = signin(&server, &mut passkey).await;
+    let before = bearer_header(&token_response(&server, &carol_client, ADMIN_REQUEST).await);
+    let whoami = || api(&server, Method::GET, "/api/v1/whoami", Some(&before), None);
+    assert_eq!(
+        whoami().await.status,
+        StatusCode::OK,
+        "the token works before the disable"
+    );
+
+    let disabled = api(
+        &server,
+        Method::POST,
+        &user_path(&carol, Some("disable")),
+        Some(&alice_auth),
+        None,
+    )
+    .await;
+    assert_eq!(disabled.status, StatusCode::OK, "{}", disabled.body);
+    assert_eq!(
+        whoami().await.status,
+        StatusCode::UNAUTHORIZED,
+        "refused while disabled"
+    );
+
+    let enabled = api(
+        &server,
+        Method::POST,
+        &user_path(&carol, Some("enable")),
+        Some(&alice_auth),
+        None,
+    )
+    .await;
+    assert_eq!(enabled.status, StatusCode::OK, "{}", enabled.body);
+    assert_eq!(
+        whoami().await.status,
+        StatusCode::UNAUTHORIZED,
+        "the old token is not revived by a re-enable"
+    );
+
+    let fresh_client = signin(&server, &mut passkey).await;
+    let fresh = bearer_header(&token_response(&server, &fresh_client, ADMIN_REQUEST).await);
+    let fresh_whoami = api(&server, Method::GET, "/api/v1/whoami", Some(&fresh), None).await;
+    assert_eq!(
+        fresh_whoami.status,
+        StatusCode::OK,
+        "a sign-in after the re-enable works: {}",
+        fresh_whoami.body
+    );
+}
+
+async fn lifecycle_changes_are_audited_once_and_never_carry_an_email(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (_alice, auth) = alice_setup(&server).await;
+    let created = create_user(
+        &server,
+        &auth,
+        json!({"username": "carol", "email": "carol@example.test"}),
+    )
+    .await;
+    let carol = UserId(
+        Uuid::parse_str(created.body["user"]["id"].as_str().expect("an ID")).expect("a UUID"),
+    );
+    let patch = json!({"email": "new@example.test", "display_name": "Carol"});
+
+    for _ in 0..2 {
+        let reply = api(
+            &server,
+            Method::PATCH,
+            &user_path(&carol, None),
+            Some(&auth),
+            Some(patch.clone()),
+        )
+        .await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    }
+    let updates = events_named(&server, "user.update").await;
+    assert_eq!(
+        updates.len(),
+        1,
+        "the first change is audited and the repeat is a no-op"
+    );
+    let detail = updates[0].detail.to_string();
+    assert!(
+        detail.contains("email") && detail.contains("display_name"),
+        "the changed fields are named: {detail}"
+    );
+    assert!(
+        !detail.contains("new@example.test") && !detail.contains("carol@example.test"),
+        "no address in the audit: {detail}"
+    );
+
+    for _ in 0..2 {
+        let reply = api(
+            &server,
+            Method::POST,
+            &user_path(&carol, Some("disable")),
+            Some(&auth),
+            None,
+        )
+        .await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    }
+    assert_eq!(events_named(&server, "user.disable").await.len(), 1);
+}
+
+/// The typed admin client drives the same user lifecycle as the HTTP routes: omitted and null fields,
+/// verification, username clashes, disable and enable, delete, and the last-administrator refusal.
+async fn typed_client_drives_the_user_lifecycle(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (alice, alice_auth) = alice_setup(&server).await;
+    let token = alice_auth.trim_start_matches("Bearer ").to_owned();
+    let client = hatid::client::AdminClient::new(server.base.clone(), token);
+
+    let created = client
+        .create_user(&CreateUserRequest {
+            username: "carol".to_owned(),
+            email: Some("carol@example.test".to_owned()),
+            display_name: Some("Carol".to_owned()),
+        })
+        .await
+        .expect("create carol");
+    let carol = created.user.id.clone();
+
+    let shown = client.show_user(&carol).await.expect("show carol");
+    assert!(shown.enabled, "a new user is enabled");
+    assert!(
+        shown.email_verified,
+        "an administrator's address is verified"
+    );
+
+    // An omitted field is kept, and a null clears a field.
+    let cleared = client
+        .update_user(
+            &carol,
+            &UpdateUserRequest {
+                display_name: Some(None),
+                ..UpdateUserRequest::default()
+            },
+        )
+        .await
+        .expect("clear the display name");
+    assert_eq!(cleared.display_name, None);
+    assert_eq!(cleared.email.as_deref(), Some("carol@example.test"));
+
+    let no_address = client
+        .update_user(
+            &carol,
+            &UpdateUserRequest {
+                email: Some(None),
+                ..UpdateUserRequest::default()
+            },
+        )
+        .await
+        .expect("clear the address");
+    assert_eq!(no_address.email, None);
+    assert!(
+        !no_address.email_verified,
+        "clearing the address clears verification"
+    );
+
+    let verified_nothing = client
+        .update_user(
+            &carol,
+            &UpdateUserRequest {
+                email_verified: Some(true),
+                ..UpdateUserRequest::default()
+            },
+        )
+        .await;
+    assert!(
+        matches!(verified_nothing, Err(ClientError::Api { status: 422, .. })),
+        "verifying without an address is a 422: {verified_nothing:?}"
+    );
+
+    let taken_name = client
+        .update_user(
+            &carol,
+            &UpdateUserRequest {
+                username: Some("alice".to_owned()),
+                ..UpdateUserRequest::default()
+            },
+        )
+        .await;
+    assert!(
+        matches!(taken_name, Err(ClientError::Api { status: 409, .. })),
+        "a taken username is a 409: {taken_name:?}"
+    );
+
+    let disabled = client.disable_user(&carol).await.expect("disable carol");
+    assert!(!disabled.enabled);
+    let listed = client.list_users().await.expect("list users");
+    assert!(
+        listed.iter().any(|user| user.id == carol && !user.enabled),
+        "the list reports carol as disabled"
+    );
+    let enabled = client.enable_user(&carol).await.expect("enable carol");
+    assert!(enabled.enabled);
+
+    let last_admin = client.delete_user(&alice).await;
+    assert!(
+        matches!(last_admin, Err(ClientError::Api { status: 409, .. })),
+        "the last usable administrator cannot be deleted: {last_admin:?}"
+    );
+
+    client.delete_user(&carol).await.expect("delete carol");
+    let gone = client.show_user(&carol).await;
+    assert!(
+        matches!(gone, Err(ClientError::Api { status: 404, .. })),
+        "a deleted user is not found: {gone:?}"
+    );
+}

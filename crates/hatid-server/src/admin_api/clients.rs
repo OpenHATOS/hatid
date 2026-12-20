@@ -24,6 +24,7 @@ use uuid::Uuid;
 
 use super::auth::AdminPrincipal;
 use super::client_validation::{self, ClientUpdate, FieldError, NewClient};
+use super::users;
 use super::{Failure, no_store_json};
 use crate::AppState;
 use crate::store::{AuditEvent, BUILT_IN_CLIENT, ClientRow, SecretHash, StoreError};
@@ -54,7 +55,8 @@ pub(crate) async fn list(
 /// # Errors
 ///
 /// Returns 400 for a body that is not JSON of the expected shape (including an `id` field), 422 for a
-/// field that breaks the registration rules (every failing field is named), and 500 on a storage failure.
+/// field that breaks the registration rules (every failing field is named), 403 when the store refuses the
+/// administrator's authority, and 500 on a storage failure.
 pub(crate) async fn create(
     admin: AdminPrincipal,
     State(state): State<AppState>,
@@ -102,7 +104,7 @@ pub(crate) async fn create(
     };
     state
         .store
-        .create_client_audited(&state.tenant.id, row, audit)
+        .create_client_audited_for_admin(&state.tenant.id, row, &admin.authority, audit)
         .await
         .map_err(store_failure)?;
 
@@ -136,7 +138,8 @@ pub(crate) async fn show(
 /// # Errors
 ///
 /// Returns 400 for a malformed body, 404 for an unknown client, 409 for the built-in client, 422 for a
-/// field that breaks a rule or an update that names no field or another type, and 500 on a storage failure.
+/// field that breaks a rule or an update that names no field or another type, 403 when the store refuses the
+/// administrator's authority, and 500 on a storage failure.
 pub(crate) async fn update(
     admin: AdminPrincipal,
     State(state): State<AppState>,
@@ -167,7 +170,13 @@ pub(crate) async fn update(
     };
     let row = state
         .store
-        .update_client_audited(&state.tenant.id, &id, valid_patch, audit)
+        .update_client_audited_for_admin(
+            &state.tenant.id,
+            &id,
+            valid_patch,
+            &admin.authority,
+            audit,
+        )
         .await
         .map_err(store_failure)?;
     Ok(Json(client_view(&row)?))
@@ -179,7 +188,8 @@ pub(crate) async fn update(
 /// # Errors
 ///
 /// Returns 400 for a malformed path, 404 for an unknown client, 409 for the built-in client or a public
-/// client (which has no secret), and 500 on a storage failure.
+/// client (which has no secret), 403 when the store refuses the administrator's authority, and 500 on a
+/// storage failure.
 pub(crate) async fn rotate_secret(
     admin: AdminPrincipal,
     State(state): State<AppState>,
@@ -203,7 +213,13 @@ pub(crate) async fn rotate_secret(
     };
     let row = state
         .store
-        .rotate_client_secret_audited(&state.tenant.id, &id, &hash, audit)
+        .rotate_client_secret_audited_for_admin(
+            &state.tenant.id,
+            &id,
+            &hash,
+            &admin.authority,
+            audit,
+        )
         .await
         .map_err(store_failure)?;
     Ok(no_store_json(
@@ -221,8 +237,8 @@ pub(crate) async fn rotate_secret(
 ///
 /// # Errors
 ///
-/// Returns 400 for a malformed path, 404 for an unknown client, 409 for the built-in client, and 500 on a
-/// storage failure.
+/// Returns 400 for a malformed path, 404 for an unknown client, 409 for the built-in client, 403 when the
+/// store refuses the administrator's authority, and 500 on a storage failure.
 pub(crate) async fn delete(
     admin: AdminPrincipal,
     State(state): State<AppState>,
@@ -237,7 +253,7 @@ pub(crate) async fn delete(
     };
     state
         .store
-        .delete_client_audited(&state.tenant.id, &id, audit)
+        .delete_client_audited_for_admin(&state.tenant.id, &id, &admin.authority, audit)
         .await
         .map_err(store_failure)?;
     Ok(StatusCode::NO_CONTENT)
@@ -312,11 +328,12 @@ fn validation_failure(errors: &[FieldError]) -> Failure {
 }
 
 /// Maps a store error from a client write. A conflict keeps the store's fixed message, and a missing row is
-/// a 404 for this tenant. Anything else is a storage failure.
+/// a 404 for this tenant. A refused administrator authority is 403, with no store detail. Anything else is a
+/// storage failure.
 fn store_failure(err: StoreError) -> Failure {
     match err {
         StoreError::Conflict(message) => Failure::conflict(&message),
         StoreError::NotFound => Failure::not_found(NO_SUCH_CLIENT),
-        other => Failure::internal(other),
+        other => users::lifecycle_failure(other),
     }
 }

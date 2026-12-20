@@ -9,11 +9,15 @@ use hatid::oidc::OAuthError;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::{AccessClaims, has_scope, no_store, user_claims};
+use super::{AccessClaims, access_is_current, has_scope, no_store, user_claims};
 use crate::AppState;
 
 /// Handles `GET /userinfo` with a bearer access token. An ID token is refused, because it is not an
 /// access token. A token without `openid` gets 403, as `OpenID` Connect requires.
+///
+/// The subject must still be enabled and at the token's access generation, so a disabled user's token,
+/// or one from before a disable, is refused before any scope is judged. The groups come from the
+/// membership as it is now, not as it was when the token was minted.
 pub async fn userinfo(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let Some(token) = bearer(&headers) else {
         return unauthorized(None);
@@ -22,6 +26,16 @@ pub async fn userinfo(State(state): State<AppState>, headers: HeaderMap) -> Resp
     let Ok(claims) = state.keyring.verify::<AccessClaims>(token, issuer, None) else {
         return unauthorized(Some("invalid_token"));
     };
+    let Ok(subject) = Uuid::parse_str(&claims.sub) else {
+        return unauthorized(Some("invalid_token"));
+    };
+    let user_id = UserId(subject);
+
+    let user = match state.store.get_user(&state.tenant.id, &user_id).await {
+        Ok(Some(user)) if access_is_current(&claims, &user) => user,
+        Ok(_) => return unauthorized(Some("invalid_token")),
+        Err(err) => return crate::web::internal_error(err),
+    };
     if !has_scope(&claims.scope, "openid") {
         return no_store(error(
             StatusCode::FORBIDDEN,
@@ -29,16 +43,6 @@ pub async fn userinfo(State(state): State<AppState>, headers: HeaderMap) -> Resp
             "the token lacks the openid scope",
         ));
     }
-    let Ok(subject) = Uuid::parse_str(&claims.sub) else {
-        return unauthorized(Some("invalid_token"));
-    };
-    let user_id = UserId(subject);
-
-    let user = match state.store.get_user(&state.tenant.id, &user_id).await {
-        Ok(Some(user)) => user,
-        Ok(None) => return unauthorized(Some("invalid_token")),
-        Err(err) => return crate::web::internal_error(err),
-    };
     // Groups are read only when the claims will include them.
     let groups = if has_scope(&claims.scope, "groups") {
         match state.store.user_groups(&state.tenant.id, &user_id).await {

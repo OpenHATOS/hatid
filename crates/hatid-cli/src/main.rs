@@ -12,7 +12,7 @@ mod transaction;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use clap::{ArgGroup, Parser, Subcommand};
+use clap::{ArgGroup, Args, Parser, Subcommand};
 use hatid::client::{
     ClientError, FileStore, ScopedKeyringStore, TokenStore, keyring_available, validate_profile,
 };
@@ -55,6 +55,95 @@ enum Command {
     App {
         #[command(subcommand)]
         command: AppCommand,
+    },
+    /// Manage groups and their members. Requires an administrator's sign-in.
+    Group {
+        #[command(subcommand)]
+        command: GroupCommand,
+    },
+}
+
+/// Names a group: its name or group ID as a positional argument, or with `--group-name` or `--group-id`.
+#[derive(Args)]
+struct GroupTarget {
+    /// A group name, or a group ID when no group has that name.
+    group: Option<String>,
+    /// Name the group by name only.
+    #[arg(long = "group-name", value_name = "NAME", conflicts_with_all = ["group", "group_id"])]
+    group_name: Option<String>,
+    /// Name the group by group ID only.
+    #[arg(long = "group-id", value_name = "GROUP_ID", conflicts_with_all = ["group", "group_name"])]
+    group_id: Option<String>,
+}
+
+/// Names a user the way `hatid user show` does: a username or user ID as a positional argument, or with
+/// `--username` or `--id`.
+#[derive(Args)]
+struct MemberTarget {
+    /// A username, or a user ID when no username has that text.
+    user: Option<String>,
+    /// Name the user by username only.
+    #[arg(long, value_name = "USERNAME", conflicts_with_all = ["user", "id"])]
+    username: Option<String>,
+    /// Name the user by user ID only.
+    #[arg(long, value_name = "USER_ID", conflicts_with_all = ["user", "username"])]
+    id: Option<String>,
+}
+
+#[derive(Subcommand)]
+enum GroupCommand {
+    /// List the groups, including the built-in `hatid-admins` group.
+    List,
+    /// Create a group. The name is 1 to 64 characters with no control characters and no leading or trailing
+    /// whitespace, and it must be unused. `hatid-admins` is reserved for the built-in group.
+    Add {
+        /// The group name.
+        name: String,
+    },
+    /// Show one group. Name it by its name or group ID, for example `hatid group show Engineering`, or with
+    /// `--group-name` or `--group-id`.
+    Show {
+        #[command(flatten)]
+        group: GroupTarget,
+    },
+    /// Rename a group, and keep its ID. The built-in group cannot be renamed. Name the group as `show` does.
+    Update {
+        #[command(flatten)]
+        group: GroupTarget,
+        /// The new name, with the same rules as `add`.
+        #[arg(long, value_name = "NAME", required = true)]
+        name: String,
+    },
+    /// Delete a group and its memberships. The users are kept. The built-in group cannot be deleted. Name the
+    /// group as `show` does.
+    Delete {
+        #[command(flatten)]
+        group: GroupTarget,
+    },
+    /// List the members of a group. Name the group as `show` does.
+    Members {
+        #[command(flatten)]
+        group: GroupTarget,
+    },
+    /// Add a user to a group. Adding a member who already belongs changes nothing, and the reply says so. Name
+    /// the group as `show` does, and the user as `hatid user show` does, for example
+    /// `hatid group add-member Engineering carol`. With `--group-name` or `--group-id`, the first positional
+    /// argument is the user, so name the user with `--username` or `--id`. A user with no passkey does not
+    /// count as a usable administrator of the built-in group.
+    AddMember {
+        #[command(flatten)]
+        group: GroupTarget,
+        #[command(flatten)]
+        user: MemberTarget,
+    },
+    /// Remove a user from a group. Removing a user who is not a member changes nothing, and the reply says so.
+    /// The last usable administrator cannot be removed from the built-in group. Name the group and the user as
+    /// `add-member` does.
+    RemoveMember {
+        #[command(flatten)]
+        group: GroupTarget,
+        #[command(flatten)]
+        user: MemberTarget,
     },
 }
 
@@ -172,6 +261,97 @@ enum UserCommand {
     /// for that user stops working. Name the user the same way as `enroll`: by username or user ID, for
     /// example `hatid user reset carol`, or with `--username` or `--id`.
     Reset {
+        /// A username, or a user ID when no username has that text.
+        target: Option<String>,
+        /// Name the user by username only.
+        #[arg(long, value_name = "USERNAME", conflicts_with_all = ["target", "id"])]
+        username: Option<String>,
+        /// Name the user by user ID only.
+        #[arg(long, value_name = "USER_ID", conflicts_with_all = ["target", "username"])]
+        id: Option<String>,
+    },
+    /// Show one user: the username, the address and whether it is verified, the display name, whether the
+    /// user is enabled, and whether the user is an administrator. Name the user by username or user ID, for
+    /// example `hatid user show carol`, or with `--username` or `--id`.
+    Show {
+        /// A username, or a user ID when no username has that text.
+        target: Option<String>,
+        /// Name the user by username only.
+        #[arg(long, value_name = "USERNAME", conflicts_with_all = ["target", "id"])]
+        username: Option<String>,
+        /// Name the user by user ID only.
+        #[arg(long, value_name = "USER_ID", conflicts_with_all = ["target", "username"])]
+        id: Option<String>,
+    },
+    /// Change the fields you name, and keep the rest. `--clear-email` and `--clear-name` remove a field.
+    /// A new address is verified unless `--unverify-email` says otherwise. Removing the address also
+    /// unverifies it, and `--verify-email` with `--clear-email` is refused. Name the user as `show` does.
+    #[command(group(
+        ArgGroup::new("change")
+            .required(true)
+            .multiple(true)
+            .args(["new_username", "email", "clear_email", "name", "clear_name", "verify_email", "unverify_email"])
+    ))]
+    Update {
+        /// A username, or a user ID when no username has that text.
+        target: Option<String>,
+        /// Name the user by username only.
+        #[arg(long, value_name = "USERNAME", conflicts_with_all = ["target", "id"])]
+        username: Option<String>,
+        /// Name the user by user ID only.
+        #[arg(long, value_name = "USER_ID", conflicts_with_all = ["target", "username"])]
+        id: Option<String>,
+        /// A new login name for the user.
+        #[arg(long = "new-username", value_name = "NAME")]
+        new_username: Option<String>,
+        /// A new email address. It is verified unless `--unverify-email` is given, and an unchanged address keeps
+        /// its state.
+        #[arg(long, value_name = "ADDRESS", conflicts_with = "clear_email")]
+        email: Option<String>,
+        /// Remove the email address. A removed address is not verified.
+        #[arg(long, conflicts_with = "email")]
+        clear_email: bool,
+        /// A new display name.
+        #[arg(long, value_name = "NAME", conflicts_with = "clear_name")]
+        name: Option<String>,
+        /// Remove the display name.
+        #[arg(long, conflicts_with = "name")]
+        clear_name: bool,
+        /// Mark the email address as verified.
+        #[arg(long, conflicts_with = "unverify_email")]
+        verify_email: bool,
+        /// Mark the email address as not verified.
+        #[arg(long, conflicts_with = "verify_email")]
+        unverify_email: bool,
+    },
+    /// Disable a user. The user's sessions, codes, refresh tokens and links end at once, and the user cannot
+    /// sign in until enabled. The last usable administrator cannot be disabled. Name the user as `show` does.
+    Disable {
+        /// A username, or a user ID when no username has that text.
+        target: Option<String>,
+        /// Name the user by username only.
+        #[arg(long, value_name = "USERNAME", conflicts_with_all = ["target", "id"])]
+        username: Option<String>,
+        /// Name the user by user ID only.
+        #[arg(long, value_name = "USER_ID", conflicts_with_all = ["target", "username"])]
+        id: Option<String>,
+    },
+    /// Enable a user again. Sign-in is restored, but no session, code, refresh token or link that the
+    /// disable ended comes back. Name the user as `show` does.
+    Enable {
+        /// A username, or a user ID when no username has that text.
+        target: Option<String>,
+        /// Name the user by username only.
+        #[arg(long, value_name = "USERNAME", conflicts_with_all = ["target", "id"])]
+        username: Option<String>,
+        /// Name the user by user ID only.
+        #[arg(long, value_name = "USER_ID", conflicts_with_all = ["target", "username"])]
+        id: Option<String>,
+    },
+    /// Delete a user, with the passkeys, sessions, codes, refresh tokens, links and group memberships that
+    /// depend on it. The audit trail is kept. The last usable administrator cannot be deleted. Name the
+    /// user as `show` does.
+    Delete {
         /// A username, or a user ID when no username has that text.
         target: Option<String>,
         /// Name the user by username only.
@@ -341,7 +521,129 @@ async fn run(cli: Cli) -> Result<(), Failure> {
                     id,
                 },
         } => commands::user::reset(&ctx, target, username, id).await,
+        Command::User {
+            command:
+                UserCommand::Show {
+                    target,
+                    username,
+                    id,
+                },
+        } => commands::user::show(&ctx, target, username, id).await,
+        Command::User {
+            command:
+                UserCommand::Update {
+                    target,
+                    username,
+                    id,
+                    new_username,
+                    email,
+                    clear_email,
+                    name,
+                    clear_name,
+                    verify_email,
+                    unverify_email,
+                },
+        } => {
+            let changes = commands::user::Changes {
+                new_username,
+                email,
+                clear_email,
+                name,
+                clear_name,
+                verify_email,
+                unverify_email,
+            };
+            commands::user::update(&ctx, target, username, id, changes).await
+        }
+        Command::User {
+            command:
+                UserCommand::Disable {
+                    target,
+                    username,
+                    id,
+                },
+        } => commands::user::disable(&ctx, target, username, id).await,
+        Command::User {
+            command:
+                UserCommand::Enable {
+                    target,
+                    username,
+                    id,
+                },
+        } => commands::user::enable(&ctx, target, username, id).await,
+        Command::User {
+            command:
+                UserCommand::Delete {
+                    target,
+                    username,
+                    id,
+                },
+        } => commands::user::delete(&ctx, target, username, id).await,
         Command::App { command } => run_app(&ctx, command).await,
+        Command::Group { command } => run_group(&ctx, command).await,
+    }
+}
+
+async fn run_group(ctx: &Context, command: GroupCommand) -> Result<(), Failure> {
+    use commands::group;
+    match command {
+        GroupCommand::List => group::list(ctx).await,
+        GroupCommand::Add { name } => group::add(ctx, name).await,
+        GroupCommand::Show {
+            group:
+                GroupTarget {
+                    group,
+                    group_name,
+                    group_id,
+                },
+        } => group::show(ctx, group, group_name, group_id).await,
+        GroupCommand::Update {
+            group:
+                GroupTarget {
+                    group,
+                    group_name,
+                    group_id,
+                },
+            name,
+        } => group::update(ctx, group, group_name, group_id, name).await,
+        GroupCommand::Delete {
+            group:
+                GroupTarget {
+                    group,
+                    group_name,
+                    group_id,
+                },
+        } => group::delete(ctx, group, group_name, group_id).await,
+        GroupCommand::Members {
+            group:
+                GroupTarget {
+                    group,
+                    group_name,
+                    group_id,
+                },
+        } => group::members(ctx, group, group_name, group_id).await,
+        GroupCommand::AddMember { group, user } => {
+            group::add_member(ctx, group_args(group), user_args(user)).await
+        }
+        GroupCommand::RemoveMember { group, user } => {
+            group::remove_member(ctx, group_args(group), user_args(user)).await
+        }
+    }
+}
+
+fn group_args(target: GroupTarget) -> commands::group::GroupArgs {
+    commands::group::GroupArgs {
+        target: target.group,
+        name: target.group_name,
+        id: target.group_id,
+    }
+}
+
+fn user_args(target: MemberTarget) -> commands::group::UserArgs {
+    commands::group::UserArgs {
+        target: target.user,
+        username: target.username,
+        id: target.id,
     }
 }
 

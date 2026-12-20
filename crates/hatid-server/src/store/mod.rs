@@ -123,6 +123,11 @@ pub enum StoreError {
     /// The row to change does not exist in this tenant.
     #[error("not found")]
     NotFound,
+    /// The acting administrator is not an enabled member of the administrators group at the access
+    /// generation the request was authorized under, or the audit event names someone else. Nothing was
+    /// written.
+    #[error("forbidden: the acting administrator may not make this change")]
+    Forbidden,
     /// A digest is not 64 lowercase hex characters.
     #[error("invalid secret hash: expected 64 lowercase hex characters")]
     InvalidHash,
@@ -181,6 +186,160 @@ pub struct UserRow {
     pub display_name: Option<String>,
     /// When the account was created, in UTC.
     pub created_at: OffsetDateTime,
+    /// Whether the account may sign in and use its tokens. A disabled account keeps its passkeys and
+    /// groups, but holds no live session, code, refresh token or link.
+    pub enabled: bool,
+    /// Bumped by every disable. An access token carries the generation it was issued under, so a
+    /// token from before a disable stays refused after a re-enable.
+    pub access_generation: i64,
+}
+
+/// Field changes for [`Store::update_user_audited`]. `None` leaves a field alone. For `display_name` and
+/// `email`, `Some(None)` clears the field.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UserPatch {
+    /// A new login name, unique within the tenant.
+    pub username: Option<String>,
+    /// A new display name, or `Some(None)` to clear it.
+    pub display_name: Option<Option<String>>,
+    /// A new contact address, or `Some(None)` to clear it.
+    pub email: Option<Option<String>>,
+    /// Whether the address is verified. `None` leaves an unchanged address as it is and verifies a new
+    /// one, since an administrator's address is vouched for. `Some(false)` unverifies. Clearing the
+    /// address clears verification too, and verifying requires a non-blank address.
+    pub email_verified: Option<bool>,
+}
+
+impl UserPatch {
+    /// Applies the patch to `current` and returns the row it leaves. Both backends call this, so the
+    /// email rule is one contract:
+    ///
+    /// - A blank or whitespace-only address is no address, whether the patch sets it or the row already
+    ///   holds it. It is stored as a clear.
+    /// - A new, non-blank address is verified unless `email_verified` says otherwise.
+    /// - An unchanged address keeps its verification unless `email_verified` says otherwise.
+    /// - A cleared or blank address is unverified. Verifying one is refused.
+    ///
+    /// Returns `None` when the patch verifies a cleared or blank address, which the caller reports as
+    /// [`UserWrite::VerifiedWithoutEmail`].
+    pub(crate) fn apply(&self, current: &UserRow) -> Option<UserRow> {
+        let mut next = current.clone();
+        if let Some(name) = &self.username {
+            next.username.clone_from(name);
+        }
+        if let Some(name) = &self.display_name {
+            next.display_name.clone_from(name);
+        }
+        if let Some(address) = &self.email {
+            next.email.clone_from(address);
+        }
+        // The resolved address is checked whether the patch sets it or the row already holds it. The
+        // creation path does not check addresses, so a stored blank one is possible. It is no address.
+        next.email = next.email.take().filter(|text| !text.trim().is_empty());
+        let address_changed = self.email.is_some() && next.email != current.email;
+        let has_address = next.email.is_some();
+        if has_address {
+            next.email_verified = match self.email_verified {
+                Some(verified) => verified,
+                None if address_changed => true,
+                None => current.email_verified,
+            };
+        } else {
+            if self.email_verified == Some(true) {
+                return None;
+            }
+            next.email_verified = false;
+        }
+        Some(next)
+    }
+}
+
+/// The outcome of [`Store::update_user_audited`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UserWrite {
+    /// The user now holds the patched values. No event is written when nothing changed.
+    Updated(UserRow),
+    /// No user of the tenant has that ID.
+    NoSuchUser,
+    /// The patch verifies an address the user does not have.
+    VerifiedWithoutEmail,
+    /// The new username belongs to another user of the tenant.
+    UsernameTaken,
+}
+
+/// The outcome of [`Store::set_user_enabled_audited`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UserState {
+    /// The enabled flag changed. A disable has already ended the user's live state.
+    Changed(UserRow),
+    /// The user already had this state. Nothing was written.
+    Unchanged(UserRow),
+    /// No user of the tenant has that ID.
+    NoSuchUser,
+    /// Disabling the user would leave no usable administrator.
+    LastAdministrator,
+}
+
+/// The outcome of [`Store::delete_user_audited`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UserDelete {
+    /// The user and everything that depends on it were removed. The principal row stays as a
+    /// tombstone, so audit events that name the user still resolve.
+    Deleted,
+    /// No user of the tenant has that ID.
+    NoSuchUser,
+    /// Deleting the user would leave no usable administrator.
+    LastAdministrator,
+}
+
+/// A group of the tenant. Its ID is stable across renames.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupRow {
+    /// Group identifier.
+    pub id: GroupId,
+    /// Tenant the group belongs to.
+    pub tenant_id: TenantId,
+    /// Name, unique within the tenant.
+    pub name: String,
+}
+
+/// The outcome of a group create or rename.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GroupWrite {
+    /// The group now holds the name.
+    Done(GroupRow),
+    /// Another group of the tenant has that name.
+    NameTaken,
+    /// The name is reserved for the built-in administrators group.
+    Reserved,
+    /// No group of the tenant has that ID.
+    NoSuchGroup,
+}
+
+/// The outcome of [`Store::delete_group_audited`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroupDelete {
+    /// The group and its memberships were removed. The users themselves are untouched.
+    Deleted,
+    /// No group of the tenant has that ID.
+    NoSuchGroup,
+    /// The built-in administrators group cannot be deleted.
+    Reserved,
+}
+
+/// The outcome of [`Store::set_membership_audited`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Membership {
+    /// The membership changed.
+    Changed,
+    /// The user already had that membership. Nothing was written.
+    Unchanged,
+    /// No group of the tenant has that ID.
+    NoSuchGroup,
+    /// No user of the tenant has that ID.
+    NoSuchUser,
+    /// Removing the user from the administrators group would leave no usable administrator.
+    LastAdministrator,
 }
 
 /// An OAuth client. Its primary key is `(tenant, id)`, so the tenant comes from the method call.
@@ -510,6 +669,97 @@ pub trait Store: Send + Sync {
         user: &UserId,
     ) -> Result<Vec<String>, StoreError>;
 
+    /// Applies `patch` to the user's details, and appends `audit` if anything changed, in one transaction.
+    /// Nothing is written for a refused patch. A verified address needs an address.
+    async fn update_user_audited(
+        &self,
+        tenant: &TenantId,
+        user: &UserId,
+        patch: UserPatch,
+        admin: &AdminAuthority,
+        audit: AuditEvent,
+    ) -> Result<UserWrite, StoreError>;
+    /// Enables or disables a user, with `audit`, in one transaction. Disabling ends every live credential
+    /// of the user at once: sessions are deleted; unused authorization codes, live refresh tokens, and
+    /// unspent enrollment and reset links are spent or revoked; user-bound ceremonies are deleted; the
+    /// access generation is bumped. Passkeys and group memberships are kept. Enabling restores sign-in,
+    /// restores no ended credential, and ends any live row a disabled user still holds, so nothing that
+    /// was ended can be used again. Disabling the last usable administrator is refused.
+    async fn set_user_enabled_audited(
+        &self,
+        tenant: &TenantId,
+        user: &UserId,
+        enabled: bool,
+        admin: &AdminAuthority,
+        audit: AuditEvent,
+    ) -> Result<UserState, StoreError>;
+    /// Deletes a user and every row that depends on it, with `audit`, in one transaction: passkeys, sessions,
+    /// authorization codes, refresh tokens, external identities, enrollment and reset links, user-bound
+    /// ceremonies, and group memberships. The principal row stays as a tombstone so that audit events
+    /// naming the user keep their actor. Deleting the last usable administrator is refused.
+    async fn delete_user_audited(
+        &self,
+        tenant: &TenantId,
+        user: &UserId,
+        admin: &AdminAuthority,
+        audit: AuditEvent,
+    ) -> Result<UserDelete, StoreError>;
+
+    /// Creates a group with `id` and `name`, with `audit`, in one transaction. A name already in use is
+    /// [`GroupWrite::NameTaken`]; the reserved administrators group name is [`GroupWrite::Reserved`].
+    async fn create_group_audited(
+        &self,
+        tenant: &TenantId,
+        id: GroupId,
+        name: &str,
+        admin: &AdminAuthority,
+        audit: AuditEvent,
+    ) -> Result<GroupWrite, StoreError>;
+    /// Renames a group, with `audit`, in one transaction. The built-in administrators group can be neither
+    /// renamed nor renamed to.
+    async fn rename_group_audited(
+        &self,
+        tenant: &TenantId,
+        group: &GroupId,
+        name: &str,
+        admin: &AdminAuthority,
+        audit: AuditEvent,
+    ) -> Result<GroupWrite, StoreError>;
+    /// Deletes a group and its memberships, with `audit`, in one transaction. The users are kept.
+    async fn delete_group_audited(
+        &self,
+        tenant: &TenantId,
+        group: &GroupId,
+        admin: &AdminAuthority,
+        audit: AuditEvent,
+    ) -> Result<GroupDelete, StoreError>;
+    /// Returns the group with this ID in this tenant.
+    async fn get_group(
+        &self,
+        tenant: &TenantId,
+        group: &GroupId,
+    ) -> Result<Option<GroupRow>, StoreError>;
+    /// Lists the tenant's groups, ordered by name.
+    async fn list_groups(&self, tenant: &TenantId) -> Result<Vec<GroupRow>, StoreError>;
+    /// Lists the members of a group, ordered by username. An unknown group has no members.
+    async fn group_members(
+        &self,
+        tenant: &TenantId,
+        group: &GroupId,
+    ) -> Result<Vec<UserRow>, StoreError>;
+    /// Adds the user to the group, or removes the user from it, with `audit`, in one transaction. Adding a
+    /// member twice or removing a non-member changes nothing and writes no event. Removing the last usable
+    /// administrator from the administrators group is refused.
+    async fn set_membership_audited(
+        &self,
+        tenant: &TenantId,
+        group: &GroupId,
+        user: &UserId,
+        present: bool,
+        admin: &AdminAuthority,
+        audit: AuditEvent,
+    ) -> Result<Membership, StoreError>;
+
     /// Inserts a client, or replaces the client with the same ID in this tenant.
     async fn upsert_client(&self, tenant: &TenantId, client: ClientRow) -> Result<(), StoreError>;
     /// Lists the clients of a tenant, ordered by name and then ID.
@@ -556,6 +806,72 @@ pub trait Store: Send + Sync {
         client_id: &str,
         audit: AuditEvent,
     ) -> Result<(), StoreError>;
+    /// Administrator-authorized forms of the user and client writes above. Each one checks `admin` under the
+    /// tenant's lifecycle lock, before it reads or writes anything: the administrator must be enabled, a
+    /// current member of `hatid-admins`, at `admin.access_generation`, and the audit event must name the same
+    /// administrator. A refused write returns [`StoreError::Forbidden`] and writes nothing. The admin routes
+    /// call only these forms. The unguarded forms above stay for bootstrap, system and test code.
+    async fn create_user_with_enrollment_for_admin(
+        &self,
+        tenant: &TenantId,
+        id: UserId,
+        user: NewUser,
+        enrollment: NewEnrollment,
+        admin: &AdminAuthority,
+        audit: AuditEvent,
+    ) -> Result<UserRow, StoreError>;
+    /// The administrator-authorized form of [`Store::issue_enrollment`].
+    async fn issue_enrollment_for_admin(
+        &self,
+        tenant: &TenantId,
+        user: &UserId,
+        enrollment: NewEnrollment,
+        admin: &AdminAuthority,
+        audit: AuditEvent,
+    ) -> Result<EnrollmentIssue, StoreError>;
+    /// The administrator-authorized form of [`Store::issue_reset`].
+    async fn issue_reset_for_admin(
+        &self,
+        tenant: &TenantId,
+        user: &UserId,
+        reset: NewEnrollment,
+        admin: &AdminAuthority,
+        audit: AuditEvent,
+    ) -> Result<ResetIssue, StoreError>;
+    /// The administrator-authorized form of [`Store::create_client_audited`].
+    async fn create_client_audited_for_admin(
+        &self,
+        tenant: &TenantId,
+        client: ClientRow,
+        admin: &AdminAuthority,
+        audit: AuditEvent,
+    ) -> Result<(), StoreError>;
+    /// The administrator-authorized form of [`Store::update_client_audited`].
+    async fn update_client_audited_for_admin(
+        &self,
+        tenant: &TenantId,
+        client_id: &str,
+        patch: ClientPatch,
+        admin: &AdminAuthority,
+        audit: AuditEvent,
+    ) -> Result<ClientRow, StoreError>;
+    /// The administrator-authorized form of [`Store::rotate_client_secret_audited`].
+    async fn rotate_client_secret_audited_for_admin(
+        &self,
+        tenant: &TenantId,
+        client_id: &str,
+        secret_hash: &SecretHash,
+        admin: &AdminAuthority,
+        audit: AuditEvent,
+    ) -> Result<ClientRow, StoreError>;
+    /// The administrator-authorized form of [`Store::delete_client_audited`].
+    async fn delete_client_audited_for_admin(
+        &self,
+        tenant: &TenantId,
+        client_id: &str,
+        admin: &AdminAuthority,
+        audit: AuditEvent,
+    ) -> Result<(), StoreError>;
     /// Returns the client with this ID in this tenant.
     async fn get_client(
         &self,
@@ -563,7 +879,9 @@ pub trait Store: Send + Sync {
         client_id: &str,
     ) -> Result<Option<ClientRow>, StoreError>;
 
-    /// Stores a newly registered passkey.
+    /// Stores a newly registered passkey. Refused for a disabled or missing user, as
+    /// [`Store::create_session`] is, so a disabled account gains no credential. The SQLite store enforces
+    /// this; the PostgreSQL store does the same under the user's lock.
     async fn add_passkey(&self, tenant: &TenantId, passkey: PasskeyRow) -> Result<(), StoreError>;
     /// Lists one user's passkeys, ordered by registration time.
     async fn passkeys_for_user(
@@ -602,7 +920,9 @@ pub trait Store: Send + Sync {
         id: Uuid,
     ) -> Result<Option<CeremonyRow>, StoreError>;
 
-    /// Stores a new session.
+    /// Stores a new session. A disabled user gets no session: the write fails with
+    /// [`StoreError::Conflict`] carrying [`USER_DISABLED`], and a missing user fails with
+    /// [`StoreError::NotFound`]. Nothing is stored in either case. Both stores enforce this under the user's lock.
     async fn create_session(&self, session: SessionRow) -> Result<(), StoreError>;
     /// Starts a session for a passkey sign-in, in one transaction under the user's lock. The row
     /// `verified.id` must still belong to the session's user and must still hold exactly
@@ -672,7 +992,8 @@ pub trait Store: Send + Sync {
         completion: BootstrapCompletion,
     ) -> Result<Option<UserRow>, StoreError>;
 
-    /// Stores a new authorization code.
+    /// Stores a new authorization code. Refused for a disabled or missing user, as [`Store::create_session`]
+    /// is. Both stores enforce this under the user's lock.
     async fn create_auth_code(&self, code: AuthCodeRow) -> Result<(), StoreError>;
     /// Stores a new authorization code only if `session` is still a live session of the code's user. The user
     /// is locked first, then the code's client under its row lock, and the session is checked after both
@@ -694,7 +1015,8 @@ pub trait Store: Send + Sync {
         code_hash: &SecretHash,
     ) -> Result<Option<AuthCodeRow>, StoreError>;
 
-    /// Stores a new refresh token.
+    /// Stores a new refresh token. Refused for a disabled or missing user, as [`Store::create_session`]
+    /// is. Both stores enforce this under the user's lock.
     async fn create_refresh_token(&self, token: RefreshTokenRow) -> Result<(), StoreError>;
     /// Revokes the refresh token (rotation) and returns it. Returns `None` if it is missing,
     /// revoked or expired. It is not a rotation with a successor, so it leaves the family alone.
@@ -802,6 +1124,8 @@ pub const INCONSISTENT_CLIENT: &str =
 /// Conflict message for a code issue whose client registration no longer allows it, or whose client is
 /// gone. Nothing is stored and no event is written.
 pub const CLIENT_CHANGED: &str = "the client's registration changed; start the request again";
+/// Conflict message for a write that would give a disabled user a live row. Nothing is stored.
+pub const USER_DISABLED: &str = "the user is disabled";
 
 /// Refuses a mutation that names the built-in CLI client. The check runs before any lock is taken.
 pub(super) fn refuse_built_in(client_id: &str) -> Result<(), StoreError> {
@@ -995,6 +1319,8 @@ pub enum EnrollmentIssue {
     /// The user already has a passkey. Enrollment never adds a second one: an enrolled user recovers
     /// through an administrator's reset link, and adds passkeys from the account page.
     AlreadyEnrolled,
+    /// The user is disabled. Enabling the account comes first; a link is never issued to a disabled user.
+    Disabled,
 }
 
 /// What completes an enrollment: the passkey to store, and the audit event to append in the same
@@ -1017,6 +1343,8 @@ pub enum ResetIssue {
     /// The user has no passkey. Such a user enrolls through issue #12's link instead, so the two
     /// purposes never mix.
     NotEnrolled,
+    /// The user is disabled, so no reset link is issued until the account is enabled again.
+    Disabled,
 }
 
 /// What completes a reset: the passkey that replaces the user's credentials, and the audit event.
@@ -1075,6 +1403,19 @@ pub enum PasskeyRemoval {
     NotFound,
     /// It is the user's only passkey. A user always keeps one, so nothing was written.
     LastPasskey,
+}
+
+/// The administrator a lifecycle or group mutation acts for. The store checks it under its own lock
+/// before it writes anything: the administrator must still be an enabled member of the administrators
+/// group, and must still hold `access_generation`. A disable bumps the generation, so authority granted
+/// before a disable is refused after a re-enable. The audit event of the mutation must name the same
+/// administrator.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdminAuthority {
+    /// The acting administrator's user ID.
+    pub admin: UserId,
+    /// The administrator's access generation when the request was authorized.
+    pub access_generation: i64,
 }
 
 /// An audit event written in the same transaction as the change it records.
@@ -1175,6 +1516,8 @@ pub(super) fn new_user_row(tenant: &TenantId, id: UserId, user: NewUser) -> User
         email_verified: user.email_verified,
         display_name: user.display_name,
         created_at: now(),
+        enabled: true,
+        access_generation: 0,
     }
 }
 
@@ -1183,6 +1526,12 @@ pub(super) fn now() -> OffsetDateTime {
     current
         .replace_nanosecond(current.microsecond() * 1_000)
         .expect("a whole microsecond is a valid nanosecond")
+}
+
+/// Whether a database error is a unique-constraint violation.
+pub(super) fn is_unique_violation(err: &sqlx::Error) -> bool {
+    err.as_database_error()
+        .is_some_and(sqlx::error::DatabaseError::is_unique_violation)
 }
 
 /// Maps a unique-constraint violation to [`StoreError::Conflict`] and passes other errors on.

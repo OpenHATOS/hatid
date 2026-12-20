@@ -67,6 +67,18 @@ pub(crate) struct AccessClaims {
     pub(crate) scope: String,
     client_id: String,
     jti: String,
+    /// The subject's access generation when the token was minted. A token minted before generations
+    /// existed has no such claim, and reads as generation 0.
+    #[serde(default)]
+    pub(crate) access_generation: i64,
+}
+
+/// Whether an access token still stands for its subject: the user is enabled, and the generation the
+/// token carries is the one the user holds. A disable raises the generation, so a token from before a
+/// disable stays dead after a re-enable. The ID token is not checked here: it is an ordinary stateless
+/// token.
+pub(crate) fn access_is_current(claims: &AccessClaims, user: &UserRow) -> bool {
+    user.enabled && user.access_generation == claims.access_generation
 }
 
 /// Whether the space-separated `scope` contains `name`.

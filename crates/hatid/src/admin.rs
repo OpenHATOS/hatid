@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
-use crate::ids::{ClientId, UserId};
+use crate::ids::{ClientId, GroupId, UserId};
 
 /// Request body for creating a user.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -14,16 +14,118 @@ pub struct CreateUserRequest {
 }
 
 /// A user account as the admin API reports it.
+///
+/// `enabled` and `email_verified` default when an older server omits them: every account before the
+/// lifecycle was enabled, and an address without a verification flag is unverified.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct User {
     pub id: UserId,
     pub username: String,
     pub email: Option<String>,
+    #[serde(default)]
     pub email_verified: bool,
     pub display_name: Option<String>,
     pub is_admin: bool,
+    #[serde(default = "enabled_by_default")]
+    pub enabled: bool,
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
+}
+
+/// The legacy default for `enabled`: an account that predates the flag may sign in.
+fn enabled_by_default() -> bool {
+    true
+}
+
+/// Request body for updating a user's details. A field that is omitted is left as it is. For
+/// `display_name` and `email`, `null` clears the field, and a string sets it. `username` cannot be
+/// cleared, so a null username is refused. `email_verified` is explicit: `true` needs an address
+/// after the update, and `false` unverifies it. Omitting it verifies a new address and keeps an
+/// unchanged one as it is. The body cannot name any other field.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateUserRequest {
+    /// A new login name. It cannot be null.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_string"
+    )]
+    pub username: Option<String>,
+    /// A new display name, or `Some(None)` to clear it.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "double_option"
+    )]
+    pub display_name: Option<Option<String>>,
+    /// A new address, or `Some(None)` to clear it.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "double_option"
+    )]
+    pub email: Option<Option<String>>,
+    /// Whether the address is verified, when the request says so. It cannot be null: omit it instead.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_bool"
+    )]
+    pub email_verified: Option<bool>,
+}
+
+/// A present value that is not null: the field is set, and a null is a parse error.
+fn present_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    String::deserialize(deserializer).map(Some)
+}
+
+/// A present boolean that is not null. A null is a parse error, so it is never read as omitted.
+fn present_bool<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    bool::deserialize(deserializer).map(Some)
+}
+
+/// Reads a field that may be omitted, null or a value, as `None`, `Some(None)` or `Some(Some(value))`.
+/// Used with `#[serde(default)]`, so an omitted field is `None`.
+mod double_option {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[expect(
+        clippy::ref_option,
+        reason = "serde's `with` hook receives the field by reference, as `&Option<Option<T>>`"
+    )]
+    #[expect(
+        clippy::option_option,
+        reason = "the three states are the point: omitted, null and a value"
+    )]
+    pub fn serialize<S, T>(value: &Option<Option<T>>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+        T: Serialize,
+    {
+        match value {
+            Some(inner) => inner.serialize(serializer),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    #[expect(
+        clippy::option_option,
+        reason = "the three states are the point: omitted, null and a value"
+    )]
+    pub fn deserialize<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+    where
+        D: Deserializer<'de>,
+        T: Deserialize<'de>,
+    {
+        Option::<T>::deserialize(deserializer).map(Some)
+    }
 }
 
 /// Response body after a user is created. `enrollment_url` is the one-time passkey enrollment link
@@ -65,6 +167,43 @@ pub struct WhoAmI {
 pub struct ApiError {
     pub error: String,
     pub message: String,
+}
+
+/// A group of the tenant, as the admin API reports it. Its ID is stable across renames.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Group {
+    pub id: GroupId,
+    /// Name, unique within the tenant.
+    pub name: String,
+    /// True for the built-in administrators group, which cannot be renamed or deleted.
+    pub built_in: bool,
+}
+
+/// Request body for creating a group. The name is 1 to 64 characters with no control characters and
+/// no leading or trailing whitespace. The built-in name `hatid-admins` is refused.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateGroupRequest {
+    pub name: String,
+}
+
+/// Request body for renaming a group. The same rules as [`CreateGroupRequest`] apply to the new name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RenameGroupRequest {
+    pub name: String,
+}
+
+/// The outcome of adding a user to a group, or removing the user from it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MembershipChange {
+    pub group_id: GroupId,
+    pub user_id: UserId,
+    /// Whether the user belongs to the group once the call returns.
+    pub member: bool,
+    /// Whether this call changed the membership. Adding a member twice, or removing a non-member, changes
+    /// nothing and writes no audit event.
+    pub changed: bool,
 }
 
 /// Request body for registering an OAuth client. The server generates the client ID, and for a
@@ -189,6 +328,7 @@ mod tests {
             email_verified: true,
             display_name: None,
             is_admin: true,
+            enabled: true,
             created_at: datetime!(2026-12-16 0:00 UTC),
         };
 
@@ -288,5 +428,62 @@ mod tests {
         };
         let json = serde_json::to_value(&request).unwrap();
         assert_eq!(json, serde_json::json!({"name": "Renamed"}));
+    }
+}
+
+#[cfg(test)]
+mod user_lifecycle_tests {
+    use super::*;
+    use serde_json::json;
+
+    const ID: &str = "8f3c2a1e-6b4d-4e2a-9c1f-0d5e7a9b2c3d";
+
+    #[test]
+    fn a_user_from_a_server_without_the_newer_fields_decodes_as_enabled_and_unverified() {
+        let legacy = json!({
+            "id": ID,
+            "username": "kerry",
+            "email": "kerry@example.test",
+            "display_name": null,
+            "is_admin": false,
+            "created_at": "2026-12-16T00:00:00Z",
+        });
+        let user: User = serde_json::from_value(legacy).expect("a legacy user decodes");
+        assert!(
+            user.enabled,
+            "every account before the lifecycle was enabled"
+        );
+        assert!(
+            !user.email_verified,
+            "a missing verification flag reads as unverified"
+        );
+    }
+
+    #[test]
+    fn an_update_names_only_the_fields_it_sets_and_null_clears_a_field() {
+        let clear_name = UpdateUserRequest {
+            display_name: Some(None),
+            ..UpdateUserRequest::default()
+        };
+        assert_eq!(
+            serde_json::to_value(&clear_name).expect("serialize"),
+            json!({"display_name": null}),
+            "a cleared field is sent as null, and an omitted one is not sent"
+        );
+
+        let parsed: UpdateUserRequest =
+            serde_json::from_value(json!({"email": null})).expect("a null email parses");
+        assert_eq!(parsed.email, Some(None));
+        assert_eq!(parsed.display_name, None, "an omitted field stays omitted");
+    }
+
+    #[test]
+    fn an_update_refuses_a_null_username_and_an_unknown_field() {
+        assert!(serde_json::from_value::<UpdateUserRequest>(json!({"username": null})).is_err());
+        assert!(
+            serde_json::from_value::<UpdateUserRequest>(json!({"email_verified": null})).is_err(),
+            "a null verification flag is refused, not read as omitted"
+        );
+        assert!(serde_json::from_value::<UpdateUserRequest>(json!({"role": "admin"})).is_err());
     }
 }
