@@ -7,6 +7,9 @@
 //! and the admin server) must be `https`, or `http` to `localhost`, `127.0.0.1` or `[::1]`. No
 //! URL may carry user information, a query or a fragment. Paths are built from components, so a
 //! route can never be absorbed by a query or fragment on the base.
+//!
+//! Proxy rule: a loopback URL (`localhost` or a loopback address) is never sent through a forward
+//! proxy from the environment. Every other URL keeps reqwest's proxy handling.
 
 pub mod admin;
 pub mod login;
@@ -36,13 +39,52 @@ const HTTP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 /// Hosts that may be reached over plain `http`, as RFC 8252 allows for native applications.
 const LOOPBACK_HOSTS: [&str; 3] = ["localhost", "127.0.0.1", "[::1]"];
 
-/// The HTTP client for token and admin calls. Redirects are not followed: a redirect is an error,
+/// The HTTP clients for token and admin calls. Redirects are not followed: a redirect is an error,
 /// never a second request that could carry the tokens somewhere else.
-fn http_client() -> Result<reqwest::Client, reqwest::Error> {
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(HTTP_TIMEOUT)
-        .build()
+///
+/// Two clients are kept because reqwest's `no_proxy()` removes proxies for every destination, and
+/// remote HTTPS must keep honoring the environment's proxy settings. Each request uses the client
+/// for its own URL, so a loopback request is never handed to a forward proxy.
+#[derive(Clone)]
+pub(crate) struct HttpClients {
+    /// Honors `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY`, as reqwest reads them.
+    proxied: reqwest::Client,
+    /// Uses no proxy at all. Only for loopback destinations.
+    direct: reqwest::Client,
+}
+
+impl HttpClients {
+    /// The client for a request to `url`.
+    pub(crate) fn for_url(&self, url: &Url) -> &reqwest::Client {
+        if is_loopback(url) {
+            &self.direct
+        } else {
+            &self.proxied
+        }
+    }
+}
+
+fn http_client() -> Result<HttpClients, reqwest::Error> {
+    let builder = || {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(HTTP_TIMEOUT)
+    };
+    Ok(HttpClients {
+        proxied: builder().build()?,
+        direct: builder().no_proxy().build()?,
+    })
+}
+
+/// Whether `url` names this machine: `localhost`, or an address in a loopback range. Such a URL is
+/// reached directly. A forward proxy cannot reach it, and must not see the credentials it carries.
+fn is_loopback(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(domain)) => domain == "localhost",
+        Some(url::Host::Ipv4(address)) => address.is_loopback(),
+        Some(url::Host::Ipv6(address)) => address.is_loopback(),
+        None => false,
+    }
 }
 
 /// 32 random bytes as unpadded base64url: a PKCE verifier, a `state`, or any token-sized secret.
@@ -220,6 +262,9 @@ pub enum ClientError {
     #[error("credential store error: {0}")]
     Keyring(#[from] keyring::Error),
 }
+
+#[cfg(test)]
+mod proxy_tests;
 
 #[cfg(test)]
 mod tests {
