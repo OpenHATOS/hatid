@@ -10,6 +10,7 @@
 
 pub mod auth;
 pub mod client_validation;
+pub mod clients;
 pub mod users;
 
 use std::fmt::Display;
@@ -33,6 +34,17 @@ pub fn router() -> Router<AppState> {
             post(users::reissue_enrollment),
         )
         .route("/api/v1/users/{id}/reset", post(users::issue_reset))
+        .route("/api/v1/clients", get(clients::list).post(clients::create))
+        .route(
+            "/api/v1/clients/{id}",
+            get(clients::show)
+                .patch(clients::update)
+                .delete(clients::delete),
+        )
+        .route(
+            "/api/v1/clients/{id}/rotate-secret",
+            post(clients::rotate_secret),
+        )
 }
 
 /// A failed admin API request: its status, its JSON body, and whether it carries the bearer
