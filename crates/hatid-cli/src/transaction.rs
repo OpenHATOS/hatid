@@ -794,7 +794,7 @@ mod tests {
     /// 3 keyring slot to keyring (same store), 4 file slot to signed out, 5 keyring slot to signed out.
     fn build(scenario: usize, root: &Path) -> Scenario {
         let hatid_dir = root.join("hatid");
-        fs::create_dir_all(&hatid_dir).expect("create the directory");
+        crate::lock::make_private_dir(&hatid_dir);
         #[cfg(unix)]
         set_mode(&hatid_dir, 0o755);
         let (old_entry, old_ref) = match scenario {
@@ -1041,6 +1041,8 @@ mod tests {
     fn an_interrupted_first_login_is_cleaned_up_when_the_token_directory_never_existed() {
         let root = tempfile::tempdir().expect("a temporary directory");
         let hatid_dir = root.path().join("hatid");
+        // The state lock creates the configuration directory owner-only before any command writes.
+        crate::lock::make_private_dir(&hatid_dir);
         let change = Change::SignedIn {
             server: server(),
             store: StoreKind::File,
@@ -1115,7 +1117,7 @@ mod tests {
     fn a_journal_naming_a_legacy_keyring_account_is_refused() {
         let root = tempfile::tempdir().expect("a temporary directory");
         let hatid_dir = root.path().join("hatid");
-        fs::create_dir_all(&hatid_dir).expect("create the directory");
+        crate::lock::make_private_dir(&hatid_dir);
         let other = open_fake(StoreKind::Keyring, &hatid_dir).expect("store");
         other
             .save("default", &tokens("someone-elses"))
@@ -1136,7 +1138,7 @@ mod tests {
     fn a_malformed_journal_removes_nothing() {
         let root = tempfile::tempdir().expect("a temporary directory");
         let hatid_dir = root.path().join("hatid");
-        fs::create_dir_all(&hatid_dir).expect("create the directory");
+        crate::lock::make_private_dir(&hatid_dir);
         let store = open_fake(StoreKind::File, &hatid_dir).expect("store");
         store.save("default", &tokens("kept")).expect("store");
         write_private(&journal_path(&hatid_dir), "not = [valid");
@@ -1155,7 +1157,7 @@ mod tests {
     fn an_entry_that_breaks_the_layout_rules_is_refused_for_its_profile_only() {
         let root = tempfile::tempdir().expect("a temporary directory");
         let hatid_dir = root.path().join("hatid");
-        fs::create_dir_all(&hatid_dir).expect("create the directory");
+        crate::lock::make_private_dir(&hatid_dir);
         let text = format!(
             "[profiles.default]\nserver = \"http://localhost:8080\"\nstore = \"file\"\nlayout = 3\nslot = \"{OLD_SLOT}\"\n\
              [profiles.other]\nserver = \"http://localhost:8080\"\nstore = \"file\"\nlayout = 2\nslot = \"{OLD_SLOT}\"\n"
@@ -1340,7 +1342,7 @@ mod tests {
     {
         let root = tempfile::tempdir().expect("a temporary directory");
         let hatid_dir = root.path().join("hatid");
-        fs::create_dir_all(&hatid_dir).expect("create the directory");
+        crate::lock::make_private_dir(&hatid_dir);
         #[cfg(unix)]
         set_mode(&hatid_dir, 0o755);
         // `work` has moved to a slot. `Work` is a legacy keyring entry: it names nothing in force, but
@@ -1382,7 +1384,7 @@ mod tests {
     fn a_journalled_slot_key_is_kept_while_another_entry_names_it_in_another_case() {
         let root = tempfile::tempdir().expect("a temporary directory");
         let hatid_dir = root.path().join("hatid");
-        fs::create_dir_all(hatid_dir.join("tokens")).expect("create the directory");
+        crate::lock::make_private_dir(&hatid_dir.join("tokens"));
         #[cfg(unix)]
         set_mode(&hatid_dir, 0o755);
         let text = format!(
@@ -1410,7 +1412,7 @@ mod tests {
     fn a_journal_that_is_a_link_is_refused_and_nothing_it_names_is_removed() {
         let root = tempfile::tempdir().expect("a temporary directory");
         let hatid_dir = root.path().join("hatid");
-        fs::create_dir_all(&hatid_dir).expect("create the directory");
+        crate::lock::make_private_dir(&hatid_dir);
         set_mode(&hatid_dir, 0o755);
         let store = open_fake(StoreKind::File, &hatid_dir).expect("store");
         store.save("default", &tokens("kept")).expect("store");
@@ -1441,7 +1443,7 @@ mod tests {
     fn a_journal_that_others_can_read_is_refused() {
         let root = tempfile::tempdir().expect("a temporary directory");
         let hatid_dir = root.path().join("hatid");
-        fs::create_dir_all(&hatid_dir).expect("create the directory");
+        crate::lock::make_private_dir(&hatid_dir);
         set_mode(&hatid_dir, 0o755);
         let store = open_fake(StoreKind::File, &hatid_dir).expect("store");
         store.save("default", &tokens("kept")).expect("store");
@@ -1469,7 +1471,7 @@ mod tests {
     fn a_directory_others_can_write_is_not_trusted_to_settle_or_sign_in() {
         let root = tempfile::tempdir().expect("a temporary directory");
         let hatid_dir = root.path().join("hatid");
-        fs::create_dir_all(&hatid_dir).expect("create the directory");
+        crate::lock::make_private_dir(&hatid_dir);
         set_mode(&hatid_dir, 0o755);
         let store = open_fake(StoreKind::File, &hatid_dir).expect("store");
         store.save("default", &tokens("kept")).expect("store");
@@ -1512,7 +1514,7 @@ mod tests {
     fn a_directory_only_its_owner_can_write_is_trusted() {
         let root = tempfile::tempdir().expect("a temporary directory");
         let hatid_dir = root.path().join("hatid");
-        fs::create_dir_all(&hatid_dir).expect("create the directory");
+        crate::lock::make_private_dir(&hatid_dir);
         set_mode(&hatid_dir, 0o755);
         let store = open_fake(StoreKind::File, &hatid_dir).expect("store");
         store.save("default", &tokens("old")).expect("store");
@@ -1772,7 +1774,7 @@ mod tests {
     fn a_malformed_case_twin_still_holds_back_a_legacy_removal() {
         let root = tempfile::tempdir().expect("a temporary directory");
         let hatid_dir = root.path().join("hatid");
-        fs::create_dir_all(&hatid_dir).expect("create the directory");
+        crate::lock::make_private_dir(&hatid_dir);
         #[cfg(unix)]
         set_mode(&hatid_dir, 0o755);
         let text = format!(
@@ -1805,7 +1807,7 @@ mod tests {
     fn a_journal_that_is_a_fifo_is_refused_without_blocking() {
         let root = tempfile::tempdir().expect("a temporary directory");
         let hatid_dir = root.path().join("hatid");
-        fs::create_dir_all(&hatid_dir).expect("create the directory");
+        crate::lock::make_private_dir(&hatid_dir);
         set_mode(&hatid_dir, 0o755);
         rustix::fs::mkfifoat(
             rustix::fs::CWD,

@@ -36,6 +36,19 @@ impl StateLock {
     }
 }
 
+/// Test fixture: creates `dir` and its missing parents, then sets `dir` itself to owner-only. A plain
+/// `create_dir_all` takes the process umask, so a `002` umask leaves a group-writable directory that
+/// the trust check refuses. The explicit `chmod` is not affected by the umask.
+#[cfg(test)]
+pub fn make_private_dir(dir: &Path) {
+    fs::create_dir_all(dir).expect("create the directory");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).expect("chmod the directory");
+    }
+}
+
 fn failure(action: &str, path: &Path, err: &io::Error) -> Failure {
     Failure::Error(format!("cannot {action} {}: {err}", path.display()))
 }

@@ -16,6 +16,15 @@ use hatid_server::test_support::{Backend, TestServer, register_admin_with_passke
 use serde_json::Value;
 use time::{Duration as TimeDuration, OffsetDateTime};
 
+/// Creates `dir` owner-only. A plain `create_dir_all` takes the process umask, and the CLI refuses a
+/// configuration directory that group or others can write, so the mode is set explicitly.
+fn private_dir(dir: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(dir).expect("create the configuration directory");
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+        .expect("chmod the configuration directory");
+}
+
 /// One test's home directory. The CLI finds its configuration and tokens through the environment,
 /// so every file it touches lives here and nothing touches the real user's files.
 struct Sandbox {
@@ -53,7 +62,7 @@ impl Sandbox {
 
     /// Writes the configuration with one `default` profile that names `server`.
     fn write_config(&self, server: &str) {
-        std::fs::create_dir_all(self.hatid_dir()).expect("create the configuration directory");
+        private_dir(&self.hatid_dir());
         std::fs::write(
             self.config_file(),
             format!("[profiles.default]\nserver = \"{server}\"\nstore = \"file\"\n"),
@@ -83,7 +92,7 @@ fn command_without_store_override(sandbox: &Sandbox, args: &[&str]) -> Command {
 
 /// Writes a configuration whose `profile` names `server` and records `store`.
 fn write_config_with_store(sandbox: &Sandbox, profile: &str, server: &str, store: &str) {
-    std::fs::create_dir_all(sandbox.hatid_dir()).expect("create the configuration directory");
+    private_dir(&sandbox.hatid_dir());
     std::fs::write(
         sandbox.config_file(),
         format!("[profiles.{profile}]\nserver = \"{server}\"\nstore = \"{store}\"\n"),
@@ -216,7 +225,7 @@ fn a_keyring_profile_with_the_file_override_only_signs_out_when_the_keyring_is_c
 fn a_legacy_profile_logout_requires_the_keyring_as_well() {
     let sandbox = Sandbox::new();
     let profile = format!("legacy-both-{}", std::process::id());
-    std::fs::create_dir_all(sandbox.hatid_dir()).expect("create the configuration directory");
+    private_dir(&sandbox.hatid_dir());
     std::fs::write(
         sandbox.config_file(),
         format!("[profiles.{profile}]\nserver = \"http://localhost:8080\"\n"),
@@ -256,7 +265,7 @@ fn a_legacy_profile_logout_requires_the_keyring_as_well() {
 fn the_file_override_refuses_a_keyring_sign_in_and_never_uses_a_file_token_at_its_slot() {
     let sandbox = Sandbox::new();
     let slot = "0123456789abcdef0123456789abcdef";
-    std::fs::create_dir_all(sandbox.hatid_dir()).expect("create the configuration directory");
+    private_dir(&sandbox.hatid_dir());
     std::fs::write(
         sandbox.config_file(),
         format!(
@@ -314,7 +323,7 @@ fn an_upper_case_profile_is_refused_with_the_lower_case_recovery() {
 fn case_twin_profiles_fail_closed_through_a_normal_command() {
     let sandbox = Sandbox::new();
     let text = "[profiles.Work]\nserver = \"http://localhost:8080\"\n[profiles.work]\nserver = \"http://localhost:8080\"\n";
-    std::fs::create_dir_all(sandbox.hatid_dir()).expect("create the configuration directory");
+    private_dir(&sandbox.hatid_dir());
     std::fs::write(sandbox.config_file(), text).expect("write the configuration");
 
     let output = sandbox
@@ -339,7 +348,7 @@ fn case_twin_profiles_fail_closed_through_a_normal_command() {
 #[test]
 fn a_legacy_keyring_entry_is_not_adopted_by_the_binary() {
     let sandbox = Sandbox::new();
-    std::fs::create_dir_all(sandbox.hatid_dir()).expect("create the configuration directory");
+    private_dir(&sandbox.hatid_dir());
     std::fs::write(
         sandbox.config_file(),
         "[profiles.default]\nserver = \"http://localhost:8080\"\nstore = \"keyring\"\n",
@@ -529,6 +538,7 @@ fn not_logged_in_exits_2() {
 #[test]
 fn tokens_without_a_server_are_not_signed_in() {
     let sandbox = Sandbox::new();
+    private_dir(&sandbox.hatid_dir());
     sandbox
         .token_store()
         .save(
@@ -547,7 +557,7 @@ fn tokens_without_a_server_are_not_signed_in() {
 #[test]
 fn malformed_configuration_exits_1() {
     let sandbox = Sandbox::new();
-    std::fs::create_dir_all(sandbox.hatid_dir()).expect("create the configuration directory");
+    private_dir(&sandbox.hatid_dir());
     std::fs::write(sandbox.config_file(), "[profiles.default\n")
         .expect("write a broken configuration");
 

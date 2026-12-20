@@ -307,7 +307,7 @@ mod tests {
     #[test]
     fn a_malformed_configuration_is_refused_before_anything_is_written() {
         let (_root, hatid_dir) = setup();
-        std::fs::create_dir_all(&hatid_dir).expect("create the directory");
+        crate::lock::make_private_dir(&hatid_dir);
         let config = profile::config_file(&hatid_dir);
         std::fs::write(&config, "[profiles.default\n").expect("write a broken file");
 
@@ -325,7 +325,7 @@ mod tests {
     #[test]
     fn a_legacy_keyring_entry_is_left_alone_by_a_login() {
         let (_root, hatid_dir) = setup();
-        std::fs::create_dir_all(&hatid_dir).expect("create the directory");
+        crate::lock::make_private_dir(&hatid_dir);
         std::fs::write(
             profile::config_file(&hatid_dir),
             "[profiles.default]\nserver = \"http://localhost:8080\"\nstore = \"keyring\"\n",
@@ -392,7 +392,7 @@ mod tests {
     #[test]
     fn a_case_twin_fails_closed_and_the_other_entry_is_kept() {
         let (_root, hatid_dir) = setup();
-        std::fs::create_dir_all(&hatid_dir).expect("create the directory");
+        crate::lock::make_private_dir(&hatid_dir);
         std::fs::write(
             profile::config_file(&hatid_dir),
             "[profiles.Work]\nserver = \"http://localhost:8080\"\nstore = \"file\"\n[profiles.work]\nserver = \"http://localhost:8080\"\nstore = \"file\"\n",
@@ -421,7 +421,7 @@ mod tests {
     #[test]
     fn a_lone_upper_case_entry_does_not_block_a_fresh_login() {
         let (_root, hatid_dir) = setup();
-        std::fs::create_dir_all(&hatid_dir).expect("create the directory");
+        crate::lock::make_private_dir(&hatid_dir);
         std::fs::write(
             profile::config_file(&hatid_dir),
             "[profiles.Work]\nserver = \"http://localhost:8080\"\nstore = \"file\"\n",

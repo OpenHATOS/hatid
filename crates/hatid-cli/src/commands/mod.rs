@@ -210,6 +210,7 @@ mod tests {
     /// Signs `profile` in at `server_url` with `tokens` through the real transaction, so the
     /// configuration names the slot the tokens are saved in.
     fn sign_in(ctx: &Context, server_url: &Url, tokens: TokenSet) {
+        crate::lock::make_private_dir(&ctx.hatid_dir);
         transaction::apply(
             &ctx.hatid_dir,
             fake_open,
@@ -668,7 +669,7 @@ mod tests {
 
     /// Writes a configuration whose `default` names `store` with `slot`.
     fn write_slot_entry(hatid_dir: &Path, store: &str, slot: &str) {
-        std::fs::create_dir_all(hatid_dir).expect("create the directory");
+        crate::lock::make_private_dir(hatid_dir);
         std::fs::write(
             profile::config_file(hatid_dir),
             format!(

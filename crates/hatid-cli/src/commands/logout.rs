@@ -124,6 +124,7 @@ mod tests {
 
     /// Signs the profile in through the real transaction with `store`, for the server.
     fn sign_in(hatid_dir: &Path, store: StoreKind, access: &str) {
+        crate::lock::make_private_dir(hatid_dir);
         transaction::apply(
             hatid_dir,
             open_fake,
@@ -214,7 +215,7 @@ mod tests {
     fn logout_removes_a_legacy_file_sign_in() {
         let root = tempfile::tempdir().expect("a temporary directory");
         let hatid_dir = root.path().join("hatid");
-        std::fs::create_dir_all(&hatid_dir).expect("create the directory");
+        crate::lock::make_private_dir(&hatid_dir);
         std::fs::write(
             profile::config_file(&hatid_dir),
             "[profiles.default]\nserver = \"http://localhost:8080\"\n",
