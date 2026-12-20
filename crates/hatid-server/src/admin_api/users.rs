@@ -6,7 +6,7 @@ use axum::extract::rejection::{JsonRejection, PathRejection};
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::Response;
-use hatid::admin::{CreateUserRequest, CreateUserResponse, EnrollmentLink, User};
+use hatid::admin::{CreateUserRequest, CreateUserResponse, EnrollmentLink, ResetLink, User};
 use hatid::{ADMINS_GROUP, UserId};
 use serde_json::json;
 use uuid::Uuid;
@@ -15,13 +15,19 @@ use super::auth::AdminPrincipal;
 use super::{Failure, no_store_json};
 use crate::AppState;
 use crate::enrollment;
-use crate::store::{AuditEvent, EnrollmentIssue, NewUser, StoreError, USERNAME_TAKEN, UserRow};
+use crate::store::{
+    AuditEvent, EnrollmentIssue, NewUser, ResetIssue, StoreError, USERNAME_TAKEN, UserRow,
+};
 
 /// Shown when a reissue names no user of the tenant.
 const NO_SUCH_USER: &str = "no user of this tenant has that ID";
 
 /// Shown when a reissue names a user who already has a passkey.
 const ALREADY_ENROLLED: &str = "this user already has a passkey, so no enrollment link is needed";
+
+/// Shown when a reset names a user who has no passkey yet, who needs an enrollment link instead.
+const NOT_ENROLLED: &str =
+    "this user has no passkey yet, so an enrollment link is needed instead of a reset link";
 
 /// The longest username the server accepts.
 const USERNAME_MAX_LEN: usize = 64;
@@ -108,7 +114,7 @@ pub(crate) async fn create(
 
 /// `POST /api/v1/users/{id}/enrollment`: issues a fresh one-time enrollment link for a user who has
 /// no passkey yet. Every earlier unspent link for that user is revoked in the same transaction. A
-/// user who already has a passkey is refused, since account reset belongs to a later change.
+/// user who already has a passkey is refused. Such a user recovers through `POST /api/v1/users/{id}/reset`.
 ///
 /// # Errors
 ///
@@ -146,6 +152,50 @@ pub(crate) async fn reissue_enrollment(
         )),
         EnrollmentIssue::NoSuchUser => Err(Failure::not_found(NO_SUCH_USER)),
         EnrollmentIssue::AlreadyEnrolled => Err(Failure::conflict(ALREADY_ENROLLED)),
+    }
+}
+
+/// `POST /api/v1/users/{id}/reset`: issues a one-hour account-recovery link for a user who has at least
+/// one passkey. The link replaces every earlier reset link for that user. Issuing it removes no passkey
+/// and ends no session, so the user keeps access until the link is used. Opening the link and registering
+/// a new passkey is what replaces the credentials.
+///
+/// # Errors
+///
+/// Returns 400 for an ID that is not a UUID, 404 for an unknown user, 409 for a user with no passkey yet,
+/// and 500 on a storage failure.
+pub(crate) async fn issue_reset(
+    admin: AdminPrincipal,
+    State(state): State<AppState>,
+    path: Result<Path<Uuid>, PathRejection>,
+) -> Result<Response, Failure> {
+    let Path(id) = path.map_err(|rejection| Failure::invalid_request(&rejection.body_text()))?;
+    let user = UserId(id);
+    let token = enrollment::new_token();
+    let reset_url =
+        enrollment::reset_url(&state.tenant.issuer, &token).map_err(Failure::internal)?;
+    let record = enrollment::new_reset(&token);
+    let expires_at = record.expires_at;
+    let audit = AuditEvent {
+        actor: Some(admin.user_id),
+        action: "user.reset.issue".to_owned(),
+        detail: json!({ "user_id": user.to_string() }),
+    };
+    let outcome = state
+        .store
+        .issue_reset(&state.tenant.id, &user, record, audit)
+        .await
+        .map_err(Failure::internal)?;
+    match outcome {
+        ResetIssue::Issued => Ok(no_store_json(
+            StatusCode::CREATED,
+            ResetLink {
+                reset_url: reset_url.to_string(),
+                expires_at,
+            },
+        )),
+        ResetIssue::NoSuchUser => Err(Failure::not_found(NO_SUCH_USER)),
+        ResetIssue::NotEnrolled => Err(Failure::conflict(NOT_ENROLLED)),
     }
 }
 

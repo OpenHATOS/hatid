@@ -718,8 +718,8 @@ pub enum EnrollmentIssue {
     Issued,
     /// No user with that ID exists in the tenant.
     NoSuchUser,
-    /// The user already has a passkey. Enrollment never adds a second one: account reset and extra
-    /// credentials belong to issue #13.
+    /// The user already has a passkey. Enrollment never adds a second one: an enrolled user recovers
+    /// through an administrator's reset link, and adds passkeys from the account page.
     AlreadyEnrolled,
 }
 

@@ -7,11 +7,14 @@ mod common;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use common::*;
-use hatid::{CLI_CLIENT_ID, UserId};
+use hatid::{ADMIN_SCOPE, CLI_CLIENT_ID, UserId};
 use hatid_server::store::AuditRow;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, LOCATION, WWW_AUTHENTICATE};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
+use time::format_description::well_known::Rfc3339;
+use time::{Duration, OffsetDateTime};
+use url::Url;
 use uuid::Uuid;
 
 /// The loopback redirect the CLI registers. Any port matches.
@@ -150,15 +153,27 @@ fn tampered(token: &str) -> String {
 /// An access token that this server's key signs with the given subject and scope. It models a
 /// token minted before a user's rights changed, so the claim is out of date.
 fn sign_access_token(server: &TestServer, subject: &str, scope: &str) -> String {
+    sign_access_token_expiring(server, subject, scope, 600)
+}
+
+/// Like [`sign_access_token`], but it expires `lifetime_secs` after now. A negative lifetime is a
+/// token that has already expired.
+fn sign_access_token_expiring(
+    server: &TestServer,
+    subject: &str,
+    scope: &str,
+    lifetime_secs: i64,
+) -> String {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("the clock is after 1970")
         .as_secs();
+    let exp = i64::try_from(now).expect("the clock fits an i64") + lifetime_secs;
     let claims = json!({
         "iss": issuer(server),
         "sub": subject,
         "aud": CLI_CLIENT_ID,
-        "exp": now + 600,
+        "exp": exp,
         "iat": now,
         "scope": scope,
         "client_id": CLI_CLIENT_ID,
@@ -608,6 +623,319 @@ async fn refuses_non_administrators(server: &TestServer, admin_tokens: &Value) {
     assert_eq!(names, ["alice", "bob"]);
 }
 
+/// The ID of the user called `name`.
+async fn id_of(server: &TestServer, name: &str) -> UserId {
+    let tenant = server.app_state.tenant.id.clone();
+    server
+        .app_state
+        .store
+        .list_users(&tenant)
+        .await
+        .expect("list users")
+        .into_iter()
+        .find(|user| user.username == name)
+        .unwrap_or_else(|| panic!("user {name} exists"))
+        .id
+}
+
+/// Creates `name` through the admin API, with no passkey, and returns its ID as text.
+async fn create_plain_user(server: &TestServer, auth: &str, name: &str) -> String {
+    let created = create_user(server, auth, json!({ "username": name })).await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    created.body["user"]["id"]
+        .as_str()
+        .expect("the new user's ID")
+        .to_owned()
+}
+
+/// Asks the admin API for a reset link for the user `user_id`, as the administrator behind `auth`.
+async fn admin_reset(server: &TestServer, auth: &str, user_id: &str) -> Reply {
+    api(
+        server,
+        Method::POST,
+        &format!("/api/v1/users/{user_id}/reset"),
+        Some(auth),
+        None,
+    )
+    .await
+}
+
+/// The token a reset link carries.
+fn reset_token(link: &str) -> String {
+    Url::parse(link)
+        .expect("a reset link is a URL")
+        .query_pairs()
+        .find_map(|(key, value)| (key == "token").then(|| value.into_owned()))
+        .expect("the reset link carries a token")
+}
+
+/// The recovery page for `token`, as a browser fetches it.
+async fn reset_page(server: &TestServer, token: &str) -> reqwest::Response {
+    let mut target = server.base.join("reset").expect("reset path");
+    target.query_pairs_mut().append_pair("token", token);
+    plain_client().get(target).send().await.expect("GET /reset")
+}
+
+/// Runs the recovery ceremony for `token` with a new resident passkey, and returns the finish
+/// status. The start must be accepted.
+async fn complete_reset(server: &TestServer, token: &str) -> StatusCode {
+    let (status, started) = post_json(
+        &plain_client(),
+        server,
+        "/reset/passkey/start",
+        json!({ "token": token }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{started}");
+    let mut passkey = TestPasskey::resident();
+    let credential = passkey.register(&server.base, &started["options"]);
+    let (status, _) = post_json(
+        &plain_client(),
+        server,
+        "/reset/passkey/finish",
+        json!({
+            "token": token,
+            "ceremony_id": started["ceremony_id"],
+            "credential": credential,
+        }),
+    )
+    .await;
+    status
+}
+
+/// The reset-issue audit events for `user`, oldest first.
+async fn reset_issue_events(server: &TestServer, user: &UserId) -> Vec<AuditRow> {
+    server
+        .app_state
+        .store
+        .list_audit(&server.app_state.tenant.id)
+        .await
+        .expect("list audit events")
+        .into_iter()
+        .filter(|event| {
+            event.action == "user.reset.issue"
+                && event.detail["user_id"].as_str() == Some(user.to_string().as_str())
+        })
+        .collect()
+}
+
+/// An enrolled user gets a one-hour, single-use reset link that the recovery page accepts and that
+/// replaces the user's credentials. The response is never cached, and the audit event holds no
+/// token.
+async fn admin_reset_link_recovers_an_enrolled_user(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (admin, _alice) = register_admin_with_passkey(&server, "alice").await;
+    let admin_id = id_of(&server, "alice").await;
+    let auth = bearer_header(&token_response(&server, &admin, ADMIN_REQUEST).await);
+    let carol_id = create_plain_user(&server, &auth, "carol").await;
+    let carol = UserId(Uuid::parse_str(&carol_id).expect("a UUID"));
+
+    // A user with no passkey gets an enrollment link, so no reset link is issued.
+    let unenrolled = admin_reset(&server, &auth, &carol_id).await;
+    assert_eq!(
+        unenrolled.status,
+        StatusCode::CONFLICT,
+        "{}",
+        unenrolled.body
+    );
+    assert_eq!(unenrolled.body["error"], "conflict");
+    assert!(
+        unenrolled.body["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("enrollment")),
+        "{}",
+        unenrolled.body
+    );
+    assert_eq!(reset_issue_events(&server, &carol).await.len(), 0);
+
+    let _old_passkey = enroll_user_passkey(&server, carol.clone()).await;
+    let before = OffsetDateTime::now_utc();
+    let issued = admin_reset(&server, &auth, &carol_id).await;
+    let after = OffsetDateTime::now_utc();
+    assert_eq!(issued.status, StatusCode::CREATED, "{}", issued.body);
+    assert_eq!(
+        issued.cache_control.as_deref(),
+        Some("no-store"),
+        "a reset link is never cached"
+    );
+    let link = issued.body["reset_url"]
+        .as_str()
+        .expect("the response carries reset_url")
+        .to_owned();
+    assert!(
+        link.starts_with(&format!("{}/reset?token=", issuer(&server))),
+        "{link}"
+    );
+    let expires = OffsetDateTime::parse(
+        issued.body["expires_at"]
+            .as_str()
+            .expect("the response carries expires_at"),
+        &Rfc3339,
+    )
+    .expect("expires_at is an RFC 3339 time");
+    assert!(
+        expires >= before + Duration::HOUR && expires <= after + Duration::HOUR,
+        "the link lasts one hour from issue: {expires}"
+    );
+
+    let token = reset_token(&link);
+    assert_eq!(reset_page(&server, &token).await.status(), StatusCode::OK);
+    assert_eq!(complete_reset(&server, &token).await, StatusCode::OK);
+    assert_eq!(
+        reset_page(&server, &token).await.status(),
+        StatusCode::GONE,
+        "a used link is spent"
+    );
+
+    let events = reset_issue_events(&server, &carol).await;
+    assert_eq!(events.len(), 1, "one reset issue is audited");
+    assert_eq!(events[0].actor, Some(admin_id));
+    assert!(
+        !events[0].detail.to_string().contains(&token),
+        "the audit detail holds no token: {}",
+        events[0].detail
+    );
+}
+
+/// Reissuing a reset link for a user makes the earlier link unusable, and only the newest recovers.
+async fn a_reissued_admin_reset_link_replaces_the_earlier_one(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (admin, _alice) = register_admin_with_passkey(&server, "alice").await;
+    let auth = bearer_header(&token_response(&server, &admin, ADMIN_REQUEST).await);
+    let carol_id = create_plain_user(&server, &auth, "carol").await;
+    let carol = UserId(Uuid::parse_str(&carol_id).expect("a UUID"));
+    let _old_passkey = enroll_user_passkey(&server, carol).await;
+
+    let first = admin_reset(&server, &auth, &carol_id).await;
+    let second = admin_reset(&server, &auth, &carol_id).await;
+    assert_eq!(first.status, StatusCode::CREATED, "{}", first.body);
+    assert_eq!(second.status, StatusCode::CREATED, "{}", second.body);
+    let first_token = reset_token(first.body["reset_url"].as_str().expect("first link"));
+    let second_token = reset_token(second.body["reset_url"].as_str().expect("second link"));
+    assert_ne!(first_token, second_token);
+
+    assert_eq!(
+        reset_page(&server, &first_token).await.status(),
+        StatusCode::GONE,
+        "the earlier link is superseded"
+    );
+    assert_eq!(
+        reset_page(&server, &second_token).await.status(),
+        StatusCode::OK
+    );
+    assert_eq!(complete_reset(&server, &second_token).await, StatusCode::OK);
+}
+
+/// A malformed user ID is a bad request, and an unknown user is not found. Both issue nothing.
+async fn reset_refuses_a_malformed_or_unknown_user(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (admin, _alice) = register_admin_with_passkey(&server, "alice").await;
+    let auth = bearer_header(&token_response(&server, &admin, ADMIN_REQUEST).await);
+
+    let malformed = admin_reset(&server, &auth, "not-a-uuid").await;
+    assert_eq!(
+        malformed.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        malformed.body
+    );
+    assert_eq!(malformed.body["error"], "invalid_request");
+
+    let unknown = Uuid::new_v4().to_string();
+    let missing = admin_reset(&server, &auth, &unknown).await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND, "{}", missing.body);
+    assert_eq!(missing.body["error"], "not_found");
+    assert_eq!(
+        reset_issue_events(&server, &UserId(Uuid::parse_str(&unknown).expect("a UUID")))
+            .await
+            .len(),
+        0
+    );
+}
+
+/// Only an administrator may issue a reset link. No credential, a non-admin, a token without the
+/// admin scope, an expired token and a token for no user of the tenant are all refused, and none
+/// of them issues a link.
+async fn reset_requires_an_administrator(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (admin, _alice) = register_admin_with_passkey(&server, "alice").await;
+    let admin_tokens = token_response(&server, &admin, ADMIN_REQUEST).await;
+    let auth = bearer_header(&admin_tokens);
+    let alice_id = id_of(&server, "alice").await.to_string();
+    let carol_id = create_plain_user(&server, &auth, "carol").await;
+    let carol = UserId(Uuid::parse_str(&carol_id).expect("a UUID"));
+    let mut carol_passkey = enroll_user_passkey(&server, carol.clone()).await;
+    let carol_session = signin(&server, &mut carol_passkey).await;
+    let carol_tokens = token_response(&server, &carol_session, PLAIN_REQUEST).await;
+    let path = format!("/api/v1/users/{carol_id}/reset");
+
+    let none = api(&server, Method::POST, &path, None, None).await;
+    assert_eq!(none.status, StatusCode::UNAUTHORIZED, "{}", none.body);
+    assert_eq!(none.www_authenticate.as_deref(), Some("Bearer"));
+
+    let plain = api(
+        &server,
+        Method::POST,
+        &path,
+        Some(&bearer_header(&carol_tokens)),
+        None,
+    )
+    .await;
+    assert_eq!(plain.status, StatusCode::FORBIDDEN, "{}", plain.body);
+
+    let without_scope = sign_access_token(&server, &alice_id, "openid profile groups");
+    let no_scope = api(
+        &server,
+        Method::POST,
+        &path,
+        Some(&format!("Bearer {without_scope}")),
+        None,
+    )
+    .await;
+    assert_eq!(no_scope.status, StatusCode::FORBIDDEN, "{}", no_scope.body);
+
+    // A token whose lifetime has ended is stale, whatever its scope says.
+    let stale = sign_access_token_expiring(&server, &alice_id, ADMIN_SCOPE, -60);
+    let expired = api(
+        &server,
+        Method::POST,
+        &path,
+        Some(&format!("Bearer {stale}")),
+        None,
+    )
+    .await;
+    assert_eq!(expired.status, StatusCode::UNAUTHORIZED, "{}", expired.body);
+
+    let ghost = sign_access_token(&server, &Uuid::new_v4().to_string(), ADMIN_SCOPE);
+    let unknown_subject = api(
+        &server,
+        Method::POST,
+        &path,
+        Some(&format!("Bearer {ghost}")),
+        None,
+    )
+    .await;
+    assert_eq!(
+        unknown_subject.status,
+        StatusCode::UNAUTHORIZED,
+        "{}",
+        unknown_subject.body
+    );
+
+    assert!(
+        reset_issue_events(&server, &carol).await.is_empty(),
+        "a refused request issues nothing"
+    );
+}
+
 macro_rules! on_both_backends {
     ($($case:ident),+ $(,)?) => {
         mod sqlite {
@@ -639,4 +967,8 @@ on_both_backends!(
     email_verification_follows_the_supplied_address,
     malformed_user_requests_are_bad_requests,
     admin_api_authz,
+    admin_reset_link_recovers_an_enrolled_user,
+    a_reissued_admin_reset_link_replaces_the_earlier_one,
+    reset_refuses_a_malformed_or_unknown_user,
+    reset_requires_an_administrator,
 );

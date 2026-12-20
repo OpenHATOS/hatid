@@ -9,10 +9,12 @@ use std::path::PathBuf;
 use std::process::Output;
 
 use assert_cmd::Command;
-use hatid::ADMIN_SCOPE;
 use hatid::client::{FileStore, TokenSet, TokenStore};
+use hatid::{ADMIN_SCOPE, UserId};
 use hatid_server::cli_support::cli_login;
-use hatid_server::test_support::{Backend, TestServer, register_admin_with_passkey};
+use hatid_server::test_support::{
+    Backend, TestServer, enroll_user_passkey, register_admin_with_passkey,
+};
 use serde_json::Value;
 use time::{Duration as TimeDuration, OffsetDateTime};
 
@@ -1221,4 +1223,212 @@ async fn a_hostile_issuer_claim_is_refused_without_echo() {
         "error: stored token does not match the configured server; run: hatid login --server <url>\n"
     );
     assert_eq!(stdout_text(&output), "");
+}
+
+/// The reset link on the line the text output prints as `Reset link: <url>`.
+fn printed_reset_link(output: &Output) -> String {
+    stdout_text(output)
+        .lines()
+        .find_map(|line| line.strip_prefix("Reset link: "))
+        .map(str::to_owned)
+        .expect("the text output names a reset link")
+}
+
+/// `user reset`: a reset link for an enrolled user, by username, by ID and positionally, with the
+/// same selector refusals as `user enroll`. A reissue revokes the earlier reset link, and a refused
+/// request issues nothing.
+async fn user_reset_links_on(backend: Backend) {
+    let Some(server) = start(backend).await else {
+        return;
+    };
+    let (browser, _passkey) = register_admin_with_passkey(&server, "alice").await;
+    let tokens = cli_login(&server, &browser).await;
+    let sandbox = Sandbox::new();
+    sandbox.write_config(server.base.as_str());
+    sandbox
+        .token_store()
+        .save("default", &tokens)
+        .expect("store the sign-in");
+    let issuer = server.base.as_str().trim_end_matches('/').to_owned();
+    let on_reset = format!("{issuer}/reset?token=");
+
+    let added = run(sandbox.command(&["--json", "user", "add", "carol"])).await;
+    assert_eq!(added.status.code(), Some(0), "{}", stderr_text(&added));
+    let carol_id = stdout_json(&added)["user"]["id"]
+        .as_str()
+        .expect("carol's ID")
+        .to_owned();
+    let carol: UserId = serde_json::from_value(Value::String(carol_id.clone())).expect("a user ID");
+
+    // Carol has no passkey yet, so she gets an enrollment link and no reset link.
+    let unenrolled = run(sandbox.command(&["user", "reset", "carol"])).await;
+    assert_eq!(
+        unenrolled.status.code(),
+        Some(1),
+        "{}",
+        stderr_text(&unenrolled)
+    );
+    assert!(stdout_text(&unenrolled).is_empty(), "no link is printed");
+    assert!(
+        stderr_text(&unenrolled).contains("enrollment"),
+        "{}",
+        stderr_text(&unenrolled)
+    );
+
+    let _carol_passkey = enroll_user_passkey(&server, carol.clone()).await;
+
+    // The text output names the link, says it works once, and says what opening it does.
+    let first_run = run(sandbox.command(&["user", "reset", "carol"])).await;
+    assert_eq!(
+        first_run.status.code(),
+        Some(0),
+        "{}",
+        stderr_text(&first_run)
+    );
+    let first = printed_reset_link(&first_run);
+    assert!(first.starts_with(&on_reset), "{first}");
+    assert!(stdout_text(&first_run).contains("It works once"));
+    assert!(stdout_text(&first_run).contains("It expires at"));
+    assert!(stdout_text(&first_run).contains("replaces every passkey"));
+    assert!(
+        link_is_live(&first).await,
+        "a new reset link opens the recovery page"
+    );
+    assert_no_secrets(&first_run, &tokens);
+
+    // `--json --id` returns the link and its expiry, and revokes the earlier link.
+    let by_id = run(sandbox.command(&["--json", "user", "reset", "--id", carol_id.as_str()])).await;
+    assert_eq!(by_id.status.code(), Some(0), "{}", stderr_text(&by_id));
+    let json = stdout_json(&by_id);
+    let second = json["reset_url"]
+        .as_str()
+        .expect("JSON carries reset_url")
+        .to_owned();
+    assert!(json["expires_at"].is_string(), "{json}");
+    assert!(second.starts_with(&on_reset), "{second}");
+    assert!(
+        !link_is_live(&first).await,
+        "the earlier reset link stops working"
+    );
+    assert!(link_is_live(&second).await);
+    assert_no_secrets(&by_id, &tokens);
+
+    // `--username` names the same account.
+    let by_name = run(sandbox.command(&["user", "reset", "--username", "carol"])).await;
+    assert_eq!(by_name.status.code(), Some(0), "{}", stderr_text(&by_name));
+    let third = printed_reset_link(&by_name);
+    assert!(!link_is_live(&second).await);
+    assert!(link_is_live(&third).await);
+
+    // Refusals print an error, exit 1, and leave every live link alone.
+    let unknown = run(sandbox.command(&["user", "reset", "nobody"])).await;
+    assert_eq!(unknown.status.code(), Some(1));
+    assert!(
+        stderr_text(&unknown).contains("no user named nobody"),
+        "{}",
+        stderr_text(&unknown)
+    );
+    let missing = run(sandbox.command(&[
+        "user",
+        "reset",
+        "--id",
+        "00000000-0000-4000-8000-000000000001",
+    ]))
+    .await;
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(
+        stderr_text(&missing).contains("not_found"),
+        "{}",
+        stderr_text(&missing)
+    );
+    assert!(link_is_live(&third).await, "a refusal issues nothing");
+
+    reset_collisions(&server, &sandbox, &tokens, &carol_id, &third).await;
+}
+
+/// A user whose username is carol's ID: the positional form is refused, and each flag picks one
+/// account. The other account gets its own link, and carol's is untouched.
+async fn reset_collisions(
+    server: &TestServer,
+    sandbox: &Sandbox,
+    tokens: &TokenSet,
+    carol_id: &str,
+    third: &str,
+) {
+    let third = third.to_owned();
+    let collide = run(sandbox.command(&["--json", "user", "add", carol_id])).await;
+    assert_eq!(collide.status.code(), Some(0), "{}", stderr_text(&collide));
+    let shadow_id = stdout_json(&collide)["user"]["id"]
+        .as_str()
+        .expect("the colliding user's ID")
+        .to_owned();
+    let shadow: UserId = serde_json::from_value(Value::String(shadow_id)).expect("a user ID");
+    let _shadow_passkey = enroll_user_passkey(server, shadow).await;
+
+    let ambiguous = run(sandbox.command(&["user", "reset", carol_id])).await;
+    assert_eq!(
+        ambiguous.status.code(),
+        Some(1),
+        "{}",
+        stdout_text(&ambiguous)
+    );
+    let err = stderr_text(&ambiguous);
+    assert!(err.contains("ambiguous"), "{err}");
+    assert!(err.contains("--username") && err.contains("--id"), "{err}");
+    assert!(
+        stdout_text(&ambiguous).is_empty(),
+        "no link is printed on a refusal"
+    );
+    assert!(
+        link_is_live(&third).await,
+        "a refused selector issues nothing"
+    );
+
+    let shadow_run =
+        run(sandbox.command(&["--json", "user", "reset", "--username", carol_id])).await;
+    assert_eq!(
+        shadow_run.status.code(),
+        Some(0),
+        "{}",
+        stderr_text(&shadow_run)
+    );
+    let shadow_link = stdout_json(&shadow_run)["reset_url"]
+        .as_str()
+        .expect("JSON carries reset_url")
+        .to_owned();
+    assert_ne!(shadow_link, third);
+    assert!(
+        link_is_live(&shadow_link).await,
+        "--username picks the username holder"
+    );
+    assert!(
+        link_is_live(&third).await,
+        "carol's own link is not touched"
+    );
+
+    let carol_run = run(sandbox.command(&["user", "reset", "--id", carol_id])).await;
+    assert_eq!(
+        carol_run.status.code(),
+        Some(0),
+        "{}",
+        stderr_text(&carol_run)
+    );
+    let carol_fresh = printed_reset_link(&carol_run);
+    assert!(!link_is_live(&third).await, "--id reissues carol's link");
+    assert!(link_is_live(&carol_fresh).await);
+    assert!(
+        link_is_live(&shadow_link).await,
+        "the other account keeps its link"
+    );
+    assert_no_secrets(&carol_run, tokens);
+}
+
+#[tokio::test]
+async fn user_reset_links() {
+    user_reset_links_on(Backend::Sqlite).await;
+}
+
+#[tokio::test]
+async fn user_reset_links_postgres() {
+    user_reset_links_on(Backend::Postgres).await;
 }

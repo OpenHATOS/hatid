@@ -31,6 +31,7 @@ pub fn router() -> Router<AppState> {
             "/api/v1/users/{id}/enrollment",
             post(users::reissue_enrollment),
         )
+        .route("/api/v1/users/{id}/reset", post(users::issue_reset))
 }
 
 /// A failed admin API request: its status, its JSON body, and whether it carries the bearer

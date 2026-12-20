@@ -2,7 +2,9 @@
 //! token. The server stores only the token's hash, and the link is the only credential the browser
 //! needs: the account it enrolls is found from the token, never from anything the browser sends.
 //!
-//! This is for a user's first passkey. Account reset and additional credentials are issue #13.
+//! This is for a user's first passkey. An administrator's reset link (`/reset`) uses the same token
+//! and hash scheme, with its own purpose and its own one-hour lifetime, so a reset never completes
+//! as an enrollment and the reverse is never true.
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -16,6 +18,13 @@ pub const ENROLLMENT_TTL: Duration = Duration::hours(1);
 
 /// The path of the enrollment page, served at the issuer's root.
 pub const ENROLL_PATH: &str = "/enroll";
+
+/// How long a reset link stays usable after an administrator issues it. Like an enrollment link, it
+/// works once and then stops.
+pub const RESET_TTL: Duration = Duration::hours(1);
+
+/// The path of the recovery page, served at the issuer's root.
+pub const RESET_PATH: &str = "/reset";
 
 /// A new random token: 32 bytes from the operating system, unpadded base64url.
 #[must_use]
@@ -34,13 +43,36 @@ pub fn new_enrollment(token: &str) -> NewEnrollment {
     }
 }
 
+/// The store record for a reset link that `token` opens. The token itself is not kept.
+#[must_use]
+pub fn new_reset(token: &str) -> NewEnrollment {
+    NewEnrollment {
+        token_hash: SecretHash::of(token),
+        expires_at: now() + RESET_TTL,
+    }
+}
+
 /// The enrollment link on `issuer` for `token`, such as `https://id.example.org/enroll?token=…`.
 ///
 /// # Errors
 ///
 /// Returns an error if the issuer is not a valid URL.
 pub fn enrollment_url(issuer: &str, token: &str) -> Result<Url, url::ParseError> {
-    let mut url = Url::parse(&format!("{issuer}{ENROLL_PATH}"))?;
+    link_url(issuer, ENROLL_PATH, token)
+}
+
+/// The reset link on `issuer` for `token`, such as `https://id.example.org/reset?token=…`.
+///
+/// # Errors
+///
+/// Returns an error if the issuer is not a valid URL.
+pub fn reset_url(issuer: &str, token: &str) -> Result<Url, url::ParseError> {
+    link_url(issuer, RESET_PATH, token)
+}
+
+/// The link on `issuer` at `path` that carries `token` as its `token` query parameter.
+fn link_url(issuer: &str, path: &str, token: &str) -> Result<Url, url::ParseError> {
+    let mut url = Url::parse(&format!("{issuer}{path}"))?;
     url.query_pairs_mut().append_pair("token", token);
     Ok(url)
 }
@@ -74,5 +106,19 @@ mod tests {
         assert_eq!(record.token_hash, SecretHash::of("raw-token"));
         let remaining = record.expires_at - now();
         assert!(remaining <= ENROLLMENT_TTL && remaining > Duration::minutes(59));
+    }
+
+    #[test]
+    fn the_reset_link_names_the_reset_page_and_carries_the_token() {
+        let url = reset_url("https://id.example.org", "abc-_123").expect("a link");
+        assert_eq!(url.as_str(), "https://id.example.org/reset?token=abc-_123");
+    }
+
+    #[test]
+    fn a_reset_record_keeps_only_the_hash_and_expires_in_an_hour() {
+        let record = new_reset("raw-token");
+        assert_eq!(record.token_hash, SecretHash::of("raw-token"));
+        let remaining = record.expires_at - now();
+        assert!(remaining <= RESET_TTL && remaining > Duration::minutes(59));
     }
 }
