@@ -1,5 +1,5 @@
 //! Security headers for every response: the strict content policy, no MIME sniffing, and no
-//! referrer.
+//! referrer unless a handler sets its own policy.
 
 use axum::extract::Request;
 use axum::http::{HeaderValue, header};
@@ -22,9 +22,13 @@ pub async fn apply(request: Request, next: Next) -> Response {
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
-    headers.insert(
-        header::REFERRER_POLICY,
-        HeaderValue::from_static("no-referrer"),
-    );
+    // A handler may choose its own referrer policy, such as the account page's same-origin policy. Every
+    // other response sends no referrer.
+    if !headers.contains_key(header::REFERRER_POLICY) {
+        headers.insert(
+            header::REFERRER_POLICY,
+            HeaderValue::from_static("no-referrer"),
+        );
+    }
     response
 }

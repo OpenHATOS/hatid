@@ -1000,6 +1000,75 @@ async fn cross_origin_account_writes_are_refused(backend: Backend) {
     assert_eq!(status, StatusCode::OK, "the server's own origin may add");
 }
 
+/// The account page is the document that posts the removal form, so its own `Referrer-Policy` decides the
+/// `Origin` a browser sends with that POST. Under `no-referrer` a browser sends `Origin: null`, which the
+/// same-origin check refuses. The account page therefore uses `same-origin`, which keeps the issuer origin on
+/// a same-origin POST and still sends no referrer to other sites. The recovery and sign-in pages keep
+/// `no-referrer`, and a `null`, missing or hostile origin stays refused.
+async fn account_pages_send_same_origin_and_still_refuse_null_origins(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (carol, mut first) = enrolled(&server, "carol").await;
+    let _second = enroll_user_passkey(&server, carol.clone()).await;
+    let browser = signin(&server, &mut first).await;
+
+    let account = browser
+        .get(server.base.join("account").expect("account path"))
+        .send()
+        .await
+        .expect("GET /account");
+    assert_eq!(account.status(), StatusCode::OK);
+    assert_eq!(
+        account
+            .headers()
+            .get(REFERRER_POLICY)
+            .and_then(|value| value.to_str().ok()),
+        Some("same-origin"),
+        "the account page must send its origin on its own same-origin form POST"
+    );
+
+    // The rest of the flow keeps the global policy: sign-in carries no referrer at all.
+    let signin_page = plain_client()
+        .get(server.base.join("signin").expect("signin path"))
+        .send()
+        .await
+        .expect("GET /signin");
+    assert_eq!(
+        signin_page
+            .headers()
+            .get(REFERRER_POLICY)
+            .and_then(|value| value.to_str().ok()),
+        Some("no-referrer"),
+        "pages outside the account page keep no-referrer"
+    );
+
+    // A `null` origin, which is what a browser sends under no-referrer, is still refused.
+    let ids = passkey_ids(&server, &carol).await;
+    let (status, _) = add_start(&server, &browser, Some("null")).await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "a null origin cannot start an add"
+    );
+    let response = remove_passkey(&server, &browser, Some("null"), ids[0]).await;
+    assert_eq!(
+        response.status(),
+        StatusCode::FORBIDDEN,
+        "a null origin cannot remove"
+    );
+    assert_eq!(
+        passkey_ids(&server, &carol).await,
+        ids,
+        "both passkeys survive"
+    );
+
+    // The same form from this server's origin removes the passkey.
+    let response = remove_passkey(&server, &browser, Some(&origin_of(&server)), ids[0]).await;
+    assert!(response.status().is_redirection(), "{}", response.status());
+    assert_eq!(passkey_ids(&server, &carol).await.len(), 1);
+}
+
 async fn account_success_responses_are_not_cached(backend: Backend) {
     let Some(server) = start_or_skip(backend).await else {
         return;
@@ -1162,6 +1231,7 @@ on_both_backends!(
     a_user_cannot_remove_another_users_passkey,
     cross_origin_account_writes_are_refused,
     account_success_responses_are_not_cached,
+    account_pages_send_same_origin_and_still_refuse_null_origins,
     a_hostile_finish_is_refused_and_the_ceremony_survives,
     a_stale_account_page_offers_sign_in_and_no_changes,
 );

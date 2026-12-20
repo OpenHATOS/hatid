@@ -10,7 +10,7 @@ use askama::Template;
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -100,6 +100,21 @@ struct AddState {
     session_hash: String,
 }
 
+/// The account page's referrer policy. Its removal form is a same-origin POST from this page, and under
+/// `no-referrer` a browser sends `Origin: null` there, which the same-origin check refuses. `same-origin`
+/// keeps the issuer origin on that POST and still sends no referrer to other sites.
+const ACCOUNT_REFERRER_POLICY: &str = "same-origin";
+
+/// Marks an account response `no-store` and gives it the account page's referrer policy.
+fn account_response(response: Response) -> Response {
+    let mut response = no_store(response);
+    response.headers_mut().insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static(ACCOUNT_REFERRER_POLICY),
+    );
+    response
+}
+
 /// `GET /account`: the signed-in user's passkeys, with the controls for changing them. Anyone without a
 /// session is sent to sign in, and comes back here.
 pub async fn page(
@@ -127,7 +142,7 @@ pub async fn page(
             last_used: row.last_used_at.map_or_else(String::new, format_time),
         })
         .collect();
-    no_store(render(
+    account_response(render(
         StatusCode::OK,
         &AccountPage {
             username: user.username.clone(),
@@ -247,7 +262,7 @@ pub async fn add_finish(
         .add_passkey_recent(&state.tenant.id, &session, row, audit)
         .await
     {
-        Ok(AccountChange::Applied) => Ok(no_store(
+        Ok(AccountChange::Applied) => Ok(account_response(
             Json(json!({ "redirect": "/account?notice=added" })).into_response(),
         )),
         Ok(AccountChange::ReauthRequired) => {
@@ -269,7 +284,7 @@ pub async fn remove(
     user: Option<SessionUser>,
     axum::Form(form): axum::Form<RemoveForm>,
 ) -> Response {
-    no_store(remove_passkey(&state, &headers, user, form).await)
+    account_response(remove_passkey(&state, &headers, user, form).await)
 }
 
 async fn remove_passkey(
