@@ -4,6 +4,7 @@ pub mod app;
 pub mod group;
 pub mod login;
 pub mod logout;
+pub mod session;
 pub mod user;
 pub mod whoami;
 

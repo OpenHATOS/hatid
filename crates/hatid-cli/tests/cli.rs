@@ -3543,6 +3543,10 @@ fn assert_session_keys(session: &Value) {
 
 /// Sessions: list by each selector, end one, the duplicate and unknown and foreign cases, revoke-all counts,
 /// the current token refused after revoke-all, and the refusals for no sign-in and a non-admin.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one walk through the session lifecycle, in order"
+)]
 async fn session_lifecycle_on(backend: Backend) {
     let Some(server) = start(backend).await else {
         return;
@@ -3592,7 +3596,12 @@ async fn session_lifecycle_on(backend: Backend) {
     // forms still name each one.
     add_user(&sandbox, &[bob_id.as_str()]).await;
     let ambiguous = run(sandbox.command(&["session", "list", bob_id.as_str()])).await;
-    assert_eq!(ambiguous.status.code(), Some(1), "{}", stderr_text(&ambiguous));
+    assert_eq!(
+        ambiguous.status.code(),
+        Some(1),
+        "{}",
+        stderr_text(&ambiguous)
+    );
     assert!(
         stderr_text(&ambiguous).contains("ambiguous"),
         "{}",
@@ -3600,14 +3609,8 @@ async fn session_lifecycle_on(backend: Backend) {
     );
     let by_id = run(sandbox.command(&["--json", "session", "list", "--id", bob_id.as_str()])).await;
     assert_eq!(session_ids(&stdout_json(&by_id)), ids);
-    let by_name = run(sandbox.command(&[
-        "--json",
-        "session",
-        "list",
-        "--username",
-        bob_id.as_str(),
-    ]))
-    .await;
+    let by_name =
+        run(sandbox.command(&["--json", "session", "list", "--username", bob_id.as_str()])).await;
     assert_eq!(by_name.status.code(), Some(0), "{}", stderr_text(&by_name));
     assert_eq!(session_ids(&stdout_json(&by_name)), Vec::<String>::new());
 
@@ -3632,7 +3635,12 @@ async fn session_lifecycle_on(backend: Backend) {
         "two flag selectors",
     );
     let malformed = run(sandbox.command(&["session", "revoke", "bobby", "not-a-uuid"])).await;
-    assert_eq!(malformed.status.code(), Some(1), "{}", stderr_text(&malformed));
+    assert_eq!(
+        malformed.status.code(),
+        Some(1),
+        "{}",
+        stderr_text(&malformed)
+    );
     assert!(
         stderr_text(&malformed).contains("not a session ID"),
         "{}",
@@ -3640,12 +3648,13 @@ async fn session_lifecycle_on(backend: Backend) {
     );
     let missing_session = run(sandbox.command(&["session", "revoke", "bobby"])).await;
     assert_eq!(missing_session.status.code(), Some(1));
-    assert!(stdout_text(&missing_session).is_empty());
+    assert_eq!(stdout_text(&missing_session), "");
 
     // Ending a session: the positional form, then the flag form, which takes the session as its one argument.
     let first = ids[0].clone();
     let second = ids[1].clone();
-    let revoked = run(sandbox.command(&["--json", "session", "revoke", "bobby", first.as_str()])).await;
+    let revoked =
+        run(sandbox.command(&["--json", "session", "revoke", "bobby", first.as_str()])).await;
     assert_eq!(revoked.status.code(), Some(0), "{}", stderr_text(&revoked));
     let body = stdout_json(&revoked);
     assert_eq!(body["id"], first.as_str());
@@ -3654,29 +3663,37 @@ async fn session_lifecycle_on(backend: Backend) {
     assert!(body["refresh_tokens"].is_u64(), "{body}");
     assert_no_secrets(&revoked, &tokens);
 
-    let flag_form = run(sandbox.command(&[
-        "session",
-        "revoke",
-        "--username",
-        "bobby",
-        second.as_str(),
-    ]))
-    .await;
-    assert_eq!(flag_form.status.code(), Some(0), "{}", stderr_text(&flag_form));
-    assert!(stdout_text(&flag_form).contains("Revoked"), "{}", stdout_text(&flag_form));
+    let flag_form =
+        run(sandbox.command(&["session", "revoke", "--username", "bobby", second.as_str()])).await;
+    assert_eq!(
+        flag_form.status.code(),
+        Some(0),
+        "{}",
+        stderr_text(&flag_form)
+    );
+    assert!(
+        stdout_text(&flag_form).contains("Revoked"),
+        "{}",
+        stdout_text(&flag_form)
+    );
 
     let after = run(sandbox.command(&["--json", "session", "list", "bobby"])).await;
     assert_eq!(session_ids(&stdout_json(&after)), Vec::<String>::new());
 
     // Ending the same session again changes nothing and says so, with zero counts.
-    let again = run(sandbox.command(&["--json", "session", "revoke", "bobby", first.as_str()])).await;
+    let again =
+        run(sandbox.command(&["--json", "session", "revoke", "bobby", first.as_str()])).await;
     assert_eq!(again.status.code(), Some(0), "{}", stderr_text(&again));
     let again_body = stdout_json(&again);
     assert_eq!(again_body["outcome"], "already_ended");
     assert_eq!(again_body["auth_codes"], 0);
     assert_eq!(again_body["refresh_tokens"], 0);
     let again_text = run(sandbox.command(&["session", "revoke", "bobby", first.as_str()])).await;
-    assert!(stdout_text(&again_text).contains("already ended"), "{}", stdout_text(&again_text));
+    assert!(
+        stdout_text(&again_text).contains("already ended"),
+        "{}",
+        stdout_text(&again_text)
+    );
 
     // An unknown session, and a session of another user (the administrator's own), are both not found.
     assert_api_refusal(
@@ -3691,7 +3708,12 @@ async fn session_lifecycle_on(backend: Backend) {
         "an unknown session",
     );
     let alice_listed = run(sandbox.command(&["--json", "session", "list", "alice"])).await;
-    assert_eq!(alice_listed.status.code(), Some(0), "{}", stderr_text(&alice_listed));
+    assert_eq!(
+        alice_listed.status.code(),
+        Some(0),
+        "{}",
+        stderr_text(&alice_listed)
+    );
     let alice_session = session_ids(&stdout_json(&alice_listed))[0].clone();
     assert_api_refusal(
         &run(sandbox.command(&["session", "revoke", "bobby", alice_session.as_str()])).await,
@@ -3699,11 +3721,19 @@ async fn session_lifecycle_on(backend: Backend) {
         "a session of another user",
     );
     let alice_still = run(sandbox.command(&["--json", "session", "list", "alice"])).await;
-    assert_eq!(session_ids(&stdout_json(&alice_still)), session_ids(&stdout_json(&alice_listed)));
+    assert_eq!(
+        session_ids(&stdout_json(&alice_still)),
+        session_ids(&stdout_json(&alice_listed))
+    );
 
     // Revoke-all counts the live sessions it ends. With none live it still succeeds and bumps the generation.
     let empty_all = run(sandbox.command(&["--json", "session", "revoke-all", "bobby"])).await;
-    assert_eq!(empty_all.status.code(), Some(0), "{}", stderr_text(&empty_all));
+    assert_eq!(
+        empty_all.status.code(),
+        Some(0),
+        "{}",
+        stderr_text(&empty_all)
+    );
     assert_eq!(stdout_json(&empty_all)["sessions"], 0);
     assert_eq!(stdout_json(&empty_all)["access_generation_bumped"], true);
     let _third = signin(&server, &mut bob_passkey).await;
@@ -3732,7 +3762,12 @@ async fn session_lifecycle_on(backend: Backend) {
         .save("default", &fresh_tokens)
         .expect("store the fresh sign-in");
     let relisted = run(sandbox.command(&["--json", "session", "list", "alice"])).await;
-    assert_eq!(relisted.status.code(), Some(0), "{}", stderr_text(&relisted));
+    assert_eq!(
+        relisted.status.code(),
+        Some(0),
+        "{}",
+        stderr_text(&relisted)
+    );
 
     // A signed-in user who is not an administrator is refused by the admin API, and nothing is listed.
     let bob_browser = signin(&server, &mut bob_passkey).await;
@@ -3757,11 +3792,21 @@ async fn session_lifecycle_on(backend: Backend) {
     none.write_config(server.base.as_str());
     for args in [
         vec!["session", "list", "bobby"],
-        vec!["session", "revoke", "bobby", "00000000-0000-4000-8000-000000000003"],
+        vec![
+            "session",
+            "revoke",
+            "bobby",
+            "00000000-0000-4000-8000-000000000003",
+        ],
         vec!["session", "revoke-all", "bobby"],
     ] {
         let out = run(none.command(&args)).await;
-        assert_eq!(out.status.code(), Some(2), "{args:?}: {}", stderr_text(&out));
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{args:?}: {}",
+            stderr_text(&out)
+        );
         assert_eq!(stderr_text(&out), NOT_SIGNED_IN, "{args:?}");
         assert!(stdout_text(&out).is_empty(), "{args:?}");
     }
@@ -3779,15 +3824,19 @@ async fn session_lifecycle_postgres() {
 
 /// `app` post-logout redirect URIs: add with repeated flags, show and list, a name-only update that keeps the
 /// list, a replacing update, a clear, the clap conflict, and the server's refusals.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one walk through the post-logout URIs, in order"
+)]
 async fn post_logout_redirects_on(backend: Backend) {
+    const SIGNED_OUT: &str = "https://vault.example.test/signed-out";
+    const GONE: &str = "http://127.0.0.1/gone";
+    const REPLACED: &str = "https://vault.example.test/bye";
     let Some(server) = start(backend).await else {
         return;
     };
     let (browser, _passkey) = register_admin_with_passkey(&server, "alice").await;
     let (sandbox, tokens) = admin_sandbox(&server, &browser).await;
-    const SIGNED_OUT: &str = "https://vault.example.test/signed-out";
-    const GONE: &str = "http://127.0.0.1/gone";
-    const REPLACED: &str = "https://vault.example.test/bye";
 
     let added = run(sandbox.command(&[
         "--json",
@@ -3804,14 +3853,24 @@ async fn post_logout_redirects_on(backend: Backend) {
     .await;
     assert_eq!(added.status.code(), Some(0), "{}", stderr_text(&added));
     let added_body = stdout_json(&added);
-    assert_eq!(added_body["client"]["post_logout_redirect_uris"], json!([SIGNED_OUT, GONE]));
+    assert_eq!(
+        added_body["client"]["post_logout_redirect_uris"],
+        json!([SIGNED_OUT, GONE])
+    );
     assert_no_secrets(&added, &tokens);
-    let id = added_body["client"]["id"].as_str().expect("the client ID").to_owned();
+    let id = added_body["client"]["id"]
+        .as_str()
+        .expect("the client ID")
+        .to_owned();
 
     // Without the flag an application has no post-logout URI, and the reply says so as an empty list.
-    let plain = run(sandbox.command(&["--json", "app", "add", "Plain", "--redirect", APP_REDIRECT])).await;
+    let plain =
+        run(sandbox.command(&["--json", "app", "add", "Plain", "--redirect", APP_REDIRECT])).await;
     assert_eq!(plain.status.code(), Some(0), "{}", stderr_text(&plain));
-    assert_eq!(stdout_json(&plain)["client"]["post_logout_redirect_uris"], json!([]));
+    assert_eq!(
+        stdout_json(&plain)["client"]["post_logout_redirect_uris"],
+        json!([])
+    );
 
     // Show prints the list under its label, and the JSON carries it.
     let shown = run(sandbox.command(&["app", "show", id.as_str()])).await;
@@ -3820,19 +3879,40 @@ async fn post_logout_redirects_on(backend: Backend) {
     assert!(text.contains("Post-logout redirect URIs:"), "{text}");
     assert!(text.contains(SIGNED_OUT) && text.contains(GONE), "{text}");
     let shown_json = run(sandbox.command(&["--json", "app", "show", id.as_str()])).await;
-    assert_eq!(stdout_json(&shown_json)["post_logout_redirect_uris"], json!([SIGNED_OUT, GONE]));
+    assert_eq!(
+        stdout_json(&shown_json)["post_logout_redirect_uris"],
+        json!([SIGNED_OUT, GONE])
+    );
 
     // The table names the list for each application, and the built-in client has none.
     let listed = run(sandbox.command(&["app", "list"])).await;
     assert_eq!(listed.status.code(), Some(0), "{}", stderr_text(&listed));
-    assert!(stdout_text(&listed).contains(SIGNED_OUT), "{}", stdout_text(&listed));
+    assert!(
+        stdout_text(&listed).contains(SIGNED_OUT),
+        "{}",
+        stdout_text(&listed)
+    );
     let builtin = run(sandbox.command(&["--json", "app", "show", "hatid-cli"])).await;
-    assert_eq!(stdout_json(&builtin)["post_logout_redirect_uris"], json!([]));
+    assert_eq!(
+        stdout_json(&builtin)["post_logout_redirect_uris"],
+        json!([])
+    );
 
     // A name-only update keeps the list. A repeated flag replaces it.
-    let renamed = run(sandbox.command(&["--json", "app", "update", id.as_str(), "--name", "Logout Two"])).await;
+    let renamed = run(sandbox.command(&[
+        "--json",
+        "app",
+        "update",
+        id.as_str(),
+        "--name",
+        "Logout Two",
+    ]))
+    .await;
     assert_eq!(renamed.status.code(), Some(0), "{}", stderr_text(&renamed));
-    assert_eq!(stdout_json(&renamed)["post_logout_redirect_uris"], json!([SIGNED_OUT, GONE]));
+    assert_eq!(
+        stdout_json(&renamed)["post_logout_redirect_uris"],
+        json!([SIGNED_OUT, GONE])
+    );
     let replaced = run(sandbox.command(&[
         "--json",
         "app",
@@ -3842,8 +3922,16 @@ async fn post_logout_redirects_on(backend: Backend) {
         REPLACED,
     ]))
     .await;
-    assert_eq!(replaced.status.code(), Some(0), "{}", stderr_text(&replaced));
-    assert_eq!(stdout_json(&replaced)["post_logout_redirect_uris"], json!([REPLACED]));
+    assert_eq!(
+        replaced.status.code(),
+        Some(0),
+        "{}",
+        stderr_text(&replaced)
+    );
+    assert_eq!(
+        stdout_json(&replaced)["post_logout_redirect_uris"],
+        json!([REPLACED])
+    );
 
     // The repeated flag and the clear flag conflict, so nothing changes.
     assert_usage_error(
@@ -3859,13 +3947,29 @@ async fn post_logout_redirects_on(backend: Backend) {
         "the repeated flag and the clear flag together",
     );
     let unchanged = run(sandbox.command(&["--json", "app", "show", id.as_str()])).await;
-    assert_eq!(stdout_json(&unchanged)["post_logout_redirect_uris"], json!([REPLACED]));
+    assert_eq!(
+        stdout_json(&unchanged)["post_logout_redirect_uris"],
+        json!([REPLACED])
+    );
 
     // Clearing sends an explicit empty list, so the reply shows none and the redirect list is kept.
-    let cleared = run(sandbox.command(&["--json", "app", "update", id.as_str(), "--clear-post-logout-redirects"])).await;
+    let cleared = run(sandbox.command(&[
+        "--json",
+        "app",
+        "update",
+        id.as_str(),
+        "--clear-post-logout-redirects",
+    ]))
+    .await;
     assert_eq!(cleared.status.code(), Some(0), "{}", stderr_text(&cleared));
-    assert_eq!(stdout_json(&cleared)["post_logout_redirect_uris"], json!([]));
-    assert_eq!(stdout_json(&cleared)["redirect_uris"], json!([APP_REDIRECT]));
+    assert_eq!(
+        stdout_json(&cleared)["post_logout_redirect_uris"],
+        json!([])
+    );
+    assert_eq!(
+        stdout_json(&cleared)["redirect_uris"],
+        json!([APP_REDIRECT])
+    );
 
     // The server refuses a URI that the redirect rules refuse, and a duplicate. Nothing is stored.
     assert_api_refusal(
@@ -3879,7 +3983,7 @@ async fn post_logout_redirects_on(backend: Backend) {
             "http://example.test/bye",
         ]))
         .await,
-        400,
+        422,
         "a plain HTTP post-logout URI",
     );
     assert_api_refusal(
@@ -3893,11 +3997,14 @@ async fn post_logout_redirects_on(backend: Backend) {
             REPLACED,
         ]))
         .await,
-        400,
+        422,
         "a duplicate post-logout URI",
     );
     let still_empty = run(sandbox.command(&["--json", "app", "show", id.as_str()])).await;
-    assert_eq!(stdout_json(&still_empty)["post_logout_redirect_uris"], json!([]));
+    assert_eq!(
+        stdout_json(&still_empty)["post_logout_redirect_uris"],
+        json!([])
+    );
 }
 
 #[tokio::test]

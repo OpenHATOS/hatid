@@ -177,10 +177,10 @@ Service accounts and interactive consent are not part of these commands. The con
 An administrator registers the OAuth applications that sign in through hatid with `hatid app`. hatid generates each application's client ID, and the ID is the only way to name an application. The name is a label, so two applications may share one.
 
 ```sh
-hatid app add <name> [--type confidential|public] --redirect <URI> [--redirect <URI>]... [--grant <GRANT>]... [--scope <SCOPE>]... [--require-consent]
+hatid app add <name> [--type confidential|public] --redirect <URI> [--redirect <URI>]... [--grant <GRANT>]... [--scope <SCOPE>]... [--require-consent] [--post-logout-redirect <URI>]...
 hatid app list
 hatid app show <client ID>
-hatid app update <client ID> [--name <NAME>] [--redirect <URI>]... [--grant <GRANT>]... [--scope <SCOPE>]... [--skip-consent | --require-consent]
+hatid app update <client ID> [--name <NAME>] [--redirect <URI>]... [--grant <GRANT>]... [--scope <SCOPE>]... [--skip-consent | --require-consent] [--post-logout-redirect <URI>]... | --clear-post-logout-redirects]
 hatid app delete <client ID>
 hatid app rotate-secret <client ID>
 ```
@@ -211,6 +211,12 @@ Each `--redirect` is one exact URI, and a repeated flag adds another. At least o
 - `http` is accepted only for the loopback hosts `127.0.0.1` and `[::1]`, and only as a numeric address. `localhost` and other spellings are refused.
 - A loopback registration without a port, such as `http://127.0.0.1/callback`, accepts any port at sign-in. A registration with a port accepts only that port.
 - A fragment, user information (`user@`), a wildcard, port 0, a space or a control character, an empty or duplicate entry, and any other scheme are refused.
+
+### Post-logout redirect URIs
+
+`--post-logout-redirect` registers the URIs that the browser may be sent back to after logout. Repeat the flag for each one. The rules are the same as for `--redirect`, and the matching is exact: a registered URI matches only as written, with no port wildcard and no loopback port matching. The list is separate from the sign-in redirects, so a sign-in redirect is never a post-logout target by accident. An application registered without the flag has no post-logout URI, so it cannot redirect after logout until one is configured.
+
+When `update` names `--post-logout-redirect`, the list replaces the whole list, as with `--redirect`. `--clear-post-logout-redirects` removes every entry and cannot be combined with `--post-logout-redirect`. An update that names neither flag keeps the list. `hatid app show` prints the list under `Post-logout redirect URIs:`, and `hatid app list` shows it in its own column. The built-in `hatid-cli` has none.
 
 ### Grants and scopes
 
@@ -246,6 +252,30 @@ Authorization codes and refresh tokens are opaque, and the server checks them ag
 Access tokens are signed JWTs. The server's own admin API and user info endpoint check an access token against the database on each call. The subject must exist and be enabled, and the token's access generation must equal the user's current one. The admin API also requires the `hatid:admin` scope and current `hatid-admins` membership. So a deleted or disabled user's access token is refused there at once, and so is an administrator's token after the administrator leaves `hatid-admins`. Changing or deleting an application does not revoke its access tokens at these endpoints, and neither does rotating its secret. The admin API and the user info response follow current group membership, not the membership at the time of issue.
 
 An ID token is checked only offline, by signature and expiry, and keeps its claims until it expires. A relying party that verifies an access or ID token itself keeps accepting it until its 10-minute expiry. Revoking such tokens before they expire is tracked in issue #16.
+
+## Ending browser sessions
+
+An administrator lists and ends a user's browser sessions with `hatid session`. Each command names the user the way `hatid user show` does: a username or user ID as a positional argument, or with `--username <name>` or `--id <user ID>`. A positional argument that is one user's username and another user's ID is refused as ambiguous.
+
+```sh
+hatid session list <username or user ID>
+hatid session revoke <username or user ID> <session ID>
+hatid session revoke --username <name> <session ID>
+hatid session revoke --id <user ID> <session ID>
+hatid session revoke-all <username or user ID>
+```
+
+`list` shows the sessions that are not ended, with each public session ID, when it began and ends, and its status. `active` means the session is unexpired. `expired (linked grant remains live)` means it has expired but still holds an authorization code or refresh token that has not been used up or ended. An ended session is not listed. With `--username` or `--id`, `revoke` takes the session ID as its only argument.
+
+`revoke` ends one session with its unused codes and its current refresh tokens. Ending a session that has already ended changes nothing, and the output says so. `revoke-all` ends every session of the user, spends the unused codes and revokes the refresh tokens. A user who has no live session still counts as a success. The last usable administrator may be ended this way.
+
+Token policy after a revoke:
+
+- Access tokens issued before the call are refused by the admin API and by the user info endpoint, at once. This includes the stored sign-in of an administrator who revokes their own sessions, whose next command exits 1 with the 401 refusal. Sign in again to continue.
+- An access token that a relying party verifies offline by signature and expiry stays valid until it expires, as described under lifetimes of tokens.
+- A fresh sign-in works after a revoke, so the user can sign in again at once.
+
+Every session command accepts `--json` before `session`. The JSON for `list` is the session list, with keys `id`, `created_at`, `expires_at`, `active` and `current`. No cookie value, token or hash is printed.
 
 ## Managing passkeys on the account page
 

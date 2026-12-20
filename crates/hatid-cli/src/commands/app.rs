@@ -43,6 +43,7 @@ pub fn new_request(
     grant_types: Vec<String>,
     scopes: Vec<String>,
     require_consent: bool,
+    post_logout_redirect_uris: Vec<String>,
 ) -> CreateClientRequest {
     CreateClientRequest {
         name,
@@ -51,7 +52,19 @@ pub fn new_request(
         grant_types: (!grant_types.is_empty()).then_some(grant_types),
         scopes: (!scopes.is_empty()).then_some(scopes),
         skip_consent: !require_consent,
-        post_logout_redirect_uris: None,
+        post_logout_redirect_uris: (!post_logout_redirect_uris.is_empty())
+            .then_some(post_logout_redirect_uris),
+    }
+}
+
+/// The post-logout list a `--post-logout-redirect` or `--clear-post-logout-redirects` flag names. A repeated flag
+/// replaces the whole list, and the clear flag sends an explicit empty list. Neither keeps the stored list.
+#[must_use]
+pub fn post_logout_change(uris: Vec<String>, clear: bool) -> Option<Vec<String>> {
+    if clear {
+        Some(Vec::new())
+    } else {
+        (!uris.is_empty()).then_some(uris)
     }
 }
 
@@ -65,6 +78,7 @@ pub fn update_request(
     scopes: Vec<String>,
     skip_consent: bool,
     require_consent: bool,
+    post_logout_redirect_uris: Option<Vec<String>>,
 ) -> UpdateClientRequest {
     UpdateClientRequest {
         name,
@@ -73,7 +87,7 @@ pub fn update_request(
         grant_types: (!grant_types.is_empty()).then_some(grant_types),
         scopes: (!scopes.is_empty()).then_some(scopes),
         skip_consent: consent_flag(skip_consent, require_consent),
-        post_logout_redirect_uris: None,
+        post_logout_redirect_uris,
     }
 }
 
@@ -179,6 +193,17 @@ pub fn render_client(client: &Client) -> String {
             .iter()
             .map(|uri| format!("  {}", escape_control(uri))),
     );
+    if client.post_logout_redirect_uris.is_empty() {
+        lines.push("Post-logout redirect URIs: none".to_owned());
+    } else {
+        lines.push("Post-logout redirect URIs:".to_owned());
+        lines.extend(
+            client
+                .post_logout_redirect_uris
+                .iter()
+                .map(|uri| format!("  {}", escape_control(uri))),
+        );
+    }
     lines.push(format!("Grant types: {}", joined(&client.grant_types)));
     lines.push(format!("Scopes: {}", joined(&client.scopes)));
     lines.push(if client.skip_consent {
@@ -223,6 +248,7 @@ pub fn render_clients(clients: &[Client]) -> String {
         "name",
         "type",
         "redirect URIs",
+        "post-logout redirect URIs",
         "grant types",
         "scopes",
         "skip consent",
@@ -242,6 +268,7 @@ pub fn render_clients(clients: &[Client]) -> String {
             name.as_str(),
             client.client_type.as_str(),
             redirects.as_str(),
+            joined(&client.post_logout_redirect_uris).as_str(),
             joined(&client.grant_types).as_str(),
             joined(&client.scopes).as_str(),
             skip,
@@ -277,6 +304,31 @@ mod tests {
     }
 
     #[test]
+    fn post_logout_flags_map_to_a_change_only_when_they_name_one() {
+        assert_eq!(
+            post_logout_change(Vec::new(), false),
+            None,
+            "no flag keeps it"
+        );
+        assert_eq!(
+            post_logout_change(vec!["https://app.example.test/bye".to_owned()], false),
+            Some(vec!["https://app.example.test/bye".to_owned()]),
+            "a repeated flag replaces the whole list"
+        );
+        assert_eq!(
+            post_logout_change(Vec::new(), true),
+            Some(Vec::new()),
+            "the clear flag sends an explicit empty list"
+        );
+    }
+
+    #[test]
+    fn an_application_with_no_post_logout_uri_says_none() {
+        let text = render_client(&client("Notes", "public", true));
+        assert!(text.contains("Post-logout redirect URIs: none"), "{text}");
+    }
+
+    #[test]
     fn consent_flags_map_to_the_stored_setting() {
         assert_eq!(consent_flag(false, false), None, "neither flag keeps it");
         assert_eq!(consent_flag(true, false), Some(true));
@@ -292,8 +344,13 @@ mod tests {
             Vec::new(),
             Vec::new(),
             false,
+            Vec::new(),
         );
         assert!(request.skip_consent, "first-party default");
+        assert_eq!(
+            request.post_logout_redirect_uris, None,
+            "omitted means none"
+        );
         assert_eq!(request.grant_types, None);
         assert_eq!(request.scopes, None);
 
@@ -304,8 +361,13 @@ mod tests {
             vec!["authorization_code".to_owned()],
             vec!["openid".to_owned()],
             true,
+            vec!["https://app.example.test/bye".to_owned()],
         );
         assert!(!strict.skip_consent);
+        assert_eq!(
+            strict.post_logout_redirect_uris,
+            Some(vec!["https://app.example.test/bye".to_owned()])
+        );
         assert_eq!(
             strict.grant_types,
             Some(vec!["authorization_code".to_owned()])
@@ -322,6 +384,7 @@ mod tests {
             Vec::new(),
             false,
             false,
+            None,
         );
         assert_eq!(
             serde_json::to_value(&only_name).expect("JSON"),
@@ -335,8 +398,10 @@ mod tests {
             vec!["openid".to_owned()],
             false,
             true,
+            Some(Vec::new()),
         );
         assert_eq!(lists.name, None);
+        assert_eq!(lists.post_logout_redirect_uris, Some(Vec::new()));
         assert_eq!(
             lists.redirect_uris,
             Some(vec!["https://app.example.test/cb".to_owned()])
