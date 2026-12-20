@@ -320,6 +320,7 @@ async fn authorization_code(
     };
 
     let user = load_user(state, &row.user_id).await?;
+    let family = Uuid::new_v4().to_string();
     let issued = build_tokens(
         state,
         client,
@@ -327,6 +328,7 @@ async fn authorization_code(
         &row.scope,
         row.nonce.as_deref(),
         row.auth_time,
+        &family,
     )
     .await?;
     let binding = CodeBinding {
@@ -353,7 +355,8 @@ async fn authorization_code(
 
 /// `grant_type=refresh_token`. The token is looked up and checked first, with nothing revoked. The
 /// new tokens are built, and the old token is revoked in the same store call that stores the
-/// successor and the audit event. The `scope` parameter is ignored: a refresh keeps the granted scope.
+/// successor and the audit event. A rotated token presented again is a replay, and the store revokes
+/// its family. The `scope` parameter is ignored: a refresh keeps the granted scope.
 async fn refresh_token(
     state: &AppState,
     client: &ClientRow,
@@ -366,18 +369,39 @@ async fn refresh_token(
         .ok_or_else(|| Failure::invalid_request("refresh_token is required"))?;
     let hash = SecretHash::of(presented);
 
-    let row = state
+    let Some(row) = state
         .store
         .peek_refresh_token(&state.tenant.id, &hash)
         .await
         .map_err(Failure::server)?
-        .ok_or_else(Failure::invalid_grant)?;
+    else {
+        // Not current. A token already rotated away and presented again is a replay: the store
+        // revokes its whole family and audits it. Every other unusable token changes nothing.
+        let revoked = state
+            .store
+            .replay_refresh_token(&state.tenant.id, &hash, &client.id)
+            .await
+            .map_err(Failure::server)?;
+        if revoked {
+            tracing::warn!("a rotated refresh token was presented again; its family was revoked");
+        }
+        return Err(Failure::invalid_grant());
+    };
     if row.client_id != client.id {
         return Err(Failure::invalid_grant());
     }
 
     let user = load_user(state, &row.user_id).await?;
-    let issued = build_tokens(state, client, &user, &row.scope, None, row.auth_time).await?;
+    let issued = build_tokens(
+        state,
+        client,
+        &user,
+        &row.scope,
+        None,
+        row.auth_time,
+        &row.family_id,
+    )
+    .await?;
     let rotated = state
         .store
         .rotate_refresh_token(
@@ -390,7 +414,10 @@ async fn refresh_token(
         .await
         .map_err(Failure::server)?;
     if rotated.is_none() {
-        // Another request rotated the token first, or it was revoked meanwhile. No tokens are sent.
+        // Another request rotated the presented token first. The store then treats this presentation
+        // as a replay and revokes the whole family, including the successor the winning request
+        // stored; it does the same for a rotated token that is presented again later. A token revoked
+        // some other way is not a replay and leaves the family alone. Either way no tokens are sent.
         return Err(Failure::invalid_grant());
     }
     Ok(issued.response)
@@ -432,6 +459,7 @@ async fn build_tokens(
     scope: &str,
     nonce: Option<&str>,
     auth_time: OffsetDateTime,
+    family: &str,
 ) -> Result<Issued, Failure> {
     let issued_at = now();
     let issuer = state.config.issuer_str();
@@ -486,6 +514,7 @@ async fn build_tokens(
             tenant_id: state.tenant.id.clone(),
             client_id: client.id.clone(),
             user_id: user.id.clone(),
+            family_id: family.to_owned(),
             scope: scope.to_owned(),
             auth_time,
             expires_at: issued_at + REFRESH_TOKEN_TTL,

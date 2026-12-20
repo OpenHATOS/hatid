@@ -1,8 +1,13 @@
 //! The state lock: one advisory lock over the `hatid` configuration directory, taken by every
 //! process while it reads or writes the stored sign-in or the configuration.
 //!
-//! Hold it only for those file operations, never across a network call. It is a lock on an open
-//! file, so the operating system releases it when the process exits, even after a crash.
+//! Hold it for local file and keyring operations only. The one exception is the sign-in refresh in
+//! `commands::current_sign_in`, which holds it across the token request, so two processes can never
+//! present the same refresh token. That request is bounded by the HTTP timeout (30 s). Any new caller
+//! that holds the lock across a network call must be justified the same way.
+//!
+//! It is a lock on an open file, so the operating system releases it when the process exits, even
+//! after a crash.
 
 use std::fs::{self, File, OpenOptions};
 use std::io;

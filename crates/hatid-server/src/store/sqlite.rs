@@ -237,6 +237,7 @@ fn refresh_token_from_row(row: &SqliteRow) -> Result<RefreshTokenRow, sqlx::Erro
         tenant_id: TenantId(col_uuid(row, "tenant_id")?),
         client_id: row.try_get("client_id")?,
         user_id: UserId(col_uuid(row, "user_id")?),
+        family_id: row.try_get("family_id")?,
         scope: row.try_get("scope")?,
         auth_time: col_ts(row, "auth_time")?,
         expires_at: col_ts(row, "expires_at")?,
@@ -431,13 +432,14 @@ async fn insert_refresh_tx(
     token: &RefreshTokenRow,
 ) -> Result<(), StoreError> {
     sqlx::query(
-        "INSERT INTO refresh_tokens (token_hash, tenant_id, client_id, user_id, scope, \
-         auth_time, expires_at, revoked_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        "INSERT INTO refresh_tokens (token_hash, tenant_id, client_id, user_id, family_id, scope, \
+         auth_time, expires_at, revoked_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
     )
     .bind(token.token_hash.as_str())
     .bind(token.tenant_id.0.to_string())
     .bind(&token.client_id)
     .bind(token.user_id.0.to_string())
+    .bind(&token.family_id)
     .bind(&token.scope)
     .bind(encode_ts(token.auth_time))
     .bind(encode_ts(token.expires_at))
@@ -445,6 +447,61 @@ async fn insert_refresh_tx(
     .execute(&mut **tx)
     .await?;
     Ok(())
+}
+
+/// Handles a replay inside the caller's write transaction. If the token `token_hash` was rotated
+/// away, was issued to `client_id`, and has not expired, every current token of its family that
+/// belongs to the same tenant, client and user is revoked, and a `token.reuse_detected` event is
+/// appended. Returns whether that happened. Any other token changes nothing.
+///
+/// The family's scope is part of the predicate, so a family name that appears under another client,
+/// user or tenant is never touched. An empty family name revokes nothing.
+async fn revoke_replayed_family_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tenant: &str,
+    token_hash: &SecretHash,
+    client_id: &str,
+    at: OffsetDateTime,
+) -> Result<bool, StoreError> {
+    let row = sqlx::query(
+        "SELECT family_id, user_id, client_id, rotated_at, expires_at FROM refresh_tokens \
+         WHERE tenant_id = ?1 AND token_hash = ?2",
+    )
+    .bind(tenant)
+    .bind(token_hash.as_str())
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some(row) = row else {
+        return Ok(false);
+    };
+    let family: String = row.try_get("family_id")?;
+    let user: String = row.try_get("user_id")?;
+    let owner: String = row.try_get("client_id")?;
+    let rotated: Option<String> = row.try_get("rotated_at")?;
+    let expires_at = col_ts(&row, "expires_at")?;
+    if owner != client_id || rotated.is_none() || family.is_empty() || expires_at <= at {
+        return Ok(false);
+    }
+    let at_text = encode_ts(at);
+    let revoked = sqlx::query(
+        "UPDATE refresh_tokens SET revoked_at = ?1 WHERE tenant_id = ?2 AND client_id = ?3 \
+         AND user_id = ?4 AND family_id = ?5 AND revoked_at IS NULL",
+    )
+    .bind(&at_text)
+    .bind(tenant)
+    .bind(client_id)
+    .bind(&user)
+    .bind(&family)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+    let audit = AuditEvent {
+        actor: Some(UserId(decode_uuid(&user)?)),
+        action: "token.reuse_detected".to_owned(),
+        detail: serde_json::json!({ "client_id": client_id, "revoked": revoked }),
+    };
+    audit_tx(tx, tenant, &audit, &at_text).await?;
+    Ok(true)
 }
 
 /// Appends an audit event inside a transaction.
@@ -1036,13 +1093,14 @@ impl Store for SqliteStore {
 
     async fn create_refresh_token(&self, token: RefreshTokenRow) -> Result<(), StoreError> {
         sqlx::query(
-            "INSERT INTO refresh_tokens (token_hash, tenant_id, client_id, user_id, scope, \
-             auth_time, expires_at, revoked_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO refresh_tokens (token_hash, tenant_id, client_id, user_id, family_id, scope, \
+             auth_time, expires_at, revoked_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         )
         .bind(token.token_hash.as_str())
         .bind(token.tenant_id.0.to_string())
         .bind(token.client_id)
         .bind(token.user_id.0.to_string())
+        .bind(token.family_id)
         .bind(token.scope)
         .bind(encode_ts(token.auth_time))
         .bind(encode_ts(token.expires_at))
@@ -1060,7 +1118,8 @@ impl Store for SqliteStore {
         let row = sqlx::query(
             "UPDATE refresh_tokens SET revoked_at = ?1 WHERE tenant_id = ?2 AND token_hash = ?3 \
              AND revoked_at IS NULL AND expires_at > ?1 \
-             RETURNING token_hash, tenant_id, client_id, user_id, scope, auth_time, expires_at, \
+             RETURNING token_hash, tenant_id, client_id, user_id, family_id, scope, auth_time, \
+             expires_at, \
              revoked_at",
         )
         .bind(encode_ts(now()))
@@ -1098,10 +1157,12 @@ impl Store for SqliteStore {
         audit: AuditEvent,
     ) -> Result<Option<AuthCodeRow>, StoreError> {
         let tenant_text = tenant.0.to_string();
-        let at = encode_ts(now());
-
-        // Every write runs on this transaction. Returning early drops it, which rolls back.
-        let mut tx = self.pool.begin().await?;
+        // The write lock is taken before the clock is read. The expiry in the statement is therefore
+        // checked at the moment the code is spent, not at the moment the request arrived.
+        let mut conn = self.pool.acquire().await?;
+        let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
+        let at = now();
+        let at_text = encode_ts(at);
         let row = sqlx::query(
             "UPDATE auth_codes SET used_at = ?1 WHERE tenant_id = ?2 AND code_hash = ?3 \
              AND used_at IS NULL AND expires_at > ?1 AND client_id = ?4 AND redirect_uri = ?5 \
@@ -1109,7 +1170,7 @@ impl Store for SqliteStore {
              RETURNING code_hash, tenant_id, client_id, user_id, redirect_uri, scope, nonce, \
              code_challenge, auth_time, expires_at, used_at",
         )
-        .bind(&at)
+        .bind(&at_text)
         .bind(&tenant_text)
         .bind(code_hash.as_str())
         .bind(binding.client_id)
@@ -1122,14 +1183,14 @@ impl Store for SqliteStore {
         };
         let code = auth_code_from_row(&row)?;
         if let Some(successor) = &successor {
-            if !continues_code(&code, successor, now()) {
+            if !continues_code(&code, successor, at) {
                 // Rolling back spends nothing: the code stays redeemable and no successor is stored.
                 tx.rollback().await?;
                 return Ok(None);
             }
             insert_refresh_tx(&mut tx, successor).await?;
         }
-        audit_tx(&mut tx, &tenant_text, &audit, &at).await?;
+        audit_tx(&mut tx, &tenant_text, &audit, &at_text).await?;
         tx.commit().await?;
         Ok(Some(code))
     }
@@ -1140,7 +1201,8 @@ impl Store for SqliteStore {
         token_hash: &SecretHash,
     ) -> Result<Option<RefreshTokenRow>, StoreError> {
         let row = sqlx::query(
-            "SELECT token_hash, tenant_id, client_id, user_id, scope, auth_time, expires_at, \
+            "SELECT token_hash, tenant_id, client_id, user_id, family_id, scope, auth_time, \
+             expires_at, \
              revoked_at FROM refresh_tokens \
              WHERE tenant_id = ?1 AND token_hash = ?2 AND revoked_at IS NULL AND expires_at > ?3",
         )
@@ -1161,37 +1223,66 @@ impl Store for SqliteStore {
         audit: AuditEvent,
     ) -> Result<Option<RefreshTokenRow>, StoreError> {
         let tenant_text = tenant.0.to_string();
-        let at = encode_ts(now());
-
-        // Every write runs on this transaction. Returning early drops it, which rolls back.
-        let mut tx = self.pool.begin().await?;
+        // BEGIN IMMEDIATE takes the write lock before anything is read. A rotation and a replay of the
+        // same family therefore run one after the other, and each sees the other's committed rows.
+        let mut conn = self.pool.acquire().await?;
+        let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
+        let at = now();
+        let at_text = encode_ts(at);
         let row = sqlx::query(
-            "UPDATE refresh_tokens SET revoked_at = ?1 WHERE tenant_id = ?2 AND token_hash = ?3 \
-             AND revoked_at IS NULL AND expires_at > ?1 AND client_id = ?4 \
-             RETURNING token_hash, tenant_id, client_id, user_id, scope, auth_time, expires_at, \
-             revoked_at",
+            "UPDATE refresh_tokens SET revoked_at = ?1, rotated_at = ?1 WHERE tenant_id = ?2 \
+             AND token_hash = ?3 AND revoked_at IS NULL AND expires_at > ?1 AND client_id = ?4 \
+             RETURNING token_hash, tenant_id, client_id, user_id, family_id, scope, auth_time, \
+             expires_at, revoked_at",
         )
-        .bind(&at)
+        .bind(&at_text)
         .bind(&tenant_text)
         .bind(token_hash.as_str())
         .bind(client_id)
         .fetch_optional(&mut *tx)
         .await?;
         let Some(row) = row else {
+            // Not current. A token already rotated away and presented again is a replay: its family's
+            // current tokens are revoked in this same transaction. Anything else spends nothing.
+            if revoke_replayed_family_tx(&mut tx, &tenant_text, token_hash, client_id, at).await? {
+                tx.commit().await?;
+            } else {
+                tx.rollback().await?;
+            }
             return Ok(None);
         };
         let rotated = refresh_token_from_row(&row)?;
         if let Some(successor) = &successor {
-            if !continues(&rotated, successor, now()) {
+            if !continues(&rotated, successor, at) {
                 // Rolling back revokes nothing: the old token stays usable and no successor is stored.
                 tx.rollback().await?;
                 return Ok(None);
             }
             insert_refresh_tx(&mut tx, successor).await?;
         }
-        audit_tx(&mut tx, &tenant_text, &audit, &at).await?;
+        audit_tx(&mut tx, &tenant_text, &audit, &at_text).await?;
         tx.commit().await?;
         Ok(Some(rotated))
+    }
+
+    async fn replay_refresh_token(
+        &self,
+        tenant: &TenantId,
+        token_hash: &SecretHash,
+        client_id: &str,
+    ) -> Result<bool, StoreError> {
+        let tenant_text = tenant.0.to_string();
+        let mut conn = self.pool.acquire().await?;
+        let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
+        let at = now();
+        let revoked =
+            revoke_replayed_family_tx(&mut tx, &tenant_text, token_hash, client_id, at).await?;
+        if revoked {
+            tx.commit().await?;
+        } else {
+            tx.rollback().await?;
+        }
+        Ok(revoked)
     }
 
     async fn add_signing_key(&self, key: SigningKeyRow) -> Result<(), StoreError> {
@@ -1653,6 +1744,336 @@ mod tests {
                     .expect("every concurrent first start succeeds");
             }
             assert_eq!(applied_rows(&url).await, all_applied());
+        }
+    }
+}
+
+#[cfg(test)]
+mod refresh_family_tests {
+    use std::time::Duration as StdDuration;
+
+    use serde_json::json;
+    use time::Duration;
+    use uuid::Uuid;
+
+    use super::*;
+    use crate::store::hash_secret;
+
+    const REDIRECT: &str = "http://127.0.0.1/callback";
+
+    fn file_url(dir: &std::path::Path) -> String {
+        format!("sqlite://{}?mode=rwc", dir.join("hatid.db").display())
+    }
+
+    fn new_user(username: &str) -> NewUser {
+        NewUser {
+            username: username.to_owned(),
+            email: None,
+            email_verified: false,
+            display_name: None,
+        }
+    }
+
+    fn client(id: &str) -> ClientRow {
+        ClientRow {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            client_type: "public".to_owned(),
+            secret_hash: None,
+            redirect_uris_json: "[]".to_owned(),
+            grant_types_json: "[]".to_owned(),
+            scopes_json: "[]".to_owned(),
+            skip_consent: false,
+        }
+    }
+
+    /// A code that expires one second after it is issued, and the lock holder that makes the
+    /// redemption wait past that moment. A redemption computed its clock before it waited, so it must
+    /// check the expiry again once it holds the write lock.
+    #[tokio::test]
+    async fn code_expiry_is_rechecked_after_waiting_for_the_write_lock() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let url = file_url(dir.path());
+        let store = std::sync::Arc::new(SqliteStore::open(&url).await.expect("open"));
+        let tenant = store
+            .create_tenant("default", "https://issuer.example")
+            .await
+            .expect("tenant");
+        let user = store
+            .create_user(&tenant.id, new_user("alice"))
+            .await
+            .expect("user");
+        store
+            .upsert_client(&tenant.id, client("hatid-cli"))
+            .await
+            .expect("client");
+        let hash = hash_secret("code-expiring");
+        store
+            .create_auth_code(AuthCodeRow {
+                code_hash: hash.clone(),
+                tenant_id: tenant.id.clone(),
+                client_id: "hatid-cli".to_owned(),
+                user_id: user.id.clone(),
+                redirect_uri: REDIRECT.to_owned(),
+                scope: "openid".to_owned(),
+                nonce: None,
+                code_challenge: None,
+                auth_time: now(),
+                expires_at: now() + Duration::seconds(1),
+                used_at: None,
+            })
+            .await
+            .expect("create code");
+
+        // Another connection holds the write lock, so the redemption waits behind it.
+        let holder_pool = SqlitePoolOptions::new()
+            .connect(&url)
+            .await
+            .expect("holder");
+        let mut holder = holder_pool.acquire().await.expect("acquire");
+        let tx = holder
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .expect("take the write lock");
+
+        let redeem_task = {
+            let store = store.clone();
+            let tenant_id = tenant.id.clone();
+            let user_id = user.id.clone();
+            let hash = hash.clone();
+            tokio::spawn(async move {
+                store
+                    .redeem_auth_code(
+                        &tenant_id,
+                        &hash,
+                        CodeBinding {
+                            client_id: "hatid-cli",
+                            redirect_uri: REDIRECT,
+                            challenge: None,
+                        },
+                        None,
+                        AuditEvent {
+                            actor: Some(user_id),
+                            action: "token.issued".to_owned(),
+                            detail: json!({ "client_id": "hatid-cli" }),
+                        },
+                    )
+                    .await
+            })
+        };
+        tokio::time::sleep(StdDuration::from_millis(1_500)).await;
+        tx.commit().await.expect("release the write lock");
+
+        let outcome = redeem_task.await.expect("join").expect("redeem");
+        assert!(
+            outcome.is_none(),
+            "a code that expired while the redemption waited for the lock is not spent"
+        );
+        let spent_at: Option<String> =
+            sqlx::query_scalar("SELECT used_at FROM auth_codes WHERE code_hash = ?1")
+                .bind(hash.as_str())
+                .fetch_one(&store.pool)
+                .await
+                .expect("read the code");
+        assert!(spent_at.is_none(), "the refused code is not marked used");
+    }
+
+    /// Rows from before the migration get families by their exact tuple. Two different tuples that
+    /// would collide if the columns were joined with a separator stay in different families, and a
+    /// replay of a legacy rotated token reaches its legacy sibling and nothing else.
+    /// Seeds a version 3 database with one tenant, one user, three clients and the legacy rows the
+    /// family backfill has to group.
+    async fn seed_legacy_rows(pool: &SqlitePool, tenant_uuid: Uuid, user_uuid: Uuid) {
+        let at = "2026-01-01T00:00:00.000000000Z";
+        sqlx::query("INSERT INTO tenants (id, slug, issuer, issuer_locked, created_at) VALUES (?1, 'default', 'https://issuer.example', 0, ?2)")
+        .bind(tenant_uuid.to_string())
+        .bind(at)
+        .execute(pool)
+        .await
+        .expect("tenant");
+        sqlx::query(
+            "INSERT INTO principals (id, tenant_id, kind, created_at) VALUES (?1, ?2, 'user', ?3)",
+        )
+        .bind(user_uuid.to_string())
+        .bind(tenant_uuid.to_string())
+        .bind(at)
+        .execute(pool)
+        .await
+        .expect("principal");
+        sqlx::query("INSERT INTO users (id, tenant_id, username, email_verified, created_at) VALUES (?1, ?2, 'alice', 0, ?3)")
+        .bind(user_uuid.to_string())
+        .bind(tenant_uuid.to_string())
+        .bind(at)
+        .execute(pool)
+        .await
+        .expect("user");
+        for client_id in ["hatid-cli", "c", "c:x"] {
+            sqlx::query("INSERT INTO clients (id, tenant_id, name, client_type, secret_hash, redirect_uris_json, grant_types_json, scopes_json, skip_consent) VALUES (?1, ?2, ?1, 'public', NULL, '[]', '[]', '[]', 0)")
+            .bind(client_id)
+            .bind(tenant_uuid.to_string())
+            .execute(pool)
+            .await
+            .expect("client");
+        }
+        // (raw token, client, scope, rotated away?)
+        let rows = [
+            ("legacy-1", "hatid-cli", "openid offline_access", true),
+            ("legacy-2", "hatid-cli", "openid offline_access", false),
+            ("legacy-3", "hatid-cli", "openid", false),
+            ("legacy-5", "c", "x:y", false),
+            ("legacy-6", "c:x", "y", false),
+        ];
+        for (raw, client_id, scope, rotated) in rows {
+            sqlx::query("INSERT INTO refresh_tokens (token_hash, tenant_id, client_id, user_id, scope, auth_time, expires_at, revoked_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, '2099-01-01T00:00:00.000000000Z', ?7)")
+            .bind(hash_secret(raw).as_str())
+            .bind(tenant_uuid.to_string())
+            .bind(client_id)
+            .bind(user_uuid.to_string())
+            .bind(scope)
+            .bind(at)
+            .bind(rotated.then_some("2026-02-01T00:00:00.000000000Z"))
+            .execute(pool)
+            .await
+            .expect("legacy refresh row");
+        }
+    }
+
+    /// A binary from before `family_id` inserts refresh rows without it. On a migrated database that
+    /// insert must fail and store nothing, and so must an update that blanks a family.
+    #[tokio::test]
+    async fn an_old_writer_cannot_store_a_refresh_row_without_a_family() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let url = file_url(dir.path());
+        let tenant_uuid = Uuid::new_v4();
+        let user_uuid = Uuid::new_v4();
+        {
+            let pool = SqlitePoolOptions::new()
+                .connect(&url)
+                .await
+                .expect("connect");
+            migrator()
+                .run_to(3, &pool)
+                .await
+                .expect("migrate to version 3");
+            seed_legacy_rows(&pool, tenant_uuid, user_uuid).await;
+            pool.close().await;
+        }
+        let store = SqliteStore::open(&url).await.expect("migrate to version 4");
+
+        // The column list an old binary uses: no family_id and no rotated_at.
+        let inserted = sqlx::query(
+            "INSERT INTO refresh_tokens (token_hash, tenant_id, client_id, user_id, scope, \
+             auth_time, expires_at, revoked_at) VALUES ('old-writer', ?1, 'hatid-cli', ?2, \
+             'openid', '2026-01-01T00:00:00.000000000Z', '2099-01-01T00:00:00.000000000Z', NULL)",
+        )
+        .bind(tenant_uuid.to_string())
+        .bind(user_uuid.to_string())
+        .execute(&store.pool)
+        .await;
+        let err = inserted.expect_err("an old writer's insert must be rejected");
+        assert!(err.to_string().contains("family_id"), "{err}");
+        let stored: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM refresh_tokens WHERE token_hash = 'old-writer'",
+        )
+        .fetch_one(&store.pool)
+        .await
+        .expect("count the old writer's row");
+        assert_eq!(stored, 0, "the rejected insert persists nothing");
+
+        let blanked = sqlx::query("UPDATE refresh_tokens SET family_id = '' WHERE token_hash = ?1")
+            .bind(hash_secret("legacy-1").as_str())
+            .execute(&store.pool)
+            .await;
+        let err = blanked.expect_err("a family cannot be blanked");
+        assert!(err.to_string().contains("family_id"), "{err}");
+        let family: String =
+            sqlx::query_scalar("SELECT family_id FROM refresh_tokens WHERE token_hash = ?1")
+                .bind(hash_secret("legacy-1").as_str())
+                .fetch_one(&store.pool)
+                .await
+                .expect("read the family");
+        assert!(family.starts_with("legacy:"), "{family}");
+    }
+
+    #[tokio::test]
+    async fn legacy_refresh_rows_are_grouped_by_their_exact_tuple() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let url = file_url(dir.path());
+        let tenant_uuid = Uuid::new_v4();
+        let user_uuid = Uuid::new_v4();
+        {
+            let pool = SqlitePoolOptions::new()
+                .connect(&url)
+                .await
+                .expect("connect");
+            migrator()
+                .run_to(3, &pool)
+                .await
+                .expect("migrate to version 3");
+            seed_legacy_rows(&pool, tenant_uuid, user_uuid).await;
+            pool.close().await;
+        }
+
+        let store = SqliteStore::open(&url).await.expect("migrate to version 4");
+        let family = |raw: &'static str| {
+            let pool = store.pool.clone();
+            async move {
+                sqlx::query_scalar::<_, String>(
+                    "SELECT family_id FROM refresh_tokens WHERE token_hash = ?1",
+                )
+                .bind(hash_secret(raw).as_str())
+                .fetch_one(&pool)
+                .await
+                .expect("family")
+            }
+        };
+        let one = family("legacy-1").await;
+        assert_eq!(
+            one,
+            family("legacy-2").await,
+            "a tuple's rows share a family"
+        );
+        assert!(one.starts_with("legacy:"), "{one}");
+        assert_ne!(
+            one,
+            family("legacy-3").await,
+            "a different scope is another family"
+        );
+        assert_ne!(
+            family("legacy-5").await,
+            family("legacy-6").await,
+            "tuples that collide when joined with a separator stay apart"
+        );
+
+        let rotated_at: Option<String> =
+            sqlx::query_scalar("SELECT rotated_at FROM refresh_tokens WHERE token_hash = ?1")
+                .bind(hash_secret("legacy-1").as_str())
+                .fetch_one(&store.pool)
+                .await
+                .expect("rotated_at");
+        assert!(
+            rotated_at.is_some(),
+            "a legacy revoked row is marked rotated"
+        );
+
+        let tenant = TenantId(tenant_uuid);
+        let revoked = store
+            .replay_refresh_token(&tenant, &hash_secret("legacy-1"), "hatid-cli")
+            .await
+            .expect("replay the legacy token");
+        assert!(revoked, "the replayed legacy token revokes its family");
+        for (raw, current) in [
+            ("legacy-2", false),
+            ("legacy-3", true),
+            ("legacy-5", true),
+            ("legacy-6", true),
+        ] {
+            let found = store
+                .peek_refresh_token(&tenant, &hash_secret(raw))
+                .await
+                .expect("peek")
+                .is_some();
+            assert_eq!(found, current, "{raw}");
         }
     }
 }

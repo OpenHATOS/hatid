@@ -522,6 +522,7 @@ async fn refresh_rotates(backend: Backend) {
     assert_eq!(reused.status, StatusCode::BAD_REQUEST);
     assert_eq!(reused.body["error"], "invalid_grant");
 
+    // The replay of a rotated token revoked the whole family, so the current successor is dead too.
     let chained = post_form(
         &server,
         "/token",
@@ -533,7 +534,83 @@ async fn refresh_rotates(backend: Backend) {
         ],
     )
     .await;
-    assert_eq!(chained.status, StatusCode::OK, "{}", chained.body);
+    assert_eq!(chained.status, StatusCode::BAD_REQUEST, "{}", chained.body);
+    assert_eq!(chained.body["error"], "invalid_grant");
+}
+
+/// Replaying a rotated refresh token ends that sign-in's refresh chain, and leaves another sign-in of
+/// the same user and client refreshable.
+async fn refresh_replay_revokes_only_its_own_sign_in(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (admin, _passkey) = register_admin_with_passkey(&server, "alice").await;
+    let first = redeem(
+        &server,
+        &authorize_code(&server, &admin, VERIFIER).await,
+        VERIFIER,
+    )
+    .await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.body);
+    let second = redeem(
+        &server,
+        &authorize_code(&server, &admin, VERIFIER).await,
+        VERIFIER,
+    )
+    .await;
+    assert_eq!(second.status, StatusCode::OK, "{}", second.body);
+    let first_refresh = first.body["refresh_token"]
+        .as_str()
+        .expect("first refresh token")
+        .to_owned();
+    let second_refresh = second.body["refresh_token"]
+        .as_str()
+        .expect("second refresh token")
+        .to_owned();
+
+    let rotated = post_form(
+        &server,
+        "/token",
+        None,
+        &[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", first_refresh.as_str()),
+            ("client_id", CLI_CLIENT_ID),
+        ],
+    )
+    .await;
+    assert_eq!(rotated.status, StatusCode::OK, "{}", rotated.body);
+    let replayed = post_form(
+        &server,
+        "/token",
+        None,
+        &[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", first_refresh.as_str()),
+            ("client_id", CLI_CLIENT_ID),
+        ],
+    )
+    .await;
+    assert_eq!(replayed.status, StatusCode::BAD_REQUEST);
+    assert_eq!(replayed.body["error"], "invalid_grant");
+
+    let other_sign_in = post_form(
+        &server,
+        "/token",
+        None,
+        &[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", second_refresh.as_str()),
+            ("client_id", CLI_CLIENT_ID),
+        ],
+    )
+    .await;
+    assert_eq!(
+        other_sign_in.status,
+        StatusCode::OK,
+        "{}",
+        other_sign_in.body
+    );
 }
 
 /// Registers the confidential `grafana` client, which authenticates with the secret `s3cret`.
@@ -1568,6 +1645,7 @@ on_both_backends!(
     unauthenticated_authorize_redirects_to_signin,
     unknown_client_and_bad_redirect_get_html_errors,
     refresh_rotates,
+    refresh_replay_revokes_only_its_own_sign_in,
     confidential_client_authenticates_with_its_secret,
     admin_scope_is_dropped_for_non_admins,
     userinfo_requires_an_access_token,
