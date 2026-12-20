@@ -77,6 +77,10 @@ fn mode_of(path: &Path) -> u32 {
     fs::metadata(path).expect("metadata").permissions().mode() & 0o7777
 }
 
+fn set_mode(path: &Path, mode: u32) {
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("chmod");
+}
+
 /// The names of the entries in `dir`, sorted.
 fn names_in(dir: &Path) -> Vec<String> {
     let mut names: Vec<String> = fs::read_dir(dir)
@@ -406,6 +410,35 @@ fn an_unsyncable_parent_never_reports_a_durable_database() {
         fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).expect("chmod");
         block_on(store::connect(&url)).expect("opens once the parent can be synced");
         assert_eq!(mode_of(&parent.join("hatid.db")), 0o600);
+    });
+}
+
+/// An existing database under a parent that cannot be read (search only, mode `0300`) opens through the
+/// store as before. Nothing is published, and the file keeps its owner-only mode.
+#[test]
+fn existing_database_opens_under_a_search_only_parent() {
+    const CASE: &str = "existing_database_opens_under_a_search_only_parent";
+    for_each_umask(CASE, &["0777"], |dir| {
+        let parent = dir.join("parent");
+        fs::create_dir(&parent).expect("parent");
+        set_mode(&parent, 0o700);
+        let url = format!("sqlite://{}/hatid.db?mode=rwc", parent.display());
+        block_on(store::connect(&url)).expect("the database is created under a readable parent");
+        set_mode(&parent, 0o300);
+        if fs::File::open(&parent).is_ok() {
+            set_mode(&parent, 0o700);
+            eprintln!("skipped: the directory permission is not enforced (running as root)");
+            return;
+        }
+        let opened = block_on(store::connect(&url));
+        set_mode(&parent, 0o700);
+        opened.expect("the existing database opens under a search-only parent");
+        assert_eq!(mode_of(&parent.join("hatid.db")), 0o600);
+        let names = names_in(&parent);
+        assert!(
+            names.iter().all(|name| is_database_or_sidecar(name)),
+            "only the database and its sidecars are present: {names:?}"
+        );
     });
 }
 

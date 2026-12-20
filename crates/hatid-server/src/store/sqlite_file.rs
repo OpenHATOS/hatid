@@ -18,8 +18,19 @@
 //! - A name that already exists, as a file or as another entry, is left alone: its mode and contents
 //!   are never changed. A symbolic link that points at an existing file is followed as before. A
 //!   dangling symbolic link is refused: SQLite would create its target under the umask.
-//! - Every open that may create a file also syncs the directory of the file, and returns an error
-//!   if that fails. So a retry, or a racing creator, reports success only once the name is durable.
+//! - The directory of the file is durable before an open reports success. The policy depends on
+//!   whether the name already exists:
+//!   - A new name: the directory is opened, and the handle is held, before anything is created. If it
+//!     cannot be opened for reading (for example, mode `0300`, search only), the open fails and no
+//!     temporary file or entry is made, on every attempt and for every racing creator. After the new
+//!     name is published, the held handle is synced, and the open fails if that fails. A racing
+//!     creator that loses the link syncs the same way before it reports success, so it never reports
+//!     a name that is not yet durable.
+//!   - An existing name: this call publishes nothing. Its directory is synced when it can be opened for
+//!     reading, so the entry a racing or crashed creator left is made durable as well. A directory
+//!     that cannot be read is not an error for an existing file: the file is opened as before, and
+//!     nothing is claimed about how it was published. Any other error from the open or the sync is
+//!     returned. No mode is changed, neither the directory's nor the file's.
 //!
 //! Which names are handled follows SQLite's own rules for the name it is given:
 //!
@@ -72,7 +83,7 @@ const DANGLING: &str =
 const QUERY_REFUSED: &str = "a file: URI with query options cannot create a new database privately; use a plain path, or create the file first";
 const VFS_REFUSED: &str = "a vfs option cannot create a new database privately; use the default VFS, or create the file first";
 const URI_REFUSED: &str = "this file: URI cannot be checked for a private create; use a plain path";
-const MODE_REFUSED: &str = "this file: URI's mode options cannot be checked for a private create (an unknown value, mode=rwc with a memory or read-only outer mode, or a repeated mode); use a plain path with mode=rwc, or create the file first";
+const MODE_REFUSED: &str = "this file: URI's mode options cannot be checked for a private create (an unknown value, mode=rwc with a memory or read-only outer mode, or a repeated mode); use a plain path with mode=rwc";
 
 /// What the open does about the file, before `SQLx` opens it.
 enum Plan {
@@ -105,7 +116,8 @@ enum Plan {
 /// # Errors
 ///
 /// Returns [`sqlx::Error::Io`] if the file cannot be created, synced or published, or if its
-/// directory cannot be synced, and [`sqlx::Error::Configuration`] for a refused form. No error
+/// directory cannot be opened (for a new file) or synced, and [`sqlx::Error::Configuration`] for a
+/// refused form. No error
 /// names the path or the URL.
 pub(super) fn create_private(
     options: SqliteConnectOptions,
@@ -485,20 +497,33 @@ fn query_has_key(url: &url::Url, key: &str) -> bool {
     url.query_pairs().any(|(name, _)| name == key)
 }
 
-/// Makes `path` exist as a file this module can vouch for, then syncs its directory. An existing
-/// entry is not changed, and a dangling symbolic link is refused.
+/// Makes `path` exist as a file this module can vouch for, and makes its directory durable, as the
+/// module documentation describes. An existing entry is not changed, and a dangling symbolic link is
+/// refused.
 fn ensure(path: &Path) -> io::Result<()> {
+    let parent = parent_of(path);
     match fs::symlink_metadata(path) {
-        Ok(_) => {}
-        Err(err) if err.kind() == io::ErrorKind::NotFound => publish_new(path)?,
-        Err(err) => return Err(err),
+        Ok(_) => {
+            // The open must reach a real file. A dangling link would make SQLite create its target
+            // under the umask.
+            if !entry_resolves(path)? {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, DANGLING));
+            }
+            sync_existing_dir(parent)
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            // The directory is opened before anything is published, so a directory that cannot be
+            // opened fails here, with no temporary name or entry made. The handle is held until the
+            // new name has been synced. A racing creator that loses the link does the same below.
+            let dir = File::open(parent)?;
+            publish_new(path)?;
+            if !entry_resolves(path)? {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, DANGLING));
+            }
+            dir.sync_all()
+        }
+        Err(err) => Err(err),
     }
-    // Whether the entry was here already or a racing creator made it, the open must reach a real
-    // file. A dangling link would make SQLite create its target under the umask.
-    if !entry_resolves(path)? {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, DANGLING));
-    }
-    sync_dir(parent_of(path))
 }
 
 /// Whether `path` names an existing file, following symbolic links. A dangling link does not.
@@ -570,9 +595,15 @@ fn parent_of(path: &Path) -> &Path {
     }
 }
 
-/// Syncs a directory, so that a newly published name survives a crash.
-fn sync_dir(dir: &Path) -> io::Result<()> {
-    File::open(dir)?.sync_all()
+/// Syncs the directory of an entry that already exists, when the directory can be opened for reading.
+/// A search-only directory is not an error here: the existing file is opened as before, and nothing
+/// is claimed about how it came to exist. Any other error from the open or the sync is returned.
+fn sync_existing_dir(dir: &Path) -> io::Result<()> {
+    match File::open(dir) {
+        Ok(handle) => handle.sync_all(),
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => Ok(()),
+        Err(err) => Err(err),
+    }
 }
 
 #[cfg(test)]
@@ -1059,5 +1090,114 @@ mod tests {
         ] {
             assert!(matches!(plan(&options(url)), Plan::Leave), "{url} is left");
         }
+    }
+
+    /// Sets `path`'s mode, for a directory the test then restores.
+    fn set_mode(path: &Path, mode: u32) {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("chmod");
+    }
+
+    /// Restores a directory to a usable mode when dropped, so a failing case can still be removed.
+    struct Restore<'a>(&'a Path);
+
+    impl Drop for Restore<'_> {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(self.0, fs::Permissions::from_mode(0o755));
+        }
+    }
+
+    /// Whether a search-only directory (mode `0300`) is really unreadable here. Running as root, it is
+    /// readable, and the case is skipped, as the integration tests skip it.
+    fn search_only_is_enforced(dir: &Path) -> bool {
+        set_mode(dir, 0o300);
+        fs::File::open(dir).is_err()
+    }
+
+    /// A new database under a directory that cannot be read is refused on the first attempt, on every
+    /// retry, and for every racing creator, before any temporary name or entry is made. The directory
+    /// is left with no entry, and its mode is not changed by the attempts.
+    #[test]
+    fn new_database_under_a_search_only_parent_leaves_no_entry() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let parent = dir.path().join("parent");
+        make_dir(&parent);
+        let _restore = Restore(&parent);
+        if !search_only_is_enforced(&parent) {
+            eprintln!("skipped: the directory permission is not enforced (running as root)");
+            return;
+        }
+        let db = parent.join("hatid.db");
+        let url = format!("sqlite://{}?mode=rwc", db.display());
+        for attempt in 0..3 {
+            let err = ensure(&db).expect_err("the attempt fails before anything is made");
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::PermissionDenied,
+                "attempt {attempt}"
+            );
+            let err = create_private(options(&url)).expect_err("the checked open fails too");
+            assert!(
+                matches!(&err, sqlx::Error::Io(io) if io.kind() == std::io::ErrorKind::PermissionDenied),
+                "attempt {attempt}: {err}"
+            );
+        }
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..8).map(|_| scope.spawn(|| ensure(&db))).collect();
+            for handle in handles {
+                let err = handle
+                    .join()
+                    .expect("a racing thread")
+                    .expect_err("a racing creator fails");
+                assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+            }
+        });
+        assert_eq!(
+            fs::metadata(&parent).expect("parent").permissions().mode() & 0o7777,
+            0o300,
+            "the attempts leave the directory's mode alone"
+        );
+        set_mode(&parent, 0o700);
+        assert!(
+            entries(&parent).is_empty(),
+            "no temporary name or entry is left: {:?}",
+            entries(&parent)
+        );
+    }
+
+    /// A database that already exists under a search-only directory opens as before. The checked open
+    /// accepts it, publishes nothing, and changes neither the directory's mode nor the file's.
+    #[test]
+    fn existing_database_under_a_search_only_parent_opens_as_before() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let parent = dir.path().join("parent");
+        make_dir(&parent);
+        let _restore = Restore(&parent);
+        let db = parent.join("hatid.db");
+        let url = format!("sqlite://{}?mode=rwc", db.display());
+        create_private(options(&url))
+            .and_then(|checked| open(&checked))
+            .expect("the database is created under a readable parent");
+        if !search_only_is_enforced(&parent) {
+            eprintln!("skipped: the directory permission is not enforced (running as root)");
+            return;
+        }
+        let checked = create_private(options(&url))
+            .expect("an existing file is accepted under a search-only parent");
+        open(&checked).expect("the existing database opens");
+        assert_eq!(
+            fs::metadata(&parent).expect("parent").permissions().mode() & 0o7777,
+            0o300,
+            "the directory's mode is not changed"
+        );
+        set_mode(&parent, 0o700);
+        assert_eq!(
+            entries(&parent),
+            ["hatid.db"],
+            "nothing is published or added"
+        );
+        assert_eq!(
+            fs::metadata(&db).expect("database").permissions().mode() & 0o7777,
+            0o600
+        );
     }
 }
