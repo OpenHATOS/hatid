@@ -19,6 +19,14 @@ pub(super) struct PgStore {
     pool: PgPool,
 }
 
+#[cfg(test)]
+impl PgStore {
+    /// The pool, for fixtures that write rows the store API refuses to create.
+    pub(super) fn pool_for_tests(&self) -> &PgPool {
+        &self.pool
+    }
+}
+
 impl PgStore {
     /// Opens the database named by a `postgres:` URL, after the TLS policy in [`super::postgres_tls`]
     /// has accepted its destination, and runs the migrations.
@@ -188,20 +196,21 @@ async fn insert_refresh_tx(
     Ok(())
 }
 
-/// The family of the refresh token `token_hash` in `tenant`, or `None` when no such token exists.
-async fn family_of_tx(
+/// The owner and family of the refresh token `token_hash` in `tenant`, or `None` when no such token
+/// exists. Neither changes after insertion, so a caller may read them before taking the user's lock.
+async fn owner_and_family_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     tenant: &TenantId,
     token_hash: &SecretHash,
-) -> Result<Option<String>, StoreError> {
-    let family = sqlx::query_scalar(
-        "SELECT family_id FROM refresh_tokens WHERE tenant_id = $1 AND token_hash = $2",
+) -> Result<Option<(Uuid, String)>, StoreError> {
+    let row: Option<(Uuid, String)> = sqlx::query_as(
+        "SELECT user_id, family_id FROM refresh_tokens WHERE tenant_id = $1 AND token_hash = $2",
     )
     .bind(tenant.0)
     .bind(token_hash.as_str())
     .fetch_optional(&mut **tx)
     .await?;
-    Ok(family)
+    Ok(row)
 }
 
 /// Takes the transaction-scoped lock of one refresh-token family. Rotations and replays of a family
@@ -606,9 +615,9 @@ async fn complete_reset_tx(
             .execute(&mut **tx)
             .await?
             .rows_affected();
-    let revoked_refresh_tokens = sqlx::query(
-        "UPDATE refresh_tokens SET revoked_at = $1 WHERE tenant_id = $2 AND user_id = $3 \
-         AND revoked_at IS NULL",
+    // Codes are spent before refresh tokens are revoked, so a successor never outlives a spent code.
+    let revoked_auth_codes = sqlx::query(
+        "UPDATE auth_codes SET used_at = $1 WHERE tenant_id = $2 AND user_id = $3 AND used_at IS NULL",
     )
     .bind(at)
     .bind(tenant)
@@ -616,8 +625,9 @@ async fn complete_reset_tx(
     .execute(&mut **tx)
     .await?
     .rows_affected();
-    let revoked_auth_codes = sqlx::query(
-        "UPDATE auth_codes SET used_at = $1 WHERE tenant_id = $2 AND user_id = $3 AND used_at IS NULL",
+    let revoked_refresh_tokens = sqlx::query(
+        "UPDATE refresh_tokens SET revoked_at = $1 WHERE tenant_id = $2 AND user_id = $3 \
+         AND revoked_at IS NULL",
     )
     .bind(at)
     .bind(tenant)
@@ -1615,21 +1625,15 @@ impl Store for PgStore {
     }
 
     async fn create_refresh_token(&self, token: RefreshTokenRow) -> Result<(), StoreError> {
-        sqlx::query(
-            "INSERT INTO refresh_tokens (token_hash, tenant_id, client_id, user_id, family_id, scope, \
-             auth_time, expires_at, revoked_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
-        )
-        .bind(token.token_hash.as_str())
-        .bind(token.tenant_id.0)
-        .bind(token.client_id)
-        .bind(token.user_id.0)
-        .bind(token.family_id)
-        .bind(token.scope)
-        .bind(token.auth_time)
-        .bind(token.expires_at)
-        .bind(token.revoked_at)
-        .execute(&self.pool)
-        .await?;
+        // Issuance takes the user's row lock, the order reset uses, so a token either precedes a reset,
+        // which then revokes it, or follows the reset. A missing user fails the insert as before.
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .execute(&mut *tx)
+            .await?;
+        lock_user_tx(&mut tx, token.tenant_id.0, token.user_id.0).await?;
+        insert_refresh_tx(&mut tx, &token).await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -1686,6 +1690,21 @@ impl Store for PgStore {
         sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             .execute(&mut *tx)
             .await?;
+        // The code's owner is read and locked before the code's row, the order reset uses. The owner never
+        // changes, so the read needs no lock. A code that is unknown spends nothing.
+        let owner: Option<Uuid> = sqlx::query_scalar(
+            "SELECT user_id FROM auth_codes WHERE tenant_id = $1 AND code_hash = $2",
+        )
+        .bind(tenant.0)
+        .bind(code_hash.as_str())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(owner) = owner else {
+            return Ok(None);
+        };
+        if !lock_user_tx(&mut tx, tenant.0, owner).await? {
+            return Ok(None);
+        }
         let row = sqlx::query(
             "UPDATE auth_codes SET used_at = $1 WHERE tenant_id = $2 AND code_hash = $3 \
              AND used_at IS NULL AND expires_at > $1 AND client_id = $4 AND redirect_uri = $5 \
@@ -1759,10 +1778,16 @@ impl Store for PgStore {
         // The family never changes, so reading it before the lock is safe. Everything after the lock
         // is exclusive with every other rotation and replay of this family, including tokens rotated
         // from the one presented here.
-        let Some(family) = family_of_tx(&mut tx, tenant, token_hash).await? else {
+        let Some((owner, family)) = owner_and_family_tx(&mut tx, tenant, token_hash).await? else {
             tx.rollback().await?;
             return Ok(None);
         };
+        // The user's row is locked before the family, the order reset uses, so a reset and a rotation of
+        // the same user cannot each wait on the other's writes.
+        if !lock_user_tx(&mut tx, tenant.0, owner).await? {
+            tx.rollback().await?;
+            return Ok(None);
+        }
         lock_family_tx(&mut tx, tenant, &family).await?;
         let at = now();
         let row = sqlx::query(
@@ -1817,10 +1842,14 @@ impl Store for PgStore {
         sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             .execute(&mut *tx)
             .await?;
-        let Some(family) = family_of_tx(&mut tx, tenant, token_hash).await? else {
+        let Some((owner, family)) = owner_and_family_tx(&mut tx, tenant, token_hash).await? else {
             tx.rollback().await?;
             return Ok(false);
         };
+        if !lock_user_tx(&mut tx, tenant.0, owner).await? {
+            tx.rollback().await?;
+            return Ok(false);
+        }
         lock_family_tx(&mut tx, tenant, &family).await?;
         let at = now();
         let revoked =

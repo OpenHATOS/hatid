@@ -3971,46 +3971,47 @@ async fn reset_and_enrollment_links_never_cross_purposes(store: DynStore) {
         )
         .await
         .expect("create erin with an enrollment link");
-    reset_issue_outcome(&store, &tenant.id, &admin, &carol.id, "reset-purpose").await;
+    // Erin enrolls through another path, so her enrollment link stays live beside a passkey. Only the
+    // link's purpose can refuse it as a reset.
+    store
+        .add_passkey(&tenant.id, passkey_for(&erin, "cred-erin"))
+        .await
+        .expect("erin enrolls");
     assert!(
         store
-            .peek_enrollment(&tenant.id, &SecretHash::of("reset-purpose"))
+            .peek_reset(&tenant.id, &hash_secret("enroll-erin"))
             .await
-            .unwrap()
+            .expect("peek the enrollment link as a reset")
             .is_none(),
-        "a reset link does not enroll"
-    );
-    assert!(
-        store
-            .peek_reset(&tenant.id, &SecretHash::of("enroll-erin"))
-            .await
-            .unwrap()
-            .is_none(),
-        "an enrollment link does not recover"
+        "an enrollment link does not recover, even for an enrolled user"
     );
     assert!(
         store
             .complete_reset(
                 &tenant.id,
-                &SecretHash::of("reset-purpose"),
-                reset_completion(&erin, "cred-cross")
+                &hash_secret("enroll-erin"),
+                reset_completion(&erin, "cred-erin-new")
             )
             .await
-            .unwrap()
+            .expect("complete the enrollment link as a reset")
             .is_none(),
-        "a reset link cannot recover a user other than its own"
+        "an enrollment link cannot complete a reset"
     );
+    let keys = store
+        .passkeys_for_user(&tenant.id, &erin)
+        .await
+        .expect("list erin's passkeys");
+    let ids: Vec<&str> = keys.iter().map(|k| k.credential_id.as_str()).collect();
+    assert_eq!(ids, ["cred-erin"], "a refused reset leaves erin's passkey");
+    // Carol is enrolled, so her reset link is outside the enrollment path by purpose and by state.
+    reset_issue_outcome(&store, &tenant.id, &admin, &carol.id, "reset-purpose").await;
     assert!(
         store
-            .complete_enrollment(
-                &tenant.id,
-                &SecretHash::of("reset-purpose"),
-                enrollment_completion(&carol.id, "cred-enroll-cross")
-            )
+            .peek_enrollment(&tenant.id, &hash_secret("reset-purpose"))
             .await
-            .unwrap()
+            .expect("peek the reset link as an enrollment")
             .is_none(),
-        "a reset link cannot complete an enrollment"
+        "a reset link does not enroll"
     );
 }
 
@@ -4551,6 +4552,8 @@ macro_rules! contract_cases {
             reset_replaces_credentials_and_ends_every_session_and_token,
             reset_link_is_single_use_and_expired_links_are_refused,
             reset_and_enrollment_links_never_cross_purposes,
+            reset_link_is_bound_to_its_own_user,
+            reset_and_recent_sessions_are_tenant_scoped,
             reset_duplicate_credential_rolls_everything_back,
             account_passkey_changes_need_a_recent_sign_in,
             removal_keeps_the_last_passkey,
@@ -5098,4 +5101,510 @@ mod postgres {
     use super::*;
 
     contract_cases!(postgres_store);
+}
+
+/// A PostgreSQL store whose sessions carry `app` as their application name, with the connection options
+/// a rival and an observer connect with. Returns `None` when no PostgreSQL test server is configured.
+async fn pg_lock_fixture(app: &str) -> Option<(DynStore, PgConnectOptions)> {
+    let Ok(url) = std::env::var("HATID_TEST_POSTGRES_URL") else {
+        eprintln!("skipping PostgreSQL lock test: HATID_TEST_POSTGRES_URL is not set");
+        return None;
+    };
+    let schema = create_postgres_schema(&url).await;
+    let options = PgConnectOptions::from_str(&url)
+        .expect("valid test PostgreSQL URL")
+        .options([("search_path", schema.as_str())]);
+    let store: DynStore = Arc::new(
+        super::postgres::PgStore::connect_with(options.clone().application_name(app))
+            .await
+            .expect("open PostgreSQL store"),
+    );
+    Some((store, options))
+}
+
+/// A redemption is in flight, holding the code's row, when a reset runs. The successor the redemption
+/// commits must not survive the reset: the reset either queues behind the redemption's user lock, or
+/// it reaches the code afterwards, and in both cases it revokes the successor.
+#[tokio::test]
+async fn postgres_reset_revokes_a_successor_redeemed_during_the_reset() {
+    let app = format!("hatid-reset-code-{}", Uuid::new_v4().simple());
+    let Some((store, options)) = pg_lock_fixture(&app).await else {
+        return;
+    };
+    let tenant = new_tenant(&store, "default").await;
+    let admin = new_user_in(&store, &tenant.id, "admin").await;
+    let carol = enrolled_with_live_tokens(&store, &tenant.id, "carol", "cred-carol-old").await;
+    assert!(matches!(
+        reset_issue_outcome(&store, &tenant.id, &admin.id, &carol.id, "race-reset").await,
+        ResetIssue::Issued
+    ));
+    let code = auth_code_row(&tenant.id, &carol.id, "race-code");
+    store
+        .create_auth_code(code.clone())
+        .await
+        .expect("create the code");
+    let successor = code_continuation(&code, "race-successor");
+
+    // The rival holds the code's row, so the redemption queues behind it.
+    let mut rival = PgConnection::connect_with(&options)
+        .await
+        .expect("rival connection");
+    let mut observer = PgConnection::connect_with(&options)
+        .await
+        .expect("observer connection");
+    let mut rival_tx = rival.begin().await.expect("begin rival transaction");
+    sqlx::query("SELECT code_hash FROM auth_codes WHERE code_hash = $1 FOR UPDATE")
+        .bind(code.code_hash.as_str())
+        .fetch_one(&mut *rival_tx)
+        .await
+        .expect("rival locks the code");
+
+    let redemption = {
+        let store = store.clone();
+        let tenant_id = tenant.id.clone();
+        let user_id = carol.id.clone();
+        tokio::spawn(async move {
+            store
+                .redeem_auth_code(
+                    &tenant_id,
+                    &hash_secret("race-code"),
+                    CodeBinding {
+                        client_id: "app",
+                        redirect_uri: "https://app.example/cb",
+                        challenge: None,
+                    },
+                    Some(successor),
+                    issued_audit(&user_id),
+                )
+                .await
+        })
+    };
+    wait_for_lock_waiters(&mut observer, &app, 1).await;
+    let reset = {
+        let store = store.clone();
+        let tenant_id = tenant.id.clone();
+        let user_id = carol.id.clone();
+        tokio::spawn(async move {
+            store
+                .complete_reset(
+                    &tenant_id,
+                    &hash_secret("race-reset"),
+                    reset_completion(&user_id, "cred-carol-new"),
+                )
+                .await
+        })
+    };
+    wait_for_lock_waiters(&mut observer, &app, 2).await;
+    rival_tx.commit().await.expect("release the code");
+
+    let redeemed = redemption.await.expect("join redemption").expect("redeem");
+    assert!(redeemed.is_some(), "the redemption wins the code");
+    let outcome = reset.await.expect("join reset").expect("complete reset");
+    assert!(outcome.is_some(), "the reset link stays spendable");
+    assert!(
+        store
+            .peek_refresh_token(&tenant.id, &hash_secret("race-successor"))
+            .await
+            .expect("peek the successor")
+            .is_none(),
+        "a successor committed by a redemption during the reset must not stay current"
+    );
+}
+
+/// A rotation of carol's current refresh token is in flight, holding that token's row, when a reset
+/// runs. The successor the rotation commits must not survive the reset.
+#[tokio::test]
+async fn postgres_reset_revokes_a_successor_rotated_during_the_reset() {
+    let app = format!("hatid-reset-rotate-{}", Uuid::new_v4().simple());
+    let Some((store, options)) = pg_lock_fixture(&app).await else {
+        return;
+    };
+    let tenant = new_tenant(&store, "default").await;
+    let admin = new_user_in(&store, &tenant.id, "admin").await;
+    let carol = enrolled_with_live_tokens(&store, &tenant.id, "carol", "cred-carol-old").await;
+    assert!(matches!(
+        reset_issue_outcome(&store, &tenant.id, &admin.id, &carol.id, "race-reset").await,
+        ResetIssue::Issued
+    ));
+    let old = stored_refresh(&store, &tenant.id, "refresh-carol").await;
+    let successor = continuation(&old, "race-successor");
+
+    let mut rival = PgConnection::connect_with(&options)
+        .await
+        .expect("rival connection");
+    let mut observer = PgConnection::connect_with(&options)
+        .await
+        .expect("observer connection");
+    let mut rival_tx = rival.begin().await.expect("begin rival transaction");
+    sqlx::query("SELECT token_hash FROM refresh_tokens WHERE token_hash = $1 FOR UPDATE")
+        .bind(old.token_hash.as_str())
+        .fetch_one(&mut *rival_tx)
+        .await
+        .expect("rival locks the old token");
+
+    let rotation = {
+        let store = store.clone();
+        let tenant_id = tenant.id.clone();
+        let user_id = carol.id.clone();
+        tokio::spawn(async move {
+            store
+                .rotate_refresh_token(
+                    &tenant_id,
+                    &hash_secret("refresh-carol"),
+                    "app",
+                    Some(successor),
+                    issued_audit(&user_id),
+                )
+                .await
+        })
+    };
+    wait_for_lock_waiters(&mut observer, &app, 1).await;
+    let reset = {
+        let store = store.clone();
+        let tenant_id = tenant.id.clone();
+        let user_id = carol.id.clone();
+        tokio::spawn(async move {
+            store
+                .complete_reset(
+                    &tenant_id,
+                    &hash_secret("race-reset"),
+                    reset_completion(&user_id, "cred-carol-new"),
+                )
+                .await
+        })
+    };
+    wait_for_lock_waiters(&mut observer, &app, 2).await;
+    rival_tx.commit().await.expect("release the old token");
+
+    let rotated = rotation.await.expect("join rotation").expect("rotate");
+    assert!(rotated.is_some(), "the rotation wins against the rival");
+    let outcome = reset.await.expect("join reset").expect("complete reset");
+    assert!(outcome.is_some(), "the reset link stays spendable");
+    assert!(
+        store
+            .peek_refresh_token(&tenant.id, &hash_secret("race-successor"))
+            .await
+            .expect("peek the successor")
+            .is_none(),
+        "a successor rotated during the reset must not stay current"
+    );
+}
+
+/// Two users with a live reset link and a live enrollment link, with the passkeys of the unenrolled
+/// user removed underneath the store. Returns the tenant, the admin and erin. Used by the backend tests
+/// that check each link's purpose against a state the store API refuses to create.
+async fn unenrolled_with_both_link_kinds(store: &DynStore) -> (TenantRow, UserId) {
+    let tenant = new_tenant(store, "default").await;
+    let (_carol, admin) = reset_fixture(store, &tenant.id).await;
+    let erin = UserId(Uuid::new_v4());
+    store
+        .create_user_with_enrollment(
+            &tenant.id,
+            erin.clone(),
+            new_user("erin"),
+            enrollment("enroll-erin", future()),
+            user_create_audit(admin.clone(), &erin, "erin"),
+        )
+        .await
+        .expect("create erin with an enrollment link");
+    store
+        .add_passkey(&tenant.id, passkey_for(&erin, "cred-erin"))
+        .await
+        .expect("erin enrolls");
+    assert!(matches!(
+        reset_issue_outcome(store, &tenant.id, &admin, &erin, "reset-erin").await,
+        ResetIssue::Issued
+    ));
+    (tenant, admin)
+}
+
+/// The checks a backend's raw removal of erin's passkeys must see: issuing a reset leaves the
+/// enrollment link alone, a reset link never enrolls, and issuing an enrollment leaves the reset link
+/// unrevoked. Each assertion fails if the purpose predicate or the purpose-scoped revocation is missing.
+async fn assert_links_stay_within_their_purpose(
+    store: &DynStore,
+    tenant: &TenantId,
+    admin: &UserId,
+    erin: &UserId,
+) {
+    assert!(
+        store
+            .peek_enrollment(tenant, &hash_secret("enroll-erin"))
+            .await
+            .expect("peek enrollment")
+            .is_some(),
+        "issuing a reset leaves the enrollment link live"
+    );
+    assert!(
+        store
+            .peek_enrollment(tenant, &hash_secret("reset-erin"))
+            .await
+            .expect("peek the reset link as enrollment")
+            .is_none(),
+        "a reset link never enrolls"
+    );
+    assert!(
+        store
+            .complete_enrollment(
+                tenant,
+                &hash_secret("reset-erin"),
+                enrollment_completion(erin, "cred-erin-enrolled")
+            )
+            .await
+            .expect("complete the reset link as enrollment")
+            .is_none(),
+        "a reset link cannot complete an enrollment"
+    );
+    let issued = store
+        .issue_enrollment(
+            tenant,
+            erin,
+            enrollment("enroll-erin-2", future()),
+            enrollment_issue_audit(admin, erin, "erin"),
+        )
+        .await
+        .expect("issue an enrollment link");
+    assert!(matches!(issued, EnrollmentIssue::Issued));
+    assert!(
+        store
+            .peek_enrollment(tenant, &hash_secret("enroll-erin"))
+            .await
+            .expect("peek the old enrollment link")
+            .is_none(),
+        "issuing an enrollment revokes the earlier enrollment link"
+    );
+    assert!(
+        store
+            .peek_enrollment(tenant, &hash_secret("enroll-erin-2"))
+            .await
+            .expect("peek the new enrollment link")
+            .is_some(),
+        "the new enrollment link is live"
+    );
+}
+
+/// The reset link of an unenrolled user keeps its purpose on PostgreSQL, where the enrollment
+/// predicates and the revocation predicates are checked against rows the store API cannot write.
+#[tokio::test]
+async fn postgres_link_purposes_hold_for_an_unenrolled_user() {
+    let Ok(url) = std::env::var("HATID_TEST_POSTGRES_URL") else {
+        eprintln!("skipping PostgreSQL purpose test: HATID_TEST_POSTGRES_URL is not set");
+        return;
+    };
+    let schema = create_postgres_schema(&url).await;
+    let options = PgConnectOptions::from_str(&url)
+        .expect("valid test PostgreSQL URL")
+        .options([("search_path", schema.as_str())]);
+    let concrete = Arc::new(
+        super::postgres::PgStore::connect_with(options)
+            .await
+            .expect("open PostgreSQL store"),
+    );
+    let store: DynStore = concrete.clone();
+    let (tenant, admin) = unenrolled_with_both_link_kinds(&store).await;
+    let erin = new_user_id_of(&store, &tenant.id, "erin").await;
+    sqlx::query("DELETE FROM passkeys WHERE tenant_id = $1 AND user_id = $2")
+        .bind(tenant.id.0)
+        .bind(erin.0)
+        .execute(concrete.pool_for_tests())
+        .await
+        .expect("remove erin's passkeys underneath the store");
+    assert_links_stay_within_their_purpose(&store, &tenant.id, &admin, &erin).await;
+    let live: bool = sqlx::query_scalar(
+        "SELECT revoked_at IS NULL FROM enrollment_tokens WHERE token_hash = $1",
+    )
+    .bind(hash_secret("reset-erin").as_str())
+    .fetch_one(concrete.pool_for_tests())
+    .await
+    .expect("read the reset link row");
+    assert!(live, "issuing an enrollment never revokes a reset link");
+}
+
+/// The same purpose checks on SQLite, against the same underneath-the-store removal.
+#[tokio::test]
+async fn sqlite_link_purposes_hold_for_an_unenrolled_user() {
+    let concrete = Arc::new(
+        super::sqlite::SqliteStore::in_memory()
+            .await
+            .expect("open in-memory SQLite"),
+    );
+    let store: DynStore = concrete.clone();
+    let (tenant, admin) = unenrolled_with_both_link_kinds(&store).await;
+    let erin = new_user_id_of(&store, &tenant.id, "erin").await;
+    // SQLite keeps ids as text.
+    sqlx::query("DELETE FROM passkeys WHERE tenant_id = ?1 AND user_id = ?2")
+        .bind(tenant.id.0.to_string())
+        .bind(erin.0.to_string())
+        .execute(concrete.pool_for_tests())
+        .await
+        .expect("remove erin's passkeys underneath the store");
+    assert_links_stay_within_their_purpose(&store, &tenant.id, &admin, &erin).await;
+    let live: bool = sqlx::query_scalar(
+        "SELECT revoked_at IS NULL FROM enrollment_tokens WHERE token_hash = ?1",
+    )
+    .bind(hash_secret("reset-erin").as_str())
+    .fetch_one(concrete.pool_for_tests())
+    .await
+    .expect("read the reset link row");
+    assert!(live, "issuing an enrollment never revokes a reset link");
+}
+
+/// The id of the user with `username` in `tenant`.
+async fn new_user_id_of(store: &DynStore, tenant: &TenantId, username: &str) -> UserId {
+    store
+        .list_users(tenant)
+        .await
+        .expect("list users")
+        .into_iter()
+        .find(|u| u.username == username)
+        .expect("the user exists")
+        .id
+}
+
+/// A reset link of carol cannot reset enrolled dave: the link's user must own the passkey the
+/// completion replaces. Dave's passkey, session, refresh token and code survive, and carol's link stays
+/// spendable.
+async fn reset_link_is_bound_to_its_own_user(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let (carol, admin) = reset_fixture(&store, &tenant.id).await;
+    let dave = enrolled_with_live_tokens(&store, &tenant.id, "dave", "cred-dave").await;
+    assert!(matches!(
+        reset_issue_outcome(&store, &tenant.id, &admin, &carol.id, "carol-reset").await,
+        ResetIssue::Issued
+    ));
+    let refused = store
+        .complete_reset(
+            &tenant.id,
+            &hash_secret("carol-reset"),
+            reset_completion(&dave.id, "cred-dave-new"),
+        )
+        .await
+        .expect("complete carol's link for dave");
+    assert!(refused.is_none(), "carol's link cannot reset dave");
+    let keys = store
+        .passkeys_for_user(&tenant.id, &dave.id)
+        .await
+        .expect("list dave's passkeys");
+    let ids: Vec<&str> = keys.iter().map(|k| k.credential_id.as_str()).collect();
+    assert_eq!(ids, ["cred-dave"], "dave keeps his passkey");
+    assert!(
+        store
+            .get_session(&tenant.id, &hash_secret("session-dave"))
+            .await
+            .expect("read dave's session")
+            .is_some(),
+        "dave keeps his session"
+    );
+    assert!(
+        store
+            .peek_refresh_token(&tenant.id, &hash_secret("refresh-dave"))
+            .await
+            .expect("peek dave's refresh token")
+            .is_some(),
+        "dave keeps his refresh token"
+    );
+    assert!(
+        store
+            .peek_auth_code(&tenant.id, &hash_secret("code-dave"))
+            .await
+            .expect("peek dave's code")
+            .is_some(),
+        "dave keeps his authorization code"
+    );
+    assert!(
+        store
+            .peek_reset(&tenant.id, &hash_secret("carol-reset"))
+            .await
+            .expect("peek carol's link")
+            .is_some(),
+        "carol's link is untouched"
+    );
+}
+
+/// A reset link, and a session of carol's, mean nothing in another tenant. Both tenants hold their own
+/// users, and a recent session from one tenant cannot change the other's passkeys.
+async fn reset_and_recent_sessions_are_tenant_scoped(store: DynStore) {
+    let home = new_tenant(&store, "default").await;
+    let (carol, admin) = reset_fixture(&store, &home.id).await;
+    assert!(matches!(
+        reset_issue_outcome(&store, &home.id, &admin, &carol.id, "home-reset").await,
+        ResetIssue::Issued
+    ));
+    let other = new_tenant(&store, "other").await;
+    let erin = enrolled_with_live_tokens(&store, &other.id, "erin", "cred-erin").await;
+    assert!(
+        store
+            .peek_reset(&other.id, &hash_secret("home-reset"))
+            .await
+            .expect("peek the home link in another tenant")
+            .is_none(),
+        "a link from one tenant is refused in another"
+    );
+    assert!(
+        store
+            .complete_reset(
+                &other.id,
+                &hash_secret("home-reset"),
+                reset_completion(&erin.id, "cred-erin-new")
+            )
+            .await
+            .expect("complete the home link in another tenant")
+            .is_none(),
+        "a link from one tenant cannot reset a user of another"
+    );
+    let issued = store
+        .issue_reset(
+            &other.id,
+            &carol.id,
+            reset_link("other-reset", future()),
+            reset_issue_audit(&erin.id, &carol.id),
+        )
+        .await
+        .expect("issue a reset for a foreign user");
+    assert!(matches!(issued, ResetIssue::NoSuchUser), "no foreign user is reset");
+
+    let session = session_signed_in_ago(&store, &home.id, &carol.id, "home-recent", 0).await;
+    let window = recent_window(&session, &carol.id);
+    let passkey_id = store
+        .passkeys_for_user(&home.id, &carol.id)
+        .await
+        .expect("list carol's passkeys")[0]
+        .id;
+    assert!(matches!(
+        store
+            .add_passkey_recent(
+                &other.id,
+                &window,
+                passkey_for(&carol.id, "cred-cross"),
+                account_audit("user.passkey.add", &carol.id),
+            )
+            .await
+            .expect("add with a foreign session"),
+        AccountChange::ReauthRequired
+    ));
+    assert!(matches!(
+        store
+            .remove_passkey_recent(
+                &other.id,
+                &window,
+                passkey_id,
+                account_audit("user.passkey.remove", &carol.id),
+            )
+            .await
+            .expect("remove with a foreign session"),
+        PasskeyRemoval::ReauthRequired
+    ));
+    let keys = store
+        .passkeys_for_user(&home.id, &carol.id)
+        .await
+        .expect("list carol's passkeys");
+    assert_eq!(keys.len(), 1, "the home passkeys are unchanged");
+    assert!(
+        store
+            .peek_reset(&home.id, &hash_secret("home-reset"))
+            .await
+            .expect("peek the home link")
+            .is_some(),
+        "the home link is untouched by the foreign calls"
+    );
 }
