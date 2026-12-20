@@ -89,6 +89,26 @@ impl Setup {
         }
     }
 
+    /// The same server settings, with the data directory replaced.
+    fn in_data_dir(&self, data_dir: PathBuf) -> Self {
+        let env = self
+            .env
+            .iter()
+            .map(|(name, value)| {
+                if *name == "HATID_DATA_DIR" {
+                    (*name, data_dir.display().to_string())
+                } else {
+                    (*name, value.clone())
+                }
+            })
+            .collect();
+        Self {
+            data_dir,
+            addr: self.addr,
+            env,
+        }
+    }
+
     fn with_env_key(mut self, key: &str) -> Self {
         self.env.push(("HATID_MASTER_KEY", key.to_owned()));
         self
@@ -332,4 +352,59 @@ fn setup_link_after_bootstrap_under_umask_0777_succeeds() {
     let mut link = setup.start("0777", &["setup-link"]);
     let status = wait_exit(&mut link);
     assert!(status.success(), "setup-link exits with {status}");
+}
+
+/// A missing component before `..` in the data directory path is made the way the OS resolves it:
+/// `trusted/missing/../data` is `trusted/data`, as before the data directory code checked the path.
+#[test]
+fn startup_through_a_missing_component_before_a_parent_component_creates_the_data_dir() {
+    let root = tempfile::tempdir().expect("temp dir");
+    let trusted = root.path().join("trusted");
+    fs::create_dir(&trusted).expect("trusted parent");
+    set_mode(&trusted, 0o700);
+    let data_dir = trusted.join("missing").join("..").join("data");
+    let setup = Setup::new(root.path(), data_dir);
+    let mut server = setup.start("0777", &[]);
+    wait_listening(&mut server, setup.addr)
+        .expect("startup succeeds through a missing component and ..");
+    assert_eq!(mode_of(&trusted.join("data")), 0o700);
+    assert_eq!(mode_of(&trusted.join("data").join("master.key")), 0o600);
+}
+
+/// A regular file where the data directory should be is refused by startup, with an env key, so
+/// that no key file is involved. The file is left as it was.
+#[test]
+fn startup_with_a_regular_file_as_the_data_dir_fails_and_changes_nothing() {
+    let root = tempfile::tempdir().expect("temp dir");
+    let file = root.path().join("not-a-dir");
+    fs::write(&file, b"keep").expect("file");
+    let key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    let setup = Setup::new(root.path(), file.clone()).with_env_key(key);
+    let mut server = setup.start("0777", &[]);
+    match wait_listening(&mut server, setup.addr) {
+        Ok(()) => panic!("startup served from a regular file"),
+        Err(status) => assert!(!status.success(), "a regular file must fail startup"),
+    }
+    assert_eq!(fs::read(&file).expect("file"), b"keep");
+}
+
+/// `setup-link` refuses a regular file as its data directory, even though the database is elsewhere
+/// and already bootstrapped. Nothing is linked from it.
+#[test]
+fn setup_link_with_a_regular_file_as_the_data_dir_fails() {
+    let root = tempfile::tempdir().expect("temp dir");
+    let data_dir = root.path().join("a").join("data");
+    let setup = Setup::new(root.path(), data_dir);
+    let mut server = setup.start("0777", &[]);
+    wait_listening(&mut server, setup.addr).expect("bootstrap");
+    drop(server);
+
+    let file = root.path().join("not-a-dir");
+    fs::write(&file, b"keep").expect("file");
+    let mut link = setup
+        .in_data_dir(file.clone())
+        .start("0777", &["setup-link"]);
+    let status = wait_exit(&mut link);
+    assert!(!status.success(), "setup-link must refuse a regular file");
+    assert_eq!(fs::read(&file).expect("file"), b"keep");
 }

@@ -54,14 +54,16 @@ pub fn prepare(dir: &Path) -> io::Result<()> {
 }
 
 /// Makes `dir` and its missing ancestors, each `0700` on Unix. An existing directory is not
-/// changed. Nothing is synced.
+/// changed. Nothing is synced. A `..` component is resolved by the OS, as in any path, so a missing
+/// component before it is made, and the path then leads wherever the OS says.
 ///
 /// # Errors
 ///
-/// Returns an error if a directory cannot be made, or if an existing ancestor cannot be opened for
-/// reading, or if an entry on the way is not a real directory owned by the current user, or if the
-/// directory a new entry would go in is not trusted (see the module documentation). Nothing is made
-/// in a directory that is not trusted.
+/// Returns an error if `dir` exists but is not a directory (a symbolic link to one is a directory),
+/// or if a directory cannot be made, or if an existing ancestor cannot be opened for reading, or if
+/// an entry on the way is not a real directory owned by the current user, or if the directory a new
+/// entry would go in is not trusted (see the module documentation). Nothing is made in a directory
+/// that is not trusted.
 pub fn create(dir: &Path) -> io::Result<()> {
     platform::create(dir)
 }
@@ -86,7 +88,7 @@ mod platform {
     use std::fs::File;
     use std::io;
     use std::os::fd::OwnedFd;
-    use std::path::Path;
+    use std::path::{Component, Path, PathBuf};
     use std::time::Duration;
 
     use rustix::fs::{
@@ -102,31 +104,48 @@ mod platform {
 
     pub(super) fn create(dir: &Path) -> io::Result<()> {
         let dir = std::path::absolute(dir)?;
-        // Find the deepest ancestor that exists. The names missing below it are made in order.
-        let mut missing = Vec::new();
-        let mut existing = dir.as_path();
-        while !exists(existing)? {
-            let (Some(parent), Some(name)) = (existing.parent(), existing.file_name()) else {
-                return Err(io::Error::from(io::ErrorKind::NotFound));
-            };
-            missing.push(name.to_owned());
-            existing = parent;
+        let components: Vec<Component<'_>> = dir.components().collect();
+        // Find the first prefix of `dir` that does not exist. Each prefix is tested as a path, so the
+        // OS resolves `..` and symbolic links; the text of the path is never collapsed.
+        let mut prefix = PathBuf::new();
+        let mut split = components.len();
+        for (index, component) in components.iter().enumerate() {
+            prefix.push(component);
+            if !exists(&prefix)? {
+                split = index;
+                break;
+            }
         }
-        if missing.is_empty() {
+        if split == components.len() {
+            if !std::fs::metadata(&dir)?.is_dir() {
+                return Err(io::Error::other(format!(
+                    "{} is not a directory",
+                    dir.display()
+                )));
+            }
             settle(&dir);
             return Ok(());
         }
-        settle(existing);
-        // Read permission is needed on the existing ancestor: the sync of the chain needs it as well,
+        // The components before `split` exist. The rest are made in order from a handle on the
+        // deepest of them. Read permission is needed on it: the sync of the chain needs it as well,
         // and `O_PATH` is not available on every Unix.
-        let mut parent = rustix::fs::open(
-            existing,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(io::Error::from)?;
-        for name in missing.iter().rev() {
-            parent = make_child(&parent, name, &dir)?;
+        let existing: PathBuf = components[..split].iter().collect();
+        settle(&existing);
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        let mut parent =
+            rustix::fs::open(&existing, flags, Mode::empty()).map_err(io::Error::from)?;
+        for component in &components[split..] {
+            match component {
+                Component::Normal(name) => parent = make_child(&parent, name, &dir)?,
+                // `..` is looked up from the handle, as the OS would from the path. The parent of a
+                // directory made here is the directory it was made in.
+                Component::ParentDir => {
+                    parent =
+                        openat(&parent, "..", flags, Mode::empty()).map_err(io::Error::from)?;
+                }
+                // An absolute path has no other kind of component after its root.
+                _ => {}
+            }
         }
         Ok(())
     }
