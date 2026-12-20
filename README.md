@@ -80,6 +80,75 @@ hatid issues access tokens and ID tokens that it does not check against the data
 - An access token or ID token minted before the reset still verifies for up to 10 minutes. The user info endpoint reads the user's account, not the passkeys, so such a token still returns the profile until it expires.
 - An administrator's token minted before a reset still reaches the admin API until it expires, since the admin API checks the user and the `hatid-admins` membership, not the passkeys. Revoking such tokens before they expire is tracked in issue #16.
 
+## Registering applications
+
+An administrator registers the OAuth applications that sign in through hatid with `hatid app`. hatid generates each application's client ID, and the ID is the only way to name an application. The name is a label, so two applications may share one.
+
+```sh
+hatid app add <name> [--type confidential|public] --redirect <URI> [--redirect <URI>]... [--grant <GRANT>]... [--scope <SCOPE>]... [--require-consent]
+hatid app list
+hatid app show <client ID>
+hatid app update <client ID> [--name <NAME>] [--redirect <URI>]... [--grant <GRANT>]... [--scope <SCOPE>]... [--skip-consent | --require-consent]
+hatid app delete <client ID>
+hatid app rotate-secret <client ID>
+```
+
+Every command accepts `--json` before `app`, for example `hatid --json app list`. Exit codes are 0 for success, 1 when the server refuses the request (the error names the HTTP status: 404 for an unknown application, 409 for a change that is not allowed, 422 for a value that fails validation), and 2 for a usage error, which is caught before any request, and when no sign-in is stored. `hatid app update` requires at least one change flag, so an update that names none is a usage error (exit 2).
+
+For example, to register a confidential application, which is the default type:
+
+```sh
+hatid app add "Expense tool" --redirect https://expenses.example.test/callback
+```
+
+The command prints the client ID and the client secret. The secret is shown once. hatid stores only a hash of it, so copy it at once.
+
+### Choosing the type
+
+- **`confidential`** (the default) has one client secret. The application authenticates at `/token` with it. `hatid app rotate-secret` replaces the secret. The new secret is printed once, and the old one stops working when the rotation is committed. A refresh token that was issued before the rotation still works, when the new secret is presented.
+- **`public`** has no secret, so the command prints none. Every authorization request from a public application must use PKCE with the `S256` method. Use `--type public` for a native or browser application that cannot keep a secret.
+
+The type is fixed. To change it, delete the application and register it again.
+
+### Redirect URIs
+
+Each `--redirect` is one exact URI, and a repeated flag adds another. At least one is required. A requested redirect must match a registered one as a string.
+
+- The URI must be in canonical form: a lower-case scheme and host, no default port, no `.` or `..` segments, and an explicit path. Write the root as `https://app.example.test/`. The server stores the text you give and redirects to it unchanged.
+- `https` is accepted with any host.
+- `http` is accepted only for the loopback hosts `127.0.0.1` and `[::1]`, and only as a numeric address. `localhost` and other spellings are refused.
+- A loopback registration without a port, such as `http://127.0.0.1/callback`, accepts any port at sign-in. A registration with a port accepts only that port.
+- A fragment, user information (`user@`), a wildcard, port 0, a space or a control character, an empty or duplicate entry, and any other scheme are refused.
+
+### Grants and scopes
+
+- `--grant` takes `authorization_code` or `refresh_token`. Omitted, the application gets both. Only these two grants exist today. Device and client-credentials grants are planned (#22 and #23), and until they land the server refuses other values.
+- `--scope` takes one scope name. Omitted, the application gets the standard scopes `openid`, `profile`, `email`, `groups` and `offline_access`.
+- `hatid:admin` is never granted by default. Name it with `--scope hatid:admin` to allow it. Even then, a user receives the scope only when that user is an administrator.
+- An empty, duplicate or unknown value is refused with 422. The refusal lists every problem at once.
+
+When `update` names a list flag, the list replaces the whole list. For example, `hatid app update <client ID> --redirect https://a.example.test/cb` leaves the application with that one redirect. Give every URI you want to keep.
+
+### Consent
+
+`skip_consent` is `true` by default, because a registered application is first-party (design §5.4). `--require-consent` stores `false`. The consent screen is not implemented yet (#19), so until then `/authorize` refuses an application that requires consent with `consent_required`. An application that requires consent cannot sign users in. Change it back with `hatid app update <client ID> --skip-consent`. Given alone, `--skip-consent` or `--require-consent` changes only the consent setting.
+
+### Updating, deleting and the built-in client
+
+`hatid app update` changes only the fields that its flags name. Every other field is kept, so an update that renames an application keeps its redirects, grants, scopes and consent setting.
+
+`hatid app delete` removes the application with its authorization codes and refresh tokens. From that moment, a new sign-in, a code exchange, or a refresh with that application is refused. The access and ID tokens it already issued stay valid until they expire, which is at most 10 minutes. Revoking them early is tracked in issue #16.
+
+The built-in `hatid-cli` application, which the command-line client uses to sign in, is shown by `hatid app show hatid-cli` and listed by `hatid app list`. It cannot be updated, rotated or deleted, and each of those commands is refused with 409.
+
+### Secrets in the output
+
+A client secret appears in exactly two places: the output of `hatid app add` for a confidential application, and the output of `hatid app rotate-secret`. The text output and the `--json` output both show it there, once. No other command prints a secret or a hash, and the responses that carry a secret are not cached. `list`, `show`, `update` and `delete` never print one. An audit event never holds one either.
+
+### Lifetimes of tokens (#16)
+
+An authorization code lasts 60 seconds and works once. An access token and an ID token last 10 minutes. A refresh token lasts 30 days, and each refresh issues a new one. Access tokens and ID tokens are signed and stateless: the server does not check them against the database. Authorization codes and refresh tokens are opaque, and the server checks them against the database. A change made in the admin, such as a deletion, a removed grant or a rotated secret, takes effect at once for codes and refresh tokens, but an access token that was already issued stays valid until its 10-minute expiry. Revoking such tokens before they expire is tracked in issue #16.
+
 ## Managing passkeys on the account page
 
 A signed-in user manages their own passkeys at `/account` on the issuer, for example <http://localhost:8080/account>. The page lists each passkey's name and when it was added or last used. It also lets the user add a passkey and remove one.

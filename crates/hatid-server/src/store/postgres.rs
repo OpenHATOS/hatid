@@ -10,9 +10,13 @@ use uuid::Uuid;
 use super::postgres_tls;
 use super::{
     AuditEvent, AuditRow, AuthCodeRow, BootstrapCompletion, CREDENTIAL_REGISTERED, CeremonyRow,
-    ClientRow, CodeBinding, NewUser, PasskeyRow, RefreshTokenRow, SecretHash, SessionRow,
-    SigningKeyRow, Store, StoreError, TenantRow, USERNAME_TAKEN, UserRow, VerifiedPasskey,
-    continues, continues_code, new_user_row, now, unique_violation,
+    ClientCheck, ClientPatch, ClientRow, CodeBinding, NewUser, PasskeyRow, RefreshTokenRow,
+    SecretHash, SessionRow, SigningKeyRow, Store, StoreError, TenantRow, USERNAME_TAKEN, UserRow,
+    VerifiedPasskey, continues, continues_code, new_user_row, now, unique_violation,
+};
+use super::{
+    CLIENT_CHANGED, CLIENT_TAKEN, PUBLIC_CLIENT_HAS_NO_SECRET, admits_client, admits_code_issue,
+    client_allows_redirect, client_allows_scope, refuse_built_in, refuse_inconsistent,
 };
 
 pub(super) struct PgStore {
@@ -202,9 +206,9 @@ async fn owner_and_family_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     tenant: &TenantId,
     token_hash: &SecretHash,
-) -> Result<Option<(Uuid, String)>, StoreError> {
-    let row: Option<(Uuid, String)> = sqlx::query_as(
-        "SELECT user_id, family_id FROM refresh_tokens WHERE tenant_id = $1 AND token_hash = $2",
+) -> Result<Option<(Uuid, String, String)>, StoreError> {
+    let row: Option<(Uuid, String, String)> = sqlx::query_as(
+        "SELECT user_id, family_id, client_id FROM refresh_tokens WHERE tenant_id = $1 AND token_hash = $2",
     )
     .bind(tenant.0)
     .bind(token_hash.as_str())
@@ -280,6 +284,43 @@ async fn revoke_replayed_family_tx(
     };
     audit_tx(tx, tenant, &audit, at).await?;
     Ok(true)
+}
+
+/// Reads one client and locks its row until the caller's transaction ends. Client mutations and token
+/// spends both lock the client row, so they serialize on it.
+async fn client_locked_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tenant: Uuid,
+    client_id: &str,
+) -> Result<Option<ClientRow>, StoreError> {
+    let row = sqlx::query(
+        "SELECT id, name, client_type, secret_hash, redirect_uris_json, grant_types_json, \
+         scopes_json, skip_consent FROM clients WHERE tenant_id = $1 AND id = $2 FOR UPDATE",
+    )
+    .bind(tenant)
+    .bind(client_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(row.as_ref().map(client_from_row).transpose()?)
+}
+
+/// Reads one client and takes a shared lock on its row until the caller's transaction ends. A token spend
+/// or a code issue holds it while it checks the client's current registration, so a concurrent update or
+/// delete (which takes the exclusive lock) waits for the spend, and a spend waits for the update.
+async fn client_shared_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tenant: Uuid,
+    client_id: &str,
+) -> Result<Option<ClientRow>, StoreError> {
+    let row = sqlx::query(
+        "SELECT id, name, client_type, secret_hash, redirect_uris_json, grant_types_json, \
+         scopes_json, skip_consent FROM clients WHERE tenant_id = $1 AND id = $2 FOR SHARE",
+    )
+    .bind(tenant)
+    .bind(client_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(row.as_ref().map(client_from_row).transpose()?)
 }
 
 /// Appends an audit event inside a transaction.
@@ -1183,18 +1224,32 @@ impl Store for PgStore {
         sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             .execute(&mut *tx)
             .await?;
-        if !lock_user_tx(&mut tx, code.tenant_id.0, code.user_id.0).await? {
-            return Ok(false);
+        // The user is locked first, the order every token spend uses. A missing user is not an answer yet: the
+        // client is still checked below, so a lost session is reported only for a client that admits the code.
+        let user_present = lock_user_tx(&mut tx, code.tenant_id.0, code.user_id.0).await?;
+        // The client is locked after the user. A client that is gone, or whose registration no longer admits
+        // the code, stores nothing and answers as a changed client, even when the session is also gone: the
+        // foreign key alone would allow a code for a client that was changed or removed after the request was
+        // checked, and a lost session must not be answered at a superseded redirect URI.
+        let client = client_shared_tx(&mut tx, code.tenant_id.0, &code.client_id).await?;
+        let Some(client) = client else {
+            return Err(StoreError::Conflict(CLIENT_CHANGED.to_owned()));
+        };
+        if !admits_code_issue(&client, &code) {
+            return Err(StoreError::Conflict(CLIENT_CHANGED.to_owned()));
         }
-        if !session_valid_tx(
-            &mut tx,
-            code.tenant_id.0,
-            session,
-            code.user_id.0,
-            now(),
-            None,
-        )
-        .await?
+        // The session is checked once the client wait is over, with a fresh clock: a check made before the
+        // wait can be past its expiry by the time the code would be stored.
+        if !user_present
+            || !session_valid_tx(
+                &mut tx,
+                code.tenant_id.0,
+                session,
+                code.user_id.0,
+                now(),
+                None,
+            )
+            .await?
         {
             return Ok(false);
         }
@@ -1383,6 +1438,177 @@ impl Store for PgStore {
         .bind(client.skip_consent)
         .execute(&self.pool)
         .await?;
+        Ok(())
+    }
+
+    async fn list_clients(&self, tenant: &TenantId) -> Result<Vec<ClientRow>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT id, name, client_type, secret_hash, redirect_uris_json, grant_types_json, \
+             scopes_json, skip_consent FROM clients WHERE tenant_id = $1 ORDER BY name, id",
+        )
+        .bind(tenant.0)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .iter()
+            .map(client_from_row)
+            .collect::<Result<Vec<_>, _>>()?)
+    }
+
+    async fn create_client_audited(
+        &self,
+        tenant: &TenantId,
+        client: ClientRow,
+        audit: AuditEvent,
+    ) -> Result<(), StoreError> {
+        refuse_built_in(&client.id)?;
+        refuse_inconsistent(&client)?;
+        let mut tx = self.pool.begin().await?;
+        // READ COMMITTED is set before the first lock, as the other transactions here do. A stricter
+        // default would fix the snapshot before a lock wait.
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .execute(&mut *tx)
+            .await?;
+        // A plain INSERT: a clash with an existing ID is refused, never written over.
+        sqlx::query(
+            "INSERT INTO clients (id, tenant_id, name, client_type, secret_hash, redirect_uris_json, \
+             grant_types_json, scopes_json, skip_consent) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+        )
+        .bind(client.id)
+        .bind(tenant.0)
+        .bind(client.name)
+        .bind(client.client_type)
+        .bind(client.secret_hash)
+        .bind(client.redirect_uris_json)
+        .bind(client.grant_types_json)
+        .bind(client.scopes_json)
+        .bind(client.skip_consent)
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| unique_violation(err, CLIENT_TAKEN))?;
+        audit_tx(&mut tx, tenant.0, &audit, now()).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn update_client_audited(
+        &self,
+        tenant: &TenantId,
+        client_id: &str,
+        patch: ClientPatch,
+        audit: AuditEvent,
+    ) -> Result<ClientRow, StoreError> {
+        refuse_built_in(client_id)?;
+        let mut tx = self.pool.begin().await?;
+        // READ COMMITTED is set before the first lock, as the other transactions here do. A stricter
+        // default would fix the snapshot before a lock wait.
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .execute(&mut *tx)
+            .await?;
+        // The client's row is locked before anything is read. A wait for a concurrent patch ends with
+        // the latest committed fields, so this patch keeps every field it does not set. The user's lock
+        // is never taken here, so a client mutation cannot wait on a user while holding this lock.
+        let current = client_locked_tx(&mut tx, tenant.0, client_id)
+            .await?
+            .ok_or(StoreError::NotFound)?;
+        let updated = ClientRow {
+            name: patch.name.unwrap_or(current.name),
+            redirect_uris_json: patch
+                .redirect_uris_json
+                .unwrap_or(current.redirect_uris_json),
+            grant_types_json: patch.grant_types_json.unwrap_or(current.grant_types_json),
+            scopes_json: patch.scopes_json.unwrap_or(current.scopes_json),
+            skip_consent: patch.skip_consent.unwrap_or(current.skip_consent),
+            ..current
+        };
+        sqlx::query(
+            "UPDATE clients SET name = $1, redirect_uris_json = $2, grant_types_json = $3, \
+             scopes_json = $4, skip_consent = $5 WHERE tenant_id = $6 AND id = $7",
+        )
+        .bind(&updated.name)
+        .bind(&updated.redirect_uris_json)
+        .bind(&updated.grant_types_json)
+        .bind(&updated.scopes_json)
+        .bind(updated.skip_consent)
+        .bind(tenant.0)
+        .bind(client_id)
+        .execute(&mut *tx)
+        .await?;
+        audit_tx(&mut tx, tenant.0, &audit, now()).await?;
+        tx.commit().await?;
+        Ok(updated)
+    }
+
+    async fn rotate_client_secret_audited(
+        &self,
+        tenant: &TenantId,
+        client_id: &str,
+        secret_hash: &SecretHash,
+        audit: AuditEvent,
+    ) -> Result<ClientRow, StoreError> {
+        refuse_built_in(client_id)?;
+        let mut tx = self.pool.begin().await?;
+        // READ COMMITTED is set before the first lock, as the other transactions here do. A stricter
+        // default would fix the snapshot before a lock wait.
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .execute(&mut *tx)
+            .await?;
+        let current = client_locked_tx(&mut tx, tenant.0, client_id)
+            .await?
+            .ok_or(StoreError::NotFound)?;
+        if current.client_type != "confidential" {
+            return Err(StoreError::Conflict(PUBLIC_CLIENT_HAS_NO_SECRET.to_owned()));
+        }
+        sqlx::query("UPDATE clients SET secret_hash = $1 WHERE tenant_id = $2 AND id = $3")
+            .bind(secret_hash.as_str())
+            .bind(tenant.0)
+            .bind(client_id)
+            .execute(&mut *tx)
+            .await?;
+        audit_tx(&mut tx, tenant.0, &audit, now()).await?;
+        tx.commit().await?;
+        Ok(ClientRow {
+            secret_hash: Some(secret_hash.as_str().to_owned()),
+            ..current
+        })
+    }
+
+    async fn delete_client_audited(
+        &self,
+        tenant: &TenantId,
+        client_id: &str,
+        audit: AuditEvent,
+    ) -> Result<(), StoreError> {
+        refuse_built_in(client_id)?;
+        let mut tx = self.pool.begin().await?;
+        // READ COMMITTED is set before the first lock, as the other transactions here do. A stricter
+        // default would fix the snapshot before a lock wait.
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .execute(&mut *tx)
+            .await?;
+        // The client's row lock comes first. A token spend holds a share lock on this row for its whole
+        // transaction, so a spend either finishes before this delete or sees the client gone.
+        client_locked_tx(&mut tx, tenant.0, client_id)
+            .await?
+            .ok_or(StoreError::NotFound)?;
+        // The dependents go first, so the foreign keys to the client are never left dangling.
+        sqlx::query("DELETE FROM auth_codes WHERE tenant_id = $1 AND client_id = $2")
+            .bind(tenant.0)
+            .bind(client_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM refresh_tokens WHERE tenant_id = $1 AND client_id = $2")
+            .bind(tenant.0)
+            .bind(client_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM clients WHERE tenant_id = $1 AND id = $2")
+            .bind(tenant.0)
+            .bind(client_id)
+            .execute(&mut *tx)
+            .await?;
+        audit_tx(&mut tx, tenant.0, &audit, now()).await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -1735,17 +1961,36 @@ impl Store for PgStore {
             .await?;
         // The code's owner is read and locked before the code's row, the order reset uses. The owner never
         // changes, so the read needs no lock. A code that is unknown spends nothing.
-        let owner: Option<Uuid> = sqlx::query_scalar(
-            "SELECT user_id FROM auth_codes WHERE tenant_id = $1 AND code_hash = $2",
+        let owner: Option<(Uuid, String)> = sqlx::query_as(
+            "SELECT user_id, client_id FROM auth_codes WHERE tenant_id = $1 AND code_hash = $2",
         )
         .bind(tenant.0)
         .bind(code_hash.as_str())
         .fetch_optional(&mut *tx)
         .await?;
-        let Some(owner) = owner else {
+        // The code's client never changes. A binding for another client is refused before any lock.
+        let Some((owner, _)) = owner.filter(|(_, code_client)| code_client == binding.client_id)
+        else {
             return Ok(None);
         };
         if !lock_user_tx(&mut tx, tenant.0, owner).await? {
+            return Ok(None);
+        }
+        // The client is locked after the user and before the code, the order every spend uses. Its
+        // registration is read under that lock, so a concurrent update or delete either finished before this
+        // check or waits for this transaction to end.
+        let check = ClientCheck {
+            client_id: binding.client_id,
+            grant: binding.grant,
+            secret_hash: binding.secret_hash,
+        };
+        let Some(client) = client_shared_tx(&mut tx, tenant.0, binding.client_id).await? else {
+            tx.rollback().await?;
+            return Ok(None);
+        };
+        if !admits_client(&client, check) || !client_allows_redirect(&client, binding.redirect_uri)
+        {
+            tx.rollback().await?;
             return Ok(None);
         }
         let row = sqlx::query(
@@ -1771,6 +2016,11 @@ impl Store for PgStore {
         // The code is spent only if it is still unexpired now that the lock is held.
         let at = now();
         if code.expires_at <= at {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+        if !client_allows_scope(&client, &code.scope) {
+            // Rolling back spends nothing: the code stays redeemable within the client's current scopes.
             tx.rollback().await?;
             return Ok(None);
         }
@@ -1809,7 +2059,7 @@ impl Store for PgStore {
         &self,
         tenant: &TenantId,
         token_hash: &SecretHash,
-        client_id: &str,
+        client: ClientCheck<'_>,
         successor: Option<RefreshTokenRow>,
         audit: AuditEvent,
     ) -> Result<Option<RefreshTokenRow>, StoreError> {
@@ -1821,13 +2071,31 @@ impl Store for PgStore {
         // The family never changes, so reading it before the lock is safe. Everything after the lock
         // is exclusive with every other rotation and replay of this family, including tokens rotated
         // from the one presented here.
-        let Some((owner, family)) = owner_and_family_tx(&mut tx, tenant, token_hash).await? else {
+        let Some((owner, family, token_client)) =
+            owner_and_family_tx(&mut tx, tenant, token_hash).await?
+        else {
             tx.rollback().await?;
             return Ok(None);
         };
+        // The token's client never changes, so a presentation by another client is refused before any lock.
+        if token_client != client.client_id {
+            tx.rollback().await?;
+            return Ok(None);
+        }
         // The user's row is locked before the family, the order reset uses, so a reset and a rotation of
         // the same user cannot each wait on the other's writes.
         if !lock_user_tx(&mut tx, tenant.0, owner).await? {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+        // The client is locked after the user and before the family, and its registration is checked under
+        // that lock. A client that no longer admits this request is refused before anything is spent, and
+        // without a replay: nothing is revoked.
+        let Some(registered) = client_shared_tx(&mut tx, tenant.0, client.client_id).await? else {
+            tx.rollback().await?;
+            return Ok(None);
+        };
+        if !admits_client(&registered, client) {
             tx.rollback().await?;
             return Ok(None);
         }
@@ -1842,13 +2110,15 @@ impl Store for PgStore {
         .bind(at)
         .bind(tenant.0)
         .bind(token_hash.as_str())
-        .bind(client_id)
+        .bind(client.client_id)
         .fetch_optional(&mut *tx)
         .await?;
         let Some(row) = row else {
             // Not current. A token already rotated away and presented again is a replay: its family's
             // current tokens are revoked in this same transaction. Anything else spends nothing.
-            if revoke_replayed_family_tx(&mut tx, tenant.0, token_hash, client_id, at).await? {
+            if revoke_replayed_family_tx(&mut tx, tenant.0, token_hash, client.client_id, at)
+                .await?
+            {
                 tx.commit().await?;
             } else {
                 tx.rollback().await?;
@@ -1859,6 +2129,11 @@ impl Store for PgStore {
         // The UPDATE may have waited for the row lock. A token that expired in that wait is refused.
         let checked = now();
         if rotated.expires_at <= checked {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+        if !client_allows_scope(&registered, &rotated.scope) {
+            // Rolling back revokes nothing: the token keeps its scope and stays current.
             tx.rollback().await?;
             return Ok(None);
         }
@@ -1879,24 +2154,40 @@ impl Store for PgStore {
         &self,
         tenant: &TenantId,
         token_hash: &SecretHash,
-        client_id: &str,
+        client: ClientCheck<'_>,
     ) -> Result<bool, StoreError> {
         let mut tx = self.pool.begin().await?;
         sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             .execute(&mut *tx)
             .await?;
-        let Some((owner, family)) = owner_and_family_tx(&mut tx, tenant, token_hash).await? else {
+        let Some((owner, family, token_client)) =
+            owner_and_family_tx(&mut tx, tenant, token_hash).await?
+        else {
             tx.rollback().await?;
             return Ok(false);
         };
+        if token_client != client.client_id {
+            tx.rollback().await?;
+            return Ok(false);
+        }
         if !lock_user_tx(&mut tx, tenant.0, owner).await? {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        // A replay revokes the family only for a client that still admits the request under its row lock.
+        // A stale or rotated secret, or a client that lost the grant or was deleted, revokes nothing.
+        let Some(registered) = client_shared_tx(&mut tx, tenant.0, client.client_id).await? else {
+            tx.rollback().await?;
+            return Ok(false);
+        };
+        if !admits_client(&registered, client) {
             tx.rollback().await?;
             return Ok(false);
         }
         lock_family_tx(&mut tx, tenant, &family).await?;
         let at = now();
         let revoked =
-            revoke_replayed_family_tx(&mut tx, tenant.0, token_hash, client_id, at).await?;
+            revoke_replayed_family_tx(&mut tx, tenant.0, token_hash, client.client_id, at).await?;
         if revoked {
             tx.commit().await?;
         } else {

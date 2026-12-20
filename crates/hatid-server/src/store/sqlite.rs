@@ -18,9 +18,13 @@ use uuid::Uuid;
 use super::sqlite_file;
 use super::{
     AuditEvent, AuditRow, AuthCodeRow, BootstrapCompletion, CREDENTIAL_REGISTERED, CeremonyRow,
-    ClientRow, CodeBinding, NewUser, PasskeyRow, RefreshTokenRow, SecretHash, SessionRow,
-    SigningKeyRow, Store, StoreError, TenantRow, USERNAME_TAKEN, UserRow, VerifiedPasskey,
-    continues, continues_code, new_user_row, now, unique_violation,
+    ClientCheck, ClientPatch, ClientRow, CodeBinding, NewUser, PasskeyRow, RefreshTokenRow,
+    SecretHash, SessionRow, SigningKeyRow, Store, StoreError, TenantRow, USERNAME_TAKEN, UserRow,
+    VerifiedPasskey, continues, continues_code, new_user_row, now, unique_violation,
+};
+use super::{
+    CLIENT_CHANGED, CLIENT_TAKEN, PUBLIC_CLIENT_HAS_NO_SECRET, admits_client, admits_code_issue,
+    client_allows_redirect, client_allows_scope, refuse_built_in, refuse_inconsistent,
 };
 
 /// Fixed-width UTC timestamp with nanoseconds, so text order matches time order.
@@ -510,6 +514,23 @@ async fn revoke_replayed_family_tx(
     };
     audit_tx(tx, tenant, &audit, &at_text).await?;
     Ok(true)
+}
+
+/// Reads one client inside the caller's write transaction, so the row cannot change until it commits.
+async fn client_in_tx(
+    tx: &mut SqliteConnection,
+    tenant: &str,
+    client_id: &str,
+) -> Result<Option<ClientRow>, StoreError> {
+    let row = sqlx::query(
+        "SELECT id, name, client_type, secret_hash, redirect_uris_json, grant_types_json, \
+         scopes_json, skip_consent FROM clients WHERE tenant_id = ?1 AND id = ?2",
+    )
+    .bind(tenant)
+    .bind(client_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    Ok(row.as_ref().map(client_from_row).transpose()?)
 }
 
 /// Appends an audit event inside a transaction.
@@ -1286,6 +1307,15 @@ impl Store for SqliteStore {
         let tenant = code.tenant_id.0.to_string();
         let user = code.user_id.0.to_string();
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        // The client is checked first, under the write lock, as on PostgreSQL: a client that is gone, or whose
+        // registration no longer admits the code, stores nothing and answers as a changed client, even when the
+        // session is also gone. Only a client that admits the code can answer a lost session.
+        let Some(client) = client_in_tx(&mut tx, &tenant, &code.client_id).await? else {
+            return Err(StoreError::Conflict(CLIENT_CHANGED.to_owned()));
+        };
+        if !admits_code_issue(&client, &code) {
+            return Err(StoreError::Conflict(CLIENT_CHANGED.to_owned()));
+        }
         if !session_valid_tx(&mut tx, &tenant, session, &user, now(), None).await? {
             return Ok(false);
         }
@@ -1484,6 +1514,163 @@ impl Store for SqliteStore {
         .bind(client.skip_consent)
         .execute(&self.pool)
         .await?;
+        Ok(())
+    }
+
+    async fn list_clients(&self, tenant: &TenantId) -> Result<Vec<ClientRow>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT id, name, client_type, secret_hash, redirect_uris_json, grant_types_json, \
+             scopes_json, skip_consent FROM clients WHERE tenant_id = ?1 ORDER BY name, id",
+        )
+        .bind(tenant.0.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .iter()
+            .map(client_from_row)
+            .collect::<Result<Vec<_>, _>>()?)
+    }
+
+    async fn create_client_audited(
+        &self,
+        tenant: &TenantId,
+        client: ClientRow,
+        audit: AuditEvent,
+    ) -> Result<(), StoreError> {
+        refuse_built_in(&client.id)?;
+        refuse_inconsistent(&client)?;
+        let tenant_text = tenant.0.to_string();
+        let mut conn = self.pool.acquire().await?;
+        let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
+        // The timestamp is read under the write lock, as every other write in this file reads it.
+        let at = encode_ts(now());
+        // A plain INSERT: a clash with an existing ID is refused, never written over.
+        sqlx::query(
+            "INSERT INTO clients (id, tenant_id, name, client_type, secret_hash, redirect_uris_json, \
+             grant_types_json, scopes_json, skip_consent) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        )
+        .bind(client.id)
+        .bind(&tenant_text)
+        .bind(client.name)
+        .bind(client.client_type)
+        .bind(client.secret_hash)
+        .bind(client.redirect_uris_json)
+        .bind(client.grant_types_json)
+        .bind(client.scopes_json)
+        .bind(client.skip_consent)
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| unique_violation(err, CLIENT_TAKEN))?;
+        audit_tx(&mut tx, &tenant_text, &audit, &at).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn update_client_audited(
+        &self,
+        tenant: &TenantId,
+        client_id: &str,
+        patch: ClientPatch,
+        audit: AuditEvent,
+    ) -> Result<ClientRow, StoreError> {
+        refuse_built_in(client_id)?;
+        let tenant_text = tenant.0.to_string();
+        let mut conn = self.pool.acquire().await?;
+        let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
+        // The row is read under the write lock, so each patch applies to the latest fields.
+        let current = client_in_tx(&mut tx, &tenant_text, client_id)
+            .await?
+            .ok_or(StoreError::NotFound)?;
+        let updated = ClientRow {
+            name: patch.name.unwrap_or(current.name),
+            redirect_uris_json: patch
+                .redirect_uris_json
+                .unwrap_or(current.redirect_uris_json),
+            grant_types_json: patch.grant_types_json.unwrap_or(current.grant_types_json),
+            scopes_json: patch.scopes_json.unwrap_or(current.scopes_json),
+            skip_consent: patch.skip_consent.unwrap_or(current.skip_consent),
+            ..current
+        };
+        sqlx::query(
+            "UPDATE clients SET name = ?1, redirect_uris_json = ?2, grant_types_json = ?3, \
+             scopes_json = ?4, skip_consent = ?5 WHERE tenant_id = ?6 AND id = ?7",
+        )
+        .bind(&updated.name)
+        .bind(&updated.redirect_uris_json)
+        .bind(&updated.grant_types_json)
+        .bind(&updated.scopes_json)
+        .bind(updated.skip_consent)
+        .bind(&tenant_text)
+        .bind(client_id)
+        .execute(&mut *tx)
+        .await?;
+        audit_tx(&mut tx, &tenant_text, &audit, &encode_ts(now())).await?;
+        tx.commit().await?;
+        Ok(updated)
+    }
+
+    async fn rotate_client_secret_audited(
+        &self,
+        tenant: &TenantId,
+        client_id: &str,
+        secret_hash: &SecretHash,
+        audit: AuditEvent,
+    ) -> Result<ClientRow, StoreError> {
+        refuse_built_in(client_id)?;
+        let tenant_text = tenant.0.to_string();
+        let mut conn = self.pool.acquire().await?;
+        let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
+        let current = client_in_tx(&mut tx, &tenant_text, client_id)
+            .await?
+            .ok_or(StoreError::NotFound)?;
+        if current.client_type != "confidential" {
+            return Err(StoreError::Conflict(PUBLIC_CLIENT_HAS_NO_SECRET.to_owned()));
+        }
+        sqlx::query("UPDATE clients SET secret_hash = ?1 WHERE tenant_id = ?2 AND id = ?3")
+            .bind(secret_hash.as_str())
+            .bind(&tenant_text)
+            .bind(client_id)
+            .execute(&mut *tx)
+            .await?;
+        audit_tx(&mut tx, &tenant_text, &audit, &encode_ts(now())).await?;
+        tx.commit().await?;
+        Ok(ClientRow {
+            secret_hash: Some(secret_hash.as_str().to_owned()),
+            ..current
+        })
+    }
+
+    async fn delete_client_audited(
+        &self,
+        tenant: &TenantId,
+        client_id: &str,
+        audit: AuditEvent,
+    ) -> Result<(), StoreError> {
+        refuse_built_in(client_id)?;
+        let tenant_text = tenant.0.to_string();
+        let mut conn = self.pool.acquire().await?;
+        let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
+        client_in_tx(&mut tx, &tenant_text, client_id)
+            .await?
+            .ok_or(StoreError::NotFound)?;
+        // The dependents go first, so the foreign keys to the client are never left dangling.
+        sqlx::query("DELETE FROM auth_codes WHERE tenant_id = ?1 AND client_id = ?2")
+            .bind(&tenant_text)
+            .bind(client_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM refresh_tokens WHERE tenant_id = ?1 AND client_id = ?2")
+            .bind(&tenant_text)
+            .bind(client_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM clients WHERE tenant_id = ?1 AND id = ?2")
+            .bind(&tenant_text)
+            .bind(client_id)
+            .execute(&mut *tx)
+            .await?;
+        audit_tx(&mut tx, &tenant_text, &audit, &encode_ts(now())).await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -1838,6 +2025,22 @@ impl Store for SqliteStore {
         let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
         let at = now();
         let at_text = encode_ts(at);
+        // The client is read under the write lock, before the code is spent. A missing client, or one
+        // whose registration no longer admits this binding, spends nothing and writes nothing.
+        let check = ClientCheck {
+            client_id: binding.client_id,
+            grant: binding.grant,
+            secret_hash: binding.secret_hash,
+        };
+        let Some(client) = client_in_tx(&mut tx, &tenant_text, binding.client_id).await? else {
+            tx.rollback().await?;
+            return Ok(None);
+        };
+        if !admits_client(&client, check) || !client_allows_redirect(&client, binding.redirect_uri)
+        {
+            tx.rollback().await?;
+            return Ok(None);
+        }
         let row = sqlx::query(
             "UPDATE auth_codes SET used_at = ?1 WHERE tenant_id = ?2 AND code_hash = ?3 \
              AND used_at IS NULL AND expires_at > ?1 AND client_id = ?4 AND redirect_uri = ?5 \
@@ -1857,6 +2060,11 @@ impl Store for SqliteStore {
             return Ok(None);
         };
         let code = auth_code_from_row(&row)?;
+        if !client_allows_scope(&client, &code.scope) {
+            // Rolling back spends nothing: the code stays redeemable within the client's current scopes.
+            tx.rollback().await?;
+            return Ok(None);
+        }
         if let Some(successor) = &successor {
             if !continues_code(&code, successor, at) {
                 // Rolling back spends nothing: the code stays redeemable and no successor is stored.
@@ -1893,7 +2101,7 @@ impl Store for SqliteStore {
         &self,
         tenant: &TenantId,
         token_hash: &SecretHash,
-        client_id: &str,
+        client: ClientCheck<'_>,
         successor: Option<RefreshTokenRow>,
         audit: AuditEvent,
     ) -> Result<Option<RefreshTokenRow>, StoreError> {
@@ -1904,6 +2112,16 @@ impl Store for SqliteStore {
         let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
         let at = now();
         let at_text = encode_ts(at);
+        // The client is read under the write lock, before anything is spent. A client that no longer
+        // admits this request, or a missing one, is refused without a replay: nothing is revoked.
+        let Some(registered) = client_in_tx(&mut tx, &tenant_text, client.client_id).await? else {
+            tx.rollback().await?;
+            return Ok(None);
+        };
+        if !admits_client(&registered, client) {
+            tx.rollback().await?;
+            return Ok(None);
+        }
         let row = sqlx::query(
             "UPDATE refresh_tokens SET revoked_at = ?1, rotated_at = ?1 WHERE tenant_id = ?2 \
              AND token_hash = ?3 AND revoked_at IS NULL AND expires_at > ?1 AND client_id = ?4 \
@@ -1913,13 +2131,15 @@ impl Store for SqliteStore {
         .bind(&at_text)
         .bind(&tenant_text)
         .bind(token_hash.as_str())
-        .bind(client_id)
+        .bind(client.client_id)
         .fetch_optional(&mut *tx)
         .await?;
         let Some(row) = row else {
             // Not current. A token already rotated away and presented again is a replay: its family's
             // current tokens are revoked in this same transaction. Anything else spends nothing.
-            if revoke_replayed_family_tx(&mut tx, &tenant_text, token_hash, client_id, at).await? {
+            if revoke_replayed_family_tx(&mut tx, &tenant_text, token_hash, client.client_id, at)
+                .await?
+            {
                 tx.commit().await?;
             } else {
                 tx.rollback().await?;
@@ -1927,6 +2147,11 @@ impl Store for SqliteStore {
             return Ok(None);
         };
         let rotated = refresh_token_from_row(&row)?;
+        if !client_allows_scope(&registered, &rotated.scope) {
+            // Rolling back revokes nothing: the token keeps its scope and stays current.
+            tx.rollback().await?;
+            return Ok(None);
+        }
         if let Some(successor) = &successor {
             if !continues(&rotated, successor, at) {
                 // Rolling back revokes nothing: the old token stays usable and no successor is stored.
@@ -1944,14 +2169,21 @@ impl Store for SqliteStore {
         &self,
         tenant: &TenantId,
         token_hash: &SecretHash,
-        client_id: &str,
+        client: ClientCheck<'_>,
     ) -> Result<bool, StoreError> {
         let tenant_text = tenant.0.to_string();
         let mut conn = self.pool.acquire().await?;
         let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
         let at = now();
-        let revoked =
-            revoke_replayed_family_tx(&mut tx, &tenant_text, token_hash, client_id, at).await?;
+        // A replay revokes a family only for a client that still admits the request, read under the write
+        // lock. A stale or rotated secret, or a client that lost the grant or was deleted, revokes nothing.
+        let admitted = match client_in_tx(&mut tx, &tenant_text, client.client_id).await? {
+            Some(registered) => admits_client(&registered, client),
+            None => false,
+        };
+        let revoked = admitted
+            && revoke_replayed_family_tx(&mut tx, &tenant_text, token_hash, client.client_id, at)
+                .await?;
         if revoked {
             tx.commit().await?;
         } else {
@@ -2462,6 +2694,47 @@ mod refresh_family_tests {
         }
     }
 
+    /// A public client that admits the test's authorization code: the grant, redirect URI and scope the
+    /// code is redeemed with, and no consent step.
+    fn admitted_client(id: &str) -> ClientRow {
+        ClientRow {
+            redirect_uris_json: json!([REDIRECT]).to_string(),
+            grant_types_json: json!(["authorization_code"]).to_string(),
+            scopes_json: json!(["openid"]).to_string(),
+            skip_consent: true,
+            ..client(id)
+        }
+    }
+
+    /// Redeems `hash` as the `hatid-cli` public client at `REDIRECT`, with no challenge and no successor.
+    async fn redeem_hatid_cli(
+        store: &SqliteStore,
+        tenant: &TenantId,
+        hash: &SecretHash,
+        user: &UserId,
+    ) -> Option<AuthCodeRow> {
+        store
+            .redeem_auth_code(
+                tenant,
+                hash,
+                CodeBinding {
+                    client_id: "hatid-cli",
+                    grant: "authorization_code",
+                    secret_hash: None,
+                    redirect_uri: REDIRECT,
+                    challenge: None,
+                },
+                None,
+                AuditEvent {
+                    actor: Some(user.clone()),
+                    action: "token.issued".to_owned(),
+                    detail: json!({ "client_id": "hatid-cli" }),
+                },
+            )
+            .await
+            .expect("redeem the code")
+    }
+
     /// A code that expires one second after it is issued, and the lock holder that makes the
     /// redemption wait past that moment. A redemption computed its clock before it waited, so it must
     /// check the expiry again once it holds the write lock.
@@ -2479,26 +2752,40 @@ mod refresh_family_tests {
             .await
             .expect("user");
         store
-            .upsert_client(&tenant.id, client("hatid-cli"))
+            .upsert_client(&tenant.id, admitted_client("hatid-cli"))
             .await
             .expect("client");
+        let code_for = |code_hash: SecretHash, expires_at: time::OffsetDateTime| AuthCodeRow {
+            code_hash,
+            tenant_id: tenant.id.clone(),
+            client_id: "hatid-cli".to_owned(),
+            user_id: user.id.clone(),
+            redirect_uri: REDIRECT.to_owned(),
+            scope: "openid".to_owned(),
+            nonce: None,
+            code_challenge: None,
+            auth_time: now(),
+            expires_at,
+            used_at: None,
+        };
         let hash = hash_secret("code-expiring");
+        let expires_at = now() + Duration::seconds(1);
         store
-            .create_auth_code(AuthCodeRow {
-                code_hash: hash.clone(),
-                tenant_id: tenant.id.clone(),
-                client_id: "hatid-cli".to_owned(),
-                user_id: user.id.clone(),
-                redirect_uri: REDIRECT.to_owned(),
-                scope: "openid".to_owned(),
-                nonce: None,
-                code_challenge: None,
-                auth_time: now(),
-                expires_at: now() + Duration::seconds(1),
-                used_at: None,
-            })
+            .create_auth_code(code_for(hash.clone(), expires_at))
             .await
             .expect("create code");
+
+        // Control: under the same policy an unexpired code redeems, so the refusal below is the expiry alone.
+        let live_hash = hash_secret("code-live");
+        store
+            .create_auth_code(code_for(live_hash.clone(), now() + Duration::minutes(1)))
+            .await
+            .expect("create live code");
+        let live = redeem_hatid_cli(&store, &tenant.id, &live_hash, &user.id).await;
+        assert!(
+            live.is_some(),
+            "an unexpired code under the same policy redeems"
+        );
 
         // Another connection holds the write lock, so the redemption waits behind it.
         let holder_pool = SqlitePoolOptions::new()
@@ -2523,6 +2810,8 @@ mod refresh_family_tests {
                         &hash,
                         CodeBinding {
                             client_id: "hatid-cli",
+                            grant: "authorization_code",
+                            secret_hash: None,
                             redirect_uri: REDIRECT,
                             challenge: None,
                         },
@@ -2536,7 +2825,10 @@ mod refresh_family_tests {
                     .await
             })
         };
-        tokio::time::sleep(StdDuration::from_millis(1_500)).await;
+        // Hold the lock until the code's own deadline has passed, so the wait is bounded by the code's life.
+        let until_expired = (expires_at - now()).max(Duration::ZERO) + Duration::milliseconds(200);
+        tokio::time::sleep(StdDuration::try_from(until_expired).expect("a non-negative wait"))
+            .await;
         tx.commit().await.expect("release the write lock");
 
         let outcome = redeem_task.await.expect("join").expect("redeem");
@@ -2690,6 +2982,24 @@ mod refresh_family_tests {
         }
 
         let store = SqliteStore::open(&url).await.expect("migrate to version 4");
+        // The legacy tokens belong to `hatid-cli`. A replay acts only for a client that is still registered
+        // and admits the refresh grant, so the built-in client is registered as the bootstrap would.
+        store
+            .upsert_client(
+                &TenantId(tenant_uuid),
+                ClientRow {
+                    id: "hatid-cli".to_owned(),
+                    name: "hatid CLI".to_owned(),
+                    client_type: "public".to_owned(),
+                    secret_hash: None,
+                    redirect_uris_json: "[\"http://127.0.0.1/callback\"]".to_owned(),
+                    grant_types_json: "[\"authorization_code\",\"refresh_token\"]".to_owned(),
+                    scopes_json: "[\"openid\",\"offline_access\"]".to_owned(),
+                    skip_consent: true,
+                },
+            )
+            .await
+            .expect("register the CLI client");
         let family = |raw: &'static str| {
             let pool = store.pool.clone();
             async move {
@@ -2733,7 +3043,15 @@ mod refresh_family_tests {
 
         let tenant = TenantId(tenant_uuid);
         let revoked = store
-            .replay_refresh_token(&tenant, &hash_secret("legacy-1"), "hatid-cli")
+            .replay_refresh_token(
+                &tenant,
+                &hash_secret("legacy-1"),
+                ClientCheck {
+                    client_id: "hatid-cli",
+                    grant: "refresh_token",
+                    secret_hash: None,
+                },
+            )
             .await
             .expect("replay the legacy token");
         assert!(revoked, "the replayed legacy token revokes its family");

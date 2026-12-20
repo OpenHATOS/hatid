@@ -32,7 +32,9 @@ use super::{
 };
 use crate::AppState;
 use crate::session::random_value;
-use crate::store::{AuditEvent, ClientRow, CodeBinding, RefreshTokenRow, SecretHash, UserRow, now};
+use crate::store::{
+    AuditEvent, ClientCheck, ClientRow, CodeBinding, RefreshTokenRow, SecretHash, UserRow, now,
+};
 
 /// The form fields the token endpoint reads. Unknown fields are ignored. The struct has no `Debug`,
 /// so a secret cannot reach a log through it.
@@ -203,8 +205,11 @@ async fn authenticate_client(
     // An empty secret is no secret, so a public client that sends `client_id:` is accepted.
     let presented = secret.filter(|value| !value.is_empty());
     match client.client_type.as_str() {
+        // A public client has no stored secret. A row that has one is malformed, and is refused rather than
+        // admitted without its secret, so it can never pass the store's check either.
         "public" => match presented {
-            None => Ok(client),
+            None if client.secret_hash.is_none() => Ok(client),
+            None => Err(Failure::server("a public client has a stored secret")),
             Some(_) => Err(Failure::invalid_client(via_basic)),
         },
         "confidential" => {
@@ -333,6 +338,8 @@ async fn authorization_code(
     .await?;
     let binding = CodeBinding {
         client_id: &client.id,
+        grant: "authorization_code",
+        secret_hash: client.secret_hash.as_deref(),
         redirect_uri,
         challenge: challenge.as_deref(),
     };
@@ -376,10 +383,20 @@ async fn refresh_token(
         .map_err(Failure::server)?
     else {
         // Not current. A token already rotated away and presented again is a replay: the store
-        // revokes its whole family and audits it. Every other unusable token changes nothing.
+        // revokes its whole family and audits it, but only for a client whose current credential and
+        // grant still admit this request, which the store checks under the client's lock. Every other
+        // unusable token changes nothing.
         let revoked = state
             .store
-            .replay_refresh_token(&state.tenant.id, &hash, &client.id)
+            .replay_refresh_token(
+                &state.tenant.id,
+                &hash,
+                ClientCheck {
+                    client_id: &client.id,
+                    grant: "refresh_token",
+                    secret_hash: client.secret_hash.as_deref(),
+                },
+            )
             .await
             .map_err(Failure::server)?;
         if revoked {
@@ -407,17 +424,25 @@ async fn refresh_token(
         .rotate_refresh_token(
             &state.tenant.id,
             &hash,
-            &client.id,
+            ClientCheck {
+                client_id: &client.id,
+                grant: "refresh_token",
+                secret_hash: client.secret_hash.as_deref(),
+            },
             issued.successor,
             issued_event(&user, client),
         )
         .await
         .map_err(Failure::server)?;
     if rotated.is_none() {
-        // Another request rotated the presented token first. The store then treats this presentation
-        // as a replay and revokes the whole family, including the successor the winning request
-        // stored; it does the same for a rotated token that is presented again later. A token revoked
-        // some other way is not a replay and leaves the family alone. Either way no tokens are sent.
+        // Nothing was spent, and no tokens are sent. The store refuses for one of three reasons. Another
+        // request rotated the presented token first: this presentation is then a replay, and the store
+        // revokes the whole family, including the successor the winning request stored. A rotated token
+        // presented again later is handled the same way. A token revoked some other way is not a replay
+        // and leaves the family alone. Last, the client's current registration no longer admits the
+        // request, meaning its secret, refresh grant, or the token's scope: the store refuses without a
+        // replay, so the presented token stays current and the user must sign in again for a scope the
+        // client dropped. In every case the response is the same invalid_grant.
         return Err(Failure::invalid_grant());
     }
     Ok(issued.response)

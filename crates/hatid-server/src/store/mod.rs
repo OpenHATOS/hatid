@@ -20,9 +20,12 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use hatid::{GroupId, TenantId, UserId};
 use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq as _;
 use thiserror::Error;
 use time::OffsetDateTime;
 use uuid::Uuid;
+
+use crate::oidc::redirect;
 
 /// Shared handle to whichever backend the database URL selected.
 pub type DynStore = Arc<dyn Store>;
@@ -31,8 +34,15 @@ pub type DynStore = Arc<dyn Store>;
 /// tokens are stored only in this form. The field is private, so the only ways to make one
 /// are hashing a raw secret with [`SecretHash::of`] or checking a digest with
 /// [`SecretHash::from_hex`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SecretHash(String);
+
+// Manual `Debug` so a stored digest never reaches logs or debug output.
+impl fmt::Debug for SecretHash {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SecretHash([redacted])")
+    }
+}
 
 impl SecretHash {
     /// Hashes a raw secret.
@@ -174,7 +184,7 @@ pub struct UserRow {
 }
 
 /// An OAuth client. Its primary key is `(tenant, id)`, so the tenant comes from the method call.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ClientRow {
     /// Client identifier, such as `hatid-cli`.
     pub id: String,
@@ -192,6 +202,22 @@ pub struct ClientRow {
     pub scopes_json: String,
     /// Whether the consent screen is skipped for this client.
     pub skip_consent: bool,
+}
+
+// Manual `Debug`: the stored secret hash is shown only as present or absent.
+impl fmt::Debug for ClientRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClientRow")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("client_type", &self.client_type)
+            .field("secret_hash", &redacted_option(self.secret_hash.as_deref()))
+            .field("redirect_uris_json", &self.redirect_uris_json)
+            .field("grant_types_json", &self.grant_types_json)
+            .field("scopes_json", &self.scopes_json)
+            .field("skip_consent", &self.skip_consent)
+            .finish()
+    }
 }
 
 /// A stored authorization code. Only its hash is kept.
@@ -486,6 +512,50 @@ pub trait Store: Send + Sync {
 
     /// Inserts a client, or replaces the client with the same ID in this tenant.
     async fn upsert_client(&self, tenant: &TenantId, client: ClientRow) -> Result<(), StoreError>;
+    /// Lists the clients of a tenant, ordered by name and then ID.
+    async fn list_clients(&self, tenant: &TenantId) -> Result<Vec<ClientRow>, StoreError>;
+    /// Inserts a new client and appends `audit`, in one transaction. A client with the same ID is a
+    /// [`StoreError::Conflict`]: nothing is overwritten and no event is written. The built-in
+    /// `hatid-cli` client is a [`StoreError::Conflict`] with [`BUILT_IN_CLIENT`], whether or not its row
+    /// exists; only [`Store::upsert_client`] (bootstrap and tests) may write it.
+    async fn create_client_audited(
+        &self,
+        tenant: &TenantId,
+        client: ClientRow,
+        audit: AuditEvent,
+    ) -> Result<(), StoreError>;
+    /// Applies the fields `patch` sets to a client and appends `audit`, in one transaction. The
+    /// client's row is locked while it is read and written, so concurrent patches each keep the other
+    /// fields. An unknown client is [`StoreError::NotFound`]. The built-in `hatid-cli` client is a
+    /// [`StoreError::Conflict`] with [`BUILT_IN_CLIENT`], and its row is left unchanged.
+    async fn update_client_audited(
+        &self,
+        tenant: &TenantId,
+        client_id: &str,
+        patch: ClientPatch,
+        audit: AuditEvent,
+    ) -> Result<ClientRow, StoreError>;
+    /// Replaces a confidential client's secret hash and appends `audit`, in one transaction. The old
+    /// hash stops matching when the transaction commits. A public client is a
+    /// [`StoreError::Conflict`], and an unknown client is [`StoreError::NotFound`]. The built-in
+    /// `hatid-cli` client is a [`StoreError::Conflict`] with [`BUILT_IN_CLIENT`].
+    async fn rotate_client_secret_audited(
+        &self,
+        tenant: &TenantId,
+        client_id: &str,
+        secret_hash: &SecretHash,
+        audit: AuditEvent,
+    ) -> Result<ClientRow, StoreError>;
+    /// Deletes a client, its authorization codes and its refresh tokens, and appends `audit`, in one
+    /// transaction. Other clients and users are untouched. An unknown client is
+    /// [`StoreError::NotFound`]. The built-in `hatid-cli` client is a [`StoreError::Conflict`] with
+    /// [`BUILT_IN_CLIENT`], and nothing is deleted.
+    async fn delete_client_audited(
+        &self,
+        tenant: &TenantId,
+        client_id: &str,
+        audit: AuditEvent,
+    ) -> Result<(), StoreError>;
     /// Returns the client with this ID in this tenant.
     async fn get_client(
         &self,
@@ -604,9 +674,14 @@ pub trait Store: Send + Sync {
 
     /// Stores a new authorization code.
     async fn create_auth_code(&self, code: AuthCodeRow) -> Result<(), StoreError>;
-    /// Stores a new authorization code only if `session` is still a live session of the code's user, checked
-    /// under that user's lock. A reset that deletes sessions and spends codes under the same lock therefore
-    /// cannot be followed by a code it did not see. Returns `false` with nothing stored otherwise.
+    /// Stores a new authorization code only if `session` is still a live session of the code's user. The user
+    /// is locked first, then the code's client under its row lock, and the session is checked after both
+    /// waits with a fresh clock, so a reset that deletes sessions and spends codes under the user's lock
+    /// cannot be followed by a code it did not see. The client is checked before the session: if it is gone,
+    /// or its registration no longer allows the code's redirect URI, scope or the authorization code grant,
+    /// or it no longer skips consent, this returns [`StoreError::Conflict`] with [`CLIENT_CHANGED`] and
+    /// stores nothing, whatever the session. Only a client that still admits the code can yield `Ok(false)`,
+    /// which stores nothing and means the session has ended.
     async fn create_auth_code_for_session(
         &self,
         code: AuthCodeRow,
@@ -638,8 +713,10 @@ pub trait Store: Send + Sync {
     ) -> Result<Option<AuthCodeRow>, StoreError>;
     /// Spends the code and, in the same transaction, stores `successor` (when given) and appends
     /// `audit`. The code is spent only if it is unused, unexpired, and matches `binding` in every
-    /// field. Otherwise this returns `None` and writes nothing, so a rejected request leaves the code
-    /// usable. Any failure rolls the whole transaction back.
+    /// field, and the client row, read under its lock after the user's, still admits the grant, the
+    /// secret, the redirect URI and the code's scope (see [`CodeBinding`]). Otherwise this returns
+    /// `None` and writes nothing, so a rejected request leaves the code usable. Any failure rolls the
+    /// whole transaction back.
     async fn redeem_auth_code(
         &self,
         tenant: &TenantId,
@@ -655,30 +732,34 @@ pub trait Store: Send + Sync {
         token_hash: &SecretHash,
     ) -> Result<Option<RefreshTokenRow>, StoreError>;
     /// Revokes the refresh token and, in the same transaction, stores `successor` (when given) and
-    /// appends `audit`. The token is revoked only if it is current and was issued to `client_id`,
-    /// and the successor must continue it in the same family. Otherwise this returns `None` and
-    /// spends nothing, with one exception: a token that was already rotated away and is presented
-    /// again by its own client is a replay, so the family's current tokens are revoked in the same
-    /// transaction, as [`Store::replay_refresh_token`] does. Any failure rolls the whole transaction
-    /// back, so the old token stays usable.
+    /// appends `audit`. The token is revoked only if it is current and was issued to `client`'s
+    /// client, the client still admits `client` under its row lock (see [`ClientCheck`]), the token's
+    /// scope is still allowed, and the successor continues it in the same family. Otherwise this
+    /// returns `None` and spends nothing. A refusal by the client's current policy or credential is
+    /// never a replay, so it revokes nothing. The one replay case is a token that was already rotated
+    /// away and is presented again by a client that still admits `client`: the family's current tokens
+    /// are then revoked in the same transaction, as [`Store::replay_refresh_token`] does. Any failure
+    /// rolls the whole transaction back, so the old token stays usable.
     async fn rotate_refresh_token(
         &self,
         tenant: &TenantId,
         token_hash: &SecretHash,
-        client_id: &str,
+        client: ClientCheck<'_>,
         successor: Option<RefreshTokenRow>,
         audit: AuditEvent,
     ) -> Result<Option<RefreshTokenRow>, StoreError>;
     /// Handles a presented refresh token that is not current. If it was rotated away, was issued to
-    /// `client_id`, and has not expired, it is a replay: every current token in its family is revoked
-    /// and a `token.reuse_detected` audit event is appended, in one transaction. Returns `true` when a
-    /// family was revoked. Any other token (unknown, expired, another client's, or revoked some other
-    /// way) changes nothing and returns `false`.
+    /// `client.client_id`, and has not expired, it is a replay: every current token in its family is
+    /// revoked and a `token.reuse_detected` audit event is appended, in one transaction. The replay
+    /// is acted on only if `client` still admits the request under the client's row lock, so a stale
+    /// or rotated secret, or a client that lost the refresh grant or was deleted, revokes nothing.
+    /// Returns `true` when a family was revoked. Any other token (unknown, expired, another client's,
+    /// or revoked some other way) changes nothing and returns `false`.
     async fn replay_refresh_token(
         &self,
         tenant: &TenantId,
         token_hash: &SecretHash,
-        client_id: &str,
+        client: ClientCheck<'_>,
     ) -> Result<bool, StoreError>;
 
     /// Stores a signing key.
@@ -707,19 +788,191 @@ pub trait Store: Send + Sync {
 pub const USERNAME_TAKEN: &str = "username already exists";
 /// Conflict message for a WebAuthn credential ID that is already registered.
 pub const CREDENTIAL_REGISTERED: &str = "credential is already registered";
+/// Conflict message for a client ID that is already registered in the tenant.
+pub const CLIENT_TAKEN: &str = "client ID already exists";
+/// Conflict message for a secret rotation aimed at a public client, which has no secret.
+pub const PUBLIC_CLIENT_HAS_NO_SECRET: &str = "a public client has no secret to rotate";
+/// Conflict message for a create, update, rotation or delete aimed at the built-in `hatid-cli` client.
+/// It is refused whether or not the client row exists in the tenant.
+pub const BUILT_IN_CLIENT: &str = "the built-in hatid-cli client cannot be changed";
+/// Conflict message for a client whose type and secret disagree: a public client with a secret, a
+/// confidential client without one, or a type that is neither.
+pub const INCONSISTENT_CLIENT: &str =
+    "a public client has no secret and a confidential client has one";
+/// Conflict message for a code issue whose client registration no longer allows it, or whose client is
+/// gone. Nothing is stored and no event is written.
+pub const CLIENT_CHANGED: &str = "the client's registration changed; start the request again";
+
+/// Refuses a mutation that names the built-in CLI client. The check runs before any lock is taken.
+pub(super) fn refuse_built_in(client_id: &str) -> Result<(), StoreError> {
+    if client_id == hatid::CLI_CLIENT_ID {
+        Err(StoreError::Conflict(BUILT_IN_CLIENT.to_owned()))
+    } else {
+        Ok(())
+    }
+}
+
+/// The client a refresh token request acts for, as the request authenticated it. The store reads the
+/// client under its row lock before spending anything. It refuses unless the client still exists,
+/// still allows `grant`, and still has `secret_hash` (`None` for a public client). A refresh whose
+/// token scope the client no longer fully allows is refused as well: nothing is narrowed, so a token
+/// signed here always carries the scope stored with it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ClientCheck<'a> {
+    /// The client that presents the token.
+    pub client_id: &'a str,
+    /// The grant the request uses, such as `refresh_token`.
+    pub grant: &'a str,
+    /// The secret hash the client authenticated with: `None` for a public client.
+    pub secret_hash: Option<&'a str>,
+}
+
+impl fmt::Debug for ClientCheck<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClientCheck")
+            .field("client_id", &self.client_id)
+            .field("grant", &self.grant)
+            .field("secret_hash", &redacted_option(self.secret_hash))
+            .finish()
+    }
+}
+
+/// Whether the client row, read under its lock, still admits a request by `check`: it is the same client,
+/// it still allows the grant, and the credential the request authenticated with is still its current one.
+pub(super) fn admits_client(client: &ClientRow, check: ClientCheck<'_>) -> bool {
+    client.id == check.client_id
+        && client_allows_grant(client, check.grant)
+        && secret_matches(client, check.secret_hash)
+}
+
+/// Whether the client row, read under its lock, still admits the scope: every scope in `scope` is
+/// still allowed. A registration that cannot be parsed admits nothing.
+pub(super) fn client_allows_scope(client: &ClientRow, scope: &str) -> bool {
+    json_list(&client.scopes_json).is_some_and(|allowed| {
+        scope
+            .split_whitespace()
+            .all(|wanted| allowed.iter().any(|item| item == wanted))
+    })
+}
+
+/// Whether the client still allows `grant`.
+pub(super) fn client_allows_grant(client: &ClientRow, grant: &str) -> bool {
+    json_list(&client.grant_types_json).is_some_and(|grants| grants.iter().any(|g| g == grant))
+}
+
+/// Whether `redirect_uri` is still one of the client's registered redirect URIs, under the same
+/// matching rule the authorization endpoint uses, so a loopback registration still accepts any port.
+pub(super) fn client_allows_redirect(client: &ClientRow, redirect_uri: &str) -> bool {
+    json_list(&client.redirect_uris_json)
+        .is_some_and(|registered| redirect::matches(&registered, redirect_uri))
+}
+
+/// Whether the client row still admits an authorization code issue: the client still allows the
+/// authorization code grant and consent is still skipped, and the code's redirect URI and scope are
+/// still allowed. A client that changed after the request was checked therefore issues no code.
+pub(super) fn admits_code_issue(client: &ClientRow, code: &AuthCodeRow) -> bool {
+    client.id == code.client_id
+        && client_allows_grant(client, "authorization_code")
+        && client.skip_consent
+        && client_allows_redirect(client, &code.redirect_uri)
+        && client_allows_scope(client, &code.scope)
+}
+
+/// Whether the stored secret hash of `client` is the one the request presented. The client's type must
+/// agree with its stored hash: a public client has no hash and matches only a request that presented none,
+/// and a confidential client has a hash that the request must present. Any other combination, including an
+/// unknown type, matches nothing, so a malformed row can never admit a request.
+pub(super) fn secret_matches(client: &ClientRow, presented: Option<&str>) -> bool {
+    match (
+        client.client_type.as_str(),
+        client.secret_hash.as_deref(),
+        presented,
+    ) {
+        ("public", None, None) => true,
+        ("confidential", Some(stored), Some(presented)) => {
+            bool::from(stored.as_bytes().ct_eq(presented.as_bytes()))
+        }
+        _ => false,
+    }
+}
+
+/// Refuses a client row whose type and secret disagree, so a registration never stores a public client
+/// with a secret or a confidential client without one.
+pub(super) fn refuse_inconsistent(client: &ClientRow) -> Result<(), StoreError> {
+    let consistent = match client.client_type.as_str() {
+        "public" => client.secret_hash.is_none(),
+        "confidential" => client.secret_hash.is_some(),
+        _ => false,
+    };
+    if consistent {
+        Ok(())
+    } else {
+        Err(StoreError::Conflict(INCONSISTENT_CLIENT.to_owned()))
+    }
+}
+
+/// Parses a JSON array of strings. A value that does not parse yields `None`, which callers treat as
+/// refusal.
+fn json_list(text: &str) -> Option<Vec<String>> {
+    serde_json::from_str(text).ok()
+}
+
+/// How a secret hash appears in debug output: its presence only.
+fn redacted_option(secret: Option<&str>) -> &'static str {
+    if secret.is_some() {
+        "Some([redacted])"
+    } else {
+        "None"
+    }
+}
+
+/// The fields an update changes. A `None` field is kept as it is. The client's type and ID never change,
+/// and its secret changes only through a rotation.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClientPatch {
+    /// A new display name.
+    pub name: Option<String>,
+    /// A new JSON array of redirect URIs.
+    pub redirect_uris_json: Option<String>,
+    /// A new JSON array of grant types.
+    pub grant_types_json: Option<String>,
+    /// A new JSON array of scopes.
+    pub scopes_json: Option<String>,
+    /// A new consent setting.
+    pub skip_consent: Option<bool>,
+}
 
 /// What an authorization code redemption must match. A redemption that differs in any field spends
-/// nothing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// nothing. The client's registration is checked again under its row lock, so the redemption also
+/// spends nothing once the client no longer allows `grant`, its secret, its redirect URI or the code's
+/// scope.
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct CodeBinding<'a> {
     /// The client that presents the code.
     pub client_id: &'a str,
+    /// The grant the request uses: `authorization_code`.
+    pub grant: &'a str,
+    /// The secret hash the client authenticated with: `None` for a public client. The redemption
+    /// spends nothing if the client's current secret differs, such as after a rotation.
+    pub secret_hash: Option<&'a str>,
     /// The redirect URI the request carries.
     pub redirect_uri: &'a str,
     /// The S256 challenge the request's verifier produces. It must equal the code's stored
     /// challenge exactly: `None` matches only a code issued without a challenge, and a challenge
     /// never matches such a code.
     pub challenge: Option<&'a str>,
+}
+
+impl fmt::Debug for CodeBinding<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CodeBinding")
+            .field("client_id", &self.client_id)
+            .field("grant", &self.grant)
+            .field("secret_hash", &redacted_option(self.secret_hash))
+            .field("redirect_uri", &self.redirect_uri)
+            .field("challenge", &self.challenge)
+            .finish()
+    }
 }
 
 /// An enrollment link to store. Only its token's hash is kept, and the link stops being usable at

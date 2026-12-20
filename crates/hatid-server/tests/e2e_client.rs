@@ -5,9 +5,9 @@
 mod common;
 
 use common::*;
-use hatid::admin::CreateUserRequest;
+use hatid::admin::{CreateClientRequest, CreateUserRequest, UpdateClientRequest};
 use hatid::client::{AdminClient, ClientError, refresh};
-use hatid::{ADMIN_SCOPE, CLI_CLIENT_ID, UserId};
+use hatid::{ADMIN_SCOPE, CLI_CLIENT_ID, ClientId, UserId};
 use hatid_server::cli_support::{assert_loopback_page, cli_login, sign_in_as_cli};
 use reqwest::StatusCode;
 use uuid::Uuid;
@@ -105,7 +105,10 @@ async fn admin_client_lists_and_creates_users(backend: Backend) {
         .enrollment_url
         .as_deref()
         .expect("a created user gets an enrollment link");
-    assert!(link.contains("/enroll?token="), "{link}");
+    assert!(
+        link.contains("/enroll?token="),
+        "a created user's enrollment link is an enrollment page link"
+    );
 
     let names: Vec<String> = admin
         .list_users()
@@ -223,6 +226,163 @@ async fn admin_client_issues_reset_links(backend: Backend) {
     }
 }
 
+/// The typed client manages registered clients through the admin API: each lifecycle call returns the typed
+/// response, the one-time secret appears only in create and rotate, a refusal maps to a typed API error, and
+/// the built-in client is refused for every change.
+async fn admin_client_manages_registered_clients(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (browser, _passkey) = register_admin_with_passkey(&server, "alice").await;
+    let tokens = cli_login(&server, &browser).await;
+    let admin = AdminClient::new(server.base.clone(), tokens.access_token.clone());
+    let redirect = "https://app.example.test/callback".to_owned();
+
+    let created = admin
+        .create_client(&CreateClientRequest {
+            name: "Vault".to_owned(),
+            client_type: "confidential".to_owned(),
+            redirect_uris: vec![redirect.clone()],
+            grant_types: None,
+            scopes: Some(vec!["openid".to_owned(), "offline_access".to_owned()]),
+            skip_consent: true,
+        })
+        .await
+        .expect("create a confidential client");
+    let secret = created
+        .client_secret
+        .clone()
+        .expect("a confidential client gets its secret once");
+    assert_eq!(created.client.client_type, "confidential");
+    assert!(
+        !format!("{created:?}").contains(&secret),
+        "the debug output hides the secret"
+    );
+    let id: ClientId = created.client.id.clone();
+
+    let public = admin
+        .create_client(&CreateClientRequest {
+            name: "Notes".to_owned(),
+            client_type: "public".to_owned(),
+            redirect_uris: vec![redirect.clone()],
+            grant_types: None,
+            scopes: None,
+            skip_consent: false,
+        })
+        .await
+        .expect("create a public client");
+    assert_eq!(public.client_secret, None, "a public client has no secret");
+
+    let listed = admin.list_clients().await.expect("list the clients");
+    assert_eq!(listed.len(), 3, "the built-in client and the two new ones");
+    assert!(listed.iter().any(|client| client.id == id));
+    let shown = admin.show_client(&id).await.expect("show the client");
+    assert_eq!(shown, created.client, "show returns the registration");
+
+    let renamed = admin
+        .update_client(
+            &id,
+            &UpdateClientRequest {
+                name: Some("Vault two".to_owned()),
+                ..UpdateClientRequest::default()
+            },
+        )
+        .await
+        .expect("rename the client");
+    assert_eq!(renamed.name, "Vault two");
+    assert_eq!(renamed.redirect_uris, vec![redirect.clone()]);
+
+    let rotated = admin
+        .rotate_client_secret(&id)
+        .await
+        .expect("rotate the secret");
+    assert_ne!(rotated.client_secret, secret, "the new secret differs");
+    assert!(
+        !format!("{rotated:?}").contains(&rotated.client_secret),
+        "the rotation debug output hides the secret"
+    );
+
+    admin.delete_client(&id).await.expect("delete the client");
+    match admin
+        .show_client(&id)
+        .await
+        .expect_err("a deleted client is gone")
+    {
+        ClientError::Api { status, error, .. } => {
+            assert_eq!(status, 404);
+            assert_eq!(error, "not_found");
+        }
+        other => panic!("expected not found, got {other:?}"),
+    }
+}
+
+/// The typed client maps each refusal of the admin API to a typed error with its status and code: a public
+/// client has no secret to rotate, the built-in client cannot change, and a rule-breaking registration is
+/// refused with every field checked.
+async fn admin_client_maps_client_refusals(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (browser, _passkey) = register_admin_with_passkey(&server, "alice").await;
+    let tokens = cli_login(&server, &browser).await;
+    let admin = AdminClient::new(server.base.clone(), tokens.access_token.clone());
+    let public = admin
+        .create_client(&CreateClientRequest {
+            name: "Notes".to_owned(),
+            client_type: "public".to_owned(),
+            redirect_uris: vec!["https://app.example.test/callback".to_owned()],
+            grant_types: None,
+            scopes: None,
+            skip_consent: false,
+        })
+        .await
+        .expect("create a public client");
+
+    match admin
+        .rotate_client_secret(&public.client.id)
+        .await
+        .expect_err("a public client has no secret to rotate")
+    {
+        ClientError::Api { status, error, .. } => {
+            assert_eq!(status, 409);
+            assert_eq!(error, "conflict");
+        }
+        other => panic!("expected a conflict, got {other:?}"),
+    }
+    match admin
+        .update_client(
+            &ClientId(CLI_CLIENT_ID.to_owned()),
+            &UpdateClientRequest {
+                name: Some("Renamed".to_owned()),
+                ..UpdateClientRequest::default()
+            },
+        )
+        .await
+        .expect_err("the built-in client is immutable")
+    {
+        ClientError::Api { status, .. } => assert_eq!(status, 409),
+        other => panic!("expected a conflict, got {other:?}"),
+    }
+    match admin
+        .create_client(&CreateClientRequest {
+            name: "Bad".to_owned(),
+            client_type: "public".to_owned(),
+            redirect_uris: vec!["https://app.example.test/cb#fragment".to_owned()],
+            grant_types: None,
+            scopes: None,
+            skip_consent: false,
+        })
+        .await
+        .expect_err("a fragment in a redirect is refused")
+    {
+        ClientError::Api { status, error, .. } => {
+            assert_eq!(status, 422);
+            assert_eq!(error, "validation");
+        }
+        other => panic!("expected a validation error, got {other:?}"),
+    }
+}
+
 macro_rules! on_both_backends {
     ($($case:ident),+ $(,)?) => {
         mod sqlite {
@@ -254,4 +414,6 @@ on_both_backends!(
     admin_client_lists_and_creates_users,
     admin_client_maps_api_errors,
     admin_client_issues_reset_links,
+    admin_client_manages_registered_clients,
+    admin_client_maps_client_refusals,
 );

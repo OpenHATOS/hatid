@@ -17,7 +17,7 @@ use url::Url;
 use super::{AUTH_CODE_TTL, found, is_s256_challenge, redirect};
 use crate::AppState;
 use crate::session::{SessionUser, current_user, random_value};
-use crate::store::{AuthCodeRow, ClientRow, SecretHash, now};
+use crate::store::{AuthCodeRow, ClientRow, SecretHash, StoreError, now};
 use crate::web::{ApiError, internal_error, message_page};
 
 /// The parameters that may appear at most once. Once the client and redirect URI are trusted, a
@@ -240,16 +240,56 @@ async fn respond(state: &AppState, raw: &str, who: Who<'_>, return_to: &str) -> 
             &user.session_hash,
         )
         .await;
+    let outcome = Issued {
+        code: &code,
+        redirect_uri,
+        state: state_param,
+        return_to,
+        from_cookie,
+        no_interaction: requirements.no_interaction,
+    };
+    issued_outcome(stored, &outcome)
+}
+
+/// Where an issue attempt's answer goes: the code, the redirect and its `state`, and what a lost session
+/// should do.
+struct Issued<'a> {
+    code: &'a str,
+    redirect_uri: &'a str,
+    state: Option<&'a str>,
+    return_to: &'a str,
+    from_cookie: bool,
+    no_interaction: bool,
+}
+
+/// The local page for a client whose registration changed while the request was processed.
+const REGISTRATION_CHANGED: &str = "The application's registration changed while this request was processed. Start the sign-in again from the application.";
+
+/// Turns the store's answer to a code issue into the response. A lost session keeps the sign-in path. A
+/// client whose registration changed is a local page, never a redirect, because the URI may be superseded.
+/// The store answers `Ok(false)` only for a client that still admits the redirect URI, under the client's
+/// lock, so a lost session may answer at that URI.
+fn issued_outcome(stored: Result<bool, StoreError>, outcome: &Issued<'_>) -> Response {
     match stored {
-        Ok(true) => code_redirect(redirect_uri, &code, state_param),
+        Ok(true) => code_redirect(outcome.redirect_uri, outcome.code, outcome.state),
         // The cookie's session ended while the request was checked, as a reset does. Signing in again is
         // the answer, unless `prompt=none` forbids a sign-in page.
-        Ok(false) if from_cookie && !requirements.no_interaction => signin_redirect(return_to),
-        Ok(false) => fail(
+        Ok(false) if outcome.from_cookie && !outcome.no_interaction => {
+            signin_redirect(outcome.return_to)
+        }
+        Ok(false) => error_redirect(
+            outcome.redirect_uri,
+            outcome.state,
             "login_required",
             "the sign-in ended before the request could be completed; sign in again",
         ),
-        Err(err) => server_failure(redirect_uri, state_param, &err),
+        // The client's registration changed after the request was checked: the redirect URI, grant, scope
+        // or consent setting it was checked against may be superseded, or the client may be gone. The
+        // superseded URI is never used, so this is a local page and not a redirect, errors included.
+        Err(StoreError::Conflict(_) | StoreError::NotFound) => {
+            untrusted_request(REGISTRATION_CHANGED)
+        }
+        Err(err) => server_failure(outcome.redirect_uri, outcome.state, &err),
     }
 }
 
@@ -475,6 +515,60 @@ mod tests {
             Some(3),
             at(Duration::seconds(3) + Duration::microseconds(1))
         ));
+    }
+
+    fn lost_session(from_cookie: bool, no_interaction: bool) -> Issued<'static> {
+        Issued {
+            code: "code-value",
+            redirect_uri: "https://app.example/callback",
+            state: Some("xyz"),
+            return_to: "/authorize?client_id=app",
+            from_cookie,
+            no_interaction,
+        }
+    }
+
+    fn location(response: &Response) -> Option<String> {
+        response
+            .headers()
+            .get(header::LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned)
+    }
+
+    #[test]
+    fn a_lost_session_under_prompt_none_answers_login_required_at_the_redirect() {
+        let response = issued_outcome(Ok(false), &lost_session(false, true));
+        assert_eq!(response.status(), StatusCode::FOUND);
+        let target = location(&response).expect("an error redirect");
+        assert!(
+            target.starts_with("https://app.example/callback?"),
+            "{target}"
+        );
+        assert!(target.contains("error=login_required"), "{target}");
+        assert!(target.contains("state=xyz"), "{target}");
+    }
+
+    #[test]
+    fn a_lost_cookie_session_that_may_sign_in_answers_with_the_sign_in_page() {
+        let response = issued_outcome(Ok(false), &lost_session(true, false));
+        assert_eq!(response.status(), StatusCode::FOUND);
+        let target = location(&response).expect("a sign-in redirect");
+        assert!(target.starts_with("/signin"), "{target}");
+    }
+
+    #[test]
+    fn a_client_that_changed_during_the_issue_answers_locally() {
+        for stored in [
+            Err(StoreError::Conflict(
+                crate::store::CLIENT_CHANGED.to_owned(),
+            )),
+            Err(StoreError::NotFound),
+        ] {
+            let response = issued_outcome(stored, &lost_session(false, true));
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert!(location(&response).is_none());
+        }
     }
 
     #[test]

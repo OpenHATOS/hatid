@@ -7,10 +7,12 @@ use reqwest::Method;
 use serde::de::DeserializeOwned;
 use url::Url;
 
-use crate::UserId;
 use crate::admin::{
-    ApiError, CreateUserRequest, CreateUserResponse, EnrollmentLink, ResetLink, User, WhoAmI,
+    ApiError, Client, CreateClientRequest, CreateClientResponse, CreateUserRequest,
+    CreateUserResponse, EnrollmentLink, ResetLink, RotateSecretResponse, UpdateClientRequest, User,
+    WhoAmI,
 };
+use crate::{ClientId, UserId};
 
 use super::{ClientError, HttpClients, http_client, is_loopback, join_path, unsafe_url};
 
@@ -115,6 +117,105 @@ impl AdminClient {
         decode(response).await
     }
 
+    /// Every registered client of the tenant, including the built-in `hatid-cli` client.
+    ///
+    /// # Errors
+    /// Returns [`ClientError::UnsafeUrl`] if the server URL breaks the transport rules,
+    /// [`ClientError::Api`] when the server refuses the call, and transport errors otherwise.
+    pub async fn list_clients(&self) -> Result<Vec<Client>, ClientError> {
+        let response = self
+            .request(Method::GET, &["api", "v1", "clients"])?
+            .send()
+            .await?;
+        decode(response).await
+    }
+
+    /// Registers a client. The server generates its ID, and for a confidential client its secret. The
+    /// secret is in the response once, and is never shown again.
+    ///
+    /// # Errors
+    /// Returns [`ClientError::UnsafeUrl`] if the server URL breaks the transport rules,
+    /// [`ClientError::Api`] when the server refuses the registration (for example a redirect the rules
+    /// refuse, reported as 422), and transport errors otherwise.
+    pub async fn create_client(
+        &self,
+        request: &CreateClientRequest,
+    ) -> Result<CreateClientResponse, ClientError> {
+        let response = self
+            .request(Method::POST, &["api", "v1", "clients"])?
+            .json(request)
+            .send()
+            .await?;
+        decode(response).await
+    }
+
+    /// One registered client.
+    ///
+    /// # Errors
+    /// Returns [`ClientError::UnsafeUrl`] if the server URL breaks the transport rules,
+    /// [`ClientError::Api`] for an unknown client (404) or a refused token, and transport errors otherwise.
+    pub async fn show_client(&self, id: &ClientId) -> Result<Client, ClientError> {
+        let response = self
+            .request(Method::GET, &["api", "v1", "clients", id.0.as_str()])?
+            .send()
+            .await?;
+        decode(response).await
+    }
+
+    /// Changes the fields `request` names. The type cannot change, and the built-in client cannot be changed.
+    ///
+    /// # Errors
+    /// Returns [`ClientError::UnsafeUrl`] if the server URL breaks the transport rules,
+    /// [`ClientError::Api`] for a refused change (409 for the built-in client, 422 for a rule, 404 for an
+    /// unknown client), and transport errors otherwise.
+    pub async fn update_client(
+        &self,
+        id: &ClientId,
+        request: &UpdateClientRequest,
+    ) -> Result<Client, ClientError> {
+        let response = self
+            .request(Method::PATCH, &["api", "v1", "clients", id.0.as_str()])?
+            .json(request)
+            .send()
+            .await?;
+        decode(response).await
+    }
+
+    /// Replaces a confidential client's secret. The old secret stops working when the server commits the
+    /// rotation, and the new one is in the response once.
+    ///
+    /// # Errors
+    /// Returns [`ClientError::UnsafeUrl`] if the server URL breaks the transport rules,
+    /// [`ClientError::Api`] for a public or built-in client (409) or an unknown client (404), and transport
+    /// errors otherwise.
+    pub async fn rotate_client_secret(
+        &self,
+        id: &ClientId,
+    ) -> Result<RotateSecretResponse, ClientError> {
+        let response = self
+            .request(
+                Method::POST,
+                &["api", "v1", "clients", id.0.as_str(), "rotate-secret"],
+            )?
+            .send()
+            .await?;
+        decode(response).await
+    }
+
+    /// Deletes a client with its authorization codes and refresh tokens.
+    ///
+    /// # Errors
+    /// Returns [`ClientError::UnsafeUrl`] if the server URL breaks the transport rules,
+    /// [`ClientError::Api`] for an unknown client (404) or the built-in client (409), and transport errors
+    /// otherwise.
+    pub async fn delete_client(&self, id: &ClientId) -> Result<(), ClientError> {
+        let response = self
+            .request(Method::DELETE, &["api", "v1", "clients", id.0.as_str()])?
+            .send()
+            .await?;
+        ensure_success(response).await
+    }
+
     /// The HTTP clients, built on first use. A failure to build them is an error from the request.
     fn clients(&self) -> Result<&HttpClients, ClientError> {
         if let Some(clients) = self.http.get() {
@@ -160,18 +261,34 @@ async fn decode<T: DeserializeOwned>(response: reqwest::Response) -> Result<T, C
     if status.is_success() {
         return Ok(serde_json::from_str(&body)?);
     }
-    let (error, message) = match serde_json::from_str::<ApiError>(&body) {
+    Err(api_error(status, &body))
+}
+
+/// Accepts a success status whose body is not read, such as a delete's empty 204. Any other status becomes
+/// [`ClientError::Api`], from its error body.
+async fn ensure_success(response: reqwest::Response) -> Result<(), ClientError> {
+    let status = response.status();
+    if status.is_success() {
+        return Ok(());
+    }
+    let body = response.text().await?;
+    Err(api_error(status, &body))
+}
+
+/// The API error for a refused request. A body that is not an API error still yields a typed error.
+fn api_error(status: reqwest::StatusCode, body: &str) -> ClientError {
+    let (error, message) = match serde_json::from_str::<ApiError>(body) {
         Ok(err) => (err.error, err.message),
         Err(_) => (
             "unexpected_response".to_owned(),
             "the server answered without an API error body".to_owned(),
         ),
     };
-    Err(ClientError::Api {
+    ClientError::Api {
         status: status.as_u16(),
         error,
         message,
-    })
+    }
 }
 
 #[cfg(test)]
@@ -225,7 +342,14 @@ mod tests {
     fn debug_hides_the_access_token() {
         let client = AdminClient::new(url("https://id.example.test"), "bearer-secret".to_owned());
         let debug = format!("{client:?}");
-        assert!(!debug.contains("bearer-secret"), "{debug}");
-        assert!(debug.contains("[redacted]"), "{debug}");
+        // The message names the check only: a failing check must not print the Debug text it searched.
+        assert!(
+            !debug.contains("bearer-secret"),
+            "the client's Debug output shows the access token"
+        );
+        assert!(
+            debug.contains("[redacted]"),
+            "the client's Debug output does not show the access token as redacted"
+        );
     }
 }

@@ -9,7 +9,7 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use common::*;
 use hatid::CLI_CLIENT_ID;
 use hatid::oidc::Discovery;
-use hatid_server::store::{ClientRow, NewUser, SecretHash, SessionRow};
+use hatid_server::store::{AuditEvent, ClientRow, NewUser, SecretHash, SessionRow};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 use reqwest::StatusCode;
 use reqwest::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, LOCATION, WWW_AUTHENTICATE};
@@ -1052,10 +1052,15 @@ async fn token_server_failure_is_a_json_500(backend: Backend) {
     let (admin, _passkey) = register_admin_with_passkey(&server, "alice").await;
     register_client(
         &server,
-        public_client("broken-grants", "not json", r#"["openid"]"#),
+        public_client(
+            "broken-grants",
+            r#"["authorization_code"]"#,
+            r#"["openid"]"#,
+        ),
     )
     .await;
 
+    // The code is issued under valid grants, as a normal request would be.
     let code = code_for(
         &server,
         &admin,
@@ -1065,10 +1070,606 @@ async fn token_server_failure_is_a_json_500(backend: Backend) {
         VERIFIER,
     )
     .await;
+
+    // The stored grant list is then corrupted. The token endpoint cannot read the client's grants and
+    // fails closed with a JSON 500, before anything is spent.
+    edit_client(&server, "broken-grants", |row| {
+        "not json".clone_into(&mut row.grant_types_json);
+    })
+    .await;
     let failed = redeem_as(&server, "broken-grants", REDIRECT, &code, VERIFIER).await;
     assert_eq!(failed.status, StatusCode::INTERNAL_SERVER_ERROR);
     assert_eq!(failed.body["error"], "server_error");
     assert_eq!(failed.cache_control.as_deref(), Some("no-store"));
+
+    // Nothing was spent: once the grants are valid again, the same code redeems.
+    edit_client(&server, "broken-grants", |row| {
+        r#"["authorization_code"]"#.clone_into(&mut row.grant_types_json);
+    })
+    .await;
+    let redeemed = redeem_as(&server, "broken-grants", REDIRECT, &code, VERIFIER).await;
+    assert_eq!(redeemed.status, StatusCode::OK, "{}", redeemed.body);
+    assert_eq!(redeemed.cache_control.as_deref(), Some("no-store"));
+}
+
+/// Edits a registered client's row through the upsert test writer, keeping every field `edit` does not
+/// touch. The writer can store states the admin API will refuse, so a test puts a registration into the
+/// state it needs and then restores it.
+async fn edit_client(server: &TestServer, client_id: &str, edit: impl FnOnce(&mut ClientRow)) {
+    let state = &server.app_state;
+    let mut row = state
+        .store
+        .get_client(&state.tenant.id, client_id)
+        .await
+        .expect("read the client")
+        .expect("the client is registered");
+    edit(&mut row);
+    state
+        .store
+        .upsert_client(&state.tenant.id, row)
+        .await
+        .expect("write the client");
+}
+
+/// A public client registered at `redirect`, with the given grant and scope lists.
+fn public_app(id: &str, redirect: &str, grants_json: &str, scopes_json: &str) -> ClientRow {
+    ClientRow {
+        redirect_uris_json: json!([redirect]).to_string(),
+        ..public_client(id, grants_json, scopes_json)
+    }
+}
+
+/// A confidential client with the secret `secret`, registered at `redirect`.
+fn confidential_app(
+    id: &str,
+    secret: &str,
+    redirect: &str,
+    grants_json: &str,
+    scopes_json: &str,
+) -> ClientRow {
+    ClientRow {
+        client_type: "confidential".to_owned(),
+        secret_hash: Some(SecretHash::of(secret).as_str().to_owned()),
+        redirect_uris_json: json!([redirect]).to_string(),
+        ..public_client(id, grants_json, scopes_json)
+    }
+}
+
+/// The `/authorize` path for a PKCE request by `client_id`, with state `xyz`.
+fn pkce_path(client_id: &str, redirect: &str, scope: &str, verifier: &str) -> String {
+    let challenge = challenge_for(verifier);
+    authorize_path(&[
+        ("response_type", "code"),
+        ("client_id", client_id),
+        ("redirect_uri", redirect),
+        ("scope", scope),
+        ("state", "xyz"),
+        ("code_challenge", &challenge),
+        ("code_challenge_method", "S256"),
+    ])
+}
+
+/// Runs `/authorize` for a confidential client, which may send no PKCE challenge, and returns the code.
+async fn code_without_pkce(
+    server: &TestServer,
+    session: &reqwest::Client,
+    client_id: &str,
+    redirect: &str,
+    scope: &str,
+) -> String {
+    let path = authorize_path(&[
+        ("response_type", "code"),
+        ("client_id", client_id),
+        ("redirect_uri", redirect),
+        ("scope", scope),
+        ("state", "xyz"),
+    ]);
+    let target = authorize_target(server, session, &path).await;
+    param(&target, "code").expect("the redirect carries a code")
+}
+
+/// The `Authorization: Basic` value for a confidential client.
+fn basic(client_id: &str, secret: &str) -> String {
+    format!("Basic {}", STANDARD.encode(format!("{client_id}:{secret}")))
+}
+
+/// Refreshes with `token`. A public client is named by `client_id` in the form. A confidential client
+/// authenticates with the `Authorization` value in `basic`.
+async fn refresh_as(
+    server: &TestServer,
+    client_id: &str,
+    basic: Option<&str>,
+    token: &str,
+) -> Reply {
+    let mut form = vec![("grant_type", "refresh_token"), ("refresh_token", token)];
+    if basic.is_none() {
+        form.push(("client_id", client_id));
+    }
+    post_form(server, "/token", basic, &form).await
+}
+
+/// A local error page: status 400 and no `Location`, so the browser is never sent to a redirect URI.
+fn assert_local_error_page(response: &reqwest::Response, why: &str) {
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{why}");
+    assert!(
+        response.headers().get(LOCATION).is_none(),
+        "{why}: a local page has no Location"
+    );
+}
+
+/// The audit event for a client mutation a test makes through the store, by the tenant's first user.
+async fn mutation_audit(server: &TestServer, action: &str, client_id: &str) -> AuditEvent {
+    let state = &server.app_state;
+    let actor = state
+        .store
+        .list_users(&state.tenant.id)
+        .await
+        .expect("list users")
+        .remove(0)
+        .id;
+    AuditEvent {
+        actor: Some(actor),
+        action: action.to_owned(),
+        detail: json!({ "client_id": client_id }),
+    }
+}
+
+const APP_REDIRECT: &str = "https://app.example/cb";
+const BOTH_GRANTS: &str = r#"["authorization_code","refresh_token"]"#;
+
+/// A registration whose grant list cannot be read issues no code. `/authorize` on a signed-in session, and
+/// the sign-in that was started for the request, both answer with the local 400 page, never a redirect.
+async fn malformed_grants_refuse_code_issue_locally(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (admin, mut passkey) = register_admin_with_passkey(&server, "alice").await;
+    register_client(
+        &server,
+        public_client("broken-grants", "not json", r#"["openid"]"#),
+    )
+    .await;
+    let path = pkce_path("broken-grants", REDIRECT, "openid", VERIFIER);
+
+    let direct = admin
+        .get(server.base.join(&path).expect("authorize path"))
+        .send()
+        .await
+        .expect("send /authorize");
+    assert_local_error_page(&direct, "a signed-in request");
+
+    // The continuation is not a redirect to the client. The browser returns to the request, which then gets
+    // the same local page.
+    let (signed_in, redirect) = signin_with_return_to(&server, &mut passkey, &path).await;
+    assert_eq!(
+        redirect, path,
+        "a refused continuation returns to the request"
+    );
+    let after = signed_in
+        .get(server.base.join(&redirect).expect("return path"))
+        .send()
+        .await
+        .expect("send /authorize after sign-in");
+    assert_local_error_page(&after, "the request after sign-in");
+}
+
+/// A redirect URI removed after a code was issued refuses the redemption and keeps the code. A new request to
+/// the removed redirect, and a sign-in for it, both end on the local page. Restoring the URI redeems the code.
+async fn removed_redirect_refuses_redemption_and_keeps_the_code(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (admin, mut passkey) = register_admin_with_passkey(&server, "alice").await;
+    register_client(
+        &server,
+        public_app(
+            "redirect-app",
+            APP_REDIRECT,
+            r#"["authorization_code"]"#,
+            r#"["openid"]"#,
+        ),
+    )
+    .await;
+    let code = code_for(
+        &server,
+        &admin,
+        "redirect-app",
+        APP_REDIRECT,
+        "openid",
+        VERIFIER,
+    )
+    .await;
+
+    edit_client(&server, "redirect-app", |row| {
+        row.redirect_uris_json = json!(["https://app.example/other"]).to_string();
+    })
+    .await;
+    let refused = redeem_as(&server, "redirect-app", APP_REDIRECT, &code, VERIFIER).await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{}", refused.body);
+    assert_eq!(refused.body["error"], "invalid_grant");
+    assert!(refused.body.get("access_token").is_none(), "no tokens");
+
+    let path = pkce_path("redirect-app", APP_REDIRECT, "openid", VERIFIER);
+    let direct = admin
+        .get(server.base.join(&path).expect("authorize path"))
+        .send()
+        .await
+        .expect("send /authorize");
+    assert_local_error_page(&direct, "a request to the removed redirect");
+    let (signed_in, redirect) = signin_with_return_to(&server, &mut passkey, &path).await;
+    assert_eq!(redirect, path);
+    let after = signed_in
+        .get(server.base.join(&redirect).expect("return path"))
+        .send()
+        .await
+        .expect("send /authorize after sign-in");
+    assert_local_error_page(&after, "the sign-in for the removed redirect");
+
+    edit_client(&server, "redirect-app", |row| {
+        row.redirect_uris_json = json!([APP_REDIRECT]).to_string();
+    })
+    .await;
+    let redeemed = redeem_as(&server, "redirect-app", APP_REDIRECT, &code, VERIFIER).await;
+    assert_eq!(redeemed.status, StatusCode::OK, "{}", redeemed.body);
+}
+
+/// A scope removed after a code and a refresh token were issued refuses both, and keeps them. A request for only
+/// the removed scope is an `invalid_scope` redirect to the client. Restoring the scope redeems and refreshes.
+async fn removed_scope_refuses_redemption_and_refresh(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (admin, _passkey) = register_admin_with_passkey(&server, "alice").await;
+    let both_scopes = r#"["openid","offline_access"]"#;
+    register_client(
+        &server,
+        public_app("scope-app", APP_REDIRECT, BOTH_GRANTS, both_scopes),
+    )
+    .await;
+    let code = code_for(
+        &server,
+        &admin,
+        "scope-app",
+        APP_REDIRECT,
+        "openid offline_access",
+        VERIFIER,
+    )
+    .await;
+
+    edit_client(&server, "scope-app", |row| {
+        row.scopes_json = json!(["openid"]).to_string();
+    })
+    .await;
+    let refused = redeem_as(&server, "scope-app", APP_REDIRECT, &code, VERIFIER).await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{}", refused.body);
+    assert_eq!(refused.body["error"], "invalid_grant");
+
+    let target = authorize_target(
+        &server,
+        &admin,
+        &pkce_path("scope-app", APP_REDIRECT, "offline_access", VERIFIER),
+    )
+    .await;
+    assert_eq!(param(&target, "error").as_deref(), Some("invalid_scope"));
+    assert_eq!(param(&target, "state").as_deref(), Some("xyz"));
+
+    edit_client(&server, "scope-app", |row| {
+        both_scopes.clone_into(&mut row.scopes_json);
+    })
+    .await;
+    let issued = redeem_as(&server, "scope-app", APP_REDIRECT, &code, VERIFIER).await;
+    assert_eq!(issued.status, StatusCode::OK, "{}", issued.body);
+    let refresh = issued.body["refresh_token"]
+        .as_str()
+        .expect("offline_access grants a refresh token")
+        .to_owned();
+
+    edit_client(&server, "scope-app", |row| {
+        row.scopes_json = json!(["openid"]).to_string();
+    })
+    .await;
+    let refused = refresh_as(&server, "scope-app", None, &refresh).await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{}", refused.body);
+    assert_eq!(refused.body["error"], "invalid_grant");
+    assert!(refused.body.get("refresh_token").is_none(), "no tokens");
+
+    edit_client(&server, "scope-app", |row| {
+        both_scopes.clone_into(&mut row.scopes_json);
+    })
+    .await;
+    let refreshed = refresh_as(&server, "scope-app", None, &refresh).await;
+    assert_eq!(refreshed.status, StatusCode::OK, "{}", refreshed.body);
+}
+
+/// A grant removed after a code and a refresh token were issued refuses each of them and any new code, with
+/// nothing spent. Restoring the grants redeems the code and refreshes the token.
+async fn removed_grant_refuses_redemption_refresh_and_issue(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (admin, _passkey) = register_admin_with_passkey(&server, "alice").await;
+    let both_scopes = r#"["openid","offline_access"]"#;
+    register_client(
+        &server,
+        public_app("grant-app", APP_REDIRECT, BOTH_GRANTS, both_scopes),
+    )
+    .await;
+    let first = code_for(
+        &server,
+        &admin,
+        "grant-app",
+        APP_REDIRECT,
+        "openid offline_access",
+        VERIFIER,
+    )
+    .await;
+    let issued = redeem_as(&server, "grant-app", APP_REDIRECT, &first, VERIFIER).await;
+    assert_eq!(issued.status, StatusCode::OK, "{}", issued.body);
+    let refresh = issued.body["refresh_token"]
+        .as_str()
+        .expect("a refresh token")
+        .to_owned();
+    let code = code_for(
+        &server,
+        &admin,
+        "grant-app",
+        APP_REDIRECT,
+        "openid offline_access",
+        VERIFIER,
+    )
+    .await;
+
+    edit_client(&server, "grant-app", |row| {
+        r#"["refresh_token"]"#.clone_into(&mut row.grant_types_json);
+    })
+    .await;
+    let refused = redeem_as(&server, "grant-app", APP_REDIRECT, &code, VERIFIER).await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{}", refused.body);
+    assert_eq!(refused.body["error"], "unauthorized_client");
+    let path = pkce_path("grant-app", APP_REDIRECT, "openid offline_access", VERIFIER);
+    let issue = admin
+        .get(server.base.join(&path).expect("authorize path"))
+        .send()
+        .await
+        .expect("send /authorize");
+    assert_local_error_page(&issue, "a new code without the authorization_code grant");
+
+    edit_client(&server, "grant-app", |row| {
+        r#"["authorization_code"]"#.clone_into(&mut row.grant_types_json);
+    })
+    .await;
+    let refused = refresh_as(&server, "grant-app", None, &refresh).await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{}", refused.body);
+    assert_eq!(refused.body["error"], "unauthorized_client");
+
+    edit_client(&server, "grant-app", |row| {
+        BOTH_GRANTS.clone_into(&mut row.grant_types_json);
+    })
+    .await;
+    let redeemed = redeem_as(&server, "grant-app", APP_REDIRECT, &code, VERIFIER).await;
+    assert_eq!(redeemed.status, StatusCode::OK, "{}", redeemed.body);
+    let refreshed = refresh_as(&server, "grant-app", None, &refresh).await;
+    assert_eq!(refreshed.status, StatusCode::OK, "{}", refreshed.body);
+}
+
+/// Deleting a client ends its codes and refresh tokens, and no request can use them. The built-in client's codes
+/// and other clients are untouched.
+async fn deleted_client_refuses_its_codes_and_tokens_only(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (admin, _passkey) = register_admin_with_passkey(&server, "alice").await;
+    register_client(
+        &server,
+        public_app(
+            "gone-app",
+            APP_REDIRECT,
+            BOTH_GRANTS,
+            r#"["openid","offline_access"]"#,
+        ),
+    )
+    .await;
+    let first = code_for(
+        &server,
+        &admin,
+        "gone-app",
+        APP_REDIRECT,
+        "openid offline_access",
+        VERIFIER,
+    )
+    .await;
+    let issued = redeem_as(&server, "gone-app", APP_REDIRECT, &first, VERIFIER).await;
+    assert_eq!(issued.status, StatusCode::OK, "{}", issued.body);
+    let refresh = issued.body["refresh_token"]
+        .as_str()
+        .expect("a refresh token")
+        .to_owned();
+    let pending = code_for(
+        &server,
+        &admin,
+        "gone-app",
+        APP_REDIRECT,
+        "openid offline_access",
+        VERIFIER,
+    )
+    .await;
+    let cli_code = authorize_code(&server, &admin, VERIFIER).await;
+
+    let audit = mutation_audit(&server, "client.delete", "gone-app").await;
+    server
+        .app_state
+        .store
+        .delete_client_audited(&server.app_state.tenant.id, "gone-app", audit)
+        .await
+        .expect("delete the client");
+
+    let refused = redeem_as(&server, "gone-app", APP_REDIRECT, &pending, VERIFIER).await;
+    assert_eq!(refused.status, StatusCode::UNAUTHORIZED, "{}", refused.body);
+    assert_eq!(refused.body["error"], "invalid_client");
+    let refused = refresh_as(&server, "gone-app", None, &refresh).await;
+    assert_eq!(refused.status, StatusCode::UNAUTHORIZED, "{}", refused.body);
+    assert_eq!(refused.body["error"], "invalid_client");
+    let issue = admin
+        .get(
+            server
+                .base
+                .join(&pkce_path("gone-app", APP_REDIRECT, "openid", VERIFIER))
+                .expect("authorize path"),
+        )
+        .send()
+        .await
+        .expect("send /authorize");
+    assert_local_error_page(&issue, "a request to a deleted client");
+
+    let other = redeem(&server, &cli_code, VERIFIER).await;
+    assert_eq!(other.status, StatusCode::OK, "{}", other.body);
+}
+
+/// A secret rotation refuses the old secret at the token endpoint, for a code and for a refresh token, and
+/// keeps both. The new secret redeems the code that was held and refreshes the token.
+async fn rotated_secret_refuses_the_old_secret_and_keeps_its_sources(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (admin, _passkey) = register_admin_with_passkey(&server, "alice").await;
+    register_client(
+        &server,
+        confidential_app(
+            "vault",
+            "old-secret",
+            APP_REDIRECT,
+            BOTH_GRANTS,
+            r#"["openid","offline_access"]"#,
+        ),
+    )
+    .await;
+    let old = basic("vault", "old-secret");
+    let new = basic("vault", "new-secret");
+    let scope = "openid offline_access";
+
+    let first_code = code_without_pkce(&server, &admin, "vault", APP_REDIRECT, scope).await;
+    let held_code = code_without_pkce(&server, &admin, "vault", APP_REDIRECT, scope).await;
+    let first = post_form(
+        &server,
+        "/token",
+        Some(&old),
+        &[
+            ("grant_type", "authorization_code"),
+            ("code", first_code.as_str()),
+            ("redirect_uri", APP_REDIRECT),
+        ],
+    )
+    .await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.body);
+    let refresh = first.body["refresh_token"]
+        .as_str()
+        .expect("a refresh token")
+        .to_owned();
+
+    let audit = mutation_audit(&server, "client.secret.rotate", "vault").await;
+    server
+        .app_state
+        .store
+        .rotate_client_secret_audited(
+            &server.app_state.tenant.id,
+            "vault",
+            &SecretHash::of("new-secret"),
+            audit,
+        )
+        .await
+        .expect("rotate the secret");
+
+    let stale_code = post_form(
+        &server,
+        "/token",
+        Some(&old),
+        &[
+            ("grant_type", "authorization_code"),
+            ("code", held_code.as_str()),
+            ("redirect_uri", APP_REDIRECT),
+        ],
+    )
+    .await;
+    assert_eq!(
+        stale_code.status,
+        StatusCode::UNAUTHORIZED,
+        "{}",
+        stale_code.body
+    );
+    assert_eq!(stale_code.body["error"], "invalid_client");
+    let stale_refresh = refresh_as(&server, "vault", Some(&old), &refresh).await;
+    assert_eq!(
+        stale_refresh.status,
+        StatusCode::UNAUTHORIZED,
+        "{}",
+        stale_refresh.body
+    );
+    assert_eq!(stale_refresh.body["error"], "invalid_client");
+
+    let redeemed = post_form(
+        &server,
+        "/token",
+        Some(&new),
+        &[
+            ("grant_type", "authorization_code"),
+            ("code", held_code.as_str()),
+            ("redirect_uri", APP_REDIRECT),
+        ],
+    )
+    .await;
+    assert_eq!(redeemed.status, StatusCode::OK, "{}", redeemed.body);
+    let refreshed = refresh_as(&server, "vault", Some(&new), &refresh).await;
+    assert_eq!(refreshed.status, StatusCode::OK, "{}", refreshed.body);
+}
+
+/// A loopback registration without a port accepts any port, and a code redeems on the port it was issued for.
+/// Registering the client with one fixed port accepts that port alone.
+async fn loopback_registration_roundtrips_any_port(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (admin, _passkey) = register_admin_with_passkey(&server, "alice").await;
+    register_client(
+        &server,
+        public_client("loop-app", r#"["authorization_code"]"#, r#"["openid"]"#),
+    )
+    .await;
+    for port in [53817, 40123] {
+        let redirect = format!("http://127.0.0.1:{port}/callback");
+        let code = code_for(&server, &admin, "loop-app", &redirect, "openid", VERIFIER).await;
+        let issued = redeem_as(&server, "loop-app", &redirect, &code, VERIFIER).await;
+        assert_eq!(
+            issued.status,
+            StatusCode::OK,
+            "port {port}: {}",
+            issued.body
+        );
+    }
+
+    edit_client(&server, "loop-app", |row| {
+        row.redirect_uris_json = json!(["http://127.0.0.1:53817/callback"]).to_string();
+    })
+    .await;
+    let other = admin
+        .get(
+            server
+                .base
+                .join(&pkce_path(
+                    "loop-app",
+                    "http://127.0.0.1:40123/callback",
+                    "openid",
+                    VERIFIER,
+                ))
+                .expect("authorize path"),
+        )
+        .send()
+        .await
+        .expect("send /authorize");
+    assert_local_error_page(&other, "a port the fixed registration does not name");
+    let fixed = "http://127.0.0.1:53817/callback";
+    let code = code_for(&server, &admin, "loop-app", fixed, "openid", VERIFIER).await;
+    let issued = redeem_as(&server, "loop-app", fixed, &code, VERIFIER).await;
+    assert_eq!(issued.status, StatusCode::OK, "{}", issued.body);
 }
 
 /// With `openid` alone, the ID token still names the user, with `preferred_username`, and carries
@@ -1665,4 +2266,11 @@ on_both_backends!(
     prompt_none_reports_login_required,
     max_age_and_prompt_values_are_validated,
     signin_finish_response_is_not_cacheable,
+    malformed_grants_refuse_code_issue_locally,
+    removed_redirect_refuses_redemption_and_keeps_the_code,
+    removed_scope_refuses_redemption_and_refresh,
+    removed_grant_refuses_redemption_refresh_and_issue,
+    deleted_client_refuses_its_codes_and_tokens_only,
+    rotated_secret_refuses_the_old_secret_and_keeps_its_sources,
+    loopback_registration_roundtrips_any_port,
 );
