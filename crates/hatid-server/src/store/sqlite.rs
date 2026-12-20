@@ -86,6 +86,265 @@ impl SqliteStore {
         tx.commit().await?;
         Ok(Self { pool })
     }
+
+    async fn create_user_with_enrollment_checked(
+        &self,
+        tenant: &TenantId,
+        id: UserId,
+        user: NewUser,
+        enrollment: super::NewEnrollment,
+        admin: Option<&super::AdminAuthority>,
+        audit: AuditEvent,
+    ) -> Result<UserRow, StoreError> {
+        let row = new_user_row(tenant, id, user);
+        let tenant_text = tenant.0.to_string();
+        let created = encode_ts(row.created_at);
+        let mut tx = match admin {
+            Some(_) => self.pool.begin_with("BEGIN IMMEDIATE").await?,
+            None => self.pool.begin().await?,
+        };
+        if let Some(admin) = admin {
+            require_administrator_tx(&mut tx, &tenant_text, admin, &audit).await?;
+        }
+        insert_user_tx(&mut tx, &row).await?;
+        insert_enrollment_tx(
+            &mut tx,
+            &tenant_text,
+            &row.id,
+            &enrollment,
+            &created,
+            "enroll",
+        )
+        .await?;
+        audit_tx(&mut tx, &tenant_text, &audit, &created).await?;
+        tx.commit().await?;
+        Ok(row)
+    }
+
+    async fn issue_enrollment_checked(
+        &self,
+        tenant: &TenantId,
+        user: &UserId,
+        enrollment: super::NewEnrollment,
+        admin: Option<&super::AdminAuthority>,
+        audit: AuditEvent,
+    ) -> Result<super::EnrollmentIssue, StoreError> {
+        // BEGIN IMMEDIATE takes the write lock before the checks below. The transaction rolls back
+        // when it is dropped, so a refusal, an error, a cancelled call or a panic releases the lock
+        // and leaves nothing written.
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if let Some(admin) = admin {
+            require_administrator_tx(&mut tx, &tenant.0.to_string(), admin, &audit).await?;
+        }
+        let outcome =
+            issue_enrollment_locked(&mut tx, &tenant.0.to_string(), user, &enrollment, &audit)
+                .await?;
+        if outcome == super::EnrollmentIssue::Issued {
+            tx.commit().await?;
+        }
+        Ok(outcome)
+    }
+
+    async fn issue_reset_checked(
+        &self,
+        tenant: &TenantId,
+        user: &UserId,
+        reset: super::NewEnrollment,
+        admin: Option<&super::AdminAuthority>,
+        audit: AuditEvent,
+    ) -> Result<super::ResetIssue, StoreError> {
+        // BEGIN IMMEDIATE takes the write lock first; a refusal or failure rolls back on drop.
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if let Some(admin) = admin {
+            require_administrator_tx(&mut tx, &tenant.0.to_string(), admin, &audit).await?;
+        }
+        let outcome =
+            issue_reset_locked(&mut tx, &tenant.0.to_string(), user, &reset, &audit).await?;
+        if outcome == super::ResetIssue::Issued {
+            tx.commit().await?;
+        }
+        Ok(outcome)
+    }
+
+    async fn create_client_audited_checked(
+        &self,
+        tenant: &TenantId,
+        client: ClientRow,
+        admin: Option<&super::AdminAuthority>,
+        audit: AuditEvent,
+    ) -> Result<(), StoreError> {
+        if admin.is_none() {
+            refuse_built_in(&client.id)?;
+            refuse_inconsistent(&client)?;
+        }
+        let tenant_text = tenant.0.to_string();
+        let mut conn = self.pool.acquire().await?;
+        let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
+        if let Some(admin) = admin {
+            require_administrator_tx(&mut tx, &tenant_text, admin, &audit).await?;
+        }
+        if admin.is_some() {
+            refuse_built_in(&client.id)?;
+            refuse_inconsistent(&client)?;
+        }
+        // The timestamp is read under the write lock, as every other write in this file reads it.
+        let at = encode_ts(now());
+        // A plain INSERT: a clash with an existing ID is refused, never written over.
+        sqlx::query(
+            "INSERT INTO clients (id, tenant_id, name, client_type, secret_hash, redirect_uris_json, \
+             grant_types_json, scopes_json, skip_consent) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        )
+        .bind(client.id)
+        .bind(&tenant_text)
+        .bind(client.name)
+        .bind(client.client_type)
+        .bind(client.secret_hash)
+        .bind(client.redirect_uris_json)
+        .bind(client.grant_types_json)
+        .bind(client.scopes_json)
+        .bind(client.skip_consent)
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| unique_violation(err, CLIENT_TAKEN))?;
+        audit_tx(&mut tx, &tenant_text, &audit, &at).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn update_client_audited_checked(
+        &self,
+        tenant: &TenantId,
+        client_id: &str,
+        patch: ClientPatch,
+        admin: Option<&super::AdminAuthority>,
+        audit: AuditEvent,
+    ) -> Result<ClientRow, StoreError> {
+        if admin.is_none() {
+            refuse_built_in(client_id)?;
+        }
+        let tenant_text = tenant.0.to_string();
+        let mut conn = self.pool.acquire().await?;
+        let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
+        if let Some(admin) = admin {
+            require_administrator_tx(&mut tx, &tenant_text, admin, &audit).await?;
+        }
+        if admin.is_some() {
+            refuse_built_in(client_id)?;
+        }
+        // The row is read under the write lock, so each patch applies to the latest fields.
+        let current = client_in_tx(&mut tx, &tenant_text, client_id)
+            .await?
+            .ok_or(StoreError::NotFound)?;
+        let updated = ClientRow {
+            name: patch.name.unwrap_or(current.name),
+            redirect_uris_json: patch
+                .redirect_uris_json
+                .unwrap_or(current.redirect_uris_json),
+            grant_types_json: patch.grant_types_json.unwrap_or(current.grant_types_json),
+            scopes_json: patch.scopes_json.unwrap_or(current.scopes_json),
+            skip_consent: patch.skip_consent.unwrap_or(current.skip_consent),
+            ..current
+        };
+        sqlx::query(
+            "UPDATE clients SET name = ?1, redirect_uris_json = ?2, grant_types_json = ?3, \
+             scopes_json = ?4, skip_consent = ?5 WHERE tenant_id = ?6 AND id = ?7",
+        )
+        .bind(&updated.name)
+        .bind(&updated.redirect_uris_json)
+        .bind(&updated.grant_types_json)
+        .bind(&updated.scopes_json)
+        .bind(updated.skip_consent)
+        .bind(&tenant_text)
+        .bind(client_id)
+        .execute(&mut *tx)
+        .await?;
+        audit_tx(&mut tx, &tenant_text, &audit, &encode_ts(now())).await?;
+        tx.commit().await?;
+        Ok(updated)
+    }
+
+    async fn rotate_client_secret_audited_checked(
+        &self,
+        tenant: &TenantId,
+        client_id: &str,
+        secret_hash: &SecretHash,
+        admin: Option<&super::AdminAuthority>,
+        audit: AuditEvent,
+    ) -> Result<ClientRow, StoreError> {
+        if admin.is_none() {
+            refuse_built_in(client_id)?;
+        }
+        let tenant_text = tenant.0.to_string();
+        let mut conn = self.pool.acquire().await?;
+        let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
+        if let Some(admin) = admin {
+            require_administrator_tx(&mut tx, &tenant_text, admin, &audit).await?;
+        }
+        if admin.is_some() {
+            refuse_built_in(client_id)?;
+        }
+        let current = client_in_tx(&mut tx, &tenant_text, client_id)
+            .await?
+            .ok_or(StoreError::NotFound)?;
+        if current.client_type != "confidential" {
+            return Err(StoreError::Conflict(PUBLIC_CLIENT_HAS_NO_SECRET.to_owned()));
+        }
+        sqlx::query("UPDATE clients SET secret_hash = ?1 WHERE tenant_id = ?2 AND id = ?3")
+            .bind(secret_hash.as_str())
+            .bind(&tenant_text)
+            .bind(client_id)
+            .execute(&mut *tx)
+            .await?;
+        audit_tx(&mut tx, &tenant_text, &audit, &encode_ts(now())).await?;
+        tx.commit().await?;
+        Ok(ClientRow {
+            secret_hash: Some(secret_hash.as_str().to_owned()),
+            ..current
+        })
+    }
+
+    async fn delete_client_audited_checked(
+        &self,
+        tenant: &TenantId,
+        client_id: &str,
+        admin: Option<&super::AdminAuthority>,
+        audit: AuditEvent,
+    ) -> Result<(), StoreError> {
+        if admin.is_none() {
+            refuse_built_in(client_id)?;
+        }
+        let tenant_text = tenant.0.to_string();
+        let mut conn = self.pool.acquire().await?;
+        let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
+        if let Some(admin) = admin {
+            require_administrator_tx(&mut tx, &tenant_text, admin, &audit).await?;
+        }
+        if admin.is_some() {
+            refuse_built_in(client_id)?;
+        }
+        client_in_tx(&mut tx, &tenant_text, client_id)
+            .await?
+            .ok_or(StoreError::NotFound)?;
+        // The dependents go first, so the foreign keys to the client are never left dangling.
+        sqlx::query("DELETE FROM auth_codes WHERE tenant_id = ?1 AND client_id = ?2")
+            .bind(&tenant_text)
+            .bind(client_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM refresh_tokens WHERE tenant_id = ?1 AND client_id = ?2")
+            .bind(&tenant_text)
+            .bind(client_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM clients WHERE tenant_id = ?1 AND id = ?2")
+            .bind(&tenant_text)
+            .bind(client_id)
+            .execute(&mut *tx)
+            .await?;
+        audit_tx(&mut tx, &tenant_text, &audit, &encode_ts(now())).await?;
+        tx.commit().await?;
+        Ok(())
+    }
 }
 
 /// The SQLite migrations, compiled in.
@@ -1270,23 +1529,8 @@ impl Store for SqliteStore {
         enrollment: super::NewEnrollment,
         audit: AuditEvent,
     ) -> Result<UserRow, StoreError> {
-        let row = new_user_row(tenant, id, user);
-        let tenant_text = tenant.0.to_string();
-        let created = encode_ts(row.created_at);
-        let mut tx = self.pool.begin().await?;
-        insert_user_tx(&mut tx, &row).await?;
-        insert_enrollment_tx(
-            &mut tx,
-            &tenant_text,
-            &row.id,
-            &enrollment,
-            &created,
-            "enroll",
-        )
-        .await?;
-        audit_tx(&mut tx, &tenant_text, &audit, &created).await?;
-        tx.commit().await?;
-        Ok(row)
+        self.create_user_with_enrollment_checked(tenant, id, user, enrollment, None, audit)
+            .await
     }
 
     async fn issue_enrollment(
@@ -1296,17 +1540,8 @@ impl Store for SqliteStore {
         enrollment: super::NewEnrollment,
         audit: AuditEvent,
     ) -> Result<super::EnrollmentIssue, StoreError> {
-        // BEGIN IMMEDIATE takes the write lock before the checks below. The transaction rolls back
-        // when it is dropped, so a refusal, an error, a cancelled call or a panic releases the lock
-        // and leaves nothing written.
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let outcome =
-            issue_enrollment_locked(&mut tx, &tenant.0.to_string(), user, &enrollment, &audit)
-                .await?;
-        if outcome == super::EnrollmentIssue::Issued {
-            tx.commit().await?;
-        }
-        Ok(outcome)
+        self.issue_enrollment_checked(tenant, user, enrollment, None, audit)
+            .await
     }
 
     async fn peek_enrollment(
@@ -1364,14 +1599,8 @@ impl Store for SqliteStore {
         reset: super::NewEnrollment,
         audit: AuditEvent,
     ) -> Result<super::ResetIssue, StoreError> {
-        // BEGIN IMMEDIATE takes the write lock first; a refusal or failure rolls back on drop.
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let outcome =
-            issue_reset_locked(&mut tx, &tenant.0.to_string(), user, &reset, &audit).await?;
-        if outcome == super::ResetIssue::Issued {
-            tx.commit().await?;
-        }
-        Ok(outcome)
+        self.issue_reset_checked(tenant, user, reset, None, audit)
+            .await
     }
 
     async fn peek_reset(
@@ -2156,33 +2385,8 @@ impl Store for SqliteStore {
         client: ClientRow,
         audit: AuditEvent,
     ) -> Result<(), StoreError> {
-        refuse_built_in(&client.id)?;
-        refuse_inconsistent(&client)?;
-        let tenant_text = tenant.0.to_string();
-        let mut conn = self.pool.acquire().await?;
-        let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
-        // The timestamp is read under the write lock, as every other write in this file reads it.
-        let at = encode_ts(now());
-        // A plain INSERT: a clash with an existing ID is refused, never written over.
-        sqlx::query(
-            "INSERT INTO clients (id, tenant_id, name, client_type, secret_hash, redirect_uris_json, \
-             grant_types_json, scopes_json, skip_consent) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-        )
-        .bind(client.id)
-        .bind(&tenant_text)
-        .bind(client.name)
-        .bind(client.client_type)
-        .bind(client.secret_hash)
-        .bind(client.redirect_uris_json)
-        .bind(client.grant_types_json)
-        .bind(client.scopes_json)
-        .bind(client.skip_consent)
-        .execute(&mut *tx)
-        .await
-        .map_err(|err| unique_violation(err, CLIENT_TAKEN))?;
-        audit_tx(&mut tx, &tenant_text, &audit, &at).await?;
-        tx.commit().await?;
-        Ok(())
+        self.create_client_audited_checked(tenant, client, None, audit)
+            .await
     }
 
     async fn update_client_audited(
@@ -2192,40 +2396,8 @@ impl Store for SqliteStore {
         patch: ClientPatch,
         audit: AuditEvent,
     ) -> Result<ClientRow, StoreError> {
-        refuse_built_in(client_id)?;
-        let tenant_text = tenant.0.to_string();
-        let mut conn = self.pool.acquire().await?;
-        let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
-        // The row is read under the write lock, so each patch applies to the latest fields.
-        let current = client_in_tx(&mut tx, &tenant_text, client_id)
-            .await?
-            .ok_or(StoreError::NotFound)?;
-        let updated = ClientRow {
-            name: patch.name.unwrap_or(current.name),
-            redirect_uris_json: patch
-                .redirect_uris_json
-                .unwrap_or(current.redirect_uris_json),
-            grant_types_json: patch.grant_types_json.unwrap_or(current.grant_types_json),
-            scopes_json: patch.scopes_json.unwrap_or(current.scopes_json),
-            skip_consent: patch.skip_consent.unwrap_or(current.skip_consent),
-            ..current
-        };
-        sqlx::query(
-            "UPDATE clients SET name = ?1, redirect_uris_json = ?2, grant_types_json = ?3, \
-             scopes_json = ?4, skip_consent = ?5 WHERE tenant_id = ?6 AND id = ?7",
-        )
-        .bind(&updated.name)
-        .bind(&updated.redirect_uris_json)
-        .bind(&updated.grant_types_json)
-        .bind(&updated.scopes_json)
-        .bind(updated.skip_consent)
-        .bind(&tenant_text)
-        .bind(client_id)
-        .execute(&mut *tx)
-        .await?;
-        audit_tx(&mut tx, &tenant_text, &audit, &encode_ts(now())).await?;
-        tx.commit().await?;
-        Ok(updated)
+        self.update_client_audited_checked(tenant, client_id, patch, None, audit)
+            .await
     }
 
     async fn rotate_client_secret_audited(
@@ -2235,28 +2407,8 @@ impl Store for SqliteStore {
         secret_hash: &SecretHash,
         audit: AuditEvent,
     ) -> Result<ClientRow, StoreError> {
-        refuse_built_in(client_id)?;
-        let tenant_text = tenant.0.to_string();
-        let mut conn = self.pool.acquire().await?;
-        let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
-        let current = client_in_tx(&mut tx, &tenant_text, client_id)
-            .await?
-            .ok_or(StoreError::NotFound)?;
-        if current.client_type != "confidential" {
-            return Err(StoreError::Conflict(PUBLIC_CLIENT_HAS_NO_SECRET.to_owned()));
-        }
-        sqlx::query("UPDATE clients SET secret_hash = ?1 WHERE tenant_id = ?2 AND id = ?3")
-            .bind(secret_hash.as_str())
-            .bind(&tenant_text)
-            .bind(client_id)
-            .execute(&mut *tx)
-            .await?;
-        audit_tx(&mut tx, &tenant_text, &audit, &encode_ts(now())).await?;
-        tx.commit().await?;
-        Ok(ClientRow {
-            secret_hash: Some(secret_hash.as_str().to_owned()),
-            ..current
-        })
+        self.rotate_client_secret_audited_checked(tenant, client_id, secret_hash, None, audit)
+            .await
     }
 
     async fn delete_client_audited(
@@ -2265,32 +2417,8 @@ impl Store for SqliteStore {
         client_id: &str,
         audit: AuditEvent,
     ) -> Result<(), StoreError> {
-        refuse_built_in(client_id)?;
-        let tenant_text = tenant.0.to_string();
-        let mut conn = self.pool.acquire().await?;
-        let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
-        client_in_tx(&mut tx, &tenant_text, client_id)
-            .await?
-            .ok_or(StoreError::NotFound)?;
-        // The dependents go first, so the foreign keys to the client are never left dangling.
-        sqlx::query("DELETE FROM auth_codes WHERE tenant_id = ?1 AND client_id = ?2")
-            .bind(&tenant_text)
-            .bind(client_id)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("DELETE FROM refresh_tokens WHERE tenant_id = ?1 AND client_id = ?2")
-            .bind(&tenant_text)
-            .bind(client_id)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("DELETE FROM clients WHERE tenant_id = ?1 AND id = ?2")
-            .bind(&tenant_text)
-            .bind(client_id)
-            .execute(&mut *tx)
-            .await?;
-        audit_tx(&mut tx, &tenant_text, &audit, &encode_ts(now())).await?;
-        tx.commit().await?;
-        Ok(())
+        self.delete_client_audited_checked(tenant, client_id, None, audit)
+            .await
     }
 
     async fn create_user_with_enrollment_for_admin(
@@ -2299,10 +2427,10 @@ impl Store for SqliteStore {
         id: UserId,
         user: NewUser,
         enrollment: super::NewEnrollment,
-        _admin: &super::AdminAuthority,
+        admin: &super::AdminAuthority,
         audit: AuditEvent,
     ) -> Result<UserRow, StoreError> {
-        self.create_user_with_enrollment(tenant, id, user, enrollment, audit)
+        self.create_user_with_enrollment_checked(tenant, id, user, enrollment, Some(admin), audit)
             .await
     }
 
@@ -2311,10 +2439,11 @@ impl Store for SqliteStore {
         tenant: &TenantId,
         user: &UserId,
         enrollment: super::NewEnrollment,
-        _admin: &super::AdminAuthority,
+        admin: &super::AdminAuthority,
         audit: AuditEvent,
     ) -> Result<super::EnrollmentIssue, StoreError> {
-        self.issue_enrollment(tenant, user, enrollment, audit).await
+        self.issue_enrollment_checked(tenant, user, enrollment, Some(admin), audit)
+            .await
     }
 
     async fn issue_reset_for_admin(
@@ -2322,20 +2451,22 @@ impl Store for SqliteStore {
         tenant: &TenantId,
         user: &UserId,
         reset: super::NewEnrollment,
-        _admin: &super::AdminAuthority,
+        admin: &super::AdminAuthority,
         audit: AuditEvent,
     ) -> Result<super::ResetIssue, StoreError> {
-        self.issue_reset(tenant, user, reset, audit).await
+        self.issue_reset_checked(tenant, user, reset, Some(admin), audit)
+            .await
     }
 
     async fn create_client_audited_for_admin(
         &self,
         tenant: &TenantId,
         client: ClientRow,
-        _admin: &super::AdminAuthority,
+        admin: &super::AdminAuthority,
         audit: AuditEvent,
     ) -> Result<(), StoreError> {
-        self.create_client_audited(tenant, client, audit).await
+        self.create_client_audited_checked(tenant, client, Some(admin), audit)
+            .await
     }
 
     async fn update_client_audited_for_admin(
@@ -2343,10 +2474,10 @@ impl Store for SqliteStore {
         tenant: &TenantId,
         client_id: &str,
         patch: ClientPatch,
-        _admin: &super::AdminAuthority,
+        admin: &super::AdminAuthority,
         audit: AuditEvent,
     ) -> Result<ClientRow, StoreError> {
-        self.update_client_audited(tenant, client_id, patch, audit)
+        self.update_client_audited_checked(tenant, client_id, patch, Some(admin), audit)
             .await
     }
 
@@ -2355,21 +2486,28 @@ impl Store for SqliteStore {
         tenant: &TenantId,
         client_id: &str,
         secret_hash: &SecretHash,
-        _admin: &super::AdminAuthority,
+        admin: &super::AdminAuthority,
         audit: AuditEvent,
     ) -> Result<ClientRow, StoreError> {
-        self.rotate_client_secret_audited(tenant, client_id, secret_hash, audit)
-            .await
+        self.rotate_client_secret_audited_checked(
+            tenant,
+            client_id,
+            secret_hash,
+            Some(admin),
+            audit,
+        )
+        .await
     }
 
     async fn delete_client_audited_for_admin(
         &self,
         tenant: &TenantId,
         client_id: &str,
-        _admin: &super::AdminAuthority,
+        admin: &super::AdminAuthority,
         audit: AuditEvent,
     ) -> Result<(), StoreError> {
-        self.delete_client_audited(tenant, client_id, audit).await
+        self.delete_client_audited_checked(tenant, client_id, Some(admin), audit)
+            .await
     }
 
     async fn get_client(

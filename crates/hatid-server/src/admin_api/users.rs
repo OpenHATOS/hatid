@@ -126,7 +126,14 @@ pub(crate) async fn create(
     let tenant = &state.tenant.id;
     let row = state
         .store
-        .create_user_with_enrollment(tenant, id, new_user, record, audit)
+        .create_user_with_enrollment_for_admin(
+            tenant,
+            id,
+            new_user,
+            record,
+            &admin.authority,
+            audit,
+        )
         .await
         .map_err(create_failure)?;
 
@@ -144,7 +151,7 @@ pub(crate) async fn create(
 /// # Errors
 ///
 /// Returns 400 for an ID that is not a UUID, 404 for an unknown user, 409 for a user who already has
-/// a passkey, and 500 on a storage failure.
+/// a passkey, 403 when the store refuses the administrator's authority, and 500 on a storage failure.
 pub(crate) async fn reissue_enrollment(
     admin: AdminPrincipal,
     State(state): State<AppState>,
@@ -164,9 +171,9 @@ pub(crate) async fn reissue_enrollment(
     };
     let outcome = state
         .store
-        .issue_enrollment(&state.tenant.id, &user, record, audit)
+        .issue_enrollment_for_admin(&state.tenant.id, &user, record, &admin.authority, audit)
         .await
-        .map_err(Failure::internal)?;
+        .map_err(lifecycle_failure)?;
     match outcome {
         EnrollmentIssue::Issued => Ok(no_store_json(
             StatusCode::CREATED,
@@ -189,7 +196,7 @@ pub(crate) async fn reissue_enrollment(
 /// # Errors
 ///
 /// Returns 400 for an ID that is not a UUID, 404 for an unknown user, 409 for a user with no passkey yet,
-/// and 500 on a storage failure.
+/// 403 when the store refuses the administrator's authority, and 500 on a storage failure.
 pub(crate) async fn issue_reset(
     admin: AdminPrincipal,
     State(state): State<AppState>,
@@ -209,9 +216,9 @@ pub(crate) async fn issue_reset(
     };
     let outcome = state
         .store
-        .issue_reset(&state.tenant.id, &user, record, audit)
+        .issue_reset_for_admin(&state.tenant.id, &user, record, &admin.authority, audit)
         .await
-        .map_err(Failure::internal)?;
+        .map_err(lifecycle_failure)?;
     match outcome {
         ResetIssue::Issued => Ok(no_store_json(
             StatusCode::CREATED,
@@ -447,12 +454,12 @@ pub(crate) fn lifecycle_failure(err: StoreError) -> Failure {
     }
 }
 
-/// Maps a store error from creating a user. A duplicate username is a conflict, and everything
-/// else is a storage failure.
+/// Maps a store error from creating a user. A duplicate username is a conflict, a refused administrator
+/// authority is 403, and everything else is a storage failure.
 fn create_failure(err: StoreError) -> Failure {
     match err {
         StoreError::Conflict(_) => Failure::conflict(USERNAME_TAKEN),
-        other => Failure::internal(other),
+        other => lifecycle_failure(other),
     }
 }
 

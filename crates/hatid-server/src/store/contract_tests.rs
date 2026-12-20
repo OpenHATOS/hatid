@@ -13519,9 +13519,11 @@ async fn audit_total(store: &DynStore, tenant: &TenantId) -> usize {
 /// refused create stores no user, no link and no audit event.
 async fn guarded_user_creation_refuses_every_stale_actor(store: DynStore) {
     let fx = actor_fixture(&store).await;
-    let before = audit_total(&store, &fx.tenant).await;
     for (index, actor) in STALE_ACTORS.into_iter().enumerate() {
         let (admin, audit_actor) = present_as(&store, &fx, actor).await;
+        // present_as may write one event of its own (a disable, a re-enable or a removal), so the count
+        // is taken after it and before the refused call.
+        let before = audit_total(&store, &fx.tenant).await;
         let id = UserId(Uuid::new_v4());
         let raw = format!("stale-enroll-{index}");
         let outcome = store
@@ -13551,13 +13553,14 @@ async fn guarded_user_creation_refuses_every_stale_actor(store: DynStore) {
                 .is_none(),
             "{actor:?} stores no enrollment link"
         );
+        assert_eq!(
+            audit_total(&store, &fx.tenant).await,
+            before,
+            "{actor:?} writes no audit event"
+        );
     }
-    assert_eq!(
-        audit_total(&store, &fx.tenant).await,
-        before,
-        "no refused create is audited"
-    );
 
+    let before = audit_total(&store, &fx.tenant).await;
     let id = UserId(Uuid::new_v4());
     let created = store
         .create_user_with_enrollment_for_admin(
@@ -13576,6 +13579,10 @@ async fn guarded_user_creation_refuses_every_stale_actor(store: DynStore) {
 
 /// Reissuing an enrollment link and issuing a reset link, as each stale actor and then as a current
 /// administrator. A refused issue leaves the earlier live link usable and writes no audit event.
+#[expect(
+    clippy::too_many_lines,
+    reason = "a lifecycle case states each step of one stale-actor sequence in order"
+)]
 async fn guarded_links_refuse_every_stale_actor(store: DynStore) {
     let fx = actor_fixture(&store).await;
     let erin = new_user_in(&store, &fx.tenant, "erin").await.id;
@@ -13605,10 +13612,9 @@ async fn guarded_links_refuse_every_stale_actor(store: DynStore) {
             .expect("seed bob's reset link"),
         ResetIssue::Issued
     );
-    let before = audit_total(&store, &fx.tenant).await;
-
     for (index, actor) in STALE_ACTORS.into_iter().enumerate() {
         let (admin, audit_actor) = present_as(&store, &fx, actor).await;
+        let before = audit_total(&store, &fx.tenant).await;
         let enroll_raw = format!("stale-enroll-link-{index}");
         let enrollment = store
             .issue_enrollment_for_admin(
@@ -13664,12 +13670,12 @@ async fn guarded_links_refuse_every_stale_actor(store: DynStore) {
                 .is_none(),
             "{actor:?} stores no new reset link"
         );
+        assert_eq!(
+            audit_total(&store, &fx.tenant).await,
+            before,
+            "{actor:?} writes no audit event"
+        );
     }
-    assert_eq!(
-        audit_total(&store, &fx.tenant).await,
-        before,
-        "no refused link issue is audited"
-    );
 
     let enrollment = store
         .issue_enrollment_for_admin(
@@ -13712,7 +13718,6 @@ async fn guarded_client_writes_refuse_every_stale_actor(store: DynStore) {
         .await
         .expect("seed the client");
     let before_client = client_of(&store, &fx.tenant, "app").await;
-    let before = audit_total(&store, &fx.tenant).await;
     let patch = ClientPatch {
         name: Some("renamed".to_owned()),
         ..ClientPatch::default()
@@ -13720,6 +13725,7 @@ async fn guarded_client_writes_refuse_every_stale_actor(store: DynStore) {
 
     for (index, actor) in STALE_ACTORS.into_iter().enumerate() {
         let (admin, audit_actor) = present_as(&store, &fx, actor).await;
+        let before = audit_total(&store, &fx.tenant).await;
         let new_id = format!("stale-new-{index}");
         let created = store
             .create_client_audited_for_admin(
@@ -13776,12 +13782,12 @@ async fn guarded_client_writes_refuse_every_stale_actor(store: DynStore) {
             before_client,
             "{actor:?} leaves the client as it was"
         );
+        assert_eq!(
+            audit_total(&store, &fx.tenant).await,
+            before,
+            "{actor:?} writes no audit event"
+        );
     }
-    assert_eq!(
-        audit_total(&store, &fx.tenant).await,
-        before,
-        "no refused client write is audited"
-    );
 
     let current = authority(&fx.carol);
     let renamed = store
@@ -13832,13 +13838,15 @@ async fn postgres_removal_queued_behind_the_lock_creates_no_user() {
         .expect("observer connection");
     let mut rival_tx = rival.begin().await.expect("begin rival transaction");
     rival_holds_tenant_lock(&mut rival_tx, &tenant).await;
-    sqlx::query("DELETE FROM group_members WHERE tenant_id = $1 AND group_id = $2 AND principal_id = $3")
-        .bind(tenant.0)
-        .bind(admins.0)
-        .bind(root.0)
-        .execute(&mut *rival_tx)
-        .await
-        .expect("the rival removes the root administrator");
+    sqlx::query(
+        "DELETE FROM group_members WHERE tenant_id = $1 AND group_id = $2 AND principal_id = $3",
+    )
+    .bind(tenant.0)
+    .bind(admins.0)
+    .bind(root.0)
+    .execute(&mut *rival_tx)
+    .await
+    .expect("the rival removes the root administrator");
 
     let id = UserId(Uuid::new_v4());
     let create = {

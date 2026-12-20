@@ -56,6 +56,338 @@ impl PgStore {
         sqlx::migrate!("migrations/postgres").run(&pool).await?;
         Ok(Self { pool })
     }
+
+    async fn create_user_with_enrollment_checked(
+        &self,
+        tenant: &TenantId,
+        id: UserId,
+        user: NewUser,
+        enrollment: super::NewEnrollment,
+        admin: Option<&super::AdminAuthority>,
+        audit: AuditEvent,
+    ) -> Result<UserRow, StoreError> {
+        let row = new_user_row(tenant, id, user);
+        let mut tx = self.pool.begin().await?;
+        // READ COMMITTED is set before any statement runs, so each statement sees the rows committed
+        // by the time it starts. A stricter session default would fix the snapshot before a row lock
+        // wait.
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .execute(&mut *tx)
+            .await?;
+        if let Some(admin) = admin {
+            lock_lifecycle_tx(&mut tx, tenant.0).await?;
+            require_administrator_tx(&mut tx, tenant.0, admin, &audit).await?;
+        }
+        insert_user_tx(&mut tx, &row).await?;
+        insert_enrollment_tx(
+            &mut tx,
+            tenant.0,
+            row.id.0,
+            &enrollment,
+            row.created_at,
+            "enroll",
+        )
+        .await?;
+        audit_tx(&mut tx, tenant.0, &audit, row.created_at).await?;
+        tx.commit().await?;
+        Ok(row)
+    }
+
+    async fn issue_enrollment_checked(
+        &self,
+        tenant: &TenantId,
+        user: &UserId,
+        enrollment: super::NewEnrollment,
+        admin: Option<&super::AdminAuthority>,
+        audit: AuditEvent,
+    ) -> Result<super::EnrollmentIssue, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        // READ COMMITTED is set before any statement runs, so each statement sees the rows committed
+        // by the time it starts. A stricter session default would fix the snapshot before a row lock
+        // wait.
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .execute(&mut *tx)
+            .await?;
+        if let Some(admin) = admin {
+            lock_lifecycle_tx(&mut tx, tenant.0).await?;
+            require_administrator_tx(&mut tx, tenant.0, admin, &audit).await?;
+        }
+        match lock_user_tx(&mut tx, tenant.0, user.0).await? {
+            None => return Ok(super::EnrollmentIssue::NoSuchUser),
+            Some(false) => return Ok(super::EnrollmentIssue::Disabled),
+            Some(true) => {}
+        }
+        let enrolled: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM passkeys WHERE tenant_id = $1 AND user_id = $2)",
+        )
+        .bind(tenant.0)
+        .bind(user.0)
+        .fetch_one(&mut *tx)
+        .await?;
+        if enrolled {
+            return Ok(super::EnrollmentIssue::AlreadyEnrolled);
+        }
+        // Read after the lock, so the time stamps reflect any wait.
+        let at = now();
+        sqlx::query(
+            "UPDATE enrollment_tokens SET revoked_at = $1 WHERE tenant_id = $2 AND user_id = $3 \
+             AND purpose = 'enroll' AND used_at IS NULL AND revoked_at IS NULL",
+        )
+        .bind(at)
+        .bind(tenant.0)
+        .bind(user.0)
+        .execute(&mut *tx)
+        .await?;
+        insert_enrollment_tx(&mut tx, tenant.0, user.0, &enrollment, at, "enroll").await?;
+        audit_tx(&mut tx, tenant.0, &audit, at).await?;
+        tx.commit().await?;
+        Ok(super::EnrollmentIssue::Issued)
+    }
+
+    async fn issue_reset_checked(
+        &self,
+        tenant: &TenantId,
+        user: &UserId,
+        reset: super::NewEnrollment,
+        admin: Option<&super::AdminAuthority>,
+        audit: AuditEvent,
+    ) -> Result<super::ResetIssue, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .execute(&mut *tx)
+            .await?;
+        if let Some(admin) = admin {
+            lock_lifecycle_tx(&mut tx, tenant.0).await?;
+            require_administrator_tx(&mut tx, tenant.0, admin, &audit).await?;
+        }
+        match lock_user_tx(&mut tx, tenant.0, user.0).await? {
+            None => return Ok(super::ResetIssue::NoSuchUser),
+            Some(false) => return Ok(super::ResetIssue::Disabled),
+            Some(true) => {}
+        }
+        let enrolled: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM passkeys WHERE tenant_id = $1 AND user_id = $2)",
+        )
+        .bind(tenant.0)
+        .bind(user.0)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !enrolled {
+            return Ok(super::ResetIssue::NotEnrolled);
+        }
+        let at = now();
+        sqlx::query(
+            "UPDATE enrollment_tokens SET revoked_at = $1 WHERE tenant_id = $2 AND user_id = $3 \
+             AND purpose = 'reset' AND used_at IS NULL AND revoked_at IS NULL",
+        )
+        .bind(at)
+        .bind(tenant.0)
+        .bind(user.0)
+        .execute(&mut *tx)
+        .await?;
+        insert_enrollment_tx(&mut tx, tenant.0, user.0, &reset, at, "reset").await?;
+        audit_tx(&mut tx, tenant.0, &audit, at).await?;
+        tx.commit().await?;
+        Ok(super::ResetIssue::Issued)
+    }
+
+    async fn create_client_audited_checked(
+        &self,
+        tenant: &TenantId,
+        client: ClientRow,
+        admin: Option<&super::AdminAuthority>,
+        audit: AuditEvent,
+    ) -> Result<(), StoreError> {
+        if admin.is_none() {
+            refuse_built_in(&client.id)?;
+            refuse_inconsistent(&client)?;
+        }
+        let mut tx = self.pool.begin().await?;
+        // READ COMMITTED is set before the first lock, as the other transactions here do. A stricter
+        // default would fix the snapshot before a lock wait.
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .execute(&mut *tx)
+            .await?;
+        if let Some(admin) = admin {
+            lock_lifecycle_tx(&mut tx, tenant.0).await?;
+            require_administrator_tx(&mut tx, tenant.0, admin, &audit).await?;
+        }
+        if admin.is_some() {
+            refuse_built_in(&client.id)?;
+            refuse_inconsistent(&client)?;
+        }
+        // A plain INSERT: a clash with an existing ID is refused, never written over.
+        sqlx::query(
+            "INSERT INTO clients (id, tenant_id, name, client_type, secret_hash, redirect_uris_json, \
+             grant_types_json, scopes_json, skip_consent) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+        )
+        .bind(client.id)
+        .bind(tenant.0)
+        .bind(client.name)
+        .bind(client.client_type)
+        .bind(client.secret_hash)
+        .bind(client.redirect_uris_json)
+        .bind(client.grant_types_json)
+        .bind(client.scopes_json)
+        .bind(client.skip_consent)
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| unique_violation(err, CLIENT_TAKEN))?;
+        audit_tx(&mut tx, tenant.0, &audit, now()).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn update_client_audited_checked(
+        &self,
+        tenant: &TenantId,
+        client_id: &str,
+        patch: ClientPatch,
+        admin: Option<&super::AdminAuthority>,
+        audit: AuditEvent,
+    ) -> Result<ClientRow, StoreError> {
+        if admin.is_none() {
+            refuse_built_in(client_id)?;
+        }
+        let mut tx = self.pool.begin().await?;
+        // READ COMMITTED is set before the first lock, as the other transactions here do. A stricter
+        // default would fix the snapshot before a lock wait.
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .execute(&mut *tx)
+            .await?;
+        if let Some(admin) = admin {
+            lock_lifecycle_tx(&mut tx, tenant.0).await?;
+            require_administrator_tx(&mut tx, tenant.0, admin, &audit).await?;
+        }
+        if admin.is_some() {
+            refuse_built_in(client_id)?;
+        }
+        // The client's row is locked before anything is read. A wait for a concurrent patch ends with
+        // the latest committed fields, so this patch keeps every field it does not set. The user's lock
+        // is never taken here, so a client mutation cannot wait on a user while holding this lock.
+        let current = client_locked_tx(&mut tx, tenant.0, client_id)
+            .await?
+            .ok_or(StoreError::NotFound)?;
+        let updated = ClientRow {
+            name: patch.name.unwrap_or(current.name),
+            redirect_uris_json: patch
+                .redirect_uris_json
+                .unwrap_or(current.redirect_uris_json),
+            grant_types_json: patch.grant_types_json.unwrap_or(current.grant_types_json),
+            scopes_json: patch.scopes_json.unwrap_or(current.scopes_json),
+            skip_consent: patch.skip_consent.unwrap_or(current.skip_consent),
+            ..current
+        };
+        sqlx::query(
+            "UPDATE clients SET name = $1, redirect_uris_json = $2, grant_types_json = $3, \
+             scopes_json = $4, skip_consent = $5 WHERE tenant_id = $6 AND id = $7",
+        )
+        .bind(&updated.name)
+        .bind(&updated.redirect_uris_json)
+        .bind(&updated.grant_types_json)
+        .bind(&updated.scopes_json)
+        .bind(updated.skip_consent)
+        .bind(tenant.0)
+        .bind(client_id)
+        .execute(&mut *tx)
+        .await?;
+        audit_tx(&mut tx, tenant.0, &audit, now()).await?;
+        tx.commit().await?;
+        Ok(updated)
+    }
+
+    async fn rotate_client_secret_audited_checked(
+        &self,
+        tenant: &TenantId,
+        client_id: &str,
+        secret_hash: &SecretHash,
+        admin: Option<&super::AdminAuthority>,
+        audit: AuditEvent,
+    ) -> Result<ClientRow, StoreError> {
+        if admin.is_none() {
+            refuse_built_in(client_id)?;
+        }
+        let mut tx = self.pool.begin().await?;
+        // READ COMMITTED is set before the first lock, as the other transactions here do. A stricter
+        // default would fix the snapshot before a lock wait.
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .execute(&mut *tx)
+            .await?;
+        if let Some(admin) = admin {
+            lock_lifecycle_tx(&mut tx, tenant.0).await?;
+            require_administrator_tx(&mut tx, tenant.0, admin, &audit).await?;
+        }
+        if admin.is_some() {
+            refuse_built_in(client_id)?;
+        }
+        let current = client_locked_tx(&mut tx, tenant.0, client_id)
+            .await?
+            .ok_or(StoreError::NotFound)?;
+        if current.client_type != "confidential" {
+            return Err(StoreError::Conflict(PUBLIC_CLIENT_HAS_NO_SECRET.to_owned()));
+        }
+        sqlx::query("UPDATE clients SET secret_hash = $1 WHERE tenant_id = $2 AND id = $3")
+            .bind(secret_hash.as_str())
+            .bind(tenant.0)
+            .bind(client_id)
+            .execute(&mut *tx)
+            .await?;
+        audit_tx(&mut tx, tenant.0, &audit, now()).await?;
+        tx.commit().await?;
+        Ok(ClientRow {
+            secret_hash: Some(secret_hash.as_str().to_owned()),
+            ..current
+        })
+    }
+
+    async fn delete_client_audited_checked(
+        &self,
+        tenant: &TenantId,
+        client_id: &str,
+        admin: Option<&super::AdminAuthority>,
+        audit: AuditEvent,
+    ) -> Result<(), StoreError> {
+        if admin.is_none() {
+            refuse_built_in(client_id)?;
+        }
+        let mut tx = self.pool.begin().await?;
+        // READ COMMITTED is set before the first lock, as the other transactions here do. A stricter
+        // default would fix the snapshot before a lock wait.
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .execute(&mut *tx)
+            .await?;
+        if let Some(admin) = admin {
+            lock_lifecycle_tx(&mut tx, tenant.0).await?;
+            require_administrator_tx(&mut tx, tenant.0, admin, &audit).await?;
+        }
+        if admin.is_some() {
+            refuse_built_in(client_id)?;
+        }
+        // The client's row lock comes first. A token spend holds a share lock on this row for its whole
+        // transaction, so a spend either finishes before this delete or sees the client gone.
+        client_locked_tx(&mut tx, tenant.0, client_id)
+            .await?
+            .ok_or(StoreError::NotFound)?;
+        // The dependents go first, so the foreign keys to the client are never left dangling.
+        sqlx::query("DELETE FROM auth_codes WHERE tenant_id = $1 AND client_id = $2")
+            .bind(tenant.0)
+            .bind(client_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM refresh_tokens WHERE tenant_id = $1 AND client_id = $2")
+            .bind(tenant.0)
+            .bind(client_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM clients WHERE tenant_id = $1 AND id = $2")
+            .bind(tenant.0)
+            .bind(client_id)
+            .execute(&mut *tx)
+            .await?;
+        audit_tx(&mut tx, tenant.0, &audit, now()).await?;
+        tx.commit().await?;
+        Ok(())
+    }
 }
 
 fn tenant_from_row(row: &PgRow) -> Result<TenantRow, sqlx::Error> {
@@ -1023,27 +1355,8 @@ impl Store for PgStore {
         enrollment: super::NewEnrollment,
         audit: AuditEvent,
     ) -> Result<UserRow, StoreError> {
-        let row = new_user_row(tenant, id, user);
-        let mut tx = self.pool.begin().await?;
-        // READ COMMITTED is set before any statement runs, so each statement sees the rows committed
-        // by the time it starts. A stricter session default would fix the snapshot before a row lock
-        // wait.
-        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-            .execute(&mut *tx)
-            .await?;
-        insert_user_tx(&mut tx, &row).await?;
-        insert_enrollment_tx(
-            &mut tx,
-            tenant.0,
-            row.id.0,
-            &enrollment,
-            row.created_at,
-            "enroll",
-        )
-        .await?;
-        audit_tx(&mut tx, tenant.0, &audit, row.created_at).await?;
-        tx.commit().await?;
-        Ok(row)
+        self.create_user_with_enrollment_checked(tenant, id, user, enrollment, None, audit)
+            .await
     }
 
     async fn issue_enrollment(
@@ -1053,43 +1366,8 @@ impl Store for PgStore {
         enrollment: super::NewEnrollment,
         audit: AuditEvent,
     ) -> Result<super::EnrollmentIssue, StoreError> {
-        let mut tx = self.pool.begin().await?;
-        // READ COMMITTED is set before any statement runs, so each statement sees the rows committed
-        // by the time it starts. A stricter session default would fix the snapshot before a row lock
-        // wait.
-        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-            .execute(&mut *tx)
-            .await?;
-        match lock_user_tx(&mut tx, tenant.0, user.0).await? {
-            None => return Ok(super::EnrollmentIssue::NoSuchUser),
-            Some(false) => return Ok(super::EnrollmentIssue::Disabled),
-            Some(true) => {}
-        }
-        let enrolled: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM passkeys WHERE tenant_id = $1 AND user_id = $2)",
-        )
-        .bind(tenant.0)
-        .bind(user.0)
-        .fetch_one(&mut *tx)
-        .await?;
-        if enrolled {
-            return Ok(super::EnrollmentIssue::AlreadyEnrolled);
-        }
-        // Read after the lock, so the time stamps reflect any wait.
-        let at = now();
-        sqlx::query(
-            "UPDATE enrollment_tokens SET revoked_at = $1 WHERE tenant_id = $2 AND user_id = $3 \
-             AND purpose = 'enroll' AND used_at IS NULL AND revoked_at IS NULL",
-        )
-        .bind(at)
-        .bind(tenant.0)
-        .bind(user.0)
-        .execute(&mut *tx)
-        .await?;
-        insert_enrollment_tx(&mut tx, tenant.0, user.0, &enrollment, at, "enroll").await?;
-        audit_tx(&mut tx, tenant.0, &audit, at).await?;
-        tx.commit().await?;
-        Ok(super::EnrollmentIssue::Issued)
+        self.issue_enrollment_checked(tenant, user, enrollment, None, audit)
+            .await
     }
 
     async fn peek_enrollment(
@@ -1194,39 +1472,8 @@ impl Store for PgStore {
         reset: super::NewEnrollment,
         audit: AuditEvent,
     ) -> Result<super::ResetIssue, StoreError> {
-        let mut tx = self.pool.begin().await?;
-        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-            .execute(&mut *tx)
-            .await?;
-        match lock_user_tx(&mut tx, tenant.0, user.0).await? {
-            None => return Ok(super::ResetIssue::NoSuchUser),
-            Some(false) => return Ok(super::ResetIssue::Disabled),
-            Some(true) => {}
-        }
-        let enrolled: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM passkeys WHERE tenant_id = $1 AND user_id = $2)",
-        )
-        .bind(tenant.0)
-        .bind(user.0)
-        .fetch_one(&mut *tx)
-        .await?;
-        if !enrolled {
-            return Ok(super::ResetIssue::NotEnrolled);
-        }
-        let at = now();
-        sqlx::query(
-            "UPDATE enrollment_tokens SET revoked_at = $1 WHERE tenant_id = $2 AND user_id = $3 \
-             AND purpose = 'reset' AND used_at IS NULL AND revoked_at IS NULL",
-        )
-        .bind(at)
-        .bind(tenant.0)
-        .bind(user.0)
-        .execute(&mut *tx)
-        .await?;
-        insert_enrollment_tx(&mut tx, tenant.0, user.0, &reset, at, "reset").await?;
-        audit_tx(&mut tx, tenant.0, &audit, at).await?;
-        tx.commit().await?;
-        Ok(super::ResetIssue::Issued)
+        self.issue_reset_checked(tenant, user, reset, None, audit)
+            .await
     }
 
     async fn peek_reset(
@@ -2086,34 +2333,8 @@ impl Store for PgStore {
         client: ClientRow,
         audit: AuditEvent,
     ) -> Result<(), StoreError> {
-        refuse_built_in(&client.id)?;
-        refuse_inconsistent(&client)?;
-        let mut tx = self.pool.begin().await?;
-        // READ COMMITTED is set before the first lock, as the other transactions here do. A stricter
-        // default would fix the snapshot before a lock wait.
-        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-            .execute(&mut *tx)
-            .await?;
-        // A plain INSERT: a clash with an existing ID is refused, never written over.
-        sqlx::query(
-            "INSERT INTO clients (id, tenant_id, name, client_type, secret_hash, redirect_uris_json, \
-             grant_types_json, scopes_json, skip_consent) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
-        )
-        .bind(client.id)
-        .bind(tenant.0)
-        .bind(client.name)
-        .bind(client.client_type)
-        .bind(client.secret_hash)
-        .bind(client.redirect_uris_json)
-        .bind(client.grant_types_json)
-        .bind(client.scopes_json)
-        .bind(client.skip_consent)
-        .execute(&mut *tx)
-        .await
-        .map_err(|err| unique_violation(err, CLIENT_TAKEN))?;
-        audit_tx(&mut tx, tenant.0, &audit, now()).await?;
-        tx.commit().await?;
-        Ok(())
+        self.create_client_audited_checked(tenant, client, None, audit)
+            .await
     }
 
     async fn update_client_audited(
@@ -2123,45 +2344,8 @@ impl Store for PgStore {
         patch: ClientPatch,
         audit: AuditEvent,
     ) -> Result<ClientRow, StoreError> {
-        refuse_built_in(client_id)?;
-        let mut tx = self.pool.begin().await?;
-        // READ COMMITTED is set before the first lock, as the other transactions here do. A stricter
-        // default would fix the snapshot before a lock wait.
-        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-            .execute(&mut *tx)
-            .await?;
-        // The client's row is locked before anything is read. A wait for a concurrent patch ends with
-        // the latest committed fields, so this patch keeps every field it does not set. The user's lock
-        // is never taken here, so a client mutation cannot wait on a user while holding this lock.
-        let current = client_locked_tx(&mut tx, tenant.0, client_id)
-            .await?
-            .ok_or(StoreError::NotFound)?;
-        let updated = ClientRow {
-            name: patch.name.unwrap_or(current.name),
-            redirect_uris_json: patch
-                .redirect_uris_json
-                .unwrap_or(current.redirect_uris_json),
-            grant_types_json: patch.grant_types_json.unwrap_or(current.grant_types_json),
-            scopes_json: patch.scopes_json.unwrap_or(current.scopes_json),
-            skip_consent: patch.skip_consent.unwrap_or(current.skip_consent),
-            ..current
-        };
-        sqlx::query(
-            "UPDATE clients SET name = $1, redirect_uris_json = $2, grant_types_json = $3, \
-             scopes_json = $4, skip_consent = $5 WHERE tenant_id = $6 AND id = $7",
-        )
-        .bind(&updated.name)
-        .bind(&updated.redirect_uris_json)
-        .bind(&updated.grant_types_json)
-        .bind(&updated.scopes_json)
-        .bind(updated.skip_consent)
-        .bind(tenant.0)
-        .bind(client_id)
-        .execute(&mut *tx)
-        .await?;
-        audit_tx(&mut tx, tenant.0, &audit, now()).await?;
-        tx.commit().await?;
-        Ok(updated)
+        self.update_client_audited_checked(tenant, client_id, patch, None, audit)
+            .await
     }
 
     async fn rotate_client_secret_audited(
@@ -2171,31 +2355,8 @@ impl Store for PgStore {
         secret_hash: &SecretHash,
         audit: AuditEvent,
     ) -> Result<ClientRow, StoreError> {
-        refuse_built_in(client_id)?;
-        let mut tx = self.pool.begin().await?;
-        // READ COMMITTED is set before the first lock, as the other transactions here do. A stricter
-        // default would fix the snapshot before a lock wait.
-        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-            .execute(&mut *tx)
-            .await?;
-        let current = client_locked_tx(&mut tx, tenant.0, client_id)
-            .await?
-            .ok_or(StoreError::NotFound)?;
-        if current.client_type != "confidential" {
-            return Err(StoreError::Conflict(PUBLIC_CLIENT_HAS_NO_SECRET.to_owned()));
-        }
-        sqlx::query("UPDATE clients SET secret_hash = $1 WHERE tenant_id = $2 AND id = $3")
-            .bind(secret_hash.as_str())
-            .bind(tenant.0)
-            .bind(client_id)
-            .execute(&mut *tx)
-            .await?;
-        audit_tx(&mut tx, tenant.0, &audit, now()).await?;
-        tx.commit().await?;
-        Ok(ClientRow {
-            secret_hash: Some(secret_hash.as_str().to_owned()),
-            ..current
-        })
+        self.rotate_client_secret_audited_checked(tenant, client_id, secret_hash, None, audit)
+            .await
     }
 
     async fn delete_client_audited(
@@ -2204,37 +2365,8 @@ impl Store for PgStore {
         client_id: &str,
         audit: AuditEvent,
     ) -> Result<(), StoreError> {
-        refuse_built_in(client_id)?;
-        let mut tx = self.pool.begin().await?;
-        // READ COMMITTED is set before the first lock, as the other transactions here do. A stricter
-        // default would fix the snapshot before a lock wait.
-        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-            .execute(&mut *tx)
-            .await?;
-        // The client's row lock comes first. A token spend holds a share lock on this row for its whole
-        // transaction, so a spend either finishes before this delete or sees the client gone.
-        client_locked_tx(&mut tx, tenant.0, client_id)
-            .await?
-            .ok_or(StoreError::NotFound)?;
-        // The dependents go first, so the foreign keys to the client are never left dangling.
-        sqlx::query("DELETE FROM auth_codes WHERE tenant_id = $1 AND client_id = $2")
-            .bind(tenant.0)
-            .bind(client_id)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("DELETE FROM refresh_tokens WHERE tenant_id = $1 AND client_id = $2")
-            .bind(tenant.0)
-            .bind(client_id)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("DELETE FROM clients WHERE tenant_id = $1 AND id = $2")
-            .bind(tenant.0)
-            .bind(client_id)
-            .execute(&mut *tx)
-            .await?;
-        audit_tx(&mut tx, tenant.0, &audit, now()).await?;
-        tx.commit().await?;
-        Ok(())
+        self.delete_client_audited_checked(tenant, client_id, None, audit)
+            .await
     }
 
     async fn create_user_with_enrollment_for_admin(
@@ -2243,10 +2375,10 @@ impl Store for PgStore {
         id: UserId,
         user: NewUser,
         enrollment: super::NewEnrollment,
-        _admin: &super::AdminAuthority,
+        admin: &super::AdminAuthority,
         audit: AuditEvent,
     ) -> Result<UserRow, StoreError> {
-        self.create_user_with_enrollment(tenant, id, user, enrollment, audit)
+        self.create_user_with_enrollment_checked(tenant, id, user, enrollment, Some(admin), audit)
             .await
     }
 
@@ -2255,10 +2387,11 @@ impl Store for PgStore {
         tenant: &TenantId,
         user: &UserId,
         enrollment: super::NewEnrollment,
-        _admin: &super::AdminAuthority,
+        admin: &super::AdminAuthority,
         audit: AuditEvent,
     ) -> Result<super::EnrollmentIssue, StoreError> {
-        self.issue_enrollment(tenant, user, enrollment, audit).await
+        self.issue_enrollment_checked(tenant, user, enrollment, Some(admin), audit)
+            .await
     }
 
     async fn issue_reset_for_admin(
@@ -2266,20 +2399,22 @@ impl Store for PgStore {
         tenant: &TenantId,
         user: &UserId,
         reset: super::NewEnrollment,
-        _admin: &super::AdminAuthority,
+        admin: &super::AdminAuthority,
         audit: AuditEvent,
     ) -> Result<super::ResetIssue, StoreError> {
-        self.issue_reset(tenant, user, reset, audit).await
+        self.issue_reset_checked(tenant, user, reset, Some(admin), audit)
+            .await
     }
 
     async fn create_client_audited_for_admin(
         &self,
         tenant: &TenantId,
         client: ClientRow,
-        _admin: &super::AdminAuthority,
+        admin: &super::AdminAuthority,
         audit: AuditEvent,
     ) -> Result<(), StoreError> {
-        self.create_client_audited(tenant, client, audit).await
+        self.create_client_audited_checked(tenant, client, Some(admin), audit)
+            .await
     }
 
     async fn update_client_audited_for_admin(
@@ -2287,10 +2422,10 @@ impl Store for PgStore {
         tenant: &TenantId,
         client_id: &str,
         patch: ClientPatch,
-        _admin: &super::AdminAuthority,
+        admin: &super::AdminAuthority,
         audit: AuditEvent,
     ) -> Result<ClientRow, StoreError> {
-        self.update_client_audited(tenant, client_id, patch, audit)
+        self.update_client_audited_checked(tenant, client_id, patch, Some(admin), audit)
             .await
     }
 
@@ -2299,21 +2434,28 @@ impl Store for PgStore {
         tenant: &TenantId,
         client_id: &str,
         secret_hash: &SecretHash,
-        _admin: &super::AdminAuthority,
+        admin: &super::AdminAuthority,
         audit: AuditEvent,
     ) -> Result<ClientRow, StoreError> {
-        self.rotate_client_secret_audited(tenant, client_id, secret_hash, audit)
-            .await
+        self.rotate_client_secret_audited_checked(
+            tenant,
+            client_id,
+            secret_hash,
+            Some(admin),
+            audit,
+        )
+        .await
     }
 
     async fn delete_client_audited_for_admin(
         &self,
         tenant: &TenantId,
         client_id: &str,
-        _admin: &super::AdminAuthority,
+        admin: &super::AdminAuthority,
         audit: AuditEvent,
     ) -> Result<(), StoreError> {
-        self.delete_client_audited(tenant, client_id, audit).await
+        self.delete_client_audited_checked(tenant, client_id, Some(admin), audit)
+            .await
     }
 
     async fn get_client(
