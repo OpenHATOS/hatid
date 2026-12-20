@@ -81,6 +81,20 @@ enum UserCommand {
         #[arg(long, value_name = "USER_ID", conflicts_with_all = ["target", "username"])]
         id: Option<String>,
     },
+    /// Issue a one-hour account-recovery link for a user who has a passkey. Opening it and registering
+    /// a new passkey replaces every passkey of that user and ends their sessions. Any earlier reset link
+    /// for that user stops working. Name the user the same way as `enroll`: by username or user ID, for
+    /// example `hatid user reset carol`, or with `--username` or `--id`.
+    Reset {
+        /// A username, or a user ID when no username has that text.
+        target: Option<String>,
+        /// Name the user by username only.
+        #[arg(long, value_name = "USERNAME", conflicts_with_all = ["target", "id"])]
+        username: Option<String>,
+        /// Name the user by user ID only.
+        #[arg(long, value_name = "USER_ID", conflicts_with_all = ["target", "username"])]
+        id: Option<String>,
+    },
 }
 
 /// Why a command stopped. `NotSignedIn` exits 2, and `Error` exits 1.
@@ -233,6 +247,14 @@ async fn run(cli: Cli) -> Result<(), Failure> {
                     id,
                 },
         } => commands::user::enroll(&ctx, target, username, id).await,
+        Command::User {
+            command:
+                UserCommand::Reset {
+                    target,
+                    username,
+                    id,
+                },
+        } => commands::user::reset(&ctx, target, username, id).await,
     }
 }
 

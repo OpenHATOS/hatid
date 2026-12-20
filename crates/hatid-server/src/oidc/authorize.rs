@@ -185,6 +185,7 @@ async fn respond(state: &AppState, raw: &str, who: Who<'_>, return_to: &str) -> 
     // Signing in comes after the request is checked, so a bad request never leads to a sign-in. A
     // cookie session that does not satisfy `max_age` counts as no session. `prompt=none` never shows
     // a sign-in page, so it answers `login_required` instead.
+    let from_cookie = matches!(who, Who::Cookie(_));
     let user = match who {
         Who::JustSignedIn(user) => user,
         Who::Cookie(headers) => match current_user(headers, state).await {
@@ -218,26 +219,38 @@ async fn respond(state: &AppState, raw: &str, who: Who<'_>, return_to: &str) -> 
 
     let code = random_value();
     let issued_at = now();
+    // The code is stored only while the session that asked for it is still live. A reset that ended the
+    // session after `user` was read therefore cannot be followed by a code.
     let stored = state
         .store
-        .create_auth_code(AuthCodeRow {
-            code_hash: SecretHash::of(&code),
-            tenant_id: state.tenant.id.clone(),
-            client_id: client.id.clone(),
-            user_id: user.user_id,
-            redirect_uri: redirect_uri.to_owned(),
-            scope: granted.join(" "),
-            nonce: params.first("nonce").map(str::to_owned),
-            code_challenge: params.first("code_challenge").map(str::to_owned),
-            auth_time: user.auth_time,
-            expires_at: issued_at + AUTH_CODE_TTL,
-            used_at: None,
-        })
+        .create_auth_code_for_session(
+            AuthCodeRow {
+                code_hash: SecretHash::of(&code),
+                tenant_id: state.tenant.id.clone(),
+                client_id: client.id.clone(),
+                user_id: user.user_id.clone(),
+                redirect_uri: redirect_uri.to_owned(),
+                scope: granted.join(" "),
+                nonce: params.first("nonce").map(str::to_owned),
+                code_challenge: params.first("code_challenge").map(str::to_owned),
+                auth_time: user.auth_time,
+                expires_at: issued_at + AUTH_CODE_TTL,
+                used_at: None,
+            },
+            &user.session_hash,
+        )
         .await;
-    if let Err(err) = stored {
-        return server_failure(redirect_uri, state_param, &err);
+    match stored {
+        Ok(true) => code_redirect(redirect_uri, &code, state_param),
+        // The cookie's session ended while the request was checked, as a reset does. Signing in again is
+        // the answer, unless `prompt=none` forbids a sign-in page.
+        Ok(false) if from_cookie && !requirements.no_interaction => signin_redirect(return_to),
+        Ok(false) => fail(
+            "login_required",
+            "the sign-in ended before the request could be completed; sign in again",
+        ),
+        Err(err) => server_failure(redirect_uri, state_param, &err),
     }
-    code_redirect(redirect_uri, &code, state_param)
 }
 
 /// The request checks that do not need the user: the response type and the PKCE parameters. The

@@ -7,9 +7,10 @@ mod common;
 use common::*;
 use hatid::admin::CreateUserRequest;
 use hatid::client::{AdminClient, ClientError, refresh};
-use hatid::{ADMIN_SCOPE, CLI_CLIENT_ID};
+use hatid::{ADMIN_SCOPE, CLI_CLIENT_ID, UserId};
 use hatid_server::cli_support::{assert_loopback_page, cli_login, sign_in_as_cli};
 use reqwest::StatusCode;
+use uuid::Uuid;
 
 async fn cli_loopback_login(backend: Backend) {
     let Some(server) = start_or_skip(backend).await else {
@@ -156,6 +157,72 @@ async fn admin_client_maps_api_errors(backend: Backend) {
     }
 }
 
+/// The typed client issues reset links through the same contract as the HTTP API: a link for an
+/// enrolled user is a usable reset link, a reissue supersedes the earlier one, and the refusals map
+/// to typed API errors.
+async fn admin_client_issues_reset_links(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (browser, _passkey) = register_admin_with_passkey(&server, "alice").await;
+    let tokens = cli_login(&server, &browser).await;
+    let admin = AdminClient::new(server.base.clone(), tokens.access_token.clone());
+    let created = admin
+        .create_user(&CreateUserRequest {
+            username: "bob".to_owned(),
+            email: None,
+            display_name: None,
+        })
+        .await
+        .expect("create bob");
+    let bob = created.user.id.clone();
+
+    match admin.reset_user(&bob).await {
+        Err(ClientError::Api { status, error, .. }) => {
+            assert_eq!(status, 409);
+            assert_eq!(error, "conflict");
+        }
+        other => panic!("a user with no passkey gets no reset link, got {other:?}"),
+    }
+
+    let _passkey = enroll_user_passkey(&server, bob.clone()).await;
+    let first = admin
+        .reset_user(&bob)
+        .await
+        .expect("a reset link for an enrolled user");
+    let second = admin.reset_user(&bob).await.expect("a reissued reset link");
+    assert!(
+        first.reset_url.contains("/reset?token="),
+        "{}",
+        first.reset_url
+    );
+    assert_ne!(first.reset_url, second.reset_url);
+    let page = |url: &str| plain_client().get(url.to_owned()).send();
+    assert_eq!(
+        page(&first.reset_url)
+            .await
+            .expect("GET the first link")
+            .status(),
+        StatusCode::GONE,
+        "the superseded link is spent"
+    );
+    assert_eq!(
+        page(&second.reset_url)
+            .await
+            .expect("GET the second link")
+            .status(),
+        StatusCode::OK
+    );
+
+    match admin.reset_user(&UserId(Uuid::new_v4())).await {
+        Err(ClientError::Api { status, error, .. }) => {
+            assert_eq!(status, 404);
+            assert_eq!(error, "not_found");
+        }
+        other => panic!("an unknown user gets no reset link, got {other:?}"),
+    }
+}
+
 macro_rules! on_both_backends {
     ($($case:ident),+ $(,)?) => {
         mod sqlite {
@@ -186,4 +253,5 @@ on_both_backends!(
     loopback_state_mismatch_errors,
     admin_client_lists_and_creates_users,
     admin_client_maps_api_errors,
+    admin_client_issues_reset_links,
 );

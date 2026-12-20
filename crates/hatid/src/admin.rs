@@ -43,6 +43,16 @@ pub struct EnrollmentLink {
     pub expires_at: OffsetDateTime,
 }
 
+/// A fresh one-time account-recovery link for an enrolled user, as the reset endpoint returns it. It
+/// works once before `expires_at`, and reissuing it revokes the earlier one. Opening it and registering
+/// a new passkey replaces every passkey of the user and ends the user's sessions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResetLink {
+    pub reset_url: String,
+    #[serde(with = "time::serde::rfc3339")]
+    pub expires_at: OffsetDateTime,
+}
+
 /// Identity of the caller, with the issuer that minted the token.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WhoAmI {

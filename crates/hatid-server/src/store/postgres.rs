@@ -11,12 +11,20 @@ use super::postgres_tls;
 use super::{
     AuditEvent, AuditRow, AuthCodeRow, BootstrapCompletion, CREDENTIAL_REGISTERED, CeremonyRow,
     ClientRow, CodeBinding, NewUser, PasskeyRow, RefreshTokenRow, SecretHash, SessionRow,
-    SigningKeyRow, Store, StoreError, TenantRow, USERNAME_TAKEN, UserRow, continues,
-    continues_code, new_user_row, now, unique_violation,
+    SigningKeyRow, Store, StoreError, TenantRow, USERNAME_TAKEN, UserRow, VerifiedPasskey,
+    continues, continues_code, new_user_row, now, unique_violation,
 };
 
 pub(super) struct PgStore {
     pool: PgPool,
+}
+
+#[cfg(test)]
+impl PgStore {
+    /// The pool, for fixtures that write rows the store API refuses to create.
+    pub(super) fn pool_for_tests(&self) -> &PgPool {
+        &self.pool
+    }
 }
 
 impl PgStore {
@@ -188,20 +196,21 @@ async fn insert_refresh_tx(
     Ok(())
 }
 
-/// The family of the refresh token `token_hash` in `tenant`, or `None` when no such token exists.
-async fn family_of_tx(
+/// The owner and family of the refresh token `token_hash` in `tenant`, or `None` when no such token
+/// exists. Neither changes after insertion, so a caller may read them before taking the user's lock.
+async fn owner_and_family_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     tenant: &TenantId,
     token_hash: &SecretHash,
-) -> Result<Option<String>, StoreError> {
-    let family = sqlx::query_scalar(
-        "SELECT family_id FROM refresh_tokens WHERE tenant_id = $1 AND token_hash = $2",
+) -> Result<Option<(Uuid, String)>, StoreError> {
+    let row: Option<(Uuid, String)> = sqlx::query_as(
+        "SELECT user_id, family_id FROM refresh_tokens WHERE tenant_id = $1 AND token_hash = $2",
     )
     .bind(tenant.0)
     .bind(token_hash.as_str())
     .fetch_optional(&mut **tx)
     .await?;
-    Ok(family)
+    Ok(row)
 }
 
 /// Takes the transaction-scoped lock of one refresh-token family. Rotations and replays of a family
@@ -466,16 +475,18 @@ async fn insert_enrollment_tx(
     user: Uuid,
     enrollment: &super::NewEnrollment,
     created: OffsetDateTime,
+    purpose: &str,
 ) -> Result<(), StoreError> {
     sqlx::query(
         "INSERT INTO enrollment_tokens (token_hash, tenant_id, user_id, created_at, expires_at, \
-         used_at, revoked_at) VALUES ($1, $2, $3, $4, $5, NULL, NULL)",
+         used_at, revoked_at, purpose) VALUES ($1, $2, $3, $4, $5, NULL, NULL, $6)",
     )
     .bind(enrollment.token_hash.as_str())
     .bind(tenant)
     .bind(user)
     .bind(created)
     .bind(enrollment.expires_at)
+    .bind(purpose)
     .execute(&mut **tx)
     .await?;
     Ok(())
@@ -495,6 +506,154 @@ async fn lock_user_tx(
         .fetch_optional(&mut **tx)
         .await?;
     Ok(found.is_some())
+}
+
+/// Whether `id_hash` is a session of `user` in the tenant, unexpired at `at`, and, when `max_age` is
+/// given, begun no more than `max_age` before `at`. Called only after the user's row lock is held.
+async fn session_valid_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tenant: Uuid,
+    id_hash: &SecretHash,
+    user: Uuid,
+    at: OffsetDateTime,
+    max_age: Option<time::Duration>,
+) -> Result<bool, StoreError> {
+    let row = sqlx::query(
+        "SELECT user_id, created_at, expires_at FROM sessions WHERE tenant_id = $1 AND id_hash = $2",
+    )
+    .bind(tenant)
+    .bind(id_hash.as_str())
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some(row) = row else {
+        return Ok(false);
+    };
+    let owner: Uuid = row.try_get("user_id")?;
+    let begun: OffsetDateTime = row.try_get("created_at")?;
+    let expires: OffsetDateTime = row.try_get("expires_at")?;
+    let fresh = max_age.is_none_or(|age| at - begun <= age);
+    Ok(owner == user && expires > at && begun <= at && fresh)
+}
+
+/// Writes an authorization code row inside a transaction.
+async fn insert_auth_code_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    code: &AuthCodeRow,
+) -> Result<(), StoreError> {
+    sqlx::query(
+        "INSERT INTO auth_codes (code_hash, tenant_id, client_id, user_id, redirect_uri, scope, \
+         nonce, code_challenge, auth_time, expires_at, used_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+    )
+    .bind(code.code_hash.as_str())
+    .bind(code.tenant_id.0)
+    .bind(&code.client_id)
+    .bind(code.user_id.0)
+    .bind(&code.redirect_uri)
+    .bind(&code.scope)
+    .bind(&code.nonce)
+    .bind(&code.code_challenge)
+    .bind(code.auth_time)
+    .bind(code.expires_at)
+    .bind(code.used_at)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// Spends a reset link and replaces the user's credentials. The caller holds the user's row lock and
+/// has set READ COMMITTED. See [`Store::complete_reset`] for the full contract.
+async fn complete_reset_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tenant: Uuid,
+    token_hash: &SecretHash,
+    completion: &super::ResetCompletion,
+) -> Result<Option<super::ResetOutcome>, StoreError> {
+    let user = completion.passkey.user_id.0;
+    let enrolled: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM passkeys WHERE tenant_id = $1 AND user_id = $2)",
+    )
+    .bind(tenant)
+    .bind(user)
+    .fetch_one(&mut **tx)
+    .await?;
+    if !enrolled {
+        return Ok(None);
+    }
+    // The link's row may be locked by a rival. The expiry is therefore checked again after the lock is held,
+    // as enrollment does.
+    let stale = now();
+    let expires_at: Option<OffsetDateTime> = sqlx::query_scalar(
+        "UPDATE enrollment_tokens SET used_at = $1 WHERE tenant_id = $2 AND token_hash = $3 \
+         AND user_id = $4 AND purpose = 'reset' AND used_at IS NULL AND revoked_at IS NULL \
+         AND expires_at > $1 RETURNING expires_at",
+    )
+    .bind(stale)
+    .bind(tenant)
+    .bind(token_hash.as_str())
+    .bind(user)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some(expires_at) = expires_at else {
+        return Ok(None);
+    };
+    let at = now();
+    if expires_at <= at {
+        return Ok(None);
+    }
+    let superseded_passkeys =
+        sqlx::query("DELETE FROM passkeys WHERE tenant_id = $1 AND user_id = $2")
+            .bind(tenant)
+            .bind(user)
+            .execute(&mut **tx)
+            .await?
+            .rows_affected();
+    let revoked_sessions =
+        sqlx::query("DELETE FROM sessions WHERE tenant_id = $1 AND user_id = $2")
+            .bind(tenant)
+            .bind(user)
+            .execute(&mut **tx)
+            .await?
+            .rows_affected();
+    // Codes are spent before refresh tokens are revoked, so a successor never outlives a spent code.
+    let revoked_auth_codes = sqlx::query(
+        "UPDATE auth_codes SET used_at = $1 WHERE tenant_id = $2 AND user_id = $3 AND used_at IS NULL",
+    )
+    .bind(at)
+    .bind(tenant)
+    .bind(user)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+    let revoked_refresh_tokens = sqlx::query(
+        "UPDATE refresh_tokens SET revoked_at = $1 WHERE tenant_id = $2 AND user_id = $3 \
+         AND revoked_at IS NULL",
+    )
+    .bind(at)
+    .bind(tenant)
+    .bind(user)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+    // Inserted after the old passkeys are gone, so re-registering the same authenticator succeeds. A
+    // credential owned by another user conflicts, and the caller's rollback undoes all of this.
+    insert_passkey_tx(tx, tenant, user, &completion.passkey).await?;
+    audit_tx(tx, tenant, &completion.audit, at).await?;
+    let row = sqlx::query(
+        "SELECT id, tenant_id, username, email, email_verified, display_name, created_at \
+         FROM users WHERE tenant_id = $1 AND id = $2",
+    )
+    .bind(tenant)
+    .bind(user)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(Some(super::ResetOutcome {
+        user: user_from_row(&row)?,
+        superseded_passkeys,
+        revoked_sessions,
+        revoked_refresh_tokens,
+        revoked_auth_codes,
+    }))
 }
 
 #[async_trait]
@@ -587,7 +746,15 @@ impl Store for PgStore {
             .execute(&mut *tx)
             .await?;
         insert_user_tx(&mut tx, &row).await?;
-        insert_enrollment_tx(&mut tx, tenant.0, row.id.0, &enrollment, row.created_at).await?;
+        insert_enrollment_tx(
+            &mut tx,
+            tenant.0,
+            row.id.0,
+            &enrollment,
+            row.created_at,
+            "enroll",
+        )
+        .await?;
         audit_tx(&mut tx, tenant.0, &audit, row.created_at).await?;
         tx.commit().await?;
         Ok(row)
@@ -624,14 +791,14 @@ impl Store for PgStore {
         let at = now();
         sqlx::query(
             "UPDATE enrollment_tokens SET revoked_at = $1 WHERE tenant_id = $2 AND user_id = $3 \
-             AND used_at IS NULL AND revoked_at IS NULL",
+             AND purpose = 'enroll' AND used_at IS NULL AND revoked_at IS NULL",
         )
         .bind(at)
         .bind(tenant.0)
         .bind(user.0)
         .execute(&mut *tx)
         .await?;
-        insert_enrollment_tx(&mut tx, tenant.0, user.0, &enrollment, at).await?;
+        insert_enrollment_tx(&mut tx, tenant.0, user.0, &enrollment, at, "enroll").await?;
         audit_tx(&mut tx, tenant.0, &audit, at).await?;
         tx.commit().await?;
         Ok(super::EnrollmentIssue::Issued)
@@ -646,8 +813,8 @@ impl Store for PgStore {
             "SELECT u.id, u.tenant_id, u.username, u.email, u.email_verified, u.display_name, \
              u.created_at, e.expires_at FROM enrollment_tokens e \
              JOIN users u ON u.tenant_id = e.tenant_id AND u.id = e.user_id \
-             WHERE e.tenant_id = $1 AND e.token_hash = $2 AND e.used_at IS NULL \
-             AND e.revoked_at IS NULL \
+             WHERE e.tenant_id = $1 AND e.token_hash = $2 AND e.purpose = 'enroll' \
+             AND e.used_at IS NULL AND e.revoked_at IS NULL \
              AND NOT EXISTS (SELECT 1 FROM passkeys p \
                  WHERE p.tenant_id = u.tenant_id AND p.user_id = u.id)",
         )
@@ -700,8 +867,8 @@ impl Store for PgStore {
         let stale = now();
         let expires_at: Option<OffsetDateTime> = sqlx::query_scalar(
             "UPDATE enrollment_tokens SET used_at = $1 WHERE tenant_id = $2 AND token_hash = $3 \
-             AND user_id = $4 AND used_at IS NULL AND revoked_at IS NULL AND expires_at > $1 \
-             RETURNING expires_at",
+             AND user_id = $4 AND purpose = 'enroll' AND used_at IS NULL AND revoked_at IS NULL \
+             AND expires_at > $1 RETURNING expires_at",
         )
         .bind(stale)
         .bind(tenant.0)
@@ -730,6 +897,310 @@ impl Store for PgStore {
         audit_tx(&mut tx, tenant.0, &completion.audit, at).await?;
         tx.commit().await?;
         Ok(Some(found))
+    }
+
+    async fn issue_reset(
+        &self,
+        tenant: &TenantId,
+        user: &UserId,
+        reset: super::NewEnrollment,
+        audit: AuditEvent,
+    ) -> Result<super::ResetIssue, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .execute(&mut *tx)
+            .await?;
+        if !lock_user_tx(&mut tx, tenant.0, user.0).await? {
+            return Ok(super::ResetIssue::NoSuchUser);
+        }
+        let enrolled: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM passkeys WHERE tenant_id = $1 AND user_id = $2)",
+        )
+        .bind(tenant.0)
+        .bind(user.0)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !enrolled {
+            return Ok(super::ResetIssue::NotEnrolled);
+        }
+        let at = now();
+        sqlx::query(
+            "UPDATE enrollment_tokens SET revoked_at = $1 WHERE tenant_id = $2 AND user_id = $3 \
+             AND purpose = 'reset' AND used_at IS NULL AND revoked_at IS NULL",
+        )
+        .bind(at)
+        .bind(tenant.0)
+        .bind(user.0)
+        .execute(&mut *tx)
+        .await?;
+        insert_enrollment_tx(&mut tx, tenant.0, user.0, &reset, at, "reset").await?;
+        audit_tx(&mut tx, tenant.0, &audit, at).await?;
+        tx.commit().await?;
+        Ok(super::ResetIssue::Issued)
+    }
+
+    async fn peek_reset(
+        &self,
+        tenant: &TenantId,
+        token_hash: &SecretHash,
+    ) -> Result<Option<UserRow>, StoreError> {
+        let row = sqlx::query(
+            "SELECT u.id, u.tenant_id, u.username, u.email, u.email_verified, u.display_name, \
+             u.created_at, e.expires_at FROM enrollment_tokens e \
+             JOIN users u ON u.tenant_id = e.tenant_id AND u.id = e.user_id \
+             WHERE e.tenant_id = $1 AND e.token_hash = $2 AND e.purpose = 'reset' \
+             AND e.used_at IS NULL AND e.revoked_at IS NULL \
+             AND EXISTS (SELECT 1 FROM passkeys p \
+                 WHERE p.tenant_id = u.tenant_id AND p.user_id = u.id)",
+        )
+        .bind(tenant.0)
+        .bind(token_hash.as_str())
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let expires_at: OffsetDateTime = row.try_get("expires_at")?;
+        if expires_at <= now() {
+            return Ok(None);
+        }
+        Ok(Some(user_from_row(&row)?))
+    }
+
+    async fn complete_reset(
+        &self,
+        tenant: &TenantId,
+        token_hash: &SecretHash,
+        completion: super::ResetCompletion,
+    ) -> Result<Option<super::ResetOutcome>, StoreError> {
+        let user = completion.passkey.user_id.0;
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .execute(&mut *tx)
+            .await?;
+        // The user's row is locked before the link, the same order as every other credential write.
+        if !lock_user_tx(&mut tx, tenant.0, user).await? {
+            return Ok(None);
+        }
+        let outcome = complete_reset_tx(&mut tx, tenant.0, token_hash, &completion).await?;
+        if outcome.is_some() {
+            tx.commit().await?;
+        }
+        Ok(outcome)
+    }
+
+    async fn add_passkey_recent(
+        &self,
+        tenant: &TenantId,
+        session: &super::RecentSession<'_>,
+        passkey: PasskeyRow,
+        audit: AuditEvent,
+    ) -> Result<super::AccountChange, StoreError> {
+        if passkey.user_id != *session.user {
+            return Ok(super::AccountChange::ReauthRequired);
+        }
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .execute(&mut *tx)
+            .await?;
+        if !lock_user_tx(&mut tx, tenant.0, session.user.0).await? {
+            return Ok(super::AccountChange::ReauthRequired);
+        }
+        let at = now();
+        if !session_valid_tx(
+            &mut tx,
+            tenant.0,
+            session.id_hash,
+            session.user.0,
+            at,
+            Some(session.max_age),
+        )
+        .await?
+        {
+            return Ok(super::AccountChange::ReauthRequired);
+        }
+        insert_passkey_tx(&mut tx, tenant.0, session.user.0, &passkey).await?;
+        audit_tx(&mut tx, tenant.0, &audit, at).await?;
+        tx.commit().await?;
+        Ok(super::AccountChange::Applied)
+    }
+
+    async fn remove_passkey_recent(
+        &self,
+        tenant: &TenantId,
+        session: &super::RecentSession<'_>,
+        passkey_id: Uuid,
+        audit: AuditEvent,
+    ) -> Result<super::PasskeyRemoval, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .execute(&mut *tx)
+            .await?;
+        if !lock_user_tx(&mut tx, tenant.0, session.user.0).await? {
+            return Ok(super::PasskeyRemoval::ReauthRequired);
+        }
+        let at = now();
+        if !session_valid_tx(
+            &mut tx,
+            tenant.0,
+            session.id_hash,
+            session.user.0,
+            at,
+            Some(session.max_age),
+        )
+        .await?
+        {
+            return Ok(super::PasskeyRemoval::ReauthRequired);
+        }
+        let owner: Option<Uuid> =
+            sqlx::query_scalar("SELECT user_id FROM passkeys WHERE tenant_id = $1 AND id = $2")
+                .bind(tenant.0)
+                .bind(passkey_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if owner != Some(session.user.0) {
+            return Ok(super::PasskeyRemoval::NotFound);
+        }
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM passkeys WHERE tenant_id = $1 AND user_id = $2",
+        )
+        .bind(tenant.0)
+        .bind(session.user.0)
+        .fetch_one(&mut *tx)
+        .await?;
+        if count <= 1 {
+            return Ok(super::PasskeyRemoval::LastPasskey);
+        }
+        sqlx::query("DELETE FROM passkeys WHERE tenant_id = $1 AND id = $2 AND user_id = $3")
+            .bind(tenant.0)
+            .bind(passkey_id)
+            .bind(session.user.0)
+            .execute(&mut *tx)
+            .await?;
+        audit_tx(&mut tx, tenant.0, &audit, at).await?;
+        tx.commit().await?;
+        Ok(super::PasskeyRemoval::Removed)
+    }
+
+    async fn create_session_with_passkey(
+        &self,
+        session: SessionRow,
+        verified: &VerifiedPasskey,
+        passkey_json: &str,
+        used_at: OffsetDateTime,
+    ) -> Result<bool, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .execute(&mut *tx)
+            .await?;
+        if !lock_user_tx(&mut tx, session.tenant_id.0, session.user_id.0).await? {
+            return Ok(false);
+        }
+        // The row must still be this user's and must still hold the exact state the assertion was
+        // verified against. A replaced row has a new ID; an overlapping sign-in changed the state.
+        let current: Option<String> = sqlx::query_scalar(
+            "SELECT passkey_json FROM passkeys \
+             WHERE tenant_id = $1 AND id = $2 AND user_id = $3 FOR UPDATE",
+        )
+        .bind(session.tenant_id.0)
+        .bind(verified.id)
+        .bind(session.user_id.0)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if current.as_deref() != Some(verified.passkey_json.as_str()) {
+            return Ok(false);
+        }
+        sqlx::query(
+            "UPDATE passkeys SET passkey_json = $1, last_used_at = $2 \
+             WHERE tenant_id = $3 AND id = $4",
+        )
+        .bind(passkey_json)
+        .bind(used_at)
+        .bind(session.tenant_id.0)
+        .bind(verified.id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO sessions (id_hash, tenant_id, user_id, created_at, expires_at) \
+             VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(session.id_hash.as_str())
+        .bind(session.tenant_id.0)
+        .bind(session.user_id.0)
+        .bind(session.created_at)
+        .bind(session.expires_at)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    async fn create_session_for_passkey(
+        &self,
+        session: SessionRow,
+        passkey_id: Uuid,
+    ) -> Result<bool, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .execute(&mut *tx)
+            .await?;
+        if !lock_user_tx(&mut tx, session.tenant_id.0, session.user_id.0).await? {
+            return Ok(false);
+        }
+        // Only the row identity is checked. The passkey's state and last use are never written here.
+        let owned: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM passkeys WHERE tenant_id = $1 AND id = $2 AND user_id = $3",
+        )
+        .bind(session.tenant_id.0)
+        .bind(passkey_id)
+        .bind(session.user_id.0)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if owned.is_none() {
+            return Ok(false);
+        }
+        sqlx::query(
+            "INSERT INTO sessions (id_hash, tenant_id, user_id, created_at, expires_at) \
+             VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(session.id_hash.as_str())
+        .bind(session.tenant_id.0)
+        .bind(session.user_id.0)
+        .bind(session.created_at)
+        .bind(session.expires_at)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    async fn create_auth_code_for_session(
+        &self,
+        code: AuthCodeRow,
+        session: &SecretHash,
+    ) -> Result<bool, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .execute(&mut *tx)
+            .await?;
+        if !lock_user_tx(&mut tx, code.tenant_id.0, code.user_id.0).await? {
+            return Ok(false);
+        }
+        if !session_valid_tx(
+            &mut tx,
+            code.tenant_id.0,
+            session,
+            code.user_id.0,
+            now(),
+            None,
+        )
+        .await?
+        {
+            return Ok(false);
+        }
+        insert_auth_code_tx(&mut tx, &code).await?;
+        tx.commit().await?;
+        Ok(true)
     }
 
     async fn list_audit(&self, tenant: &TenantId) -> Result<Vec<AuditRow>, StoreError> {
@@ -1197,21 +1668,15 @@ impl Store for PgStore {
     }
 
     async fn create_refresh_token(&self, token: RefreshTokenRow) -> Result<(), StoreError> {
-        sqlx::query(
-            "INSERT INTO refresh_tokens (token_hash, tenant_id, client_id, user_id, family_id, scope, \
-             auth_time, expires_at, revoked_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
-        )
-        .bind(token.token_hash.as_str())
-        .bind(token.tenant_id.0)
-        .bind(token.client_id)
-        .bind(token.user_id.0)
-        .bind(token.family_id)
-        .bind(token.scope)
-        .bind(token.auth_time)
-        .bind(token.expires_at)
-        .bind(token.revoked_at)
-        .execute(&self.pool)
-        .await?;
+        // Issuance takes the user's row lock, the order reset uses, so a token either precedes a reset,
+        // which then revokes it, or follows the reset. A missing user fails the insert as before.
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .execute(&mut *tx)
+            .await?;
+        lock_user_tx(&mut tx, token.tenant_id.0, token.user_id.0).await?;
+        insert_refresh_tx(&mut tx, &token).await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -1268,6 +1733,21 @@ impl Store for PgStore {
         sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             .execute(&mut *tx)
             .await?;
+        // The code's owner is read and locked before the code's row, the order reset uses. The owner never
+        // changes, so the read needs no lock. A code that is unknown spends nothing.
+        let owner: Option<Uuid> = sqlx::query_scalar(
+            "SELECT user_id FROM auth_codes WHERE tenant_id = $1 AND code_hash = $2",
+        )
+        .bind(tenant.0)
+        .bind(code_hash.as_str())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(owner) = owner else {
+            return Ok(None);
+        };
+        if !lock_user_tx(&mut tx, tenant.0, owner).await? {
+            return Ok(None);
+        }
         let row = sqlx::query(
             "UPDATE auth_codes SET used_at = $1 WHERE tenant_id = $2 AND code_hash = $3 \
              AND used_at IS NULL AND expires_at > $1 AND client_id = $4 AND redirect_uri = $5 \
@@ -1341,10 +1821,16 @@ impl Store for PgStore {
         // The family never changes, so reading it before the lock is safe. Everything after the lock
         // is exclusive with every other rotation and replay of this family, including tokens rotated
         // from the one presented here.
-        let Some(family) = family_of_tx(&mut tx, tenant, token_hash).await? else {
+        let Some((owner, family)) = owner_and_family_tx(&mut tx, tenant, token_hash).await? else {
             tx.rollback().await?;
             return Ok(None);
         };
+        // The user's row is locked before the family, the order reset uses, so a reset and a rotation of
+        // the same user cannot each wait on the other's writes.
+        if !lock_user_tx(&mut tx, tenant.0, owner).await? {
+            tx.rollback().await?;
+            return Ok(None);
+        }
         lock_family_tx(&mut tx, tenant, &family).await?;
         let at = now();
         let row = sqlx::query(
@@ -1399,10 +1885,14 @@ impl Store for PgStore {
         sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             .execute(&mut *tx)
             .await?;
-        let Some(family) = family_of_tx(&mut tx, tenant, token_hash).await? else {
+        let Some((owner, family)) = owner_and_family_tx(&mut tx, tenant, token_hash).await? else {
             tx.rollback().await?;
             return Ok(false);
         };
+        if !lock_user_tx(&mut tx, tenant.0, owner).await? {
+            tx.rollback().await?;
+            return Ok(false);
+        }
         lock_family_tx(&mut tx, tenant, &family).await?;
         let at = now();
         let revoked =

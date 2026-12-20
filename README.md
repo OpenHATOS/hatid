@@ -48,9 +48,59 @@ The positional form resolves its argument as follows:
 
 `--username` and `--id` each match only their own form. Give exactly one selector.
 
-A reissued link works once and expires one hour after it is issued, like the first one. Reissuing revokes every earlier link for that user, so an earlier link stops working. A user who already has a passkey gets no link: the command reports a conflict. Account reset and additional passkeys are handled separately (issue #13).
+A reissued link works once and expires one hour after it is issued, like the first one. Reissuing revokes every earlier link for that user, so an earlier link stops working. A user who already has a passkey gets no link: the command reports a conflict, and the user recovers with a reset link instead (below).
 
 Every link is a secret. Anyone who has it can register a passkey for that account until it is used or expires, so send it only to the user it names.
+
+## Resetting a user's passkey
+
+When a user has lost every passkey, an administrator issues a reset link. The user opens it and registers a new passkey. Registering it does not sign the user in: the user then signs in with the new passkey from the normal sign-in page. Run:
+
+```sh
+hatid user reset <username or user ID>
+hatid user reset --username <username>
+hatid user reset --id <user ID>
+hatid --json user reset <username or user ID>
+```
+
+The selectors work as they do for `hatid user enroll`, including the refusal of an ambiguous positional argument. The command prints a `Reset link:` line. With `--json` it prints the same link as `reset_url`, with its expiry as `expires_at`.
+
+- **Who can reset.** Only an administrator can issue a reset link. The user must already have a passkey. A user with none gets an enrollment link instead, and the command reports a conflict and issues nothing.
+- **How long it lasts.** A reset link works once and expires one hour after it is issued. Reissuing revokes every earlier reset link for that user. Issuing a link removes no passkey and ends no session, so the user keeps access until the link is used.
+- **What opening it does.** The recovery page asks for a new passkey. When the new passkey is registered, every passkey the user had is deleted, the new one is the only passkey, every browser session of the user ends, every refresh token and unused authorization code of the user is revoked, and the user is sent to the sign-in page. If registration fails, for example because the passkey is already registered to another account, nothing changes and the link still works.
+- **Audit.** Each issued link is recorded as `user.reset.issue` with the user's ID, and the completed reset is recorded in the audit log. No audit event holds a token.
+
+Every reset link is a secret, like an enrollment link. Send it only to the user it names.
+
+### Token lifetimes after a reset
+
+hatid issues access tokens and ID tokens that it does not check against the database, so a reset cannot revoke them early. Their lifetime is 10 minutes, and that is the most a token minted before a reset stays usable:
+
+- After a reset, the user's sessions and refresh tokens end at once. The user cannot get a new access token by refreshing, and cannot sign in with the old passkey.
+- An access token or ID token minted before the reset still verifies for up to 10 minutes. The user info endpoint reads the user's account, not the passkeys, so such a token still returns the profile until it expires.
+- An administrator's token minted before a reset still reaches the admin API until it expires, since the admin API checks the user and the `hatid-admins` membership, not the passkeys. Revoking such tokens before they expire is tracked in issue #16.
+
+## Managing passkeys on the account page
+
+A signed-in user manages their own passkeys at `/account` on the issuer, for example <http://localhost:8080/account>. The page lists each passkey's name and when it was added or last used. It also lets the user add a passkey and remove one.
+
+- Adding and removing need a recent sign-in: the session must have begun within the last 5 minutes, checked when the change starts and again when it is saved. Otherwise the page hides the change controls and offers **Sign in again**.
+- The last remaining passkey cannot be removed, including when a removal races a reset.
+- Each add, removal and reset is audited. No audit event holds a credential or a token.
+
+## Recovering the first administrator
+
+If the only administrator has lost every passkey, an operator on the server host creates a recovery setup link. It works while an administrator exists, and it lasts one hour:
+
+```sh
+docker compose -f deploy/compose/docker-compose.yml exec hatid /usr/local/bin/hatid-server setup-link
+```
+
+Open the printed link in a browser. It creates a new administrator account, with the username you choose and a new passkey. The existing administrator account is not changed.
+
+To replace the passkeys of an existing administrator instead, sign in as another administrator with `hatid login` and run `hatid user reset <username>`. The reset replaces that account's passkeys and keeps the account, its administrator membership and its data.
+
+Run `hatid-server setup-link` only where you control the server's data. Anyone who can run it can create an administrator.
 
 ## PostgreSQL connections
 

@@ -13,6 +13,9 @@ use crate::{Context, Failure};
 /// The usage note printed with every enrollment link.
 const LINK_NOTE: &str = "It works once, and it expires one hour after it is issued.";
 
+/// The usage note printed with every reset link. It names what opening the link does to the user.
+const RESET_NOTE: &str = "It works once, and it expires one hour after it is issued. Opening it and registering a new passkey replaces every passkey of this user and ends their sessions.";
+
 pub async fn list(ctx: &Context) -> Result<(), Failure> {
     let users = admin_client(ctx).await?.list_users().await?;
     if ctx.json {
@@ -104,6 +107,32 @@ pub async fn enroll(
     println!("Enrollment link: {}", escape_control(&link.enrollment_url));
     println!("{LINK_NOTE} It expires at {}.", escape_control(&expires));
     println!("Any earlier link for this user no longer works.");
+    Ok(())
+}
+
+/// `hatid user reset <username or user ID>`, or with `--username` or `--id`: issues a one-hour
+/// account-recovery link for a user who has a passkey. Opening it replaces the user's passkeys and ends
+/// their sessions. Any earlier reset link for the user stops working.
+pub async fn reset(
+    ctx: &Context,
+    target: Option<String>,
+    username: Option<String>,
+    id: Option<String>,
+) -> Result<(), Failure> {
+    let selector = selector(target, username, id)?;
+    let client = admin_client(ctx).await?;
+    let user = resolve_user(&client.list_users().await?, &selector)?;
+    let link = client.reset_user(&user).await?;
+    if ctx.json {
+        return print_json(&link);
+    }
+    let expires = link
+        .expires_at
+        .format(&Rfc3339)
+        .unwrap_or_else(|_| link.expires_at.to_string());
+    println!("Reset link: {}", escape_control(&link.reset_url));
+    println!("{RESET_NOTE} It expires at {}.", escape_control(&expires));
+    println!("Any earlier reset link for this user no longer works.");
     Ok(())
 }
 

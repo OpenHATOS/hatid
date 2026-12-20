@@ -2,6 +2,9 @@
 {% block title %}Sign in to hatid{% endblock %}
 {% block content %}
   <h1>Sign in</h1>
+  {% if !notice.is_empty() %}
+  <p class="notice" role="status">{{ notice }}</p>
+  {% endif %}
   <form id="signin-form" data-passkey-flow="signin" data-start="/signin/passkey/start" data-finish="/signin/passkey/finish">
     <input type="hidden" name="return_to" value="{{ return_to }}">
     <button type="submit">Sign in with a passkey</button>

@@ -8,7 +8,9 @@ use serde::de::DeserializeOwned;
 use url::Url;
 
 use crate::UserId;
-use crate::admin::{ApiError, CreateUserRequest, CreateUserResponse, EnrollmentLink, User, WhoAmI};
+use crate::admin::{
+    ApiError, CreateUserRequest, CreateUserResponse, EnrollmentLink, ResetLink, User, WhoAmI,
+};
 
 use super::{ClientError, HttpClients, http_client, is_loopback, join_path, unsafe_url};
 
@@ -91,6 +93,23 @@ impl AdminClient {
         let id = user.to_string();
         let response = self
             .request(Method::POST, &["api", "v1", "users", &id, "enrollment"])?
+            .send()
+            .await?;
+        decode(response).await
+    }
+
+    /// Issues a one-hour account-recovery link for an existing user who has at least one passkey. The
+    /// link replaces any earlier reset link for that user. Opening it and registering a new passkey
+    /// replaces the user's passkeys and ends their sessions.
+    ///
+    /// # Errors
+    /// Returns [`ClientError::UnsafeUrl`] if the server URL breaks the transport rules,
+    /// [`ClientError::Api`] when the server refuses the request (unknown user, no passkey yet, or not an
+    /// administrator), and transport errors otherwise.
+    pub async fn reset_user(&self, user: &UserId) -> Result<ResetLink, ClientError> {
+        let id = user.to_string();
+        let response = self
+            .request(Method::POST, &["api", "v1", "users", &id, "reset"])?
             .send()
             .await?;
         decode(response).await

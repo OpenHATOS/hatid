@@ -260,6 +260,16 @@ pub struct SessionRow {
     pub expires_at: OffsetDateTime,
 }
 
+/// The stored passkey state a sign-in's assertion was verified against: the row's stable ID and the
+/// exact serialized state read from that row. A later write must find both unchanged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedPasskey {
+    /// The passkey row the assertion was matched to.
+    pub id: Uuid,
+    /// That row's `passkey_json` at the moment of verification, byte for byte.
+    pub passkey_json: String,
+}
+
 /// A registered passkey. Its tenant comes from the method call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PasskeyRow {
@@ -393,6 +403,56 @@ pub trait Store: Send + Sync {
         token_hash: &SecretHash,
         completion: EnrollmentCompletion,
     ) -> Result<Option<UserRow>, StoreError>;
+    /// Issues an account-recovery link to a user who has at least one passkey. In one transaction,
+    /// every earlier unspent reset link for the user is revoked, the new one is stored, and `audit` is
+    /// appended. It removes no passkey and ends no session, so issuing a link never locks the user out
+    /// before the link is used. Nothing is written unless the outcome is [`ResetIssue::Issued`].
+    async fn issue_reset(
+        &self,
+        tenant: &TenantId,
+        user: &UserId,
+        reset: NewEnrollment,
+        audit: AuditEvent,
+    ) -> Result<ResetIssue, StoreError>;
+    /// Returns the user a reset link recovers, if the link is a reset link, unspent, unrevoked and
+    /// unexpired, and the user still has a passkey. Changes nothing.
+    async fn peek_reset(
+        &self,
+        tenant: &TenantId,
+        token_hash: &SecretHash,
+    ) -> Result<Option<UserRow>, StoreError>;
+    /// Spends a reset link and replaces the user's credentials, in one transaction. The link is spent
+    /// only if it is a reset link, unspent, unrevoked and unexpired after the user's lock is held, and
+    /// the user has a passkey. Then every passkey of the user is deleted, the new passkey is stored, every
+    /// session of the user is deleted, every current refresh token of the user is revoked, every unused
+    /// authorization code of the user is spent, and `audit` is appended. Any failure, including a credential
+    /// already registered to another user, rolls back all of it and leaves the link usable. Returns `None`
+    /// with nothing written when the link does not qualify.
+    async fn complete_reset(
+        &self,
+        tenant: &TenantId,
+        token_hash: &SecretHash,
+        completion: ResetCompletion,
+    ) -> Result<Option<ResetOutcome>, StoreError>;
+    /// Stores a passkey added from an account page, if `session` is a recent sign-in of the passkey's user.
+    /// The session is checked under the user's lock, so a concurrent reset cannot slip in between.
+    async fn add_passkey_recent(
+        &self,
+        tenant: &TenantId,
+        session: &RecentSession<'_>,
+        passkey: PasskeyRow,
+        audit: AuditEvent,
+    ) -> Result<AccountChange, StoreError>;
+    /// Deletes one of the session user's passkeys, if `session` is a recent sign-in of that user. The
+    /// session check and the count of the user's passkeys run under the user's lock, so the last passkey
+    /// cannot be removed, even by two removals racing each other or a reset.
+    async fn remove_passkey_recent(
+        &self,
+        tenant: &TenantId,
+        session: &RecentSession<'_>,
+        passkey_id: Uuid,
+        audit: AuditEvent,
+    ) -> Result<PasskeyRemoval, StoreError>;
     /// Returns the user with this ID in this tenant.
     async fn get_user(
         &self,
@@ -474,6 +534,28 @@ pub trait Store: Send + Sync {
 
     /// Stores a new session.
     async fn create_session(&self, session: SessionRow) -> Result<(), StoreError>;
+    /// Starts a session for a passkey sign-in, in one transaction under the user's lock. The row
+    /// `verified.id` must still belong to the session's user and must still hold exactly
+    /// `verified.passkey_json`, the state the assertion was verified against. Only then are `passkey_json`
+    /// and `used_at` stored and the session inserted. A reset (which replaces the row) or an overlapping
+    /// sign-in (which advanced the state) therefore leaves no session and writes nothing: the call
+    /// returns `false`, and a stale assertion can never move a counter backward.
+    async fn create_session_with_passkey(
+        &self,
+        session: SessionRow,
+        verified: &VerifiedPasskey,
+        passkey_json: &str,
+        used_at: OffsetDateTime,
+    ) -> Result<bool, StoreError>;
+    /// Starts a session for the passkey setup has just registered, in one transaction under the user's
+    /// lock. Only the row identity is checked: the row `passkey_id` must still belong to the session's
+    /// user. The passkey's state and last use are never written, so a newer state stored by a concurrent
+    /// sign-in survives. Returns `false` with nothing written when the row is gone.
+    async fn create_session_for_passkey(
+        &self,
+        session: SessionRow,
+        passkey_id: Uuid,
+    ) -> Result<bool, StoreError>;
     /// Returns the session with this ID hash, or `None` if it is missing or expired.
     async fn get_session(
         &self,
@@ -522,6 +604,14 @@ pub trait Store: Send + Sync {
 
     /// Stores a new authorization code.
     async fn create_auth_code(&self, code: AuthCodeRow) -> Result<(), StoreError>;
+    /// Stores a new authorization code only if `session` is still a live session of the code's user, checked
+    /// under that user's lock. A reset that deletes sessions and spends codes under the same lock therefore
+    /// cannot be followed by a code it did not see. Returns `false` with nothing stored otherwise.
+    async fn create_auth_code_for_session(
+        &self,
+        code: AuthCodeRow,
+        session: &SecretHash,
+    ) -> Result<bool, StoreError>;
     /// Marks the code used and returns it. Returns `None` if it is missing, used or expired.
     async fn consume_auth_code(
         &self,
@@ -649,8 +739,8 @@ pub enum EnrollmentIssue {
     Issued,
     /// No user with that ID exists in the tenant.
     NoSuchUser,
-    /// The user already has a passkey. Enrollment never adds a second one: account reset and extra
-    /// credentials belong to issue #13.
+    /// The user already has a passkey. Enrollment never adds a second one: an enrolled user recovers
+    /// through an administrator's reset link, and adds passkeys from the account page.
     AlreadyEnrolled,
 }
 
@@ -662,6 +752,76 @@ pub struct EnrollmentCompletion {
     pub passkey: PasskeyRow,
     /// The audit event that records the enrollment.
     pub audit: AuditEvent,
+}
+
+/// The outcome of issuing a reset link to an existing user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResetIssue {
+    /// The link is stored, and every earlier unspent reset link for the user is revoked.
+    Issued,
+    /// No user with that ID exists in the tenant.
+    NoSuchUser,
+    /// The user has no passkey. Such a user enrolls through issue #12's link instead, so the two
+    /// purposes never mix.
+    NotEnrolled,
+}
+
+/// What completes a reset: the passkey that replaces the user's credentials, and the audit event.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResetCompletion {
+    /// The passkey to store. Its user is the only user the link may recover.
+    pub passkey: PasskeyRow,
+    /// The audit event that records the recovery.
+    pub audit: AuditEvent,
+}
+
+/// What a completed reset changed, so callers can report and test it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResetOutcome {
+    /// The recovered user.
+    pub user: UserRow,
+    /// Passkeys deleted because the reset superseded them.
+    pub superseded_passkeys: u64,
+    /// Browser sessions deleted.
+    pub revoked_sessions: u64,
+    /// Current refresh tokens revoked.
+    pub revoked_refresh_tokens: u64,
+    /// Unused authorization codes spent.
+    pub revoked_auth_codes: u64,
+}
+
+/// The session a sensitive account change must rest on. The session must belong to `user`, be unexpired,
+/// and have been created (signed in) no more than `max_age` before the change is committed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecentSession<'a> {
+    /// SHA-256 of the session ID from the cookie.
+    pub id_hash: &'a SecretHash,
+    /// The user the change is for.
+    pub user: &'a UserId,
+    /// How long after sign-in the session may still authorize the change.
+    pub max_age: time::Duration,
+}
+
+/// The outcome of a passkey added from an account page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccountChange {
+    /// The passkey is stored.
+    Applied,
+    /// The session is missing, expired, belongs to another user, or is not recent. Nothing was written.
+    ReauthRequired,
+}
+
+/// The outcome of a passkey removed from an account page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PasskeyRemoval {
+    /// The passkey is deleted.
+    Removed,
+    /// The session is missing, expired, belongs to another user, or is not recent. Nothing was written.
+    ReauthRequired,
+    /// No passkey with that ID belongs to the session's user.
+    NotFound,
+    /// It is the user's only passkey. A user always keeps one, so nothing was written.
+    LastPasskey,
 }
 
 /// An audit event written in the same transaction as the change it records.

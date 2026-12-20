@@ -8,14 +8,20 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use hatid::UserId;
 use time::{Duration, OffsetDateTime};
+use uuid::Uuid;
 
 use crate::AppState;
 use crate::config::Config;
-use crate::store::{SecretHash, SessionRow, StoreError, now};
+use crate::store::{SecretHash, SessionRow, StoreError, VerifiedPasskey, now};
 use crate::web::internal_error;
 
 /// How long a session stays valid after sign-in.
 pub const SESSION_TTL: Duration = Duration::days(14);
+
+/// How long after sign-in a session may still add or remove a passkey. The account page checks it when a
+/// change starts and again when it is committed, against the session's own sign-in time. A longer-ago
+/// sign-in must sign in again first.
+pub const RECENT_SIGN_IN: Duration = Duration::minutes(5);
 
 /// Cookie name under https. The `__Host-` prefix makes the browser require `Secure`, `Path=/`, and
 /// no `Domain`.
@@ -33,6 +39,19 @@ pub struct SessionUser {
     /// When the session began, which is when the user authenticated. ID tokens report it as
     /// `auth_time`.
     pub auth_time: OffsetDateTime,
+    /// SHA-256 of the session ID, the value the store checks a session by. Account changes and
+    /// authorization codes are bound to it.
+    pub session_hash: SecretHash,
+}
+
+/// A session that a sign-in has just created: its `Set-Cookie` value, its sign-in time, and its hash.
+pub struct NewSession {
+    /// The `Set-Cookie` value that carries the session.
+    pub cookie: HeaderValue,
+    /// When the session began.
+    pub auth_time: OffsetDateTime,
+    /// SHA-256 of the session ID.
+    pub session_hash: SecretHash,
 }
 
 /// The session cookie's name for this configuration.
@@ -67,15 +86,87 @@ pub async fn start(
     let created_at = now();
     state
         .store
-        .create_session(SessionRow {
-            id_hash: SecretHash::of(&raw),
-            tenant_id: state.tenant.id.clone(),
-            user_id,
-            created_at,
-            expires_at: created_at + SESSION_TTL,
-        })
+        .create_session(session_row(state, &raw, user_id, created_at))
         .await?;
+    Ok((session_cookie(state, &raw), created_at))
+}
 
+/// Starts a session for a passkey sign-in, in one store transaction that also records the passkey's
+/// new state and last use. The store refuses the session unless the passkey still belongs to `user_id`,
+/// so a reset that completed after the assertion was verified leaves no session behind. `Ok(None)` means
+/// the passkey is no longer registered to the user, and nothing was stored.
+///
+/// # Errors
+///
+/// Returns [`StoreError`] if the store fails.
+pub async fn start_with_passkey(
+    state: &AppState,
+    user_id: UserId,
+    verified: &VerifiedPasskey,
+    passkey_json: &str,
+) -> Result<Option<NewSession>, StoreError> {
+    let raw = random_value();
+    let created_at = now();
+    let stored = state
+        .store
+        .create_session_with_passkey(
+            session_row(state, &raw, user_id, created_at),
+            verified,
+            passkey_json,
+            created_at,
+        )
+        .await?;
+    Ok(stored.then(|| new_session(state, &raw, created_at)))
+}
+
+/// Starts a session for the passkey setup has just registered, identified by its row `passkey_id`. The
+/// store checks only that the row still belongs to `user_id`; it never writes the passkey's state, so a
+/// newer state from a concurrent sign-in is kept. `Ok(None)` means the row is gone, and nothing was stored.
+///
+/// # Errors
+///
+/// Returns [`StoreError`] if the store fails.
+pub async fn start_for_passkey(
+    state: &AppState,
+    user_id: UserId,
+    passkey_id: Uuid,
+) -> Result<Option<NewSession>, StoreError> {
+    let raw = random_value();
+    let created_at = now();
+    let stored = state
+        .store
+        .create_session_for_passkey(session_row(state, &raw, user_id, created_at), passkey_id)
+        .await?;
+    Ok(stored.then(|| new_session(state, &raw, created_at)))
+}
+
+/// The session a store just wrote for `raw`, which started at `created_at`.
+fn new_session(state: &AppState, raw: &str, created_at: OffsetDateTime) -> NewSession {
+    NewSession {
+        cookie: session_cookie(state, raw),
+        auth_time: created_at,
+        session_hash: SecretHash::of(raw),
+    }
+}
+
+/// The row for a session whose ID is `raw`, which started at `created_at`.
+fn session_row(
+    state: &AppState,
+    raw: &str,
+    user_id: UserId,
+    created_at: OffsetDateTime,
+) -> SessionRow {
+    SessionRow {
+        id_hash: SecretHash::of(raw),
+        tenant_id: state.tenant.id.clone(),
+        user_id,
+        created_at,
+        expires_at: created_at + SESSION_TTL,
+    }
+}
+
+/// The `Set-Cookie` value that carries the session `raw`.
+fn session_cookie(state: &AppState, raw: &str) -> HeaderValue {
     let secure = if is_https(&state.config) {
         "; Secure"
     } else {
@@ -86,8 +177,15 @@ pub async fn start(
         cookie_name(&state.config),
         SESSION_TTL.whole_seconds(),
     );
-    let value = HeaderValue::from_str(&cookie).expect("the cookie is built from ASCII");
-    Ok((value, created_at))
+    HeaderValue::from_str(&cookie).expect("the cookie is built from ASCII")
+}
+
+/// Whether a sign-in at `auth_time` is still recent at `at`: not older than [`RECENT_SIGN_IN`], and not
+/// from the future.
+#[must_use]
+pub fn is_recent(auth_time: OffsetDateTime, at: OffsetDateTime) -> bool {
+    let age = at - auth_time;
+    age >= Duration::ZERO && age <= RECENT_SIGN_IN
 }
 
 /// 32 random bytes as unpadded base64url. Session IDs, authorization codes and refresh tokens use it.
@@ -134,6 +232,7 @@ pub(crate) async fn current_user(
         user_id: user.id,
         username: user.username,
         auth_time: session.created_at,
+        session_hash: hash,
     }))
 }
 
