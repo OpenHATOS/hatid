@@ -9575,6 +9575,869 @@ fn access_identity_debug_redacts_the_jti_and_the_grant() {
     );
 }
 
+/// Whether a live tombstone revokes `jti` of `user` at `client_id` when read at `at`.
+async fn revoked_at(
+    store: &DynStore,
+    tenant: &TenantId,
+    user: &UserId,
+    client_id: &str,
+    jti: &str,
+    at: OffsetDateTime,
+) -> bool {
+    store
+        .access_token_revoked(tenant, user, client_id, jti, None, at)
+        .await
+        .expect("access state")
+}
+
+/// Whether a live grant tombstone of `grant` covers `user` at `client_id` when read at `at`.
+async fn grant_revoked_at(
+    store: &DynStore,
+    tenant: &TenantId,
+    user: &UserId,
+    grant: &str,
+    at: OffsetDateTime,
+) -> bool {
+    store
+        .access_token_revoked(tenant, user, "hatid-cli", "unrelated-jti", Some(grant), at)
+        .await
+        .expect("access state")
+}
+
+/// The confidential `rfc-cli` client's credential, presenting `hash`.
+fn confidential_cred(hash: &SecretHash) -> super::ClientCredentialCheck<'_> {
+    super::ClientCredentialCheck {
+        client_id: "rfc-cli",
+        secret_hash: Some(hash.as_str()),
+    }
+}
+
+/// A confidential client deleted and recreated under the same ID keeps the JTI and grant tombstones of its
+/// earlier revocations until they expire. Deleting it neither discards nor revives them. A revocation
+/// while it is gone writes nothing, and the old secret is refused after the recreate.
+#[expect(
+    clippy::too_many_lines,
+    reason = "a case states each step of one delete and recreate sequence in order"
+)]
+async fn client_delete_and_recreate_keeps_its_tombstones(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    let old = hash_secret("secret-one");
+    let new = hash_secret("secret-two");
+    store
+        .create_client_audited(
+            &tenant.id,
+            confidential_client("rfc-cli", "secret-one"),
+            client_audit(&alice.id, "client.create", "rfc-cli"),
+        )
+        .await
+        .expect("register the confidential client");
+    store
+        .create_refresh_token(client_refresh(
+            &tenant.id,
+            &alice.id,
+            "rfc-cli",
+            "fam-r",
+            "openid offline_access",
+        ))
+        .await
+        .expect("a family of the client");
+    assert_eq!(
+        store
+            .revoke_access_token(
+                &tenant.id,
+                &alice.id,
+                confidential_cred(&old),
+                "jti-keep",
+                long_lived()
+            )
+            .await
+            .expect("revoke a JTI"),
+        Revocation::Revoked
+    );
+    assert_eq!(
+        store
+            .revoke_refresh_family(&tenant.id, confidential_cred(&old), &hash_secret("fam-r"))
+            .await
+            .expect("revoke the family"),
+        Revocation::Revoked
+    );
+
+    store
+        .delete_client_audited(
+            &tenant.id,
+            "rfc-cli",
+            client_audit(&alice.id, "client.delete", "rfc-cli"),
+        )
+        .await
+        .expect("delete the client");
+    assert!(
+        access_revoked(&store, &tenant.id, &alice.id, "rfc-cli", "jti-keep").await,
+        "deleting the client keeps its JTI tombstone"
+    );
+    assert!(
+        grant_revoked(
+            &store,
+            &tenant.id,
+            &alice.id,
+            "rfc-cli",
+            &family_ref_of("fam-r")
+        )
+        .await,
+        "deleting the client keeps its grant tombstone"
+    );
+    assert!(
+        store
+            .peek_refresh_token(&tenant.id, &hash_secret("fam-r"))
+            .await
+            .expect("peek")
+            .is_none(),
+        "the family's rows went with the client"
+    );
+    assert_eq!(
+        store
+            .revoke_access_token(
+                &tenant.id,
+                &alice.id,
+                confidential_cred(&old),
+                "jti-gone",
+                long_lived()
+            )
+            .await
+            .expect("revoke while the client is gone"),
+        Revocation::Unchanged,
+        "a revocation for a deleted client writes nothing"
+    );
+    assert!(
+        !access_revoked(&store, &tenant.id, &alice.id, "rfc-cli", "jti-gone").await,
+        "no tombstone is written for a deleted client"
+    );
+
+    store
+        .create_client_audited(
+            &tenant.id,
+            confidential_client("rfc-cli", "secret-two"),
+            client_audit(&alice.id, "client.create", "rfc-cli"),
+        )
+        .await
+        .expect("recreate the client under the same ID");
+    assert_eq!(
+        store
+            .revoke_access_token(
+                &tenant.id,
+                &alice.id,
+                confidential_cred(&old),
+                "jti-after",
+                long_lived()
+            )
+            .await
+            .expect("the old secret against the new client"),
+        Revocation::ClientRefused,
+        "the recreated client refuses the old secret"
+    );
+    assert!(
+        !access_revoked(&store, &tenant.id, &alice.id, "rfc-cli", "jti-after").await,
+        "a refused revocation writes nothing"
+    );
+    assert_eq!(
+        store
+            .revoke_access_token(
+                &tenant.id,
+                &alice.id,
+                confidential_cred(&new),
+                "jti-after",
+                long_lived()
+            )
+            .await
+            .expect("the new secret"),
+        Revocation::Revoked
+    );
+    assert!(
+        access_revoked(&store, &tenant.id, &alice.id, "rfc-cli", "jti-keep").await,
+        "the recreated client still refuses the revoked JTI"
+    );
+    assert!(
+        grant_revoked(
+            &store,
+            &tenant.id,
+            &alice.id,
+            "rfc-cli",
+            &family_ref_of("fam-r")
+        )
+        .await,
+        "the recreated client still refuses the revoked grant"
+    );
+    assert!(
+        !access_revoked(&store, &tenant.id, &alice.id, "rfc-cli", "jti-sibling").await,
+        "an unrevoked sibling is not tombstoned by the earlier revocations"
+    );
+    assert_eq!(
+        audit_count(&store, &tenant.id, "token.access_revoked").await,
+        2,
+        "one audit event per recorded JTI revocation"
+    );
+    assert_eq!(
+        audit_count(&store, &tenant.id, "token.family_revoked").await,
+        1,
+        "one audit event for the family revocation"
+    );
+}
+
+/// A family whose client lost its refresh grant is still revoked by its current secret, because revocation
+/// checks the credential and not the grant. Once the client is deleted, its families are gone: a revocation
+/// finds nothing and writes nothing, and the tombstone of an earlier family survives the deletion.
+#[expect(
+    clippy::too_many_lines,
+    reason = "a case states each step of one grant removal and deletion sequence in order"
+)]
+async fn grant_removed_client_still_revokes_and_a_deleted_client_has_no_family(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    new_client(&store, &tenant.id, "second-cli").await;
+    store
+        .create_refresh_token(client_refresh(
+            &tenant.id,
+            &alice.id,
+            "second-cli",
+            "g-fam",
+            "openid offline_access",
+        ))
+        .await
+        .expect("a family issued while the refresh grant existed");
+    store
+        .update_client_audited(
+            &tenant.id,
+            "second-cli",
+            ClientPatch {
+                name: None,
+                redirect_uris_json: None,
+                grant_types_json: Some(json!(["authorization_code"]).to_string()),
+                scopes_json: None,
+                skip_consent: None,
+            },
+            client_audit(&alice.id, "client.update", "second-cli"),
+        )
+        .await
+        .expect("drop the refresh grant");
+    assert_eq!(
+        revoke_family(&store, &tenant.id, "second-cli", "g-fam").await,
+        Revocation::Revoked,
+        "the current secret revokes a family whose grant was removed"
+    );
+    assert!(
+        grant_revoked(
+            &store,
+            &tenant.id,
+            &alice.id,
+            "second-cli",
+            &family_ref_of("g-fam")
+        )
+        .await,
+        "the family's access is dead"
+    );
+
+    store
+        .create_refresh_token(client_refresh(
+            &tenant.id,
+            &alice.id,
+            "second-cli",
+            "d-fam",
+            "openid offline_access",
+        ))
+        .await
+        .expect("a family of the client to be deleted");
+    store
+        .delete_client_audited(
+            &tenant.id,
+            "second-cli",
+            client_audit(&alice.id, "client.delete", "second-cli"),
+        )
+        .await
+        .expect("delete the client");
+    assert_eq!(
+        revoke_family(&store, &tenant.id, "second-cli", "d-fam").await,
+        Revocation::Unchanged,
+        "a family of a deleted client is gone, so nothing is revoked"
+    );
+    assert!(
+        !grant_revoked(
+            &store,
+            &tenant.id,
+            &alice.id,
+            "second-cli",
+            &family_ref_of("d-fam")
+        )
+        .await,
+        "a deleted client's family gets no new grant tombstone"
+    );
+    assert_eq!(
+        store
+            .revoke_access_token(
+                &tenant.id,
+                &alice.id,
+                public_cred("second-cli"),
+                "jti-deleted",
+                long_lived()
+            )
+            .await
+            .expect("revoke for a deleted client"),
+        Revocation::Unchanged,
+        "a deleted client revokes no access token"
+    );
+    assert!(
+        !access_revoked(&store, &tenant.id, &alice.id, "second-cli", "jti-deleted").await,
+        "no JTI tombstone is written for a deleted client"
+    );
+    assert!(
+        grant_revoked(
+            &store,
+            &tenant.id,
+            &alice.id,
+            "second-cli",
+            &family_ref_of("g-fam")
+        )
+        .await,
+        "the earlier grant tombstone survives the client's deletion"
+    );
+    assert_eq!(
+        audit_count(&store, &tenant.id, "token.family_revoked").await,
+        1,
+        "only the one real family revocation is audited"
+    );
+}
+
+/// The stored expiry of each tombstone is the token's own expiry, capped at the access lifetime. A JTI with
+/// a shorter token expiry is dead at its own expiry, and a long-lived one is dead at the cap. A family's
+/// grant tombstone lasts the access lifetime. Purge deletes each row only once it has expired.
+#[expect(
+    clippy::too_many_lines,
+    reason = "a case states each expiry boundary and purge step of one sequence in order"
+)]
+async fn revocation_expiry_follows_the_token_and_the_access_lifetime(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    new_client(&store, &tenant.id, "hatid-cli").await;
+    store
+        .create_refresh_token(refresh_token(&tenant.id, &alice.id, "fam-e"))
+        .await
+        .expect("refresh token");
+    let short_exp = now() + Duration::minutes(2);
+    assert_eq!(
+        store
+            .revoke_access_token(
+                &tenant.id,
+                &alice.id,
+                public_cred("hatid-cli"),
+                "jti-short",
+                short_exp
+            )
+            .await
+            .expect("revoke the short token"),
+        Revocation::Revoked
+    );
+    assert_eq!(
+        store
+            .revoke_access_token(
+                &tenant.id,
+                &alice.id,
+                public_cred("hatid-cli"),
+                "jti-long",
+                long_lived()
+            )
+            .await
+            .expect("revoke the long token"),
+        Revocation::Revoked
+    );
+    assert_eq!(
+        revoke_family(&store, &tenant.id, "hatid-cli", "fam-e").await,
+        Revocation::Revoked
+    );
+
+    let at = |minutes: i64| now() + Duration::minutes(minutes);
+    assert!(
+        revoked_at(
+            &store,
+            &tenant.id,
+            &alice.id,
+            "hatid-cli",
+            "jti-short",
+            at(1)
+        )
+        .await,
+        "the short token is dead only from its own expiry"
+    );
+    assert!(
+        !revoked_at(
+            &store,
+            &tenant.id,
+            &alice.id,
+            "hatid-cli",
+            "jti-short",
+            at(3)
+        )
+        .await,
+        "the short token's tombstone expires at the token's expiry, not later"
+    );
+    assert!(
+        revoked_at(
+            &store,
+            &tenant.id,
+            &alice.id,
+            "hatid-cli",
+            "jti-long",
+            at(9)
+        )
+        .await,
+        "the long token is dead inside the access lifetime"
+    );
+    assert!(
+        !revoked_at(
+            &store,
+            &tenant.id,
+            &alice.id,
+            "hatid-cli",
+            "jti-long",
+            at(11)
+        )
+        .await,
+        "the long token's tombstone is capped at the 10 minute access lifetime"
+    );
+    let grant = family_ref_of("fam-e");
+    assert!(
+        grant_revoked_at(&store, &tenant.id, &alice.id, &grant, at(9)).await,
+        "the family's grant is dead inside the access lifetime"
+    );
+    assert!(
+        !grant_revoked_at(&store, &tenant.id, &alice.id, &grant, at(11)).await,
+        "the family's grant tombstone expires at the access lifetime"
+    );
+    assert_eq!(
+        store
+            .purge_revocation_tombstones(at(3), 100)
+            .await
+            .expect("purge at 3 minutes"),
+        1,
+        "only the short token's tombstone has expired by 3 minutes"
+    );
+    assert_eq!(
+        store
+            .purge_revocation_tombstones(at(11), 100)
+            .await
+            .expect("purge at 11 minutes"),
+        2,
+        "the long token and the grant have expired by 11 minutes"
+    );
+    assert_eq!(
+        store
+            .purge_revocation_tombstones(at(11), 100)
+            .await
+            .expect("purge again"),
+        0,
+        "nothing is left to delete"
+    );
+}
+
+/// An access token already past its expiry is refused without a write or an audit event. A zero purge limit
+/// deletes nothing, even expired rows, and live rows are never deleted by purge.
+async fn expired_revocations_and_a_zero_limit_change_nothing(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    new_client(&store, &tenant.id, "hatid-cli").await;
+    store
+        .create_refresh_token(refresh_token(&tenant.id, &alice.id, "fam-z"))
+        .await
+        .expect("refresh token");
+
+    assert_eq!(
+        store
+            .revoke_access_token(
+                &tenant.id,
+                &alice.id,
+                public_cred("hatid-cli"),
+                "jti-past",
+                now() - Duration::seconds(1)
+            )
+            .await
+            .expect("revoke an expired token"),
+        Revocation::Unchanged,
+        "an access token past its expiry is unchanged"
+    );
+    assert!(
+        !access_revoked(&store, &tenant.id, &alice.id, "hatid-cli", "jti-past").await,
+        "an expired token writes no tombstone"
+    );
+    assert_eq!(
+        audit_count(&store, &tenant.id, "token.access_revoked").await,
+        0,
+        "an expired token writes no audit event"
+    );
+    assert_eq!(
+        store
+            .revoke_access_token(
+                &tenant.id,
+                &alice.id,
+                public_cred("hatid-cli"),
+                "jti-live",
+                long_lived()
+            )
+            .await
+            .expect("revoke a live token"),
+        Revocation::Revoked
+    );
+    assert_eq!(
+        revoke_family(&store, &tenant.id, "hatid-cli", "fam-z").await,
+        Revocation::Revoked
+    );
+
+    let far = now() + Duration::hours(1);
+    assert_eq!(
+        store
+            .purge_revocation_tombstones(far, 0)
+            .await
+            .expect("purge with a zero limit"),
+        0,
+        "a zero limit deletes nothing, even rows that have expired"
+    );
+    assert!(
+        access_revoked(&store, &tenant.id, &alice.id, "hatid-cli", "jti-live").await,
+        "the live JTI row survives a zero-limit purge"
+    );
+    assert_eq!(
+        store
+            .purge_revocation_tombstones(now(), 100)
+            .await
+            .expect("purge live rows"),
+        0,
+        "purge never deletes a live row"
+    );
+    assert!(
+        grant_revoked(
+            &store,
+            &tenant.id,
+            &alice.id,
+            "hatid-cli",
+            &family_ref_of("fam-z")
+        )
+        .await,
+        "the live grant row survives purge"
+    );
+    assert_eq!(
+        store
+            .purge_revocation_tombstones(far, 100)
+            .await
+            .expect("purge expired rows"),
+        2,
+        "the expired JTI and grant rows are deleted once the limit allows it"
+    );
+    assert_eq!(
+        audit_count(&store, &tenant.id, "token.access_revoked").await,
+        1,
+        "only the live revocation is audited"
+    );
+}
+
+/// The token and family revocations that a failing audit event must roll back. A replay ends the family
+/// too, so it is included. Each backend installs the failure first.
+const SQLITE_TOKEN_AUDIT_FAILURE: &str = "CREATE TRIGGER fail_injected_token_audit BEFORE INSERT ON audit_events \
+     WHEN NEW.action IN ('token.access_revoked', 'token.family_revoked', 'token.reuse_detected') \
+     BEGIN SELECT RAISE(ABORT, 'injected audit failure'); END";
+const POSTGRES_TOKEN_AUDIT_FAILURE: &str = "CREATE TRIGGER fail_injected_token_audit BEFORE INSERT ON audit_events \
+     FOR EACH ROW WHEN (NEW.action IN ('token.access_revoked', 'token.family_revoked', 'token.reuse_detected')) \
+     EXECUTE FUNCTION fail_injected_audit()";
+
+/// With the token audit failure installed, each revocation and a replay return an error and change nothing:
+/// no JTI or grant tombstone, and the family is still live. Returns the tenant and user for the retry.
+async fn token_audit_failures_change_nothing(store: DynStore) -> (TenantId, UserId) {
+    let tenant = new_tenant(&store, "default").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    new_client(&store, &tenant.id, "hatid-cli").await;
+    store
+        .create_refresh_token(refresh_token(&tenant.id, &alice.id, "rb-1"))
+        .await
+        .expect("refresh token");
+    rotate_to(&store, &tenant.id, &alice.id, "rb-1", "rb-2").await;
+
+    assert!(
+        store
+            .revoke_access_token(
+                &tenant.id,
+                &alice.id,
+                public_cred("hatid-cli"),
+                "jti-rb",
+                long_lived()
+            )
+            .await
+            .is_err(),
+        "the JTI revocation fails when its audit event cannot be stored"
+    );
+    assert!(
+        !access_revoked(&store, &tenant.id, &alice.id, "hatid-cli", "jti-rb").await,
+        "the failed JTI revocation leaves no tombstone"
+    );
+    assert!(
+        store
+            .revoke_refresh_family(&tenant.id, public_cred("hatid-cli"), &hash_secret("rb-1"))
+            .await
+            .is_err(),
+        "the family revocation fails when its audit event cannot be stored"
+    );
+    assert!(
+        !grant_revoked(
+            &store,
+            &tenant.id,
+            &alice.id,
+            "hatid-cli",
+            &family_ref_of("rb-1")
+        )
+        .await,
+        "the failed family revocation leaves no grant tombstone"
+    );
+    assert!(
+        store
+            .replay_refresh_token(&tenant.id, &hash_secret("rb-1"), refresh_check("hatid-cli"))
+            .await
+            .is_err(),
+        "a replay that ends the family fails when its audit event cannot be stored"
+    );
+    assert!(
+        store
+            .peek_refresh_token(&tenant.id, &hash_secret("rb-2"))
+            .await
+            .expect("peek")
+            .is_some(),
+        "the successor is still live: the failed replay ended nothing"
+    );
+    assert!(
+        !grant_revoked(
+            &store,
+            &tenant.id,
+            &alice.id,
+            "hatid-cli",
+            &family_ref_of("rb-1")
+        )
+        .await,
+        "the failed replay leaves no grant tombstone"
+    );
+    assert_eq!(
+        audit_count(&store, &tenant.id, "token.reuse_detected").await,
+        0,
+        "the failed replay leaves no reuse-detected audit event"
+    );
+    (tenant.id, alice.id)
+}
+
+/// After the audit failure is removed, the same revocations succeed and each is audited once.
+async fn token_revocations_succeed_after_the_audit_recovers(
+    store: DynStore,
+    tenant: &TenantId,
+    alice: &UserId,
+) {
+    assert_eq!(
+        store
+            .revoke_access_token(
+                tenant,
+                alice,
+                public_cred("hatid-cli"),
+                "jti-rb",
+                long_lived()
+            )
+            .await
+            .expect("retry the JTI revocation"),
+        Revocation::Revoked
+    );
+    assert!(
+        access_revoked(&store, tenant, alice, "hatid-cli", "jti-rb").await,
+        "the retried JTI is revoked"
+    );
+    assert_eq!(
+        revoke_family(&store, tenant, "hatid-cli", "rb-1").await,
+        Revocation::Revoked,
+        "the retried family revocation ends the rotated family"
+    );
+    assert!(
+        store
+            .peek_refresh_token(tenant, &hash_secret("rb-2"))
+            .await
+            .expect("peek")
+            .is_none(),
+        "the successor is ended by the retried revocation"
+    );
+    assert_eq!(
+        audit_count(&store, tenant, "token.access_revoked").await,
+        1,
+        "the retried JTI revocation is audited once"
+    );
+    assert_eq!(
+        audit_count(&store, tenant, "token.family_revoked").await,
+        1,
+        "the retried family revocation is audited once"
+    );
+}
+
+/// The rolled-back revocations on SQLite, with the audit failure installed on the in-memory store.
+#[tokio::test]
+async fn sqlite_token_revocations_roll_back_when_their_audit_fails() {
+    let concrete = Arc::new(
+        super::sqlite::SqliteStore::in_memory()
+            .await
+            .expect("open in-memory SQLite"),
+    );
+    sqlx::query(SQLITE_TOKEN_AUDIT_FAILURE)
+        .execute(concrete.pool_for_tests())
+        .await
+        .expect("install the audit failure");
+    let store: DynStore = concrete.clone();
+    let (tenant, alice) = token_audit_failures_change_nothing(store.clone()).await;
+    sqlx::query("DROP TRIGGER fail_injected_token_audit")
+        .execute(concrete.pool_for_tests())
+        .await
+        .expect("remove the audit failure");
+    token_revocations_succeed_after_the_audit_recovers(store, &tenant, &alice).await;
+}
+
+/// The rolled-back revocations on PostgreSQL, with the audit failure installed in the test schema.
+#[tokio::test]
+async fn postgres_token_revocations_roll_back_when_their_audit_fails() {
+    let app = format!("hatid-token-audit-{}", Uuid::new_v4().simple());
+    let Some((store, options)) = pg_lock_fixture(&app).await else {
+        return;
+    };
+    let mut conn = PgConnection::connect_with(&options)
+        .await
+        .expect("connection for the audit failure");
+    for statement in [
+        POSTGRES_AUDIT_FAILURE_FUNCTION,
+        POSTGRES_TOKEN_AUDIT_FAILURE,
+    ] {
+        sqlx::query(statement)
+            .execute(&mut conn)
+            .await
+            .expect("install the audit failure");
+    }
+    let (tenant, alice) = token_audit_failures_change_nothing(store.clone()).await;
+    sqlx::query("DROP TRIGGER fail_injected_token_audit ON audit_events")
+        .execute(&mut conn)
+        .await
+        .expect("remove the audit failure");
+    token_revocations_succeed_after_the_audit_recovers(store, &tenant, &alice).await;
+}
+
+/// Asserts that the stored revocation rows hold no raw JTI and no legacy family ID or token hash, and that
+/// they hold the domain-separated JTI hash and grant reference. `jti_rows` and `grant_rows` are the rows as
+/// text, one string per row.
+fn assert_rows_are_hashed(jti_rows: &[String], grant_rows: &[String]) {
+    let legacy_family = format!("legacy:{}", hash_secret("legacy-raw").as_str());
+    let stored = format!("{}\n{}", jti_rows.join("\n"), grant_rows.join("\n"));
+    for secret in [
+        "jti-raw-secret",
+        "legacy-raw",
+        legacy_family.as_str(),
+        hash_secret("legacy-raw").as_str(),
+        hash_secret("jti-raw-secret").as_str(),
+    ] {
+        assert!(!stored.contains(secret), "a stored row holds {secret}");
+    }
+    assert_ne!(
+        super::jti_hash("jti-raw-secret"),
+        hash_secret("jti-raw-secret").as_str(),
+        "the JTI hash is domain separated from a plain digest"
+    );
+    assert_eq!(jti_rows.len(), 1, "one JTI row: {jti_rows:?}");
+    assert!(
+        jti_rows[0].contains(&super::jti_hash("jti-raw-secret")),
+        "the JTI row holds the domain-separated hash: {jti_rows:?}"
+    );
+    assert_eq!(grant_rows.len(), 1, "one grant row: {grant_rows:?}");
+    assert!(
+        grant_rows[0].contains(&super::grant_ref(&legacy_family)),
+        "the grant row holds the public grant reference: {grant_rows:?}"
+    );
+}
+
+/// Revokes a JTI and a legacy-format family, for the raw row checks. Both names carry the raw secret.
+async fn revoke_for_raw_check(store: &DynStore) {
+    let tenant = new_tenant(store, "default").await;
+    let alice = new_user_in(store, &tenant.id, "alice").await;
+    new_client(store, &tenant.id, "hatid-cli").await;
+    let legacy_family = format!("legacy:{}", hash_secret("legacy-raw").as_str());
+    store
+        .create_refresh_token(RefreshTokenRow {
+            family_id: legacy_family,
+            ..refresh_token(&tenant.id, &alice.id, "legacy-raw")
+        })
+        .await
+        .expect("a legacy-format family");
+    assert_eq!(
+        store
+            .revoke_access_token(
+                &tenant.id,
+                &alice.id,
+                public_cred("hatid-cli"),
+                "jti-raw-secret",
+                long_lived()
+            )
+            .await
+            .expect("revoke a JTI"),
+        Revocation::Revoked
+    );
+    assert_eq!(
+        revoke_family(store, &tenant.id, "hatid-cli", "legacy-raw").await,
+        Revocation::Revoked
+    );
+}
+
+/// The stored rows of the SQLite revocation tables, as text, for the raw row check.
+#[tokio::test]
+async fn sqlite_revocation_rows_hold_only_domain_separated_hashes() {
+    let concrete = Arc::new(
+        super::sqlite::SqliteStore::in_memory()
+            .await
+            .expect("open in-memory SQLite"),
+    );
+    let store: DynStore = concrete.clone();
+    revoke_for_raw_check(&store).await;
+    let pool = concrete.pool_for_tests();
+    let jti_rows: Vec<String> = sqlx::query_scalar(
+        "SELECT tenant_id || '|' || user_id || '|' || client_id || '|' || jti_hash || '|' || expires_at || '|' || revoked_at FROM access_token_revocations",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("read the JTI rows");
+    let grant_rows: Vec<String> = sqlx::query_scalar(
+        "SELECT tenant_id || '|' || user_id || '|' || client_id || '|' || grant_ref || '|' || expires_at || '|' || revoked_at FROM grant_revocations",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("read the grant rows");
+    assert_rows_are_hashed(&jti_rows, &grant_rows);
+}
+
+/// The stored rows of the PostgreSQL revocation tables, as text, for the raw row check.
+#[tokio::test]
+async fn postgres_revocation_rows_hold_only_domain_separated_hashes() {
+    let app = format!("hatid-raw-rows-{}", Uuid::new_v4().simple());
+    let Some((store, options)) = pg_lock_fixture(&app).await else {
+        return;
+    };
+    revoke_for_raw_check(&store).await;
+    let mut conn = PgConnection::connect_with(&options)
+        .await
+        .expect("connection for the raw rows");
+    let jti_rows: Vec<String> = sqlx::query_scalar(
+        "SELECT concat_ws('|', tenant_id::text, user_id::text, client_id, jti_hash, expires_at::text, revoked_at::text) FROM access_token_revocations",
+    )
+    .fetch_all(&mut conn)
+    .await
+    .expect("read the JTI rows");
+    let grant_rows: Vec<String> = sqlx::query_scalar(
+        "SELECT concat_ws('|', tenant_id::text, user_id::text, client_id, grant_ref, expires_at::text, revoked_at::text) FROM grant_revocations",
+    )
+    .fetch_all(&mut conn)
+    .await
+    .expect("read the grant rows");
+    assert_rows_are_hashed(&jti_rows, &grant_rows);
+}
+
 macro_rules! contract_cases {
     ($fresh:ident) => {
         contract_cases!(@each $fresh;
@@ -9592,6 +10455,10 @@ macro_rules! contract_cases {
             revocation_tombstones_expire_within_the_access_lifetime_and_cleanup_is_bounded,
             deleting_a_user_or_client_removes_only_its_tombstones,
             family_revocation_never_reaches_another_tenant,
+            client_delete_and_recreate_keeps_its_tombstones,
+            grant_removed_client_still_revokes_and_a_deleted_client_has_no_family,
+            revocation_expiry_follows_the_token_and_the_access_lifetime,
+            expired_revocations_and_a_zero_limit_change_nothing,
             duplicate_username_is_conflict,
             create_user_audited_writes_user_and_event,
             create_user_audited_rolls_back_when_audit_fails,
