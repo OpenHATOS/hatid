@@ -113,3 +113,88 @@ fn existing_symlink_to_a_regular_file_is_refused() {
     assert!(data_dir::create(&link).is_err(), "create must refuse it");
     assert!(data_dir::prepare(&link).is_err(), "prepare must refuse it");
 }
+
+/// After a missing component and `..`, an existing symbolic link is followed as the OS follows it:
+/// `trusted/missing/../link/data` is `target/data`, and the link is not changed.
+#[test]
+fn missing_component_then_parent_then_existing_symlink_follows_the_link() {
+    let root = tempfile::tempdir().expect("temp dir");
+    let trusted = root.path().join("trusted");
+    let target = root.path().join("target");
+    trusted_dir(&trusted);
+    trusted_dir(&target);
+    let link = trusted.join("link");
+    symlink(&target, &link).expect("symlink");
+
+    data_dir::create(&trusted.join("missing").join("..").join("link").join("data"))
+        .expect("an existing symlink after .. is followed");
+    assert_eq!(mode_of(&target.join("data")), 0o700);
+    assert!(!trusted.join("data").exists(), "the link is not collapsed");
+    assert!(
+        fs::symlink_metadata(&link)
+            .expect("link")
+            .file_type()
+            .is_symlink(),
+        "the link is not replaced"
+    );
+    assert_eq!(mode_of(&target), 0o700, "the target keeps its mode");
+}
+
+/// After a missing component and `..`, an existing directory that is readable but not writable is
+/// accepted as it is, with no chmod. Nothing is made in it, so the path is accepted.
+#[test]
+fn missing_component_then_parent_then_existing_read_only_dir_is_accepted_unchanged() {
+    let root = tempfile::tempdir().expect("temp dir");
+    let trusted = root.path().join("trusted");
+    trusted_dir(&trusted);
+    let read_only = trusted.join("existing-ro-dir");
+    fs::create_dir(&read_only).expect("directory");
+    set_mode(&read_only, 0o555);
+
+    data_dir::create(&trusted.join("missing").join("..").join("existing-ro-dir"))
+        .expect("an existing read-only directory after .. is accepted");
+    assert_eq!(mode_of(&read_only), 0o555, "the directory is not chmodded");
+    set_mode(&read_only, 0o700);
+}
+
+/// After a missing component and `..`, an existing regular file is refused, and left unchanged.
+#[test]
+fn missing_component_then_parent_then_existing_regular_file_is_refused() {
+    let root = tempfile::tempdir().expect("temp dir");
+    let trusted = root.path().join("trusted");
+    trusted_dir(&trusted);
+    let file = trusted.join("not-a-dir");
+    fs::write(&file, b"keep").expect("file");
+    let mode = mode_of(&file);
+
+    assert!(
+        data_dir::create(&trusted.join("missing").join("..").join("not-a-dir")).is_err(),
+        "a regular file after .. is refused"
+    );
+    assert_eq!(fs::read(&file).expect("file"), b"keep");
+    assert_eq!(mode_of(&file), mode);
+}
+
+/// After a missing component and `..`, a dangling symbolic link is refused, and its target is not
+/// made through it.
+#[test]
+fn missing_component_then_parent_then_dangling_symlink_is_refused_and_not_followed() {
+    let root = tempfile::tempdir().expect("temp dir");
+    let trusted = root.path().join("trusted");
+    trusted_dir(&trusted);
+    let nowhere = root.path().join("nowhere");
+    symlink(&nowhere, trusted.join("dangling")).expect("symlink");
+
+    assert!(
+        data_dir::create(
+            &trusted
+                .join("missing")
+                .join("..")
+                .join("dangling")
+                .join("data")
+        )
+        .is_err(),
+        "a dangling link after .. is refused"
+    );
+    assert!(!nowhere.exists(), "the link's target is not made");
+}

@@ -136,7 +136,15 @@ mod platform {
             rustix::fs::open(&existing, flags, Mode::empty()).map_err(io::Error::from)?;
         for component in &components[split..] {
             match component {
-                Component::Normal(name) => parent = make_child(&parent, name, &dir)?,
+                // An entry that already exists is followed as the OS follows it, and is not changed.
+                // Only a missing entry is made, with the secure path. This matters after `..`, which
+                // can lead back into the existing tree.
+                Component::Normal(name) => {
+                    parent = match open_existing_entry(&parent, name)? {
+                        Some(existing) => existing,
+                        None => make_child(&parent, name, &dir)?,
+                    };
+                }
                 // `..` is looked up from the handle, as the OS would from the path. The parent of a
                 // directory made here is the directory it was made in.
                 Component::ParentDir => {
@@ -245,6 +253,31 @@ mod platform {
             };
             if attempt >= RACE_ATTEMPTS {
                 return Err(err);
+            }
+            attempt += 1;
+            std::thread::sleep(RACE_PAUSE);
+        }
+    }
+
+    /// Opens `name` in `parent` if it exists, following symbolic links as the OS does, and returns
+    /// `None` if it does not. An existing directory is not changed. A directory another process is
+    /// still making may lack owner access or be unreadable for a moment, so that is waited for,
+    /// briefly, as in `open_existing`. After the wait, a directory that is readable but not writable
+    /// is accepted as it is: its owner made it that way.
+    fn open_existing_entry(parent: &OwnedFd, name: &OsStr) -> io::Result<Option<OwnedFd>> {
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        let mut attempt = 1;
+        loop {
+            match openat(parent, name, flags, Mode::empty()) {
+                Ok(fd) => {
+                    let stat = fstat(&fd).map_err(io::Error::from)?;
+                    if stat.st_mode & DIR_MODE == DIR_MODE || attempt >= RACE_ATTEMPTS {
+                        return Ok(Some(fd));
+                    }
+                }
+                Err(Errno::NOENT) => return Ok(None),
+                Err(Errno::ACCESS) if attempt < RACE_ATTEMPTS => {}
+                Err(err) => return Err(io::Error::from(err)),
             }
             attempt += 1;
             std::thread::sleep(RACE_PAUSE);

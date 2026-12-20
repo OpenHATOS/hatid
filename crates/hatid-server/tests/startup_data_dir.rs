@@ -408,3 +408,23 @@ fn setup_link_with_a_regular_file_as_the_data_dir_fails() {
     assert!(!status.success(), "setup-link must refuse a regular file");
     assert_eq!(fs::read(&file).expect("file"), b"keep");
 }
+
+/// After a missing component and `..`, an existing symbolic link in the data directory path is
+/// followed, so the server starts with its data directory behind the link's target.
+#[test]
+fn startup_through_a_missing_component_then_an_existing_symlink_follows_the_link() {
+    let root = tempfile::tempdir().expect("temp dir");
+    let trusted = root.path().join("trusted");
+    let target = root.path().join("target");
+    fs::create_dir(&trusted).expect("trusted parent");
+    fs::create_dir(&target).expect("target");
+    set_mode(&trusted, 0o700);
+    set_mode(&target, 0o700);
+    std::os::unix::fs::symlink(&target, trusted.join("link")).expect("symlink");
+    let data_dir = trusted.join("missing").join("..").join("link").join("data");
+    let setup = Setup::new(root.path(), data_dir);
+    let mut server = setup.start("0777", &[]);
+    wait_listening(&mut server, setup.addr).expect("startup follows the symlink after ..");
+    assert_eq!(mode_of(&target.join("data")), 0o700);
+    assert_eq!(mode_of(&target.join("data").join("master.key")), 0o600);
+}
