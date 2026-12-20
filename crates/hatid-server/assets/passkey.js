@@ -117,8 +117,14 @@
     });
   }
 
+  // A local path on this site, or an absolute http(s) URL. The server sends the second only when a
+  // completed sign-in finishes an authorization request, and then it is the client's callback that the
+  // server validated against the client's registered redirect URIs.
   function safeRedirect(target) {
     if (typeof target === "string" && target.charAt(0) === "/" && target.charAt(1) !== "/") {
+      return target;
+    }
+    if (typeof target === "string" && /^https?:\/\/[^\s\\]+$/.test(target)) {
       return target;
     }
     return "/";

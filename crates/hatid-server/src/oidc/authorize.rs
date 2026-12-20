@@ -8,7 +8,7 @@
 //! redirect URI with `error`, and `state` is carried back when the request had one.
 
 use axum::extract::{RawQuery, State};
-use axum::http::{HeaderMap, StatusCode, Uri};
+use axum::http::{HeaderMap, StatusCode, Uri, header};
 use axum::response::Response;
 use hatid::{ADMIN_SCOPE, ADMINS_GROUP};
 use time::OffsetDateTime;
@@ -73,6 +73,15 @@ impl Params {
     }
 }
 
+/// Who the authorization request is for.
+pub(crate) enum Who<'a> {
+    /// The browser's session cookie. It must satisfy `max_age`.
+    Cookie(&'a HeaderMap),
+    /// The user who has just completed a passkey sign-in in this same server operation. That
+    /// authentication is the proof for `max_age`, so it is never refused for age.
+    JustSignedIn(SessionUser),
+}
+
 /// Handles `GET /authorize`.
 pub async fn authorize(
     State(state): State<AppState>,
@@ -80,7 +89,50 @@ pub async fn authorize(
     RawQuery(raw): RawQuery,
     headers: HeaderMap,
 ) -> Response {
-    let params = Params::parse(raw.as_deref().unwrap_or_default());
+    let return_to = uri
+        .path_and_query()
+        .map_or_else(|| "/authorize".to_owned(), |path| path.as_str().to_owned());
+    respond(
+        &state,
+        raw.as_deref().unwrap_or_default(),
+        Who::Cookie(&headers),
+        &return_to,
+    )
+    .await
+}
+
+/// Completes the authorization request that a passkey sign-in was started for, as the user who has
+/// just signed in. `return_to` is the sign-in's checked local path. The result is the redirect the
+/// browser should follow: the client's callback with a code, or the client's error.
+///
+/// `None` means the path is not an authorization request, or the request fails before any sign-in
+/// is needed. The caller then sends the browser to `return_to`. That is loop-free, because the same
+/// request fails the same way on a GET, before it reaches the session check.
+pub(crate) async fn continue_after_signin(
+    state: &AppState,
+    return_to: &str,
+    user: SessionUser,
+) -> Option<String> {
+    let (path, query) = return_to.split_once('?').unwrap_or((return_to, ""));
+    if path != "/authorize" {
+        return None;
+    }
+    let response = respond(state, query, Who::JustSignedIn(user), return_to).await;
+    if response.status() != StatusCode::FOUND {
+        return None;
+    }
+    response
+        .headers()
+        .get(header::LOCATION)?
+        .to_str()
+        .ok()
+        .map(str::to_owned)
+}
+
+/// Checks the request and answers it for `who`. `return_to` is where a sign-in sends the browser
+/// afterwards.
+async fn respond(state: &AppState, raw: &str, who: Who<'_>, return_to: &str) -> Response {
+    let params = Params::parse(raw);
 
     // Stage one: the routing parameters. An error here is a page, because it cannot be redirected.
     let (Some(client_id), Some(redirect_uri)) =
@@ -123,23 +175,23 @@ pub async fn authorize(
     };
 
     // Signing in comes after the request is checked, so a bad request never leads to a sign-in. A
-    // session older than `max_age` counts as no session. `prompt=none` never shows a sign-in page, so
-    // it answers `login_required` instead.
-    let session = match current_user(&headers, &state).await {
-        Ok(session) => session,
-        Err(err) => return server_failure(redirect_uri, state_param, &err),
+    // cookie session that does not satisfy `max_age` counts as no session. `prompt=none` never shows
+    // a sign-in page, so it answers `login_required` instead.
+    let user = match who {
+        Who::JustSignedIn(user) => user,
+        Who::Cookie(headers) => match current_user(headers, state).await {
+            Ok(Some(user)) if within_max_age(user.auth_time, requirements.max_age, now()) => user,
+            Ok(_) if requirements.no_interaction => {
+                return fail(
+                    "login_required",
+                    "the user must sign in, and prompt=none does not show a sign-in page",
+                );
+            }
+            Ok(_) => return signin_redirect(return_to),
+            Err(err) => return server_failure(redirect_uri, state_param, &err),
+        },
     };
-    let user = match session {
-        Some(user) if within_max_age(user.auth_time, requirements.max_age, now()) => user,
-        _ if requirements.no_interaction => {
-            return fail(
-                "login_required",
-                "the user must sign in, and prompt=none does not show a sign-in page",
-            );
-        }
-        _ => return signin_redirect(&uri),
-    };
-    let granted = match granted_scope(&state, &client, &user, params.first("scope")).await {
+    let granted = match granted_scope(state, &client, &user, params.first("scope")).await {
         Ok(granted) => granted,
         Err(detail) => return server_failure(redirect_uri, state_param, &detail),
     };
@@ -261,16 +313,16 @@ fn signin_requirements(
     })
 }
 
-/// Whether a session that authenticated at `auth_time` is within `max_age` seconds at `at`. The
-/// limit has one second of grace. Without it, `max_age=0` would send the browser back to sign in
-/// whenever a second boundary passed between the sign-in and its return to the request. That would
-/// loop. Sessions are otherwise judged at full precision.
+/// Whether a session cookie that authenticated at `auth_time` satisfies `max_age` at `at`. A
+/// cookie never satisfies `max_age=0`, however fresh: that demands an interactive authentication for
+/// this request, which only the sign-in continuation provides. A positive limit is compared with the
+/// exact age, in microseconds. There is no grace.
 fn within_max_age(auth_time: OffsetDateTime, max_age: Option<u64>, at: OffsetDateTime) -> bool {
-    let Some(max_age) = max_age else {
-        return true;
-    };
-    let elapsed_micros = (at - auth_time).whole_microseconds();
-    elapsed_micros < (i128::from(max_age) + 1) * 1_000_000
+    match max_age {
+        None => true,
+        Some(0) => false,
+        Some(max_age) => (at - auth_time).whole_microseconds() <= i128::from(max_age) * 1_000_000,
+    }
 }
 
 /// The scopes the request may have, in the order requested and without repeats. A scope is kept if
@@ -308,12 +360,9 @@ async fn granted_scope(
 }
 
 /// Sends the browser to sign in, with the original request, query included, to come back to.
-fn signin_redirect(uri: &Uri) -> Response {
-    let return_to = uri
-        .path_and_query()
-        .map_or_else(|| "/authorize".to_owned(), |path| path.as_str().to_owned());
+fn signin_redirect(return_to: &str) -> Response {
     let mut query = url::form_urlencoded::Serializer::new(String::new());
-    query.append_pair("return_to", &return_to);
+    query.append_pair("return_to", return_to);
     found(&format!("/signin?{}", query.finish()))
 }
 
@@ -377,4 +426,45 @@ fn server_failure(
         "server_error",
         "the server could not complete the request",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use time::Duration;
+
+    use super::*;
+
+    #[test]
+    fn a_cookie_is_within_max_age_only_by_its_exact_age() {
+        let auth_time = OffsetDateTime::UNIX_EPOCH;
+        let at = |seconds: Duration| auth_time + seconds;
+
+        assert!(within_max_age(auth_time, None, at(Duration::days(3))));
+        // max_age=0 demands an interactive sign-in, so even a session from this instant fails.
+        assert!(!within_max_age(auth_time, Some(0), auth_time));
+        assert!(!within_max_age(
+            auth_time,
+            Some(0),
+            at(Duration::microseconds(1))
+        ));
+        // A positive limit is inclusive at its exact boundary and refuses one microsecond beyond.
+        assert!(within_max_age(auth_time, Some(3), at(Duration::seconds(3))));
+        assert!(!within_max_age(
+            auth_time,
+            Some(3),
+            at(Duration::seconds(3) + Duration::microseconds(1))
+        ));
+    }
+
+    #[test]
+    fn max_age_values_are_decimal_and_clamped() {
+        let params = Params::parse("max_age=18446744073709551616&prompt=none");
+        let requirements = signin_requirements(&params).expect("a clamped max_age is valid");
+        assert_eq!(requirements.max_age, Some(u64::MAX));
+        assert!(requirements.no_interaction);
+
+        for raw in ["max_age=+5", "max_age=5.0", "max_age=0x10"] {
+            assert!(signin_requirements(&Params::parse(raw)).is_err(), "{raw}");
+        }
+    }
 }

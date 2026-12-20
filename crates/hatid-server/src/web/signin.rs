@@ -12,6 +12,7 @@ use uuid::Uuid;
 use webauthn_rs::prelude::{DiscoverableAuthentication, Passkey, PublicKeyCredential};
 
 use crate::AppState;
+use crate::oidc::authorize;
 use crate::session;
 use crate::store::now;
 
@@ -89,7 +90,9 @@ pub async fn start(
     }))
 }
 
-/// `POST /signin/passkey/finish`: verifies the assertion, records the use, and starts a session.
+/// `POST /signin/passkey/finish`: verifies the assertion, records the use, and starts a session. If
+/// the sign-in was started for an authorization request, that request is completed here, as the user
+/// just signed in, and the redirect is the client's validated callback.
 ///
 /// # Errors
 ///
@@ -145,10 +148,23 @@ pub async fn finish(
         .get_user(&state.tenant.id, &row.user_id)
         .await?
         .ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, SIGNIN_FAILED))?;
-    let cookie = session::start(&state, user.id).await?;
+    // The assertion is verified and the session exists before anything is authorized. The authorization
+    // request this sign-in was started for, if any, is completed now, as this user, so no later request
+    // has to pass the freshness check again. Any other return path is followed as it is.
+    let (cookie, auth_time) = session::start(&state, user.id.clone()).await?;
+    let just_signed_in = session::SessionUser {
+        user_id: user.id,
+        username: user.username,
+        auth_time,
+    };
+    let redirect =
+        match authorize::continue_after_signin(&state, &pending.return_to, just_signed_in).await {
+            Some(location) => location,
+            None => pending.return_to,
+        };
     Ok((
         [(header::SET_COOKIE, cookie)],
-        Json(json!({ "redirect": pending.return_to })),
+        Json(json!({ "redirect": redirect })),
     )
         .into_response())
 }

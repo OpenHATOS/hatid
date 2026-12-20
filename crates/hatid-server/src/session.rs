@@ -49,7 +49,8 @@ fn is_https(config: &Config) -> bool {
     config.issuer.scheme() == "https"
 }
 
-/// Creates a session for `user_id` and returns the `Set-Cookie` value that carries it.
+/// Creates a session for `user_id`. Returns the `Set-Cookie` value that carries it, and the session's
+/// creation time, which is the moment of authentication.
 ///
 /// # Errors
 ///
@@ -58,7 +59,10 @@ fn is_https(config: &Config) -> bool {
 /// # Panics
 ///
 /// Never panics in practice: the cookie is built only from ASCII text.
-pub async fn start(state: &AppState, user_id: UserId) -> Result<HeaderValue, StoreError> {
+pub async fn start(
+    state: &AppState,
+    user_id: UserId,
+) -> Result<(HeaderValue, OffsetDateTime), StoreError> {
     let raw = random_value();
     let created_at = now();
     state
@@ -82,7 +86,8 @@ pub async fn start(state: &AppState, user_id: UserId) -> Result<HeaderValue, Sto
         cookie_name(&state.config),
         SESSION_TTL.whole_seconds(),
     );
-    Ok(HeaderValue::from_str(&cookie).expect("the cookie is built from ASCII"))
+    let value = HeaderValue::from_str(&cookie).expect("the cookie is built from ASCII");
+    Ok((value, created_at))
 }
 
 /// 32 random bytes as unpadded base64url. Session IDs, authorization codes and refresh tokens use it.
