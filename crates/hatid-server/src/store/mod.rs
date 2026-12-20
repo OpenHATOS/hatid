@@ -609,7 +609,8 @@ pub trait Store: Send + Sync {
     /// Spends a reset link and replaces the user's credentials, in one transaction. The link is spent
     /// only if it is a reset link, unspent, unrevoked and unexpired after the user's lock is held, and
     /// the user has a passkey. Then every passkey of the user is deleted, the new passkey is stored, every
-    /// session of the user is deleted, every current refresh token of the user is revoked, every unused
+    /// session of the user is explicitly revoked (tombstoned, `revoked_at`, never removed, so linked grants keep
+    /// a valid reference), the user's access generation is bumped, every current refresh token of the user is revoked, every unused
     /// authorization code of the user is spent, and `audit` is appended. Any failure, including a credential
     /// already registered to another user, rolls back all of it and leaves the link usable. Returns `None`
     /// with nothing written when the link does not qualify.
@@ -680,7 +681,7 @@ pub trait Store: Send + Sync {
         audit: AuditEvent,
     ) -> Result<UserWrite, StoreError>;
     /// Enables or disables a user, with `audit`, in one transaction. Disabling ends every live credential
-    /// of the user at once: sessions are deleted; unused authorization codes, live refresh tokens, and
+    /// of the user at once: sessions are explicitly revoked (tombstoned, not removed); unused authorization codes, live refresh tokens, and
     /// unspent enrollment and reset links are spent or revoked; user-bound ceremonies are deleted; the
     /// access generation is bumped. Passkeys and group memberships are kept. Enabling restores sign-in,
     /// restores no ended credential, and ends any live row a disabled user still holds, so nothing that
@@ -693,8 +694,8 @@ pub trait Store: Send + Sync {
         admin: &AdminAuthority,
         audit: AuditEvent,
     ) -> Result<UserState, StoreError>;
-    /// Deletes a user and every row that depends on it, with `audit`, in one transaction: passkeys, sessions,
-    /// authorization codes, refresh tokens, external identities, enrollment and reset links, user-bound
+    /// Deletes a user and every row that depends on it, with `audit`, in one transaction: passkeys, authorization
+    /// codes and refresh tokens (which reference sessions), then sessions, external identities, enrollment and reset links, user-bound
     /// ceremonies, and group memberships. The principal row stays as a tombstone so that audit events
     /// naming the user keep their actor. Deleting the last usable administrator is refused.
     async fn delete_user_audited(
@@ -952,16 +953,28 @@ pub trait Store: Send + Sync {
         tenant: &TenantId,
         id_hash: &SecretHash,
     ) -> Result<Option<SessionRow>, StoreError>;
-    /// Lists the user's sessions that are not explicitly revoked and are either unexpired or still
-    /// hold a live linked grant. `current` is the cookie's session hash for the owner's own listing,
-    /// and `None` for an administrator's listing; `current` is `true` only when the hash matches. An
-    /// explicit revocation is checked by `revoked_at`, never by `expires_at`. Returns no hash.
+    /// Lists the user's sessions that are not explicitly revoked (`revoked_at`) and are either unexpired
+    /// or expired but still holding a live linked grant (an unspent code, or a current refresh token, not
+    /// yet expired). An expired session with no live grant is omitted. Each listed session reads as
+    /// `active` when unexpired. `current` is `true` only when `current` is `Some` with the cookie's hash,
+    /// the session is that cookie's, and it is active; an administrator's listing passes `None`, so every
+    /// entry is non-current. Returns no hash.
     async fn list_sessions(
         &self,
         tenant: &TenantId,
         user: &UserId,
         current: Option<&SecretHash>,
     ) -> Result<Vec<SessionSummary>, StoreError>;
+    /// Whether the session with `public_id` belongs to `user` in `tenant` and has not been explicitly revoked
+    /// (`revoked_at`). Expiry is never read, so an expired session that was never revoked is `true`; a
+    /// missing, foreign, or revoked session is `false`. Returns no hash. This is the explicit-revocation check
+    /// that server bearer checks of a session-linked access token use, independent of browser expiry.
+    async fn session_not_revoked(
+        &self,
+        tenant: &TenantId,
+        user: &UserId,
+        public_id: Uuid,
+    ) -> Result<bool, StoreError>;
     /// Explicitly revokes one session of `user` by public ID, and in the same transaction spends its
     /// unused linked codes and revokes its current linked refresh tokens (not rotated). Runs under the
     /// user's row lock with a fresh clock. A self actor must name a live session of `user`, or the
@@ -1032,7 +1045,7 @@ pub trait Store: Send + Sync {
     async fn create_auth_code(&self, code: AuthCodeRow) -> Result<(), StoreError>;
     /// Stores a new authorization code only if `session` is still a live session of the code's user. The user
     /// is locked first, then the code's client under its row lock, and the session is checked after both
-    /// waits with a fresh clock, so a reset that deletes sessions and spends codes under the user's lock
+    /// waits with a fresh clock, so a reset that revokes sessions and spends codes under the user's lock
     /// cannot be followed by a code it did not see. The client is checked before the session: if it is gone,
     /// or its registration no longer allows the code's redirect URI, scope or the authorization code grant,
     /// or it no longer skips consent, this returns [`StoreError::Conflict`] with [`CLIENT_CHANGED`] and
@@ -1398,7 +1411,8 @@ pub struct ResetOutcome {
     pub user: UserRow,
     /// Passkeys deleted because the reset superseded them.
     pub superseded_passkeys: u64,
-    /// Browser sessions deleted.
+    /// Browser sessions newly and explicitly revoked (tombstoned). Sessions already revoked are not counted,
+    /// and no row is removed.
     pub revoked_sessions: u64,
     /// Current refresh tokens revoked.
     pub revoked_refresh_tokens: u64,

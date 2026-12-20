@@ -2737,6 +2737,15 @@ impl Store for PgStore {
         unimplemented!("issue 16: session listing is not implemented yet")
     }
 
+    async fn session_not_revoked(
+        &self,
+        _tenant: &TenantId,
+        _user: &UserId,
+        _public_id: Uuid,
+    ) -> Result<bool, StoreError> {
+        unimplemented!("issue 16: explicit session revocation check is not implemented yet")
+    }
+
     async fn revoke_session_audited(
         &self,
         _tenant: &TenantId,
