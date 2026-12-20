@@ -661,6 +661,27 @@ mod tests {
                 "round {round}: exactly one start succeeds"
             );
             let winner = winners[0];
+            // Pair each result with the config that produced it, so the expected loser issuer is
+            // the losing config's own issuer, whichever of the two configs won.
+            let refused: Vec<(&Config, &BootstrapError)> = configs
+                .iter()
+                .zip(&results)
+                .filter_map(|(cfg, r)| r.as_ref().err().map(|err| (cfg, err)))
+                .collect();
+            assert_eq!(
+                refused.len(),
+                1,
+                "round {round}: exactly one start is refused"
+            );
+            let (losing_cfg, err) = refused[0];
+            assert!(
+                matches!(
+                    err,
+                    BootstrapError::IssuerFixed { stored, configured }
+                        if *stored == winner.tenant.issuer && configured == losing_cfg.issuer_str()
+                ),
+                "round {round}: the loser is refused with IssuerFixed {{ stored: winner, configured: its own issuer }}, got {err:?}"
+            );
             let db_issuer = rt.block_on(async {
                 stores[0]
                     .default_tenant()

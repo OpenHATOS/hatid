@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use hatid::{ADMINS_GROUP, UserId};
+use hatid_server::bootstrap::BootstrapError;
 use hatid_server::config::Config;
 use hatid_server::crypto::master_key::MasterKey;
 use hatid_server::store::{BootstrapCompletion, PasskeyRow, SecretHash, connect};
@@ -300,7 +301,7 @@ fn concurrent_first_starts_fix_one_issuer(backend: Backend) {
         let db_url = db.url.as_str();
 
         let start = std::sync::Barrier::new(issuers.len());
-        let results: Vec<Result<String, String>> = std::thread::scope(|scope| {
+        let results: Vec<Result<String, BuildError>> = std::thread::scope(|scope| {
             let handles: Vec<_> = issuers
                 .iter()
                 .map(|issuer| {
@@ -319,7 +320,6 @@ fn concurrent_first_starts_fix_one_issuer(backend: Backend) {
                                 build_state(config, master)
                                     .await
                                     .map(|(_, boot)| boot.tenant.issuer)
-                                    .map_err(|err| err.to_string())
                             })
                     })
                 })
@@ -330,13 +330,34 @@ fn concurrent_first_starts_fix_one_issuer(backend: Backend) {
                 .collect()
         });
 
-        let served: Vec<&String> = results.iter().filter_map(|r| r.as_ref().ok()).collect();
+        let mut served = Vec::new();
+        let mut refused = Vec::new();
+        for (issuer, result) in issuers.iter().zip(results) {
+            match result {
+                Ok(stored) => served.push(stored),
+                Err(err) => refused.push((*issuer, err)),
+            }
+        }
         assert_eq!(
             served.len(),
             1,
-            "round {round}: exactly one start is served: {results:?}"
+            "round {round}: exactly one start is served"
         );
-        let winner = served[0].clone();
+        assert_eq!(
+            refused.len(),
+            1,
+            "round {round}: exactly one start is refused"
+        );
+        let winner = served.pop().expect("one served start");
+        let (losing_issuer, err) = refused.pop().expect("one refused start");
+        assert!(
+            matches!(
+                &err,
+                BuildError::Bootstrap(BootstrapError::IssuerFixed { stored, configured })
+                    if *stored == winner && configured == losing_issuer
+            ),
+            "round {round}: the loser is refused with IssuerFixed {{ stored: winner, configured: loser }}, got {err:?}"
+        );
         assert_eq!(rt.block_on(stored_issuer(db_url)), winner, "round {round}");
         assert_eq!(
             rt.block_on(rows(backend, db_url)),
