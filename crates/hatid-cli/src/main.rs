@@ -12,7 +12,7 @@ mod transaction;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand};
+use clap::{ArgGroup, Parser, Subcommand};
 use hatid::client::{
     ClientError, FileStore, ScopedKeyringStore, TokenStore, keyring_available, validate_profile,
 };
@@ -50,6 +50,92 @@ enum Command {
     User {
         #[command(subcommand)]
         command: UserCommand,
+    },
+    /// Manage the OAuth applications that sign in through hatid. Requires an administrator's sign-in.
+    App {
+        #[command(subcommand)]
+        command: AppCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum AppCommand {
+    /// Register an application. A confidential application (the default) prints its client secret once.
+    /// A public application gets no secret and must use PKCE. Name it later by its client ID.
+    Add {
+        /// The display name. It is a label, never the identifier.
+        name: String,
+        /// `confidential` (the default) gets a secret. `public` gets none.
+        #[arg(
+            long = "type",
+            value_name = "TYPE",
+            default_value = "confidential",
+            value_parser = ["confidential", "public"]
+        )]
+        client_type: String,
+        /// An exact redirect URI. Repeat the flag for each one. At least one is required.
+        #[arg(long = "redirect", value_name = "URI", required = true)]
+        redirect_uris: Vec<String>,
+        /// A grant type, `authorization_code` or `refresh_token`. Repeat the flag for each one. Omitted
+        /// means both.
+        #[arg(long = "grant", value_name = "GRANT")]
+        grant_types: Vec<String>,
+        /// A scope the application may request. Repeat the flag for each one. Omitted means the standard
+        /// scopes, which never include `hatid:admin` unless it is named.
+        #[arg(long = "scope", value_name = "SCOPE")]
+        scopes: Vec<String>,
+        /// Require the consent screen. Consent is not implemented yet (#19), so until then `/authorize`
+        /// refuses the application with `consent_required`.
+        #[arg(long)]
+        require_consent: bool,
+    },
+    /// List the applications, including the built-in `hatid-cli`.
+    List,
+    /// Show one application. Name it by its client ID, as `hatid app list` prints it.
+    Show {
+        /// The client ID.
+        client_id: String,
+    },
+    /// Change the fields you name, and keep the rest. A repeated list flag replaces that whole list.
+    /// The type is fixed. The built-in `hatid-cli` cannot be changed.
+    #[command(group(
+        ArgGroup::new("change")
+            .required(true)
+            .multiple(true)
+            .args(["name", "redirect_uris", "grant_types", "scopes", "skip_consent", "require_consent"])
+    ))]
+    Update {
+        /// The client ID.
+        client_id: String,
+        /// A new display name.
+        #[arg(long)]
+        name: Option<String>,
+        /// A redirect URI. Repeat the flag to replace the whole list.
+        #[arg(long = "redirect", value_name = "URI")]
+        redirect_uris: Vec<String>,
+        /// A grant type. Repeat the flag to replace the whole list.
+        #[arg(long = "grant", value_name = "GRANT")]
+        grant_types: Vec<String>,
+        /// A scope. Repeat the flag to replace the whole list.
+        #[arg(long = "scope", value_name = "SCOPE")]
+        scopes: Vec<String>,
+        /// Skip the consent screen.
+        #[arg(long, conflicts_with = "require_consent")]
+        skip_consent: bool,
+        /// Require the consent screen. Until #19 lands, `/authorize` refuses the application.
+        #[arg(long)]
+        require_consent: bool,
+    },
+    /// Delete an application, with its authorization codes and refresh tokens.
+    Delete {
+        /// The client ID.
+        client_id: String,
+    },
+    /// Replace a confidential application's secret. The new secret is printed once, and the old one
+    /// stops working at once.
+    RotateSecret {
+        /// The client ID.
+        client_id: String,
     },
 }
 
@@ -255,6 +341,54 @@ async fn run(cli: Cli) -> Result<(), Failure> {
                     id,
                 },
         } => commands::user::reset(&ctx, target, username, id).await,
+        Command::App { command } => run_app(&ctx, command).await,
+    }
+}
+
+async fn run_app(ctx: &Context, command: AppCommand) -> Result<(), Failure> {
+    use commands::app;
+    match command {
+        AppCommand::Add {
+            name,
+            client_type,
+            redirect_uris,
+            grant_types,
+            scopes,
+            require_consent,
+        } => {
+            let request = app::new_request(
+                name,
+                client_type,
+                redirect_uris,
+                grant_types,
+                scopes,
+                require_consent,
+            );
+            app::add(ctx, request).await
+        }
+        AppCommand::List => app::list(ctx).await,
+        AppCommand::Show { client_id } => app::show(ctx, &client_id).await,
+        AppCommand::Update {
+            client_id,
+            name,
+            redirect_uris,
+            grant_types,
+            scopes,
+            skip_consent,
+            require_consent,
+        } => {
+            let request = app::update_request(
+                name,
+                redirect_uris,
+                grant_types,
+                scopes,
+                skip_consent,
+                require_consent,
+            );
+            app::update(ctx, &client_id, request).await
+        }
+        AppCommand::Delete { client_id } => app::delete(ctx, &client_id).await,
+        AppCommand::RotateSecret { client_id } => app::rotate_secret(ctx, &client_id).await,
     }
 }
 

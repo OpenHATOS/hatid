@@ -15,7 +15,7 @@ use hatid_server::cli_support::cli_login;
 use hatid_server::test_support::{
     Backend, TestServer, enroll_user_passkey, register_admin_with_passkey,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use time::{Duration as TimeDuration, OffsetDateTime};
 
 /// Creates `dir` owner-only. A plain `create_dir_all` takes the process umask, and the CLI refuses a
@@ -524,7 +524,12 @@ async fn start(backend: Backend) -> Option<TestServer> {
 #[test]
 fn not_logged_in_exits_2() {
     let sandbox = Sandbox::new();
-    let cases: [&[&str]; 3] = [&["whoami"], &["user", "list"], &["user", "add", "carol"]];
+    let cases: [&[&str]; 4] = [
+        &["whoami"],
+        &["user", "list"],
+        &["user", "add", "carol"],
+        &["app", "list"],
+    ];
     for args in cases {
         let output = sandbox.command(args).output().expect("run hatid");
         assert_eq!(output.status.code(), Some(2), "{args:?}");
@@ -1431,4 +1436,796 @@ async fn user_reset_links() {
 #[tokio::test]
 async fn user_reset_links_postgres() {
     user_reset_links_on(Backend::Postgres).await;
+}
+
+// ---- `hatid app` ----
+
+/// The redirect every test application registers. `/authorize` is never followed, so it need not resolve.
+const APP_REDIRECT: &str = "https://app.example.test/callback";
+/// The RFC 7636 appendix B verifier and its S256 challenge.
+const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+const CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+/// The scope the OIDC flows request.
+const FLOW_SCOPE: &str = "openid offline_access";
+
+/// The value after `prefix` on the line of `text` that starts with it.
+fn line_value(text: &str, prefix: &str) -> String {
+    text.lines()
+        .find_map(|line| line.strip_prefix(prefix).map(str::to_owned))
+        .unwrap_or_else(|| panic!("no line starts with {prefix:?} in {text:?}"))
+}
+
+/// A home whose stored sign-in is an administrator's sign-in to `server`.
+async fn admin_sandbox(server: &TestServer, browser: &reqwest::Client) -> (Sandbox, TokenSet) {
+    let tokens = cli_login(server, browser).await;
+    let sandbox = Sandbox::new();
+    sandbox.write_config(server.base.as_str());
+    sandbox
+        .token_store()
+        .save("default", &tokens)
+        .expect("store the sign-in");
+    (sandbox, tokens)
+}
+
+/// Checks that no output stream contains `secret`. A failure names the stream only.
+fn assert_no_app_secret(output: &Output, secret: &str, what: &str) {
+    for (stream, bytes) in [("stdout", &output.stdout), ("stderr", &output.stderr)] {
+        assert!(
+            !String::from_utf8_lossy(bytes).contains(secret),
+            "the {stream} of `{what}` contains a client secret"
+        );
+    }
+}
+
+/// The ID values of a JSON array of clients.
+fn client_ids(list: &Value) -> Vec<String> {
+    list.as_array()
+        .expect("the client list is a JSON array")
+        .iter()
+        .filter_map(|client| client["id"].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// A usage error from clap exits 2 and names the problem on stderr.
+fn assert_usage_error(output: &Output, what: &str) {
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "{what}: {}",
+        stderr_text(output)
+    );
+    assert!(
+        stdout_text(output).is_empty(),
+        "{what} prints nothing to stdout"
+    );
+}
+
+/// A refusal from the server: exit 1, the status named on stderr, and nothing on stdout.
+fn assert_api_refusal(output: &Output, status: u16, what: &str) {
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "{what}: {}",
+        stderr_text(output)
+    );
+    let expected = format!("error: admin API error {status}:");
+    assert!(
+        stderr_text(output).starts_with(&expected),
+        "{what}: {}",
+        stderr_text(output)
+    );
+    assert!(
+        stdout_text(output).is_empty(),
+        "{what} prints nothing to stdout"
+    );
+}
+
+/// The applications the lifecycle test works with: the confidential `Vault` and the public `Notes`.
+struct Apps {
+    vault_id: String,
+    vault_secret: String,
+    notes_id: String,
+}
+
+async fn app_lifecycle_on(backend: Backend) {
+    let Some(server) = start(backend).await else {
+        return;
+    };
+    let (browser, _passkey) = register_admin_with_passkey(&server, "alice").await;
+    let (sandbox, tokens) = admin_sandbox(&server, &browser).await;
+
+    let apps = create_apps(&sandbox, &tokens).await;
+    read_apps(&sandbox, &apps).await;
+    update_apps(&sandbox, &apps).await;
+    let (new_secret, human_secret) = rotate_apps(&sandbox, &apps).await;
+    protect_builtin(&sandbox).await;
+    refuse_invalid_registrations(&sandbox).await;
+    refuse_usage(&sandbox, &apps).await;
+    delete_apps(&sandbox, &apps, &new_secret, &human_secret).await;
+}
+
+/// Registers a confidential `Vault` (the default type) and a public `Notes`. Checks what each prints.
+async fn create_apps(sandbox: &Sandbox, tokens: &TokenSet) -> Apps {
+    let vault = run(sandbox.command(&[
+        "app",
+        "add",
+        "Vault",
+        "--redirect",
+        "https://vault.example.test/callback",
+    ]))
+    .await;
+    assert_eq!(vault.status.code(), Some(0), "{}", stderr_text(&vault));
+    let vault_text = stdout_text(&vault);
+    let vault_id = line_value(&vault_text, "Client ID: ");
+    let vault_secret = line_value(&vault_text, "Client secret: ");
+    assert_eq!(
+        vault_text.matches(&vault_secret).count(),
+        1,
+        "the secret is printed once: {vault_text}"
+    );
+    assert!(vault_text.contains("shown once"), "{vault_text}");
+    assert_no_secrets(&vault, tokens);
+
+    // A public application with explicit lists. Its JSON carries no secret, and skip_consent is true.
+    let notes = run(sandbox.command(&[
+        "--json",
+        "app",
+        "add",
+        "Notes",
+        "--type",
+        "public",
+        "--redirect",
+        APP_REDIRECT,
+        "--redirect",
+        "http://127.0.0.1/callback",
+        "--grant",
+        "authorization_code",
+        "--grant",
+        "refresh_token",
+        "--scope",
+        "openid",
+        "--scope",
+        "offline_access",
+    ]))
+    .await;
+    assert_eq!(notes.status.code(), Some(0), "{}", stderr_text(&notes));
+    let notes_body = stdout_json(&notes);
+    let notes_id = notes_body["client"]["id"]
+        .as_str()
+        .expect("the new client's ID")
+        .to_owned();
+    assert_eq!(notes_body["client"]["client_type"], "public");
+    assert!(notes_body["client_secret"].is_null(), "{notes_body}");
+    assert_eq!(
+        notes_body["client"]["redirect_uris"],
+        json!([APP_REDIRECT, "http://127.0.0.1/callback"])
+    );
+    assert_eq!(
+        notes_body["client"]["grant_types"],
+        json!(["authorization_code", "refresh_token"])
+    );
+    assert_eq!(
+        notes_body["client"]["scopes"],
+        json!(["openid", "offline_access"])
+    );
+    assert_eq!(notes_body["client"]["skip_consent"], true);
+
+    Apps {
+        vault_id,
+        vault_secret,
+        notes_id,
+    }
+}
+
+/// Lists and shows the applications. The JSON and the table carry no secret.
+async fn read_apps(sandbox: &Sandbox, apps: &Apps) {
+    let listed = run(sandbox.command(&["--json", "app", "list"])).await;
+    assert_eq!(listed.status.code(), Some(0), "{}", stderr_text(&listed));
+    let ids = client_ids(&stdout_json(&listed));
+    for expected in [apps.vault_id.as_str(), apps.notes_id.as_str(), "hatid-cli"] {
+        assert!(ids.iter().any(|id| id == expected), "{expected} in {ids:?}");
+    }
+    let listed_text = stdout_text(&listed);
+    assert!(
+        !listed_text.contains(&apps.vault_secret),
+        "no secret in list"
+    );
+    assert!(
+        !listed_text.contains("client_secret") && !listed_text.contains("secret_hash"),
+        "no secret field in list"
+    );
+    let table = run(sandbox.command(&["app", "list"])).await;
+    assert_eq!(table.status.code(), Some(0), "{}", stderr_text(&table));
+    let table_text = stdout_text(&table);
+    for name in ["Vault", "Notes", "hatid-cli"] {
+        assert!(table_text.contains(name), "{table_text}");
+    }
+    assert_no_app_secret(&table, &apps.vault_secret, "app list");
+
+    let shown = run(sandbox.command(&["--json", "app", "show", apps.vault_id.as_str()])).await;
+    assert_eq!(shown.status.code(), Some(0), "{}", stderr_text(&shown));
+    let shown_body = stdout_json(&shown);
+    assert_eq!(shown_body["id"], apps.vault_id.as_str());
+    assert_eq!(shown_body["name"], "Vault");
+    assert_no_app_secret(&shown, &apps.vault_secret, "app show");
+    let shown_text = run(sandbox.command(&["app", "show", apps.vault_id.as_str()])).await;
+    assert_eq!(
+        shown_text.status.code(),
+        Some(0),
+        "{}",
+        stderr_text(&shown_text)
+    );
+    assert!(
+        stdout_text(&shown_text).contains("Name: Vault"),
+        "{}",
+        stdout_text(&shown_text)
+    );
+}
+
+/// Updates merge: only the named fields change, and a repeated list replaces that list. Consent toggles
+/// alone change only the consent setting.
+async fn update_apps(sandbox: &Sandbox, apps: &Apps) {
+    let renamed = run(sandbox.command(&[
+        "--json",
+        "app",
+        "update",
+        apps.vault_id.as_str(),
+        "--name",
+        "Vault Two",
+        "--redirect",
+        "https://vault.example.test/callback",
+        "--redirect",
+        "https://vault.example.test/second",
+    ]))
+    .await;
+    assert_eq!(renamed.status.code(), Some(0), "{}", stderr_text(&renamed));
+    let renamed_body = stdout_json(&renamed);
+    assert_eq!(renamed_body["name"], "Vault Two");
+    assert_eq!(renamed_body["client_type"], "confidential");
+    assert_eq!(
+        renamed_body["redirect_uris"],
+        json!([
+            "https://vault.example.test/callback",
+            "https://vault.example.test/second"
+        ])
+    );
+    assert_eq!(
+        renamed_body["grant_types"],
+        json!(["authorization_code", "refresh_token"]),
+        "an update that names no grant keeps the grants"
+    );
+    assert_eq!(renamed_body["skip_consent"], true);
+
+    let scoped = run(sandbox.command(&[
+        "--json",
+        "app",
+        "update",
+        apps.vault_id.as_str(),
+        "--scope",
+        "openid",
+    ]))
+    .await;
+    assert_eq!(scoped.status.code(), Some(0), "{}", stderr_text(&scoped));
+    let scoped_body = stdout_json(&scoped);
+    assert_eq!(scoped_body["scopes"], json!(["openid"]));
+    assert_eq!(scoped_body["name"], "Vault Two", "the name is kept");
+    assert_eq!(
+        scoped_body["redirect_uris"], renamed_body["redirect_uris"],
+        "the redirects are kept"
+    );
+
+    let consent = run(sandbox.command(&[
+        "--json",
+        "app",
+        "update",
+        apps.vault_id.as_str(),
+        "--require-consent",
+    ]))
+    .await;
+    assert_eq!(consent.status.code(), Some(0), "{}", stderr_text(&consent));
+    assert_eq!(stdout_json(&consent)["skip_consent"], false);
+    let restored = run(sandbox.command(&[
+        "--json",
+        "app",
+        "update",
+        apps.vault_id.as_str(),
+        "--skip-consent",
+    ]))
+    .await;
+    assert_eq!(
+        restored.status.code(),
+        Some(0),
+        "{}",
+        stderr_text(&restored)
+    );
+    assert_eq!(stdout_json(&restored)["skip_consent"], true);
+    assert_no_app_secret(&restored, &apps.vault_secret, "app update");
+}
+
+/// Rotation shows the new secret once, and the old one is gone from every later output. A public application
+/// has no secret to rotate. Returns the JSON secret and the text secret.
+async fn rotate_apps(sandbox: &Sandbox, apps: &Apps) -> (String, String) {
+    let rotated =
+        run(sandbox.command(&["--json", "app", "rotate-secret", apps.vault_id.as_str()])).await;
+    assert_eq!(rotated.status.code(), Some(0), "{}", stderr_text(&rotated));
+    let rotated_body = stdout_json(&rotated);
+    let new_secret = rotated_body["client_secret"]
+        .as_str()
+        .expect("a rotation returns the new secret")
+        .to_owned();
+    assert_ne!(new_secret, apps.vault_secret);
+    assert_eq!(rotated_body["client"]["id"], apps.vault_id.as_str());
+    assert!(
+        rotated_body["client"].get("client_secret").is_none(),
+        "the client object carries no secret"
+    );
+    let after = run(sandbox.command(&["app", "list"])).await;
+    assert_no_app_secret(&after, &apps.vault_secret, "app list after rotation");
+    assert_no_app_secret(&after, &new_secret, "app list after rotation");
+
+    let human_rotated =
+        run(sandbox.command(&["app", "rotate-secret", apps.vault_id.as_str()])).await;
+    assert_eq!(
+        human_rotated.status.code(),
+        Some(0),
+        "{}",
+        stderr_text(&human_rotated)
+    );
+    let human_secret = line_value(&stdout_text(&human_rotated), "Client secret: ");
+    assert_eq!(
+        stdout_text(&human_rotated).matches(&human_secret).count(),
+        1,
+        "the human rotation prints its secret once"
+    );
+
+    let public_rotate =
+        run(sandbox.command(&["app", "rotate-secret", apps.notes_id.as_str()])).await;
+    assert_api_refusal(&public_rotate, 409, "rotating a public application");
+    (new_secret, human_secret)
+}
+
+/// The built-in client is shown, and every mutation of it is refused without a change.
+async fn protect_builtin(sandbox: &Sandbox) {
+    let before = run(sandbox.command(&["--json", "app", "show", "hatid-cli"])).await;
+    assert_eq!(before.status.code(), Some(0), "{}", stderr_text(&before));
+    let before_body = stdout_json(&before);
+    let update = run(sandbox.command(&["app", "update", "hatid-cli", "--name", "Renamed"])).await;
+    assert_api_refusal(&update, 409, "updating the built-in client");
+    let rotate = run(sandbox.command(&["app", "rotate-secret", "hatid-cli"])).await;
+    assert_api_refusal(&rotate, 409, "rotating the built-in client");
+    let delete = run(sandbox.command(&["app", "delete", "hatid-cli"])).await;
+    assert_api_refusal(&delete, 409, "deleting the built-in client");
+    let after = run(sandbox.command(&["--json", "app", "show", "hatid-cli"])).await;
+    assert_eq!(
+        stdout_json(&after),
+        before_body,
+        "the built-in client is unchanged"
+    );
+}
+
+/// Invalid registrations are refused with 422 and create nothing. Explicit admin scope is accepted when
+/// named, and `--require-consent` is stored and explained.
+async fn refuse_invalid_registrations(sandbox: &Sandbox) {
+    let bad_redirect =
+        run(sandbox.command(&["app", "add", "Bad", "--redirect", "http://example.test/cb"])).await;
+    assert_api_refusal(&bad_redirect, 422, "a non-loopback cleartext redirect");
+    let bad_grant = run(sandbox.command(&[
+        "app",
+        "add",
+        "Bad",
+        "--redirect",
+        APP_REDIRECT,
+        "--grant",
+        "implicit",
+    ]))
+    .await;
+    assert_api_refusal(&bad_grant, 422, "an unsupported grant");
+    let bad_scope = run(sandbox.command(&[
+        "app",
+        "add",
+        "Bad",
+        "--redirect",
+        APP_REDIRECT,
+        "--scope",
+        "bogus",
+    ]))
+    .await;
+    assert_api_refusal(&bad_scope, 422, "an unknown scope");
+    let still_listed = run(sandbox.command(&["--json", "app", "list"])).await;
+    assert_eq!(stdout_json(&still_listed).as_array().map(Vec::len), Some(3));
+
+    let ops = run(sandbox.command(&[
+        "--json",
+        "app",
+        "add",
+        "Ops",
+        "--redirect",
+        APP_REDIRECT,
+        "--scope",
+        "openid",
+        "--scope",
+        "hatid:admin",
+    ]))
+    .await;
+    assert_eq!(ops.status.code(), Some(0), "{}", stderr_text(&ops));
+    assert!(
+        stdout_json(&ops)["client"]["scopes"]
+            .as_array()
+            .expect("scopes")
+            .iter()
+            .any(|scope| scope == "hatid:admin"),
+        "{}",
+        stdout_text(&ops)
+    );
+
+    let strict = run(sandbox.command(&[
+        "app",
+        "add",
+        "Strict",
+        "--redirect",
+        APP_REDIRECT,
+        "--require-consent",
+    ]))
+    .await;
+    assert_eq!(strict.status.code(), Some(0), "{}", stderr_text(&strict));
+    assert!(
+        stdout_text(&strict).contains("#19"),
+        "{}",
+        stdout_text(&strict)
+    );
+}
+
+/// Usage errors are caught before any request: exit 2.
+async fn refuse_usage(sandbox: &Sandbox, apps: &Apps) {
+    assert_usage_error(
+        &run(sandbox.command(&["app", "add", "NoRedirect"])).await,
+        "add without a redirect",
+    );
+    assert_usage_error(
+        &run(sandbox.command(&[
+            "app",
+            "add",
+            "BadType",
+            "--redirect",
+            APP_REDIRECT,
+            "--type",
+            "bogus",
+        ]))
+        .await,
+        "an unknown type",
+    );
+    assert_usage_error(
+        &run(sandbox.command(&["app", "update", apps.vault_id.as_str()])).await,
+        "an update that names no field",
+    );
+    assert_usage_error(
+        &run(sandbox.command(&["app", "show"])).await,
+        "show without an ID",
+    );
+}
+
+/// Delete: a public application is removed, and a second delete or a show reports 404. The final list keeps
+/// the confidential application and carries neither secret.
+async fn delete_apps(sandbox: &Sandbox, apps: &Apps, new_secret: &str, human_secret: &str) {
+    let temp = run(sandbox.command(&[
+        "app",
+        "add",
+        "Temp",
+        "--type",
+        "public",
+        "--redirect",
+        APP_REDIRECT,
+    ]))
+    .await;
+    assert_eq!(temp.status.code(), Some(0), "{}", stderr_text(&temp));
+    assert!(
+        !stdout_text(&temp).contains("Client secret:"),
+        "a public application prints no secret: {}",
+        stdout_text(&temp)
+    );
+    let temp_id = line_value(&stdout_text(&temp), "Client ID: ");
+    let deleted = run(sandbox.command(&["app", "delete", temp_id.as_str()])).await;
+    assert_eq!(deleted.status.code(), Some(0), "{}", stderr_text(&deleted));
+    assert_api_refusal(
+        &run(sandbox.command(&["app", "show", temp_id.as_str()])).await,
+        404,
+        "showing a deleted application",
+    );
+    assert_api_refusal(
+        &run(sandbox.command(&["app", "delete", temp_id.as_str()])).await,
+        404,
+        "deleting twice",
+    );
+    let deleted_json =
+        run(sandbox.command(&["--json", "app", "delete", apps.notes_id.as_str()])).await;
+    assert_eq!(
+        deleted_json.status.code(),
+        Some(0),
+        "{}",
+        stderr_text(&deleted_json)
+    );
+    assert_eq!(
+        stdout_json(&deleted_json),
+        json!({"id": apps.notes_id, "deleted": true})
+    );
+    let final_list = run(sandbox.command(&["--json", "app", "list"])).await;
+    let final_ids = client_ids(&stdout_json(&final_list));
+    assert!(
+        !final_ids.contains(&apps.notes_id) && !final_ids.contains(&temp_id),
+        "{final_ids:?}"
+    );
+    assert!(final_ids.contains(&apps.vault_id), "{final_ids:?}");
+    assert_no_app_secret(&final_list, new_secret, "app list after delete");
+    assert_no_app_secret(&final_list, human_secret, "app list after delete");
+}
+
+#[tokio::test]
+async fn app_lifecycle() {
+    app_lifecycle_on(Backend::Sqlite).await;
+}
+
+#[tokio::test]
+async fn app_lifecycle_postgres() {
+    app_lifecycle_on(Backend::Postgres).await;
+}
+
+/// Authorizes `client_id` as the signed-in `browser` and returns the code the redirect carries, if any.
+async fn code_for(
+    server: &TestServer,
+    browser: &reqwest::Client,
+    client_id: &str,
+    redirect: &str,
+    scope: &str,
+) -> Option<String> {
+    let mut url = server.base.join("authorize").expect("the authorize path");
+    url.query_pairs_mut().extend_pairs([
+        ("response_type", "code"),
+        ("client_id", client_id),
+        ("redirect_uri", redirect),
+        ("scope", scope),
+        ("state", "xyz"),
+        ("code_challenge", CHALLENGE),
+        ("code_challenge_method", "S256"),
+    ]);
+    let response = browser.get(url).send().await.expect("send /authorize");
+    if response.status() != reqwest::StatusCode::FOUND {
+        return None;
+    }
+    let location = response
+        .headers()
+        .get("location")?
+        .to_str()
+        .ok()?
+        .to_owned();
+    let target = url::Url::parse(&location).ok()?;
+    if !target.as_str().starts_with(redirect) {
+        return None;
+    }
+    target
+        .query_pairs()
+        .find_map(|(key, value)| (key == "code").then(|| value.into_owned()))
+}
+
+/// Posts a form to `/token`. `basic` is the `Authorization` value, for a confidential client.
+async fn token_at(
+    server: &TestServer,
+    basic: Option<String>,
+    pairs: &[(&str, &str)],
+) -> (reqwest::StatusCode, Value) {
+    let body = url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(pairs)
+        .finish();
+    let mut request = reqwest::Client::new()
+        .post(server.base.join("token").expect("the token path"))
+        .header(
+            reqwest::header::CONTENT_TYPE,
+            "application/x-www-form-urlencoded",
+        )
+        .body(body);
+    if let Some(value) = basic {
+        request = request.header(reqwest::header::AUTHORIZATION, value);
+    }
+    let response = request.send().await.expect("send /token");
+    let status = response.status();
+    let body = response.json::<Value>().await.unwrap_or(Value::Null);
+    (status, body)
+}
+
+fn basic_for(client_id: &str, secret: &str) -> String {
+    use base64::Engine as _;
+    format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode(format!("{client_id}:{secret}"))
+    )
+}
+
+async fn app_clients_authorize_on(backend: Backend) {
+    let Some(server) = start(backend).await else {
+        return;
+    };
+    let (browser, _passkey) = register_admin_with_passkey(&server, "alice").await;
+    let (sandbox, _tokens) = admin_sandbox(&server, &browser).await;
+
+    public_client_flow(&server, &browser, &sandbox).await;
+    confidential_client_flow(&server, &browser, &sandbox).await;
+
+    // A client that requires consent gets no code until interactive consent exists (#19).
+    let strict = run(sandbox.command(&[
+        "--json",
+        "app",
+        "add",
+        "Strict",
+        "--redirect",
+        APP_REDIRECT,
+        "--require-consent",
+    ]))
+    .await;
+    assert_eq!(strict.status.code(), Some(0), "{}", stderr_text(&strict));
+    let strict_id = stdout_json(&strict)["client"]["id"]
+        .as_str()
+        .expect("the strict client's ID")
+        .to_owned();
+    assert!(
+        code_for(&server, &browser, &strict_id, APP_REDIRECT, FLOW_SCOPE)
+            .await
+            .is_none(),
+        "a client that requires consent gets no code before #19"
+    );
+}
+
+/// A public application, made by the CLI, completes code, PKCE, and refresh through `/authorize` and
+/// `/token`. An unregistered redirect gets no code.
+async fn public_client_flow(server: &TestServer, browser: &reqwest::Client, sandbox: &Sandbox) {
+    let notes = run(sandbox.command(&[
+        "--json",
+        "app",
+        "add",
+        "Notes",
+        "--type",
+        "public",
+        "--redirect",
+        APP_REDIRECT,
+        "--scope",
+        "openid",
+        "--scope",
+        "offline_access",
+    ]))
+    .await;
+    assert_eq!(notes.status.code(), Some(0), "{}", stderr_text(&notes));
+    let notes_id = stdout_json(&notes)["client"]["id"]
+        .as_str()
+        .expect("the public client's ID")
+        .to_owned();
+    let code = code_for(server, browser, &notes_id, APP_REDIRECT, FLOW_SCOPE)
+        .await
+        .expect("the CLI-made public client gets a code");
+    let (status, issued) = token_at(
+        server,
+        None,
+        &[
+            ("grant_type", "authorization_code"),
+            ("code", code.as_str()),
+            ("redirect_uri", APP_REDIRECT),
+            ("code_verifier", VERIFIER),
+            ("client_id", notes_id.as_str()),
+        ],
+    )
+    .await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{issued}");
+    assert!(issued["access_token"].is_string());
+    let refresh_token = issued["refresh_token"]
+        .as_str()
+        .expect("offline_access grants a refresh token")
+        .to_owned();
+    let (status, renewed) = token_at(
+        server,
+        None,
+        &[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh_token.as_str()),
+            ("client_id", notes_id.as_str()),
+        ],
+    )
+    .await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{renewed}");
+
+    assert!(
+        code_for(
+            server,
+            browser,
+            &notes_id,
+            "https://evil.example.test/cb",
+            FLOW_SCOPE
+        )
+        .await
+        .is_none(),
+        "an unregistered redirect is never given a code"
+    );
+}
+
+/// A confidential application: its secret authenticates the code, and a rotation refuses the old one.
+async fn confidential_client_flow(
+    server: &TestServer,
+    browser: &reqwest::Client,
+    sandbox: &Sandbox,
+) {
+    let vault = run(sandbox.command(&[
+        "app",
+        "add",
+        "Vault",
+        "--redirect",
+        APP_REDIRECT,
+        "--scope",
+        "openid",
+        "--scope",
+        "offline_access",
+    ]))
+    .await;
+    assert_eq!(vault.status.code(), Some(0), "{}", stderr_text(&vault));
+    let vault_text = stdout_text(&vault);
+    let vault_id = line_value(&vault_text, "Client ID: ");
+    let old_secret = line_value(&vault_text, "Client secret: ");
+
+    let code = code_for(server, browser, &vault_id, APP_REDIRECT, FLOW_SCOPE)
+        .await
+        .expect("the confidential client gets a code");
+    let (status, issued) = token_at(
+        server,
+        Some(basic_for(&vault_id, &old_secret)),
+        &[
+            ("grant_type", "authorization_code"),
+            ("code", code.as_str()),
+            ("redirect_uri", APP_REDIRECT),
+            ("code_verifier", VERIFIER),
+        ],
+    )
+    .await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{issued}");
+
+    let rotated =
+        run(sandbox.command(&["--json", "app", "rotate-secret", vault_id.as_str()])).await;
+    assert_eq!(rotated.status.code(), Some(0), "{}", stderr_text(&rotated));
+    let new_secret = stdout_json(&rotated)["client_secret"]
+        .as_str()
+        .expect("the new secret")
+        .to_owned();
+
+    let held = code_for(server, browser, &vault_id, APP_REDIRECT, FLOW_SCOPE)
+        .await
+        .expect("a fresh code after rotation");
+    let (status, refused) = token_at(
+        server,
+        Some(basic_for(&vault_id, &old_secret)),
+        &[
+            ("grant_type", "authorization_code"),
+            ("code", held.as_str()),
+            ("redirect_uri", APP_REDIRECT),
+            ("code_verifier", VERIFIER),
+        ],
+    )
+    .await;
+    assert_eq!(status, reqwest::StatusCode::UNAUTHORIZED, "{refused}");
+    assert_eq!(refused["error"], "invalid_client", "{refused}");
+    let (status, issued) = token_at(
+        server,
+        Some(basic_for(&vault_id, &new_secret)),
+        &[
+            ("grant_type", "authorization_code"),
+            ("code", held.as_str()),
+            ("redirect_uri", APP_REDIRECT),
+            ("code_verifier", VERIFIER),
+        ],
+    )
+    .await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{issued}");
+}
+
+#[tokio::test]
+async fn app_clients_authorize() {
+    app_clients_authorize_on(Backend::Sqlite).await;
+}
+
+#[tokio::test]
+async fn app_clients_authorize_postgres() {
+    app_clients_authorize_on(Backend::Postgres).await;
 }
