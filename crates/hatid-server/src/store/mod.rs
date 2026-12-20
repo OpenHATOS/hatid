@@ -663,137 +663,79 @@ pub trait Store: Send + Sync {
 
     /// Applies `patch` to the user's details, and appends `audit` if anything changed, in one transaction.
     /// Nothing is written for a refused patch. A verified address needs an address.
-    #[expect(
-        unused_variables,
-        reason = "the PostgreSQL store implements this; the trait default only panics"
-    )]
     async fn update_user_audited(
         &self,
         tenant: &TenantId,
         user: &UserId,
         patch: UserPatch,
         audit: AuditEvent,
-    ) -> Result<UserWrite, StoreError> {
-        unimplemented!("issue #15: lifecycle store operation")
-    }
+    ) -> Result<UserWrite, StoreError>;
     /// Enables or disables a user, with `audit`, in one transaction. Disabling ends every live credential
     /// of the user at once: sessions are deleted; unused authorization codes, live refresh tokens, and
     /// unspent enrollment and reset links are spent or revoked; user-bound ceremonies are deleted; the
     /// access generation is bumped. Passkeys and group memberships are kept. Enabling restores sign-in,
     /// restores no ended credential, and ends any live row a disabled user still holds, so nothing that
     /// was ended can be used again. Disabling the last usable administrator is refused.
-    #[expect(
-        unused_variables,
-        reason = "the PostgreSQL store implements this; the trait default only panics"
-    )]
     async fn set_user_enabled_audited(
         &self,
         tenant: &TenantId,
         user: &UserId,
         enabled: bool,
         audit: AuditEvent,
-    ) -> Result<UserState, StoreError> {
-        unimplemented!("issue #15: lifecycle store operation")
-    }
+    ) -> Result<UserState, StoreError>;
     /// Deletes a user and every row that depends on it, with `audit`, in one transaction: passkeys, sessions,
     /// authorization codes, refresh tokens, external identities, enrollment and reset links, user-bound
     /// ceremonies, and group memberships. The principal row stays as a tombstone so that audit events
     /// naming the user keep their actor. Deleting the last usable administrator is refused.
-    #[expect(
-        unused_variables,
-        reason = "the PostgreSQL store implements this; the trait default only panics"
-    )]
     async fn delete_user_audited(
         &self,
         tenant: &TenantId,
         user: &UserId,
         audit: AuditEvent,
-    ) -> Result<UserDelete, StoreError> {
-        unimplemented!("issue #15: lifecycle store operation")
-    }
+    ) -> Result<UserDelete, StoreError>;
 
     /// Creates a group with `id` and `name`, with `audit`, in one transaction. A name already in use is
     /// [`GroupWrite::NameTaken`]; the reserved administrators group name is [`GroupWrite::Reserved`].
-    #[expect(
-        unused_variables,
-        reason = "the PostgreSQL store implements this; the trait default only panics"
-    )]
     async fn create_group_audited(
         &self,
         tenant: &TenantId,
         id: GroupId,
         name: &str,
         audit: AuditEvent,
-    ) -> Result<GroupWrite, StoreError> {
-        unimplemented!("issue #15: lifecycle store operation")
-    }
+    ) -> Result<GroupWrite, StoreError>;
     /// Renames a group, with `audit`, in one transaction. The built-in administrators group can be neither
     /// renamed nor renamed to.
-    #[expect(
-        unused_variables,
-        reason = "the PostgreSQL store implements this; the trait default only panics"
-    )]
     async fn rename_group_audited(
         &self,
         tenant: &TenantId,
         group: &GroupId,
         name: &str,
         audit: AuditEvent,
-    ) -> Result<GroupWrite, StoreError> {
-        unimplemented!("issue #15: lifecycle store operation")
-    }
+    ) -> Result<GroupWrite, StoreError>;
     /// Deletes a group and its memberships, with `audit`, in one transaction. The users are kept.
-    #[expect(
-        unused_variables,
-        reason = "the PostgreSQL store implements this; the trait default only panics"
-    )]
     async fn delete_group_audited(
         &self,
         tenant: &TenantId,
         group: &GroupId,
         audit: AuditEvent,
-    ) -> Result<GroupDelete, StoreError> {
-        unimplemented!("issue #15: lifecycle store operation")
-    }
+    ) -> Result<GroupDelete, StoreError>;
     /// Returns the group with this ID in this tenant.
-    #[expect(
-        unused_variables,
-        reason = "the PostgreSQL store implements this; the trait default only panics"
-    )]
     async fn get_group(
         &self,
         tenant: &TenantId,
         group: &GroupId,
-    ) -> Result<Option<GroupRow>, StoreError> {
-        unimplemented!("issue #15: lifecycle store operation")
-    }
+    ) -> Result<Option<GroupRow>, StoreError>;
     /// Lists the tenant's groups, ordered by name.
-    #[expect(
-        unused_variables,
-        reason = "the PostgreSQL store implements this; the trait default only panics"
-    )]
-    async fn list_groups(&self, tenant: &TenantId) -> Result<Vec<GroupRow>, StoreError> {
-        unimplemented!("issue #15: lifecycle store operation")
-    }
+    async fn list_groups(&self, tenant: &TenantId) -> Result<Vec<GroupRow>, StoreError>;
     /// Lists the members of a group, ordered by username. An unknown group has no members.
-    #[expect(
-        unused_variables,
-        reason = "the PostgreSQL store implements this; the trait default only panics"
-    )]
     async fn group_members(
         &self,
         tenant: &TenantId,
         group: &GroupId,
-    ) -> Result<Vec<UserRow>, StoreError> {
-        unimplemented!("issue #15: lifecycle store operation")
-    }
+    ) -> Result<Vec<UserRow>, StoreError>;
     /// Adds the user to the group, or removes the user from it, with `audit`, in one transaction. Adding a
     /// member twice or removing a non-member changes nothing and writes no event. Removing the last usable
     /// administrator from the administrators group is refused.
-    #[expect(
-        unused_variables,
-        reason = "the PostgreSQL store implements this; the trait default only panics"
-    )]
     async fn set_membership_audited(
         &self,
         tenant: &TenantId,
@@ -801,9 +743,7 @@ pub trait Store: Send + Sync {
         user: &UserId,
         present: bool,
         audit: AuditEvent,
-    ) -> Result<Membership, StoreError> {
-        unimplemented!("issue #15: lifecycle store operation")
-    }
+    ) -> Result<Membership, StoreError>;
 
     /// Inserts a client, or replaces the client with the same ID in this tenant.
     async fn upsert_client(&self, tenant: &TenantId, client: ClientRow) -> Result<(), StoreError>;
@@ -860,7 +800,7 @@ pub trait Store: Send + Sync {
 
     /// Stores a newly registered passkey. Refused for a disabled or missing user, as
     /// [`Store::create_session`] is, so a disabled account gains no credential. The SQLite store enforces
-    /// this; the PostgreSQL store does not yet.
+    /// this; the PostgreSQL store does the same under the user's lock.
     async fn add_passkey(&self, tenant: &TenantId, passkey: PasskeyRow) -> Result<(), StoreError>;
     /// Lists one user's passkeys, ordered by registration time.
     async fn passkeys_for_user(
@@ -901,8 +841,7 @@ pub trait Store: Send + Sync {
 
     /// Stores a new session. A disabled user gets no session: the write fails with
     /// [`StoreError::Conflict`] carrying [`USER_DISABLED`], and a missing user fails with
-    /// [`StoreError::NotFound`]. Nothing is stored in either case. The SQLite store enforces this; the
-    /// PostgreSQL store does not yet (issue #15, PostgreSQL checkpoint).
+    /// [`StoreError::NotFound`]. Nothing is stored in either case. Both stores enforce this under the user's lock.
     async fn create_session(&self, session: SessionRow) -> Result<(), StoreError>;
     /// Starts a session for a passkey sign-in, in one transaction under the user's lock. The row
     /// `verified.id` must still belong to the session's user and must still hold exactly
@@ -973,7 +912,7 @@ pub trait Store: Send + Sync {
     ) -> Result<Option<UserRow>, StoreError>;
 
     /// Stores a new authorization code. Refused for a disabled or missing user, as [`Store::create_session`]
-    /// is. The SQLite store enforces this; the PostgreSQL store does not yet.
+    /// is. Both stores enforce this under the user's lock.
     async fn create_auth_code(&self, code: AuthCodeRow) -> Result<(), StoreError>;
     /// Stores a new authorization code only if `session` is still a live session of the code's user. The user
     /// is locked first, then the code's client under its row lock, and the session is checked after both
@@ -996,7 +935,7 @@ pub trait Store: Send + Sync {
     ) -> Result<Option<AuthCodeRow>, StoreError>;
 
     /// Stores a new refresh token. Refused for a disabled or missing user, as [`Store::create_session`]
-    /// is. The SQLite store enforces this; the PostgreSQL store does not yet.
+    /// is. Both stores enforce this under the user's lock.
     async fn create_refresh_token(&self, token: RefreshTokenRow) -> Result<(), StoreError>;
     /// Revokes the refresh token (rotation) and returns it. Returns `None` if it is missing,
     /// revoked or expired. It is not a rotation with a successor, so it leaves the family alone.

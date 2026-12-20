@@ -9113,6 +9113,20 @@ async fn disabled_user_refresh_token_cannot_rotate_replay_or_be_consumed(store: 
         .create_refresh_token(refresh_token(&tenant, &alice, "refresh-old"))
         .await
         .expect("refresh token");
+    // Rotate once, so "refresh-old" is rotated away and "refresh-new" is current. The disable ends the family's
+    // current token, and a replay of the rotated-away token is then the only path that could still write.
+    let origin = stored_refresh(&store, &tenant, "refresh-old").await;
+    let rotated = store
+        .rotate_refresh_token(
+            &tenant,
+            &hash_secret("refresh-old"),
+            refresh_check("hatid-cli"),
+            Some(continuation(&origin, "refresh-new")),
+            issued_audit(&alice),
+        )
+        .await
+        .expect("rotate before the disable");
+    assert!(rotated.is_some(), "the token rotates before the disable");
     disable_user(&store, &tenant, &root, &alice).await;
     let before = audit_actions(&store, &tenant).await;
     let token = hash_secret("refresh-old");
@@ -9145,6 +9159,21 @@ async fn disabled_user_refresh_token_cannot_rotate_replay_or_be_consumed(store: 
     assert!(
         rotated.is_none(),
         "a disabled user's refresh token does not rotate"
+    );
+    let successor = hash_secret("refresh-new");
+    assert!(
+        store
+            .rotate_refresh_token(
+                &tenant,
+                &successor,
+                refresh_check("hatid-cli"),
+                None,
+                issued_audit(&alice),
+            )
+            .await
+            .expect("rotate the successor")
+            .is_none(),
+        "a disabled user's current refresh token does not rotate"
     );
     assert!(
         !store
