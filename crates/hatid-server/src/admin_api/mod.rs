@@ -9,6 +9,7 @@
 //! 500, so its cause never reaches the client.
 
 pub mod auth;
+pub mod client_validation;
 pub mod users;
 
 use std::fmt::Display;

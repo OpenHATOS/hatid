@@ -1946,6 +1946,192 @@ async fn rotated_replay_revokes_the_family(store: DynStore) {
     );
 }
 
+/// Whether the store has audited a `token.reuse_detected` event for `tenant`.
+async fn replay_logged(store: &DynStore, tenant: &TenantId) -> bool {
+    audit_actions(store, tenant)
+        .await
+        .iter()
+        .any(|action| action == "token.reuse_detected")
+}
+
+/// Whether `raw` is still a current refresh token of `tenant`.
+async fn token_is_current(store: &DynStore, tenant: &TenantId, raw: &str) -> bool {
+    store
+        .peek_refresh_token(tenant, &hash_secret(raw))
+        .await
+        .expect("peek")
+        .is_some()
+}
+
+/// A client with one refresh chain: `chain-r1` was rotated to `chain-r2`, and then the client's secret was
+/// rotated to `new-r`. Returns the tenant and the administrator who made the changes.
+async fn chain_with_rotated_secret(store: &DynStore) -> (TenantId, UserId) {
+    let tenant = new_tenant(store, "default").await;
+    let admin = new_user_in(store, &tenant.id, "admin").await;
+    let alice = new_user_in(store, &tenant.id, "alice").await;
+    store
+        .create_client_audited(
+            &tenant.id,
+            confidential_client("app-r", "old-r"),
+            client_audit(&admin.id, "client.create", "app-r"),
+        )
+        .await
+        .expect("register");
+    store
+        .create_refresh_token(client_refresh(
+            &tenant.id,
+            &alice.id,
+            "app-r",
+            "chain-r1",
+            "openid offline_access",
+        ))
+        .await
+        .expect("refresh token");
+    let origin = stored_refresh(store, &tenant.id, "chain-r1").await;
+    let old = hash_secret("old-r");
+    store
+        .rotate_refresh_token(
+            &tenant.id,
+            &hash_secret("chain-r1"),
+            ClientCheck {
+                client_id: "app-r",
+                grant: "refresh_token",
+                secret_hash: Some(old.as_str()),
+            },
+            Some(continuation(&origin, "chain-r2")),
+            issued_audit(&alice.id),
+        )
+        .await
+        .expect("rotate")
+        .expect("the current token rotates");
+    let new = hash_secret("new-r");
+    store
+        .rotate_client_secret_audited(
+            &tenant.id,
+            "app-r",
+            &new,
+            client_audit(&admin.id, "client.secret.rotate", "app-r"),
+        )
+        .await
+        .expect("rotate the secret");
+    (tenant.id, admin.id)
+}
+
+/// A replay under a rotated-away secret revokes nothing: the family stays current and no refusal is audited.
+async fn replay_with_a_stale_secret_revokes_nothing(store: DynStore) {
+    let (tenant, _) = chain_with_rotated_secret(&store).await;
+    let old = hash_secret("old-r");
+    let rotated_secret = store
+        .replay_refresh_token(
+            &tenant,
+            &hash_secret("chain-r1"),
+            ClientCheck {
+                client_id: "app-r",
+                grant: "refresh_token",
+                secret_hash: Some(old.as_str()),
+            },
+        )
+        .await
+        .expect("a stale secret is not a database error");
+    assert!(!rotated_secret, "a rotated-away secret revokes nothing");
+    assert!(token_is_current(&store, &tenant, "chain-r2").await);
+}
+
+/// A replay by a client that lost the refresh grant, or by a client ID that names no client, revokes nothing. The
+/// same replay with the current binding then revokes the family, so the refusals come from the binding.
+async fn replay_with_a_lost_grant_or_unknown_client_revokes_nothing(store: DynStore) {
+    let (tenant, admin) = chain_with_rotated_secret(&store).await;
+    let new = hash_secret("new-r");
+    let original = store
+        .get_client(&tenant, "app-r")
+        .await
+        .expect("read the client")
+        .expect("the client is registered")
+        .grant_types_json;
+    store
+        .update_client_audited(
+            &tenant,
+            "app-r",
+            ClientPatch {
+                grant_types_json: Some(json!(["authorization_code"]).to_string()),
+                ..ClientPatch::default()
+            },
+            client_audit(&admin, "client.update", "app-r"),
+        )
+        .await
+        .expect("drop the refresh grant");
+    let lost_grant = store
+        .replay_refresh_token(
+            &tenant,
+            &hash_secret("chain-r1"),
+            ClientCheck {
+                client_id: "app-r",
+                grant: "refresh_token",
+                secret_hash: Some(new.as_str()),
+            },
+        )
+        .await
+        .expect("a lost grant is not a database error");
+    assert!(
+        !lost_grant,
+        "a client that lost the refresh grant revokes nothing"
+    );
+    assert!(token_is_current(&store, &tenant, "chain-r2").await);
+    assert!(
+        !replay_logged(&store, &tenant).await,
+        "no refusal is audited as a replay"
+    );
+
+    let unknown_client = store
+        .replay_refresh_token(
+            &tenant,
+            &hash_secret("chain-r1"),
+            ClientCheck {
+                client_id: "app-missing",
+                grant: "refresh_token",
+                secret_hash: None,
+            },
+        )
+        .await
+        .expect("an unknown client is not a database error");
+    assert!(!unknown_client, "an unknown client revokes nothing");
+    assert!(token_is_current(&store, &tenant, "chain-r2").await);
+
+    store
+        .update_client_audited(
+            &tenant,
+            "app-r",
+            ClientPatch {
+                grant_types_json: Some(original),
+                ..ClientPatch::default()
+            },
+            client_audit(&admin, "client.update", "app-r"),
+        )
+        .await
+        .expect("restore the refresh grant");
+    let revoked = store
+        .replay_refresh_token(
+            &tenant,
+            &hash_secret("chain-r1"),
+            ClientCheck {
+                client_id: "app-r",
+                grant: "refresh_token",
+                secret_hash: Some(new.as_str()),
+            },
+        )
+        .await
+        .expect("replay with the current binding");
+    assert!(
+        revoked,
+        "with the current binding the replay revokes the family"
+    );
+    assert!(!token_is_current(&store, &tenant, "chain-r2").await);
+    assert!(
+        replay_logged(&store, &tenant).await,
+        "the replay is audited"
+    );
+}
+
 /// A replay revokes only the family it belongs to. The same family name under another client, another
 /// user or another tenant is not touched, and a wrong client's replay changes nothing.
 async fn replay_is_scoped_to_the_token_family(store: DynStore) {
@@ -6362,6 +6548,8 @@ macro_rules! contract_cases {
             rotation_replay_has_one_winner,
             rotation_successor_must_continue_the_token,
             rotated_replay_revokes_the_family,
+            replay_with_a_stale_secret_revokes_nothing,
+            replay_with_a_lost_grant_or_unknown_client_revokes_nothing,
             replay_is_scoped_to_the_token_family,
             replay_of_unrotated_or_expired_token_changes_nothing,
             reset_issuance_is_refused_for_unknown_and_unenrolled_users,

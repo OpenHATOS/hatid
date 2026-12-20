@@ -33,7 +33,7 @@ const ID_TOKEN_TTL: Duration = Duration::minutes(10);
 const REFRESH_TOKEN_TTL: Duration = Duration::days(30);
 
 /// Scopes the discovery document advertises.
-const SCOPES_SUPPORTED: [&str; 6] = [
+pub(crate) const SCOPES_SUPPORTED: [&str; 6] = [
     "openid",
     "profile",
     "email",
