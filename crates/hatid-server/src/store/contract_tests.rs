@@ -2056,24 +2056,29 @@ async fn replay_of_unrotated_or_expired_token_changes_nothing(store: DynStore) {
         "the successor of a manual revocation stays current"
     );
 
+    // e1 gets a short life with room to spare for a real rotation. The rotation goes through the
+    // rotation path, so e1 carries `rotated_at` when it expires. The replay below therefore fails
+    // only on the expiry check. A manual revocation would fail on the "never rotated" check instead.
     store
         .create_refresh_token(RefreshTokenRow {
-            expires_at: now() + Duration::seconds(1),
+            expires_at: now() + Duration::seconds(3),
             ..refresh_token(&tenant.id, &user.id, "e1")
         })
         .await
         .expect("create e1 with a short life");
     let e1 = stored_refresh(&store, &tenant.id, "e1").await;
-    store
-        .create_refresh_token(continuation(&e1, "e2"))
-        .await
-        .expect("create e2 in the same family");
-    store
-        .consume_refresh_token(&tenant.id, &hash_secret("e1"))
-        .await
-        .expect("rotate e1 away by hand")
-        .expect("e1 was current");
-    tokio::time::sleep(std::time::Duration::from_millis(1_200)).await;
+    // The rotation must succeed before e1 expires. The store refuses to rotate an expired token,
+    // so this expect fails loudly if the machine is too slow for the margin.
+    rotate_to(&store, &tenant.id, &user.id, "e1", "e2").await;
+    // Wait until e1's expiry has passed on the clock the store reads. The loop normally ends at the
+    // expiry. The timeout stops a backwards wall-clock jump from hanging the test.
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while now() <= e1.expires_at {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("e1 passed its expiry within 10 seconds");
     let expired = store
         .replay_refresh_token(&tenant.id, &hash_secret("e1"), "hatid-cli")
         .await
