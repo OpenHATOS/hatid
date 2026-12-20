@@ -80,6 +80,83 @@ hatid issues access tokens and ID tokens that it does not check against the data
 - An access token or ID token minted before the reset still verifies for up to 10 minutes. The user info endpoint reads the user's account, not the passkeys, so such a token still returns the profile until it expires.
 - An administrator's token minted before a reset still reaches the admin API until it expires, since the admin API checks the user and the `hatid-admins` membership, not the passkeys. Revoking such tokens before they expire is tracked in issue #16.
 
+## Showing, changing, disabling and deleting users
+
+An administrator reads and changes an account with `hatid user`. Each command names the user the same way `enroll` does: a username or user ID as a positional argument, or with `--username <name>` or `--id <user ID>`. A positional argument that is one user's username and another user's ID is refused, so it never picks the wrong account.
+
+```
+hatid user show <username or user ID>
+hatid user update <username or user ID> [--new-username <NAME>] [--email <ADDRESS> | --clear-email] [--name <NAME> | --clear-name] [--verify-email | --unverify-email]
+hatid user disable <username or user ID>
+hatid user enable <username or user ID>
+hatid user delete <username or user ID>
+```
+
+`show` prints the username, ID, display name, email address, whether the address is verified, whether the user is enabled, whether the user is an administrator, and the creation time. `--json` prints the same user as JSON.
+
+### Updating a user
+
+`update` changes only the fields its flags name, and keeps the rest. It needs at least one change flag, so an update that names none is a usage error (exit 2).
+
+- `--new-username` renames the user. The name must be unused, and the server refuses a name it does not accept (422) or one another user holds (409). The user ID, passkeys and group memberships stay the same.
+- `--email` sets the address. A new address is verified unless `--unverify-email` is given. Setting the address it already has keeps its verification state.
+- `--clear-email` removes the address. A removed address is not verified. It cannot be given with `--email` (exit 2), and combining it with `--verify-email` is refused by the server (422).
+- `--verify-email` and `--unverify-email` set the verification state of the address. Verifying needs an address: with none, the server refuses with 422.
+- `--name` sets the display name, and `--clear-name` removes it.
+
+### Disabling and enabling
+
+`disable` stops a user from signing in, at once. The user's sessions, unused authorization codes, refresh tokens, and outstanding enrollment and reset links end in the same change. The user's passkeys and group memberships are kept. Disabling a disabled user succeeds and changes nothing else.
+
+`enable` restores sign-in with the same passkeys. It does not bring back anything that `disable` ended: no session, code, refresh token, or enrollment or reset link. The server does not accept an access token issued before the disable, even after the enable: each disable advances the user's access generation, and the enable does not roll it back. The user signs in again to get a new session.
+
+The last usable administrator cannot be disabled, and the server refuses with 409. A usable administrator is a member of the built-in `hatid-admins` group, enabled, and holding at least one passkey. An enabled administrator with no passkey cannot sign in, so it does not count. The same rule applies to deleting, and to removing an administrator from the group (see Groups below).
+
+### Deleting a user
+
+`delete` removes the user, with the passkeys, sessions, authorization codes, refresh tokens, enrollment and reset links, group memberships and external identities that depend on it. The audit trail is kept: audit events that named the user stay in the log. The last usable administrator cannot be deleted (409). Later commands that name the deleted user fail: by user ID the server answers 404, and by username the CLI reports that no user has the name.
+
+### Where a disable takes effect
+
+Two different checks apply, and the difference matters for relying parties:
+
+- **Immediately, at the server's own endpoints.** A disabled user cannot start or complete a browser sign-in, get or use an enrollment or reset link, change the account, create or redeem an authorization code, or refresh. The server's admin API and its user info endpoint check the user's current state on every call, so an access token the user already holds is refused there at once.
+- **Offline, at a relying party that verifies the token itself.** An access token and an ID token are signed JWTs that last 10 minutes. A relying party that checks only the signature and the expiry keeps accepting them until they expire. hatid does not check such tokens against the database, so the disable cannot revoke them early. Revoking them before they expire is tracked in issue #16.
+
+The same split applies to a deletion, and to removing a user from a group: the server's own endpoints refuse at once, while an offline check accepts the token until it expires.
+
+## Groups and administrators
+
+Administrators are the members of the built-in `hatid-admins` group. Membership is the only source of administrator rights. A new user is not an administrator until an administrator adds the user to that group. The built-in group cannot be renamed (409) or deleted (409), and its name cannot be given to another group (422).
+
+```
+hatid group list
+hatid group add <name>
+hatid group show <group name or group ID>
+hatid group update <group name or group ID> --name <NEW NAME>
+hatid group delete <group name or group ID>
+hatid group members <group name or group ID>
+hatid group add-member <group> <username or user ID>
+hatid group remove-member <group> <username or user ID>
+```
+
+A group is named by its name, or by its ID when no group has that name. `--group-name <name>` and `--group-id <group ID>` name one kind each. A positional argument that is one group's name and another group's ID is refused, so it never picks the wrong group. Give `--group-name` or `--group-id` to pick the one you mean. Because the first positional argument is then the group, name the user with `--username` or `--id` in `add-member` and `remove-member`.
+
+- **Names.** A group name is 1 to 64 characters, with no control characters and no leading or trailing whitespace. It must be unique within the tenant. A name the rules refuse is 422, and a name another group holds is 409.
+- **Rename.** `update` keeps the group's ID and its members. Only the name changes.
+- **Delete.** `delete` removes the group and its memberships. The users are kept.
+- **Membership.** `add-member` and `remove-member` report whether the call changed anything, as the server reports it. Adding a member who already belongs, or removing one who does not, changes nothing and says so.
+- **The last usable administrator.** Removing the last usable administrator from `hatid-admins` is refused with 409, and so is deleting or disabling that user. Usable means the definition above: a member of the built-in group, enabled, and holding a passkey. An administrator with no passkey does not count, so it cannot take over from the last usable one.
+- **Recovery.** If the usable administrators have all lost their passkeys, the recovery setup link in "Recovering the first administrator" creates a new one. The last usable administrator cannot be removed, disabled or deleted through these commands, so the setup link is the way back.
+
+### What group changes take effect
+
+A token issued after a membership change carries the groups the user is in at that time, in the `groups` claim of its ID token, its access token and the user info response. The admin API does not rely on the claim: it checks the user's current membership of `hatid-admins` and the user's enabled state on every call. So an administrator removed from `hatid-admins` is refused by the admin API at once, even with a token that still names the group. A relying party that reads the `groups` claim from a token it verifies offline keeps the old claim until that token expires, which is at most 10 minutes.
+
+### Scope of this release
+
+Service accounts and interactive consent are not part of these commands. The consent screen is tracked in issue #19, and revoking tokens before they expire in issue #16.
+
 ## Registering applications
 
 An administrator registers the OAuth applications that sign in through hatid with `hatid app`. hatid generates each application's client ID, and the ID is the only way to name an application. The name is a label, so two applications may share one.
