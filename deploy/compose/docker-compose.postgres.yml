@@ -7,6 +7,12 @@
 # from anywhere else. PostgreSQL is not published to the host; only hatid is, and only on
 # 127.0.0.1. The server speaks plain HTTP, so for network access put a TLS-terminating reverse proxy
 # in front of it and set HATID_ISSUER to the public https URL.
+#
+# hatid reaches PostgreSQL over a Unix socket in the pgsocket volume, which only these two services
+# share. The socket is local, so no TCP path and no TLS are needed. The URL keeps the same role and
+# password as before, so an existing pgdata volume still works: the server decides whether a local
+# connection needs the password (pg_hba.conf `local` lines), and the official image's default is
+# trust. A PostgreSQL on another host is a different deployment: see the TLS policy in README.md.
 name: hatid-postgres
 
 services:
@@ -26,6 +32,7 @@ services:
       retries: 10
     volumes:
       - pgdata:/var/lib/postgresql/data
+      - pgsocket:/var/run/postgresql
 
   hatid:
     build:
@@ -40,10 +47,12 @@ services:
       - "127.0.0.1:${HATID_PORT:-8080}:8080"
     environment:
       HATID_ISSUER: ${HATID_ISSUER:-http://localhost:8080}
-      HATID_DATABASE_URL: postgres://hatid:hatid@postgres:5432/hatid
+      HATID_DATABASE_URL: postgres://hatid:hatid@localhost:5432/hatid?host=/var/run/postgresql
     volumes:
       - hatid-data:/var/lib/hatid
+      - pgsocket:/var/run/postgresql
 
 volumes:
   pgdata:
   hatid-data:
+  pgsocket:

@@ -1,7 +1,5 @@
 //! PostgreSQL backend. Columns use native `UUID`, `TIMESTAMPTZ`, `BOOLEAN` and `BYTEA` types.
 
-use std::str::FromStr;
-
 use async_trait::async_trait;
 use hatid::{GroupId, TenantId, UserId};
 use sqlx::Row;
@@ -9,6 +7,7 @@ use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions, PgRow};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use super::postgres_tls;
 use super::{
     AuditEvent, AuditRow, AuthCodeRow, BootstrapCompletion, CREDENTIAL_REGISTERED, CeremonyRow,
     ClientRow, CodeBinding, NewUser, PasskeyRow, RefreshTokenRow, SecretHash, SessionRow,
@@ -21,15 +20,22 @@ pub(super) struct PgStore {
 }
 
 impl PgStore {
-    /// Opens the database named by a `postgres:` URL and runs the migrations.
+    /// Opens the database named by a `postgres:` URL, after the TLS policy in [`super::postgres_tls`]
+    /// has accepted its destination, and runs the migrations.
     pub(super) async fn open(url: &str) -> Result<Self, StoreError> {
-        let options = PgConnectOptions::from_str(url)?;
-        Self::connect_with(options).await
+        let options = postgres_tls::prepare(url).await?;
+        Self::connect_options(options).await
     }
 
-    /// Opens the database described by `options` and runs the migrations. Tests use this to
-    /// point each test at its own schema through `search_path`.
+    /// Opens the database described by `options` without the TLS policy, and runs the migrations.
+    /// Tests use this to point each test at its own schema through `search_path`. Production code
+    /// must not call it: it would bypass the policy.
+    #[cfg(test)]
     pub(super) async fn connect_with(options: PgConnectOptions) -> Result<Self, StoreError> {
+        Self::connect_options(options).await
+    }
+
+    async fn connect_options(options: PgConnectOptions) -> Result<Self, StoreError> {
         let pool = PgPoolOptions::new()
             .max_connections(4)
             .connect_with(options)

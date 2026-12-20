@@ -40,3 +40,16 @@ jobs:
         with:
           tool: cargo-deny
       - run: cargo deny check
+
+  tls:
+    name: PostgreSQL TLS, socket and remote-address tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      # Starts disposable PostgreSQL 17 containers over Docker and removes them on exit.
+      - run: bash scripts/test-pg-tls.sh postgres_tls
+        env:
+          HATID_TEST_ENGINE: docker

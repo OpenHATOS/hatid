@@ -6,6 +6,7 @@
 //! as [`hash_secret`] output.
 
 mod postgres;
+mod postgres_tls;
 mod sqlite;
 #[cfg(unix)]
 mod sqlite_file;
@@ -118,6 +119,10 @@ pub enum StoreError {
     /// A migration could not be applied.
     #[error("migration failed: {0}")]
     Migrate(#[from] sqlx::migrate::MigrateError),
+    /// The database connection would not be encrypted and verified. The text names the rule and
+    /// never carries the URL, the host or a credential.
+    #[error("insecure database connection refused: {0}")]
+    InsecureConnection(&'static str),
 }
 
 /// A tenant: an isolated namespace with its own issuer, users, clients and keys.
