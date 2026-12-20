@@ -4554,6 +4554,17 @@ macro_rules! contract_cases {
             reset_and_enrollment_links_never_cross_purposes,
             reset_link_is_bound_to_its_own_user,
             reset_and_recent_sessions_are_tenant_scoped,
+            issuing_a_reset_leaves_every_credential_usable,
+            failed_reset_leaves_every_prior_state_and_the_link,
+            failed_account_changes_append_no_audit,
+            account_sessions_must_be_live_and_in_scope,
+            sign_in_refuses_a_credential_outside_the_session_user,
+            concurrent_resets_of_one_link_have_one_winner,
+            concurrent_reissues_of_a_reset_leave_one_usable_link,
+            reissue_racing_a_completion_never_leaves_two_usable_links,
+            reset_racing_a_removal_leaves_only_the_replacement,
+            reset_racing_sign_in_leaves_no_session_of_the_replaced_passkey,
+            reset_racing_code_issuance_spends_the_code,
             reset_duplicate_credential_rolls_everything_back,
             account_passkey_changes_need_a_recent_sign_in,
             removal_keeps_the_last_passkey,
@@ -5561,7 +5572,10 @@ async fn reset_and_recent_sessions_are_tenant_scoped(store: DynStore) {
         )
         .await
         .expect("issue a reset for a foreign user");
-    assert!(matches!(issued, ResetIssue::NoSuchUser), "no foreign user is reset");
+    assert!(
+        matches!(issued, ResetIssue::NoSuchUser),
+        "no foreign user is reset"
+    );
 
     let session = session_signed_in_ago(&store, &home.id, &carol.id, "home-recent", 0).await;
     let window = recent_window(&session, &carol.id);
@@ -5607,4 +5621,1187 @@ async fn reset_and_recent_sessions_are_tenant_scoped(store: DynStore) {
             .is_some(),
         "the home link is untouched by the foreign calls"
     );
+}
+
+/// A reset link of carol that expires while the reset waits for carol's row lock is not spent, and
+/// nothing the reset would have changed is written. The reset reads the clock after it holds the lock.
+#[tokio::test]
+async fn postgres_reset_expiry_is_rechecked_after_waiting_for_the_user_lock() {
+    let app = format!("hatid-reset-user-{}", Uuid::new_v4().simple());
+    let Some((store, options)) = pg_lock_fixture(&app).await else {
+        return;
+    };
+    let tenant = new_tenant(&store, "default").await;
+    let admin = new_user_in(&store, &tenant.id, "admin").await;
+    let carol = enrolled_with_live_tokens(&store, &tenant.id, "carol", "cred-carol-old").await;
+    let expires_at = now() + HELD_LINK_TTL;
+    assert!(matches!(
+        store
+            .issue_reset(
+                &tenant.id,
+                &carol.id,
+                reset_link("held-reset", expires_at),
+                reset_issue_audit(&admin.id, &carol.id),
+            )
+            .await
+            .expect("issue"),
+        ResetIssue::Issued
+    ));
+    let mut rival = PgConnection::connect_with(&options)
+        .await
+        .expect("rival connection");
+    let mut observer = PgConnection::connect_with(&options)
+        .await
+        .expect("observer connection");
+    let mut rival_tx = rival.begin().await.expect("begin rival transaction");
+    sqlx::query("SELECT id FROM users WHERE tenant_id = $1 AND id = $2 FOR UPDATE")
+        .bind(tenant.id.0)
+        .bind(carol.id.0)
+        .fetch_one(&mut *rival_tx)
+        .await
+        .expect("rival locks carol's row");
+    let task = {
+        let store = store.clone();
+        let tenant_id = tenant.id.clone();
+        let user_id = carol.id.clone();
+        tokio::spawn(async move {
+            store
+                .complete_reset(
+                    &tenant_id,
+                    &hash_secret("held-reset"),
+                    reset_completion(&user_id, "cred-held-new"),
+                )
+                .await
+        })
+    };
+    wait_for_lock_waiters(&mut observer, &app, 1).await;
+    assert_link_live(expires_at, "the reset queued behind carol's row lock");
+    wait_past_expiry(expires_at).await;
+    rival_tx.commit().await.expect("release carol's row");
+
+    let outcome = task.await.expect("join").expect("complete");
+    assert!(
+        outcome.is_none(),
+        "an expired link is not spent under the lock"
+    );
+    let ids: Vec<String> = store
+        .passkeys_for_user(&tenant.id, &carol.id)
+        .await
+        .expect("passkeys")
+        .into_iter()
+        .map(|p| p.credential_id)
+        .collect();
+    assert_eq!(ids, ["cred-carol-old"], "no passkey is replaced");
+    assert!(
+        store
+            .get_session(&tenant.id, &hash_secret("session-carol"))
+            .await
+            .expect("session")
+            .is_some(),
+        "no session is ended"
+    );
+    assert!(
+        !audit_actions(&store, &tenant.id)
+            .await
+            .contains(&"user.reset.complete".to_owned()),
+        "no reset is audited"
+    );
+}
+
+/// A reset link that expires while the reset waits for the link's own row lock is refused after the
+/// wait, and the reset's earlier deletes roll back with it.
+#[tokio::test]
+async fn postgres_reset_expiry_is_rechecked_after_waiting_for_the_link_lock() {
+    let app = format!("hatid-reset-link-{}", Uuid::new_v4().simple());
+    let Some((store, options)) = pg_lock_fixture(&app).await else {
+        return;
+    };
+    let tenant = new_tenant(&store, "default").await;
+    let admin = new_user_in(&store, &tenant.id, "admin").await;
+    let carol = enrolled_with_live_tokens(&store, &tenant.id, "carol", "cred-carol-old").await;
+    let expires_at = now() + HELD_LINK_TTL;
+    store
+        .issue_reset(
+            &tenant.id,
+            &carol.id,
+            reset_link("held-link", expires_at),
+            reset_issue_audit(&admin.id, &carol.id),
+        )
+        .await
+        .expect("issue");
+    let mut rival = PgConnection::connect_with(&options)
+        .await
+        .expect("rival connection");
+    let mut observer = PgConnection::connect_with(&options)
+        .await
+        .expect("observer connection");
+    let mut rival_tx = rival.begin().await.expect("begin rival transaction");
+    sqlx::query("SELECT token_hash FROM enrollment_tokens WHERE token_hash = $1 FOR UPDATE")
+        .bind(hash_secret("held-link").as_str())
+        .fetch_one(&mut *rival_tx)
+        .await
+        .expect("rival locks the link's row");
+    let task = {
+        let store = store.clone();
+        let tenant_id = tenant.id.clone();
+        let user_id = carol.id.clone();
+        tokio::spawn(async move {
+            store
+                .complete_reset(
+                    &tenant_id,
+                    &hash_secret("held-link"),
+                    reset_completion(&user_id, "cred-held-new"),
+                )
+                .await
+        })
+    };
+    wait_for_lock_waiters(&mut observer, &app, 1).await;
+    assert_link_live(expires_at, "the reset queued behind the link's row lock");
+    wait_past_expiry(expires_at).await;
+    rival_tx.commit().await.expect("release the link's row");
+
+    let outcome = task.await.expect("join").expect("complete");
+    assert!(
+        outcome.is_none(),
+        "a link that expired during the wait is refused"
+    );
+    assert!(
+        store
+            .get_session(&tenant.id, &hash_secret("session-carol"))
+            .await
+            .expect("session")
+            .is_some(),
+        "the session deleted by the refused reset is restored"
+    );
+    assert!(
+        store
+            .peek_refresh_token(&tenant.id, &hash_secret("refresh-carol"))
+            .await
+            .expect("refresh token")
+            .is_some(),
+        "the refresh token revoked by the refused reset is restored"
+    );
+}
+
+/// A reset link that expires while `peek_reset` waits behind a table lock is not returned. The lookup
+/// reads the clock after its query returns, so the wait counts.
+#[tokio::test]
+async fn postgres_peek_reset_refuses_a_link_that_expires_while_waiting_for_a_lock() {
+    let app = format!("hatid-peek-reset-{}", Uuid::new_v4().simple());
+    let Some((store, options)) = pg_lock_fixture(&app).await else {
+        return;
+    };
+    let tenant = new_tenant(&store, "default").await;
+    let admin = new_user_in(&store, &tenant.id, "admin").await;
+    let carol = enrolled_with_live_tokens(&store, &tenant.id, "carol", "cred-carol-old").await;
+    let expires_at = now() + HELD_LINK_TTL;
+    store
+        .issue_reset(
+            &tenant.id,
+            &carol.id,
+            reset_link("peeked-link", expires_at),
+            reset_issue_audit(&admin.id, &carol.id),
+        )
+        .await
+        .expect("issue");
+    let mut rival = PgConnection::connect_with(&options)
+        .await
+        .expect("rival connection");
+    let mut observer = PgConnection::connect_with(&options)
+        .await
+        .expect("observer connection");
+    let mut rival_tx = rival.begin().await.expect("begin rival transaction");
+    sqlx::query("LOCK TABLE enrollment_tokens IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *rival_tx)
+        .await
+        .expect("rival locks the table");
+    let task = {
+        let store = store.clone();
+        let tenant_id = tenant.id.clone();
+        tokio::spawn(async move {
+            store
+                .peek_reset(&tenant_id, &hash_secret("peeked-link"))
+                .await
+        })
+    };
+    wait_for_lock_waiters(&mut observer, &app, 1).await;
+    assert_link_live(expires_at, "the peek queued behind the table lock");
+    wait_past_expiry(expires_at).await;
+    rival_tx.commit().await.expect("release the table");
+    let peeked = task.await.expect("join").expect("peek");
+    assert!(
+        peeked.is_none(),
+        "a link that expired during the peek's wait is not returned"
+    );
+}
+
+/// On SQLite, a reset that expires while it waits for the write lock is refused after the wait.
+#[tokio::test]
+async fn sqlite_reset_expiry_is_rechecked_after_waiting_for_the_write_lock() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let url = format!("sqlite://{}/hatid.db?mode=rwc", dir.path().display());
+    let store: DynStore = Arc::new(
+        super::sqlite::SqliteStore::open(&url)
+            .await
+            .expect("open SQLite store"),
+    );
+    let tenant = new_tenant(&store, "default").await;
+    let admin = new_user_in(&store, &tenant.id, "admin").await;
+    let carol = enrolled_with_live_tokens(&store, &tenant.id, "carol", "cred-carol-old").await;
+    let expires_at = now() + HELD_LINK_TTL;
+    store
+        .issue_reset(
+            &tenant.id,
+            &carol.id,
+            reset_link("sqlite-held", expires_at),
+            reset_issue_audit(&admin.id, &carol.id),
+        )
+        .await
+        .expect("issue");
+    let mut rival = sqlx::SqliteConnection::connect(&url)
+        .await
+        .expect("rival connection");
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut rival)
+        .await
+        .expect("rival takes the write lock");
+    assert_link_live(expires_at, "the reset started behind the write lock");
+    let held = hash_secret("sqlite-held");
+    let mut completion = Box::pin(store.complete_reset(
+        &tenant.id,
+        &held,
+        reset_completion(&carol.id, "cred-held-new"),
+    ));
+    assert!(
+        first_poll_is_pending(&mut completion).await,
+        "the reset's first poll must wait behind the rival's write lock"
+    );
+    wait_past_expiry(expires_at).await;
+    sqlx::query("COMMIT")
+        .execute(&mut rival)
+        .await
+        .expect("rival releases the write lock");
+    let outcome = completion.await.expect("complete");
+    assert!(
+        outcome.is_none(),
+        "a link that expired during the wait is refused"
+    );
+}
+
+/// A reset cancelled while it waits for the SQLite write lock leaves no transaction open: the lock is
+/// free afterwards and the link is still spendable.
+#[tokio::test]
+async fn sqlite_cancelled_reset_leaves_no_open_transaction() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let url = format!("sqlite://{}/hatid.db?mode=rwc", dir.path().display());
+    let store: DynStore = Arc::new(
+        super::sqlite::SqliteStore::open(&url)
+            .await
+            .expect("open SQLite store"),
+    );
+    let tenant = new_tenant(&store, "default").await;
+    let admin = new_user_in(&store, &tenant.id, "admin").await;
+    let carol = enrolled_with_live_tokens(&store, &tenant.id, "carol", "cred-carol-old").await;
+    store
+        .issue_reset(
+            &tenant.id,
+            &carol.id,
+            reset_link("cancel-link", future()),
+            reset_issue_audit(&admin.id, &carol.id),
+        )
+        .await
+        .expect("issue");
+    let mut rival = sqlx::SqliteConnection::connect(&url)
+        .await
+        .expect("rival connection");
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut rival)
+        .await
+        .expect("rival takes the write lock");
+    {
+        let cancel = hash_secret("cancel-link");
+        let mut pending = Box::pin(store.complete_reset(
+            &tenant.id,
+            &cancel,
+            reset_completion(&carol.id, "cred-cancelled"),
+        ));
+        assert!(
+            first_poll_is_pending(&mut pending).await,
+            "the reset's first poll must wait behind the rival"
+        );
+        // Dropping the future here cancels the reset while it waits.
+    }
+    sqlx::query("COMMIT")
+        .execute(&mut rival)
+        .await
+        .expect("rival releases the write lock");
+    assert_write_lock_is_free(&url).await;
+    assert!(
+        store
+            .peek_reset(&tenant.id, &hash_secret("cancel-link"))
+            .await
+            .expect("peek")
+            .is_some(),
+        "the cancelled reset spent nothing"
+    );
+    assert_eq!(
+        store
+            .passkeys_for_user(&tenant.id, &carol.id)
+            .await
+            .expect("passkeys")
+            .len(),
+        1,
+        "the cancelled reset replaced nothing"
+    );
+}
+
+/// Issuing a reset leaves every credential the user holds usable, and reissuing revokes only the
+/// earlier reset link.
+async fn issuing_a_reset_leaves_every_credential_usable(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let (carol, admin) = reset_fixture(&store, &tenant.id).await;
+    reset_issue_outcome(&store, &tenant.id, &admin, &carol.id, "first-link").await;
+    reset_issue_outcome(&store, &tenant.id, &admin, &carol.id, "second-link").await;
+    assert_eq!(
+        store
+            .passkeys_for_user(&tenant.id, &carol.id)
+            .await
+            .expect("passkeys")
+            .len(),
+        1,
+        "issuing a reset removes no passkey"
+    );
+    assert!(
+        store
+            .get_session(&tenant.id, &hash_secret("session-carol"))
+            .await
+            .expect("session")
+            .is_some(),
+        "the session survives issuance"
+    );
+    assert!(
+        store
+            .peek_refresh_token(&tenant.id, &hash_secret("refresh-carol"))
+            .await
+            .expect("refresh")
+            .is_some(),
+        "the refresh token survives issuance"
+    );
+    assert!(
+        store
+            .peek_auth_code(&tenant.id, &hash_secret("code-carol"))
+            .await
+            .expect("code")
+            .is_some(),
+        "the authorization code survives issuance"
+    );
+    assert!(
+        store
+            .peek_reset(&tenant.id, &hash_secret("first-link"))
+            .await
+            .expect("peek")
+            .is_none(),
+        "the earlier link is revoked"
+    );
+    assert!(
+        store
+            .peek_reset(&tenant.id, &hash_secret("second-link"))
+            .await
+            .expect("peek")
+            .is_some(),
+        "the new link is live"
+    );
+}
+
+/// A reset that fails, on a duplicate credential or an unknown audit actor, changes nothing: the link
+/// stays spendable, the passkey, session, refresh token and code survive, no reset is audited, and a
+/// retry with a fresh credential succeeds.
+async fn failed_reset_leaves_every_prior_state_and_the_link(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let (carol, admin) = reset_fixture(&store, &tenant.id).await;
+    let dave = enrolled_with_live_tokens(&store, &tenant.id, "dave", "cred-dave").await;
+    reset_issue_outcome(&store, &tenant.id, &admin, &carol.id, "failing-link").await;
+    assert!(
+        store
+            .complete_reset(
+                &tenant.id,
+                &hash_secret("failing-link"),
+                reset_completion(&carol.id, "cred-dave"),
+            )
+            .await
+            .is_err(),
+        "a credential that belongs to another user conflicts"
+    );
+    assert!(
+        store
+            .complete_reset(
+                &tenant.id,
+                &hash_secret("failing-link"),
+                ResetCompletion {
+                    passkey: passkey_for(&carol.id, "cred-carol-audit"),
+                    audit: unknown_actor_audit(),
+                },
+            )
+            .await
+            .is_err(),
+        "an audit event with an unknown actor fails the reset"
+    );
+    let _ = dave;
+    assert!(
+        store
+            .peek_reset(&tenant.id, &hash_secret("failing-link"))
+            .await
+            .expect("peek")
+            .is_some(),
+        "the link is still spendable"
+    );
+    let ids: Vec<String> = store
+        .passkeys_for_user(&tenant.id, &carol.id)
+        .await
+        .expect("passkeys")
+        .into_iter()
+        .map(|p| p.credential_id)
+        .collect();
+    assert_eq!(ids, ["cred-carol-old"], "the passkey survives");
+    assert!(
+        store
+            .get_session(&tenant.id, &hash_secret("session-carol"))
+            .await
+            .expect("session")
+            .is_some(),
+        "the session survives"
+    );
+    assert!(
+        store
+            .peek_refresh_token(&tenant.id, &hash_secret("refresh-carol"))
+            .await
+            .expect("refresh")
+            .is_some(),
+        "the refresh token survives"
+    );
+    assert!(
+        store
+            .peek_auth_code(&tenant.id, &hash_secret("code-carol"))
+            .await
+            .expect("code")
+            .is_some(),
+        "the code survives"
+    );
+    assert!(
+        !audit_actions(&store, &tenant.id)
+            .await
+            .contains(&"user.reset.complete".to_owned()),
+        "no reset is audited"
+    );
+    assert!(
+        store
+            .complete_reset(
+                &tenant.id,
+                &hash_secret("failing-link"),
+                reset_completion(&carol.id, "cred-carol-fresh"),
+            )
+            .await
+            .expect("retry")
+            .is_some(),
+        "a retry with a fresh credential succeeds"
+    );
+}
+
+/// Account changes that fail append no audit event: a stale session, a foreign passkey, and the last
+/// passkey. A successful removal appends exactly one.
+async fn failed_account_changes_append_no_audit(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let carol = new_user_in(&store, &tenant.id, "carol").await;
+    store
+        .add_passkey(&tenant.id, passkey_for(&carol.id, "cred-one"))
+        .await
+        .expect("first passkey");
+    let recent = session_signed_in_ago(&store, &tenant.id, &carol.id, "fresh", 0).await;
+    let stale = session_signed_in_ago(&store, &tenant.id, &carol.id, "stale", 30).await;
+    let window = recent_window(&recent, &carol.id);
+    let stale_window = recent_window(&stale, &carol.id);
+    let first = store
+        .passkeys_for_user(&tenant.id, &carol.id)
+        .await
+        .expect("passkeys")[0]
+        .id;
+    let baseline = audit_actions(&store, &tenant.id).await.len();
+
+    assert!(matches!(
+        store
+            .remove_passkey_recent(
+                &tenant.id,
+                &stale_window,
+                first,
+                account_audit("user.passkey.remove", &carol.id)
+            )
+            .await
+            .expect("stale"),
+        PasskeyRemoval::ReauthRequired
+    ));
+    assert!(matches!(
+        store
+            .remove_passkey_recent(
+                &tenant.id,
+                &window,
+                Uuid::new_v4(),
+                account_audit("user.passkey.remove", &carol.id)
+            )
+            .await
+            .expect("missing"),
+        PasskeyRemoval::NotFound
+    ));
+    assert!(matches!(
+        store
+            .remove_passkey_recent(
+                &tenant.id,
+                &window,
+                first,
+                account_audit("user.passkey.remove", &carol.id)
+            )
+            .await
+            .expect("last"),
+        PasskeyRemoval::LastPasskey
+    ));
+    assert_eq!(
+        audit_actions(&store, &tenant.id).await.len(),
+        baseline,
+        "no failed change is audited"
+    );
+
+    assert!(matches!(
+        store
+            .add_passkey_recent(
+                &tenant.id,
+                &window,
+                passkey_for(&carol.id, "cred-two"),
+                account_audit("user.passkey.add", &carol.id)
+            )
+            .await
+            .expect("add"),
+        AccountChange::Applied
+    ));
+    assert_eq!(
+        audit_actions(&store, &tenant.id).await.len(),
+        baseline + 1,
+        "the successful add is audited once"
+    );
+}
+
+/// Sign-in and code issuance refuse sessions and credentials outside their scope: an expired session, a
+/// session that begins in the future, and a session of another tenant. A fresh session still works.
+async fn account_sessions_must_be_live_and_in_scope(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let other = new_tenant(&store, "other").await;
+    new_client(&store, &tenant.id, "app").await;
+    let carol = new_user_in(&store, &tenant.id, "carol").await;
+    store
+        .add_passkey(&tenant.id, passkey_for(&carol.id, "cred-live"))
+        .await
+        .expect("passkey");
+    let expired = SecretHash::of("expired-session");
+    store
+        .create_session(SessionRow {
+            id_hash: expired.clone(),
+            tenant_id: tenant.id.clone(),
+            user_id: carol.id.clone(),
+            created_at: now() - Duration::minutes(1),
+            expires_at: past(),
+        })
+        .await
+        .expect("expired session");
+    let future_begun = SecretHash::of("future-session");
+    store
+        .create_session(SessionRow {
+            id_hash: future_begun.clone(),
+            tenant_id: tenant.id.clone(),
+            user_id: carol.id.clone(),
+            created_at: now() + Duration::hours(1),
+            expires_at: future(),
+        })
+        .await
+        .expect("future session");
+    let frank = new_user_in(&store, &other.id, "frank").await;
+    let foreign = session_signed_in_ago(&store, &other.id, &frank.id, "foreign", 0).await;
+    let passkey = store
+        .passkeys_for_user(&tenant.id, &carol.id)
+        .await
+        .expect("passkeys")[0]
+        .id;
+    for hash in [&expired, &future_begun] {
+        let window = recent_window(hash, &carol.id);
+        assert!(matches!(
+            store
+                .add_passkey_recent(
+                    &tenant.id,
+                    &window,
+                    passkey_for(&carol.id, "cred-x"),
+                    account_audit("user.passkey.add", &carol.id)
+                )
+                .await
+                .expect("add"),
+            AccountChange::ReauthRequired
+        ));
+        assert!(matches!(
+            store
+                .remove_passkey_recent(
+                    &tenant.id,
+                    &window,
+                    passkey,
+                    account_audit("user.passkey.remove", &carol.id)
+                )
+                .await
+                .expect("remove"),
+            PasskeyRemoval::ReauthRequired
+        ));
+    }
+    let code_for = |tenant: &TenantId, raw: &str| auth_code_row(tenant, &carol.id, raw);
+    assert!(
+        !store
+            .create_auth_code_for_session(code_for(&tenant.id, "c-expired"), &expired)
+            .await
+            .expect("expired"),
+        "an expired session issues no code"
+    );
+    assert!(
+        !store
+            .create_auth_code_for_session(code_for(&tenant.id, "c-foreign"), &foreign)
+            .await
+            .expect("foreign"),
+        "a session of another tenant issues no code"
+    );
+    let fresh = session_signed_in_ago(&store, &tenant.id, &carol.id, "fresh-code", 0).await;
+    assert!(
+        store
+            .create_auth_code_for_session(code_for(&tenant.id, "c-fresh"), &fresh)
+            .await
+            .expect("fresh"),
+        "a live session issues a code"
+    );
+}
+
+/// Sign-in refuses a credential that another user or tenant owns, and writes no session.
+async fn sign_in_refuses_a_credential_outside_the_session_user(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let other = new_tenant(&store, "other").await;
+    let carol = new_user_in(&store, &tenant.id, "carol").await;
+    let erin = new_user_in(&store, &tenant.id, "erin").await;
+    let foreign_user = new_user_in(&store, &other.id, "frank").await;
+    store
+        .add_passkey(&tenant.id, passkey_for(&erin.id, "cred-erin"))
+        .await
+        .expect("erin's passkey");
+    store
+        .add_passkey(&other.id, passkey_for(&foreign_user.id, "cred-frank"))
+        .await
+        .expect("frank's passkey");
+    for (credential, label) in [
+        ("cred-erin", "another user"),
+        ("cred-frank", "another tenant"),
+    ] {
+        let hash = SecretHash::of(&format!("sign-in-{credential}"));
+        let session = SessionRow {
+            id_hash: hash.clone(),
+            tenant_id: tenant.id.clone(),
+            user_id: carol.id.clone(),
+            created_at: now(),
+            expires_at: future(),
+        };
+        assert!(
+            !store
+                .create_session_with_passkey(session, credential, "{}", now())
+                .await
+                .expect("sign-in"),
+            "a credential of {label} signs no one in"
+        );
+        assert!(
+            store
+                .get_session(&tenant.id, &hash)
+                .await
+                .expect("session")
+                .is_none(),
+            "no session is written for {label}"
+        );
+    }
+}
+
+/// Two concurrent completions of one reset link: exactly one wins, one passkey remains, and one reset
+/// is audited.
+async fn concurrent_resets_of_one_link_have_one_winner(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let (carol, admin) = reset_fixture(&store, &tenant.id).await;
+    reset_issue_outcome(&store, &tenant.id, &admin, &carol.id, "race-link").await;
+    let winners: Vec<bool> = {
+        let first = {
+            let store = store.clone();
+            let tenant_id = tenant.id.clone();
+            let user = carol.id.clone();
+            tokio::spawn(async move {
+                store
+                    .complete_reset(
+                        &tenant_id,
+                        &hash_secret("race-link"),
+                        reset_completion(&user, "cred-first"),
+                    )
+                    .await
+                    .expect("first")
+                    .is_some()
+            })
+        };
+        let second = {
+            let store = store.clone();
+            let tenant_id = tenant.id.clone();
+            let user = carol.id.clone();
+            tokio::spawn(async move {
+                store
+                    .complete_reset(
+                        &tenant_id,
+                        &hash_secret("race-link"),
+                        reset_completion(&user, "cred-second"),
+                    )
+                    .await
+                    .expect("second")
+                    .is_some()
+            })
+        };
+        vec![first.await.expect("join"), second.await.expect("join")]
+    };
+    assert_eq!(
+        winners.iter().filter(|w| **w).count(),
+        1,
+        "exactly one completion wins"
+    );
+    assert_eq!(
+        store
+            .passkeys_for_user(&tenant.id, &carol.id)
+            .await
+            .expect("passkeys")
+            .len(),
+        1,
+        "one passkey remains"
+    );
+    assert_eq!(
+        audit_actions(&store, &tenant.id)
+            .await
+            .iter()
+            .filter(|a| *a == "user.reset.complete")
+            .count(),
+        1,
+        "one reset is audited"
+    );
+}
+
+/// Two concurrent reissues on one user leave exactly one usable link.
+async fn concurrent_reissues_of_a_reset_leave_one_usable_link(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let (carol, admin) = reset_fixture(&store, &tenant.id).await;
+    let first = {
+        let store = store.clone();
+        let tenant_id = tenant.id.clone();
+        let user = carol.id.clone();
+        let admin = admin.clone();
+        tokio::spawn(async move {
+            store
+                .issue_reset(
+                    &tenant_id,
+                    &user,
+                    reset_link("reissue-a", future()),
+                    reset_issue_audit(&admin, &user),
+                )
+                .await
+                .expect("issue a")
+        })
+    };
+    let second = {
+        let store = store.clone();
+        let tenant_id = tenant.id.clone();
+        let user = carol.id.clone();
+        tokio::spawn(async move {
+            store
+                .issue_reset(
+                    &tenant_id,
+                    &user,
+                    reset_link("reissue-b", future()),
+                    reset_issue_audit(&admin, &user),
+                )
+                .await
+                .expect("issue b")
+        })
+    };
+    assert!(matches!(first.await.expect("join"), ResetIssue::Issued));
+    assert!(matches!(second.await.expect("join"), ResetIssue::Issued));
+    let live = [
+        store
+            .peek_reset(&tenant.id, &hash_secret("reissue-a"))
+            .await
+            .expect("peek a")
+            .is_some(),
+        store
+            .peek_reset(&tenant.id, &hash_secret("reissue-b"))
+            .await
+            .expect("peek b")
+            .is_some(),
+    ];
+    assert_eq!(
+        live.iter().filter(|l| **l).count(),
+        1,
+        "exactly one reset link stays usable"
+    );
+}
+
+/// A reissue racing a completion of the earlier link leaves at most one usable link, and the outcome
+/// agrees with the audit trail.
+async fn reissue_racing_a_completion_never_leaves_two_usable_links(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let (carol, admin) = reset_fixture(&store, &tenant.id).await;
+    reset_issue_outcome(&store, &tenant.id, &admin, &carol.id, "older-link").await;
+    let completion = {
+        let store = store.clone();
+        let tenant_id = tenant.id.clone();
+        let user = carol.id.clone();
+        tokio::spawn(async move {
+            store
+                .complete_reset(
+                    &tenant_id,
+                    &hash_secret("older-link"),
+                    reset_completion(&user, "cred-raced"),
+                )
+                .await
+                .expect("complete")
+                .is_some()
+        })
+    };
+    let reissue = {
+        let store = store.clone();
+        let tenant_id = tenant.id.clone();
+        let user = carol.id.clone();
+        let admin = admin.clone();
+        tokio::spawn(async move {
+            store
+                .issue_reset(
+                    &tenant_id,
+                    &user,
+                    reset_link("newer-link", future()),
+                    reset_issue_audit(&admin, &user),
+                )
+                .await
+                .expect("reissue")
+        })
+    };
+    let completed = completion.await.expect("join");
+    assert!(matches!(reissue.await.expect("join"), ResetIssue::Issued));
+    let older = store
+        .peek_reset(&tenant.id, &hash_secret("older-link"))
+        .await
+        .expect("peek older")
+        .is_some();
+    let newer = store
+        .peek_reset(&tenant.id, &hash_secret("newer-link"))
+        .await
+        .expect("peek newer")
+        .is_some();
+    assert!(!older, "the older link is never usable after the reissue");
+    assert!(
+        newer || completed,
+        "the newer link is usable unless it was never needed"
+    );
+}
+
+/// A reset racing a removal of one of two passkeys leaves exactly the replacement passkey.
+async fn reset_racing_a_removal_leaves_only_the_replacement(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let (carol, admin) = reset_fixture(&store, &tenant.id).await;
+    store
+        .add_passkey(&tenant.id, passkey_for(&carol.id, "cred-extra"))
+        .await
+        .expect("second passkey");
+    reset_issue_outcome(&store, &tenant.id, &admin, &carol.id, "removal-link").await;
+    let session = session_signed_in_ago(&store, &tenant.id, &carol.id, "removal-recent", 0).await;
+    let victim = store
+        .passkeys_for_user(&tenant.id, &carol.id)
+        .await
+        .expect("passkeys")
+        .into_iter()
+        .find(|p| p.credential_id == "cred-extra")
+        .expect("extra")
+        .id;
+    let removal = {
+        let store = store.clone();
+        let tenant_id = tenant.id.clone();
+        let user = carol.id.clone();
+        tokio::spawn(async move {
+            store
+                .remove_passkey_recent(
+                    &tenant_id,
+                    &recent_window(&session, &user),
+                    victim,
+                    account_audit("user.passkey.remove", &user),
+                )
+                .await
+                .expect("remove")
+        })
+    };
+    let reset = {
+        let store = store.clone();
+        let tenant_id = tenant.id.clone();
+        let user = carol.id.clone();
+        tokio::spawn(async move {
+            store
+                .complete_reset(
+                    &tenant_id,
+                    &hash_secret("removal-link"),
+                    reset_completion(&user, "cred-replacement"),
+                )
+                .await
+                .expect("reset")
+        })
+    };
+    let _ = removal.await.expect("join removal");
+    assert!(
+        reset.await.expect("join reset").is_some(),
+        "the reset link is spendable"
+    );
+    let ids: Vec<String> = store
+        .passkeys_for_user(&tenant.id, &carol.id)
+        .await
+        .expect("passkeys")
+        .into_iter()
+        .map(|p| p.credential_id)
+        .collect();
+    assert_eq!(
+        ids,
+        ["cred-replacement"],
+        "only the replacement passkey remains"
+    );
+}
+
+/// A reset racing a sign-in with a passkey it is about to replace leaves no session of that sign-in.
+async fn reset_racing_sign_in_leaves_no_session_of_the_replaced_passkey(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let (carol, admin) = reset_fixture(&store, &tenant.id).await;
+    reset_issue_outcome(&store, &tenant.id, &admin, &carol.id, "signin-link").await;
+    let hash = SecretHash::of("raced-sign-in");
+    let sign_in = {
+        let store = store.clone();
+        let tenant_id = tenant.id.clone();
+        let user = carol.id.clone();
+        let hash = hash.clone();
+        tokio::spawn(async move {
+            store
+                .create_session_with_passkey(
+                    SessionRow {
+                        id_hash: hash,
+                        tenant_id,
+                        user_id: user,
+                        created_at: now(),
+                        expires_at: future(),
+                    },
+                    "cred-carol-old",
+                    "{}",
+                    now(),
+                )
+                .await
+                .expect("sign in")
+        })
+    };
+    let reset = {
+        let store = store.clone();
+        let tenant_id = tenant.id.clone();
+        let user = carol.id.clone();
+        tokio::spawn(async move {
+            store
+                .complete_reset(
+                    &tenant_id,
+                    &hash_secret("signin-link"),
+                    reset_completion(&user, "cred-signin-new"),
+                )
+                .await
+                .expect("reset")
+        })
+    };
+    let _ = sign_in.await.expect("join sign-in");
+    assert!(
+        reset.await.expect("join reset").is_some(),
+        "the reset link is spendable"
+    );
+    assert!(
+        store
+            .get_session(&tenant.id, &hash)
+            .await
+            .expect("session")
+            .is_none(),
+        "no session survives a reset that replaced its passkey"
+    );
+}
+
+/// A reset racing an authorization-code issuance for a live session spends the code or refuses it;
+/// no unspent code survives the reset.
+async fn reset_racing_code_issuance_spends_the_code(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let (carol, admin) = reset_fixture(&store, &tenant.id).await;
+    reset_issue_outcome(&store, &tenant.id, &admin, &carol.id, "code-link").await;
+    let code = auth_code_row(&tenant.id, &carol.id, "raced-code");
+    let issue = {
+        let store = store.clone();
+        let code = code.clone();
+        tokio::spawn(async move {
+            store
+                .create_auth_code_for_session(code, &hash_secret("session-carol"))
+                .await
+                .expect("issue code")
+        })
+    };
+    let reset = {
+        let store = store.clone();
+        let tenant_id = tenant.id.clone();
+        let user = carol.id.clone();
+        tokio::spawn(async move {
+            store
+                .complete_reset(
+                    &tenant_id,
+                    &hash_secret("code-link"),
+                    reset_completion(&user, "cred-code-new"),
+                )
+                .await
+                .expect("reset")
+        })
+    };
+    let _ = issue.await.expect("join issue");
+    assert!(
+        reset.await.expect("join reset").is_some(),
+        "the reset link is spendable"
+    );
+    assert!(
+        store
+            .peek_auth_code(&tenant.id, &hash_secret("raced-code"))
+            .await
+            .expect("peek")
+            .is_none(),
+        "no unspent code survives the reset"
+    );
+}
+
+/// Migration 0006 on a database migrated through 0005 with a legacy link row, on SQLite: the legacy row
+/// is an enrollment link, the default names it, and the purpose check refuses any other value.
+#[tokio::test]
+async fn sqlite_0006_names_legacy_links_as_enrollment_and_checks_purpose() {
+    let mut conn = sqlx::SqliteConnection::connect("sqlite::memory:")
+        .await
+        .expect("in-memory SQLite");
+    // The legacy row has no tenant or user behind it, so foreign keys are off for this fixture. The
+    // purpose check is then the only constraint an insert can violate.
+    sqlx::query("PRAGMA foreign_keys = OFF")
+        .execute(&mut conn)
+        .await
+        .expect("relax foreign keys");
+    for sql in [
+        include_str!("../../migrations/sqlite/0001_init.sql"),
+        include_str!("../../migrations/sqlite/0002_setup_token_automatic.sql"),
+        include_str!("../../migrations/sqlite/0003_ceremony_expiry_index.sql"),
+        include_str!("../../migrations/sqlite/0004_refresh_families.sql"),
+        include_str!("../../migrations/sqlite/0005_enrollment_tokens.sql"),
+    ] {
+        sqlx::raw_sql(sql)
+            .execute(&mut conn)
+            .await
+            .expect("apply a migration before 0006");
+    }
+    sqlx::query("INSERT INTO enrollment_tokens (token_hash, tenant_id, user_id, created_at, expires_at) VALUES ('legacy', 't', 'u', '2026-12-20T00:00:00Z', '2026-12-21T00:00:00Z')")
+        .execute(&mut conn)
+        .await
+        .expect("a legacy link row");
+    sqlx::raw_sql(include_str!(
+        "../../migrations/sqlite/0006_account_recovery.sql"
+    ))
+    .execute(&mut conn)
+    .await
+    .expect("apply 0006");
+    let purpose: String =
+        sqlx::query_scalar("SELECT purpose FROM enrollment_tokens WHERE token_hash = 'legacy'")
+            .fetch_one(&mut conn)
+            .await
+            .expect("read the legacy row");
+    assert_eq!(purpose, "enroll", "a legacy link is an enrollment link");
+    let refused = sqlx::query("INSERT INTO enrollment_tokens (token_hash, tenant_id, user_id, created_at, expires_at, purpose) VALUES ('bad', 't', 'u', '2026-12-20T00:00:00Z', '2026-12-21T00:00:00Z', 'admin')")
+        .execute(&mut conn)
+        .await
+        .expect_err("an unknown purpose is refused");
+    assert!(
+        refused.to_string().contains("CHECK constraint"),
+        "refused by the purpose check: {refused}"
+    );
+    sqlx::query("INSERT INTO enrollment_tokens (token_hash, tenant_id, user_id, created_at, expires_at, purpose) VALUES ('reset', 't', 'u', '2026-12-20T00:00:00Z', '2026-12-21T00:00:00Z', 'reset')")
+        .execute(&mut conn)
+        .await
+        .expect("a reset link is accepted");
+}
+
+/// Migration 0006 on PostgreSQL, the same checks as the SQLite test, on a schema migrated through 0005.
+#[tokio::test]
+async fn postgres_0006_names_legacy_links_as_enrollment_and_checks_purpose() {
+    let Ok(url) = std::env::var("HATID_TEST_POSTGRES_URL") else {
+        eprintln!("skipping PostgreSQL migration test: HATID_TEST_POSTGRES_URL is not set");
+        return;
+    };
+    let schema = create_postgres_schema(&url).await;
+    let options = PgConnectOptions::from_str(&url)
+        .expect("valid test PostgreSQL URL")
+        .options([("search_path", schema.as_str())]);
+    let mut conn = PgConnection::connect_with(&options).await.expect("connect");
+    for sql in [
+        include_str!("../../migrations/postgres/0001_init.sql"),
+        include_str!("../../migrations/postgres/0002_setup_token_automatic.sql"),
+        include_str!("../../migrations/postgres/0003_ceremony_expiry_index.sql"),
+        include_str!("../../migrations/postgres/0004_refresh_families.sql"),
+        include_str!("../../migrations/postgres/0005_enrollment_tokens.sql"),
+    ] {
+        sqlx::raw_sql(sql)
+            .execute(&mut conn)
+            .await
+            .expect("apply a migration before 0006");
+    }
+    // The legacy row has no tenant or user behind it, so foreign keys are relaxed for this fixture. The
+    // purpose check is then the only constraint an insert can violate.
+    sqlx::query("SET session_replication_role = replica")
+        .execute(&mut conn)
+        .await
+        .expect("relax foreign keys for the fixture");
+    sqlx::query("INSERT INTO enrollment_tokens (token_hash, tenant_id, user_id, created_at, expires_at) VALUES ('legacy', $1, $2, now(), now() + interval '1 day')")
+        .bind(Uuid::new_v4())
+        .bind(Uuid::new_v4())
+        .execute(&mut conn)
+        .await
+        .expect("a legacy link row");
+    sqlx::raw_sql(include_str!(
+        "../../migrations/postgres/0006_account_recovery.sql"
+    ))
+    .execute(&mut conn)
+    .await
+    .expect("apply 0006");
+    let purpose: String =
+        sqlx::query_scalar("SELECT purpose FROM enrollment_tokens WHERE token_hash = 'legacy'")
+            .fetch_one(&mut conn)
+            .await
+            .expect("read the legacy row");
+    assert_eq!(purpose, "enroll", "a legacy link is an enrollment link");
+    let refused = sqlx::query("INSERT INTO enrollment_tokens (token_hash, tenant_id, user_id, created_at, expires_at, purpose) VALUES ('bad', $1, $2, now(), now() + interval '1 day', 'admin')")
+        .bind(Uuid::new_v4())
+        .bind(Uuid::new_v4())
+        .execute(&mut conn)
+        .await
+        .expect_err("an unknown purpose is refused");
+    let code = refused
+        .as_database_error()
+        .and_then(|e| e.code().map(std::borrow::Cow::into_owned));
+    assert_eq!(
+        code.as_deref(),
+        Some("23514"),
+        "refused by the purpose check: {refused}"
+    );
+    sqlx::query("INSERT INTO enrollment_tokens (token_hash, tenant_id, user_id, created_at, expires_at, purpose) VALUES ('reset', $1, $2, now(), now() + interval '1 day', 'reset')")
+        .bind(Uuid::new_v4())
+        .bind(Uuid::new_v4())
+        .execute(&mut conn)
+        .await
+        .expect("a reset link is accepted");
 }
