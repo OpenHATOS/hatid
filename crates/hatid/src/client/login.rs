@@ -8,7 +8,7 @@ use reqwest::header::CONTENT_TYPE;
 use serde::de::DeserializeOwned;
 use subtle::ConstantTimeEq as _;
 use time::{Duration, OffsetDateTime};
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use url::Url;
 
@@ -301,7 +301,7 @@ async fn accept_callback(listener: &TcpListener) -> Result<(TcpStream, Url), Cli
 /// the limit, so a terminator that would end past it is never seen. End of input before the blank
 /// line, or a head over the limit, is an error, so a truncated request is never mistaken for a
 /// complete one.
-async fn read_head(stream: &mut TcpStream) -> std::io::Result<Vec<u8>> {
+async fn read_head<S: AsyncRead + Unpin>(stream: &mut S) -> std::io::Result<Vec<u8>> {
     let mut head = Vec::with_capacity(1024);
     let mut chunk = [0_u8; 1024];
     loop {
@@ -492,9 +492,12 @@ mod tests {
     use std::cell::Cell;
     use std::collections::HashMap;
     use std::net::SocketAddr;
+    use std::pin::Pin;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::{Context, Poll};
 
+    use tokio::io::{AsyncRead, ReadBuf};
     use tokio::sync::{Notify, oneshot};
 
     use super::*;
@@ -919,10 +922,34 @@ mod tests {
     }
 
     /// A loopback identity provider. `arrived` is notified when the stalled request arrives, and
-    /// that request is never answered, so the sign-in waits on it until its deadline.
+    /// that request is never answered, so the sign-in waits on it until its deadline. `first_read`
+    /// is notified each time the provider receives bytes from a connection.
     struct Idp {
         url: Url,
         arrived: Arc<Notify>,
+        first_read: Arc<Notify>,
+    }
+
+    /// Reads from a connection and notifies `read` whenever bytes arrive, so a test can wait until
+    /// the provider has taken a piece of a request before it sends the next one.
+    struct Observed<'a> {
+        stream: &'a mut TcpStream,
+        read: Arc<Notify>,
+    }
+
+    impl AsyncRead for Observed<'_> {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            let before = buf.filled().len();
+            let poll = Pin::new(&mut *self.stream).poll_read(cx, buf);
+            if matches!(poll, Poll::Ready(Ok(()))) && buf.filled().len() > before {
+                self.read.notify_one();
+            }
+            poll
+        }
     }
 
     async fn idp(stall: Stall) -> Idp {
@@ -939,6 +966,8 @@ mod tests {
         .expect("discovery JSON");
         let arrived = Arc::new(Notify::new());
         let signal = arrived.clone();
+        let first_read = Arc::new(Notify::new());
+        let reads = first_read.clone();
         tokio::spawn(async move {
             loop {
                 let Ok((mut stream, _)) = listener.accept().await else {
@@ -946,11 +975,18 @@ mod tests {
                 };
                 let body = body.clone();
                 let signal = signal.clone();
+                let reads = reads.clone();
                 tokio::spawn(async move {
-                    let mut buffer = [0_u8; 4096];
-                    let read = stream.read(&mut buffer).await.unwrap_or(0);
-                    let discovery =
-                        buffer[..read].starts_with(b"GET /.well-known/openid-configuration");
+                    // The whole head, however many reads it takes, as the callback listener does.
+                    let mut observed = Observed {
+                        stream: &mut stream,
+                        read: reads,
+                    };
+                    let read = tokio::time::timeout(CONNECTION_TIMEOUT, read_head(&mut observed));
+                    let Ok(Ok(head)) = read.await else {
+                        return;
+                    };
+                    let discovery = head.starts_with(b"GET /.well-known/openid-configuration");
                     let stalled = if discovery {
                         stall == Stall::Discovery
                     } else {
@@ -973,6 +1009,7 @@ mod tests {
         Idp {
             url: url(&base),
             arrived,
+            first_read,
         }
     }
 
@@ -1090,5 +1127,37 @@ mod tests {
         fire.send(()).expect("the sign-in is still waiting");
         let result = sign_in.await.expect("the sign-in task finishes");
         assert!(matches!(result, Err(ClientError::Timeout)), "{result:?}");
+    }
+
+    /// A discovery request whose head arrives in two pieces. The first piece is read on its own,
+    /// so a provider that treats one read as the whole head does not see the discovery path.
+    #[tokio::test]
+    async fn a_discovery_head_split_across_reads_is_still_answered() {
+        let idp = idp(Stall::Nothing).await;
+        let addr: SocketAddr = format!("127.0.0.1:{}", idp.url.port().expect("a port"))
+            .parse()
+            .expect("address");
+        let mut stream = TcpStream::connect(addr).await.expect("connect");
+        stream
+            .write_all(b"GET /.well-known/openid-")
+            .await
+            .expect("the first piece");
+        // The provider has received the first piece on its own before the rest is sent, so the two
+        // pieces cannot coalesce into one read.
+        tokio::time::timeout(CONNECTION_TIMEOUT, idp.first_read.notified())
+            .await
+            .expect("the provider reads the first piece");
+        // A provider that gave up on the first piece has closed the connection; its reply decides.
+        let _ = stream
+            .write_all(b"configuration HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await;
+        let mut reply = Vec::new();
+        tokio::time::timeout(CONNECTION_TIMEOUT, stream.read_to_end(&mut reply))
+            .await
+            .expect("the provider answers in time")
+            .expect("read the reply");
+        let reply = String::from_utf8_lossy(&reply).into_owned();
+        assert!(status_line(&reply).contains("200"), "{reply}");
+        assert!(reply.contains("\"issuer\""), "{reply}");
     }
 }
