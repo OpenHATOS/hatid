@@ -13332,8 +13332,8 @@ async fn raw_session(options: &PgConnectOptions, tenant: &TenantId, user: &UserI
         .await
         .expect("raw connection");
     sqlx::query(
-        "INSERT INTO sessions (id_hash, tenant_id, user_id, created_at, expires_at) \
-         VALUES ($1, $2, $3, now(), now() + interval '1 day')",
+        "INSERT INTO sessions (id_hash, tenant_id, user_id, created_at, expires_at, public_id) \
+         VALUES ($1, $2, $3, now(), now() + interval '1 day', gen_random_uuid())",
     )
     .bind(hash_secret(raw).as_str())
     .bind(tenant.0)
@@ -13575,8 +13575,8 @@ async fn raw_live_rows(
         .await
         .expect("raw connection");
     sqlx::query(
-        "INSERT INTO sessions (id_hash, tenant_id, user_id, created_at, expires_at) \
-         VALUES ($1, $2, $3, now(), now() + interval '1 day')",
+        "INSERT INTO sessions (id_hash, tenant_id, user_id, created_at, expires_at, public_id) \
+         VALUES ($1, $2, $3, now(), now() + interval '1 day', gen_random_uuid())",
     )
     .bind(hash_secret(&format!("session-{tag}")).as_str())
     .bind(tenant.0)

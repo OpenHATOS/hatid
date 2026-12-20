@@ -512,14 +512,17 @@ fn hash_col(row: &PgRow, column: &str) -> Result<SecretHash, sqlx::Error> {
 }
 
 /// Spends the setup token if it is unused and unexpired. Returns `true` when this call spent it.
-/// Inserts a refresh token inside a transaction.
+/// Inserts a refresh token inside a transaction. `session` is the public ID of the session the token's family
+/// belongs to, set by the store from the locked parent row or code; `None` leaves the token unlinked.
 async fn insert_refresh_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     token: &RefreshTokenRow,
+    session: Option<Uuid>,
 ) -> Result<(), StoreError> {
     sqlx::query(
         "INSERT INTO refresh_tokens (token_hash, tenant_id, client_id, user_id, family_id, scope, \
-         auth_time, expires_at, revoked_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+         auth_time, expires_at, revoked_at, session_public_id) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
     )
     .bind(token.token_hash.as_str())
     .bind(token.tenant_id.0)
@@ -530,6 +533,7 @@ async fn insert_refresh_tx(
     .bind(token.auth_time)
     .bind(token.expires_at)
     .bind(token.revoked_at)
+    .bind(session)
     .execute(&mut **tx)
     .await?;
     Ok(())
@@ -911,9 +915,25 @@ async fn session_valid_tx(
     at: OffsetDateTime,
     max_age: Option<time::Duration>,
 ) -> Result<bool, StoreError> {
+    Ok(session_public_id_tx(tx, tenant, id_hash, user, at, max_age)
+        .await?
+        .is_some())
+}
+
+/// The public ID of the session `id_hash` when that session is live for `user` at `at`: explicitly not
+/// revoked, unexpired, begun no later than `at`, and held by an enabled user. `None` otherwise. Called only
+/// after the user's row lock is held. Mirrors the SQLite rule.
+async fn session_public_id_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tenant: Uuid,
+    id_hash: &SecretHash,
+    user: Uuid,
+    at: OffsetDateTime,
+    max_age: Option<time::Duration>,
+) -> Result<Option<Uuid>, StoreError> {
     let row = sqlx::query(
-        "SELECT s.user_id, s.created_at, s.expires_at, u.enabled FROM sessions s \
-         JOIN users u ON u.tenant_id = s.tenant_id AND u.id = s.user_id \
+        "SELECT s.public_id, s.user_id, s.created_at, s.expires_at, s.revoked_at, u.enabled \
+         FROM sessions s JOIN users u ON u.tenant_id = s.tenant_id AND u.id = s.user_id \
          WHERE s.tenant_id = $1 AND s.id_hash = $2",
     )
     .bind(tenant)
@@ -921,25 +941,158 @@ async fn session_valid_tx(
     .fetch_optional(&mut **tx)
     .await?;
     let Some(row) = row else {
-        return Ok(false);
+        return Ok(None);
     };
     let owner: Uuid = row.try_get("user_id")?;
     let enabled: bool = row.try_get("enabled")?;
     let begun: OffsetDateTime = row.try_get("created_at")?;
     let expires: OffsetDateTime = row.try_get("expires_at")?;
+    let revoked: Option<OffsetDateTime> = row.try_get("revoked_at")?;
     let fresh = max_age.is_none_or(|age| at - begun <= age);
-    Ok(enabled && owner == user && expires > at && begun <= at && fresh)
+    let live =
+        enabled && owner == user && revoked.is_none() && expires > at && begun <= at && fresh;
+    if !live {
+        return Ok(None);
+    }
+    Ok(Some(row.try_get("public_id")?))
 }
 
-/// Writes an authorization code row inside a transaction.
+/// Inserts a session inside the caller's transaction under a fresh random public ID, and returns that ID.
+/// The store generates the ID; no caller chooses it.
+async fn insert_session_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    session: &SessionRow,
+) -> Result<Uuid, StoreError> {
+    let public_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO sessions (id_hash, tenant_id, user_id, created_at, expires_at, public_id) \
+         VALUES ($1, $2, $3, $4, $5, $6)",
+    )
+    .bind(session.id_hash.as_str())
+    .bind(session.tenant_id.0)
+    .bind(session.user_id.0)
+    .bind(session.created_at)
+    .bind(session.expires_at)
+    .bind(public_id)
+    .execute(&mut **tx)
+    .await?;
+    Ok(public_id)
+}
+
+/// Checks who acts on a user's sessions, under the caller's locks, before anything is read or written. A self
+/// actor must hold a live session of `user` (see [`session_public_id_tx`]); an administrator is revalidated
+/// (the caller has taken the tenant's lifecycle lock first). For either kind, an audit event whose actor is not
+/// the acting principal is [`StoreError::Forbidden`]. Returns `Ok(false)` for a refused self actor.
+async fn session_actor_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tenant: Uuid,
+    user: Uuid,
+    actor: super::SessionActor<'_>,
+    audit: &AuditEvent,
+    at: OffsetDateTime,
+) -> Result<bool, StoreError> {
+    match actor {
+        super::SessionActor::SelfSession { current } => {
+            if audit.actor.as_ref().map(|id| id.0) != Some(user) {
+                return Err(StoreError::Forbidden);
+            }
+            session_valid_tx(tx, tenant, current, user, at, None).await
+        }
+        super::SessionActor::Admin(authority) => {
+            require_administrator_tx(tx, tenant, authority, audit).await?;
+            Ok(true)
+        }
+    }
+}
+
+/// Takes the locks a session mutation needs and checks its actor, in the order every such write uses. For an
+/// administrator: the tenant's lifecycle lock, then the administrator's authority, then the target user's row. For
+/// the owner: the user's row, then the owner's live session under the fresh clock. Returns the clock read after
+/// the locks, or `None` when a self actor is refused. Nothing is read or written before this returns.
+async fn begin_session_mutation_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tenant: Uuid,
+    user: Uuid,
+    actor: super::SessionActor<'_>,
+    audit: &AuditEvent,
+) -> Result<Option<OffsetDateTime>, StoreError> {
+    match actor {
+        super::SessionActor::Admin(authority) => {
+            lock_lifecycle_tx(tx, tenant).await?;
+            require_administrator_tx(tx, tenant, authority, audit).await?;
+            lock_user_tx(tx, tenant, user).await?;
+            Ok(Some(now()))
+        }
+        super::SessionActor::SelfSession { current } => {
+            lock_user_tx(tx, tenant, user).await?;
+            let at = now();
+            let live = session_actor_tx(
+                tx,
+                tenant,
+                user,
+                super::SessionActor::SelfSession { current },
+                audit,
+                at,
+            )
+            .await?;
+            Ok(live.then_some(at))
+        }
+    }
+}
+
+/// Locks the client rows and refresh families that the user's grants (unspent codes and current refresh
+/// tokens, all of them or only those linked to `session`) belong to, before any of those grant rows is
+/// written. The order is fixed: clients first, sorted by client ID, then families, sorted by family ID; the
+/// user's row lock is already held. A client deleted meanwhile is skipped, since its grants went with it. A
+/// client delete locks its row before it deletes children, so a revoke never holds a child row while it waits
+/// for a client.
+async fn lock_grant_parents_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tenant: &TenantId,
+    user: Uuid,
+    session: Option<Uuid>,
+) -> Result<(), StoreError> {
+    let clients: Vec<String> = sqlx::query_scalar(
+        "SELECT client_id FROM auth_codes WHERE tenant_id = $1 AND user_id = $2 AND used_at IS NULL \
+         AND ($3::uuid IS NULL OR session_public_id = $3) \
+         UNION SELECT client_id FROM refresh_tokens WHERE tenant_id = $1 AND user_id = $2 \
+         AND revoked_at IS NULL AND ($3::uuid IS NULL OR session_public_id = $3) \
+         ORDER BY 1",
+    )
+    .bind(tenant.0)
+    .bind(user)
+    .bind(session)
+    .fetch_all(&mut **tx)
+    .await?;
+    for client in &clients {
+        client_shared_tx(tx, tenant.0, client).await?;
+    }
+    let families: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT family_id FROM refresh_tokens WHERE tenant_id = $1 AND user_id = $2 \
+         AND revoked_at IS NULL AND ($3::uuid IS NULL OR session_public_id = $3) ORDER BY family_id",
+    )
+    .bind(tenant.0)
+    .bind(user)
+    .bind(session)
+    .fetch_all(&mut **tx)
+    .await?;
+    for family in &families {
+        lock_family_tx(tx, tenant, family).await?;
+    }
+    Ok(())
+}
+
+/// Writes an authorization code row inside a transaction. `session` is the public ID of the session the code
+/// was issued for, set by the store; `None` leaves the code unlinked.
 async fn insert_auth_code_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     code: &AuthCodeRow,
+    session: Option<Uuid>,
 ) -> Result<(), StoreError> {
     sqlx::query(
         "INSERT INTO auth_codes (code_hash, tenant_id, client_id, user_id, redirect_uri, scope, \
-         nonce, code_challenge, auth_time, expires_at, used_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+         nonce, code_challenge, auth_time, expires_at, used_at, session_public_id) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
     )
     .bind(code.code_hash.as_str())
     .bind(code.tenant_id.0)
@@ -952,6 +1105,7 @@ async fn insert_auth_code_tx(
     .bind(code.auth_time)
     .bind(code.expires_at)
     .bind(code.used_at)
+    .bind(session)
     .execute(&mut **tx)
     .await?;
     Ok(())
@@ -1004,13 +1158,17 @@ async fn complete_reset_tx(
             .execute(&mut **tx)
             .await?
             .rows_affected();
-    let revoked_sessions =
-        sqlx::query("DELETE FROM sessions WHERE tenant_id = $1 AND user_id = $2")
-            .bind(tenant)
-            .bind(user)
-            .execute(&mut **tx)
-            .await?
-            .rows_affected();
+    // Sessions are tombstoned, not deleted: a grant linked to a session keeps a valid reference to it. Only the
+    // sessions newly revoked here are counted.
+    let revoked_sessions = sqlx::query(
+        "UPDATE sessions SET revoked_at = $1 WHERE tenant_id = $2 AND user_id = $3 AND revoked_at IS NULL",
+    )
+    .bind(at)
+    .bind(tenant)
+    .bind(user)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
     // Codes are spent before refresh tokens are revoked, so a successor never outlives a spent code.
     let revoked_auth_codes = sqlx::query(
         "UPDATE auth_codes SET used_at = $1 WHERE tenant_id = $2 AND user_id = $3 AND used_at IS NULL",
@@ -1033,6 +1191,12 @@ async fn complete_reset_tx(
     .rows_affected();
     // Inserted after the old passkeys are gone, so re-registering the same authenticator succeeds. A
     // credential owned by another user conflicts, and the caller's rollback undoes all of this.
+    // A recovery ends every access token minted before it, as a disable does (D3), in the same transaction.
+    sqlx::query("UPDATE users SET access_generation = access_generation + 1 WHERE tenant_id = $1 AND id = $2")
+        .bind(tenant)
+        .bind(user)
+        .execute(&mut **tx)
+        .await?;
     insert_passkey_tx(tx, tenant, user, &completion.passkey).await?;
     audit_tx(tx, tenant, &completion.audit, at).await?;
     let row = sqlx::query(
@@ -1208,11 +1372,15 @@ async fn end_live_state_tx(
     user: Uuid,
     at: OffsetDateTime,
 ) -> Result<(), StoreError> {
-    sqlx::query("DELETE FROM sessions WHERE tenant_id = $1 AND user_id = $2")
-        .bind(tenant)
-        .bind(user)
-        .execute(&mut **tx)
-        .await?;
+    // Sessions are tombstoned, not deleted: grants linked to them keep a valid reference.
+    sqlx::query(
+        "UPDATE sessions SET revoked_at = $3 WHERE tenant_id = $1 AND user_id = $2 AND revoked_at IS NULL",
+    )
+    .bind(tenant)
+    .bind(user)
+    .bind(at)
+    .execute(&mut **tx)
+    .await?;
     sqlx::query(
         "UPDATE auth_codes SET used_at = $3 WHERE tenant_id = $1 AND user_id = $2 AND used_at IS NULL",
     )
@@ -1257,9 +1425,10 @@ async fn delete_user_rows_tx(
     for statement in [
         "DELETE FROM group_members WHERE tenant_id = $1 AND principal_id = $2",
         "DELETE FROM passkeys WHERE tenant_id = $1 AND user_id = $2",
-        "DELETE FROM sessions WHERE tenant_id = $1 AND user_id = $2",
+        // Grants reference sessions without a delete action, so they go before the sessions they name.
         "DELETE FROM auth_codes WHERE tenant_id = $1 AND user_id = $2",
         "DELETE FROM refresh_tokens WHERE tenant_id = $1 AND user_id = $2",
+        "DELETE FROM sessions WHERE tenant_id = $1 AND user_id = $2",
         "DELETE FROM external_identities WHERE tenant_id = $1 AND user_id = $2",
         "DELETE FROM enrollment_tokens WHERE tenant_id = $1 AND user_id = $2",
         "DELETE FROM webauthn_ceremonies WHERE tenant_id = $1 AND user_id = $2",
@@ -1657,17 +1826,7 @@ impl Store for PgStore {
         .bind(verified.id)
         .execute(&mut *tx)
         .await?;
-        sqlx::query(
-            "INSERT INTO sessions (id_hash, tenant_id, user_id, created_at, expires_at) \
-             VALUES ($1, $2, $3, $4, $5)",
-        )
-        .bind(session.id_hash.as_str())
-        .bind(session.tenant_id.0)
-        .bind(session.user_id.0)
-        .bind(session.created_at)
-        .bind(session.expires_at)
-        .execute(&mut *tx)
-        .await?;
+        insert_session_tx(&mut tx, &session).await?;
         tx.commit().await?;
         Ok(true)
     }
@@ -1696,17 +1855,7 @@ impl Store for PgStore {
         if owned.is_none() {
             return Ok(false);
         }
-        sqlx::query(
-            "INSERT INTO sessions (id_hash, tenant_id, user_id, created_at, expires_at) \
-             VALUES ($1, $2, $3, $4, $5)",
-        )
-        .bind(session.id_hash.as_str())
-        .bind(session.tenant_id.0)
-        .bind(session.user_id.0)
-        .bind(session.created_at)
-        .bind(session.expires_at)
-        .execute(&mut *tx)
-        .await?;
+        insert_session_tx(&mut tx, &session).await?;
         tx.commit().await?;
         Ok(true)
     }
@@ -1737,8 +1886,9 @@ impl Store for PgStore {
         }
         // The session is checked once the client wait is over, with a fresh clock: a check made before the
         // wait can be past its expiry by the time the code would be stored.
-        if !user_present
-            || !session_valid_tx(
+        // The link is the session's public ID read here under the locks, so a caller never supplies it.
+        let session_public_id = if user_present {
+            session_public_id_tx(
                 &mut tx,
                 code.tenant_id.0,
                 session,
@@ -1747,10 +1897,13 @@ impl Store for PgStore {
                 None,
             )
             .await?
-        {
+        } else {
+            None
+        };
+        let Some(session_public_id) = session_public_id else {
             return Ok(false);
-        }
-        insert_auth_code_tx(&mut tx, &code).await?;
+        };
+        insert_auth_code_tx(&mut tx, &code, Some(session_public_id)).await?;
         tx.commit().await?;
         Ok(true)
     }
@@ -2609,17 +2762,7 @@ impl Store for PgStore {
             .execute(&mut *tx)
             .await?;
         require_enabled_locked_tx(&mut tx, session.tenant_id.0, session.user_id.0).await?;
-        sqlx::query(
-            "INSERT INTO sessions (id_hash, tenant_id, user_id, created_at, expires_at) \
-             VALUES ($1, $2, $3, $4, $5)",
-        )
-        .bind(session.id_hash.as_str())
-        .bind(session.tenant_id.0)
-        .bind(session.user_id.0)
-        .bind(session.created_at)
-        .bind(session.expires_at)
-        .execute(&mut *tx)
-        .await?;
+        insert_session_tx(&mut tx, &session).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -2631,7 +2774,7 @@ impl Store for PgStore {
     ) -> Result<Option<SessionRow>, StoreError> {
         let row = sqlx::query(
             "SELECT id_hash, tenant_id, user_id, created_at, expires_at FROM sessions \
-             WHERE tenant_id = $1 AND id_hash = $2 AND expires_at > $3 \
+             WHERE tenant_id = $1 AND id_hash = $2 AND expires_at > $3 AND revoked_at IS NULL \
              AND user_id IN (SELECT id FROM users WHERE tenant_id = $1 AND enabled)",
         )
         .bind(tenant.0)
@@ -2703,7 +2846,7 @@ impl Store for PgStore {
             .execute(&mut *tx)
             .await?;
         require_enabled_locked_tx(&mut tx, code.tenant_id.0, code.user_id.0).await?;
-        insert_auth_code_tx(&mut tx, &code).await?;
+        insert_auth_code_tx(&mut tx, &code, None).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -2730,41 +2873,216 @@ impl Store for PgStore {
 
     async fn list_sessions(
         &self,
-        _tenant: &TenantId,
-        _user: &UserId,
-        _current: Option<&SecretHash>,
+        tenant: &TenantId,
+        user: &UserId,
+        current: Option<&SecretHash>,
     ) -> Result<Vec<super::SessionSummary>, StoreError> {
-        unimplemented!("issue 16: session listing is not implemented yet")
+        let at = now();
+        // Listed: not explicitly revoked (`revoked_at`, never `expires_at`), and either unexpired, or expired
+        // but still holding a live linked grant (an unspent code, or a current refresh token, unexpired).
+        let rows = sqlx::query(
+            "SELECT s.public_id, s.id_hash, s.created_at, s.expires_at FROM sessions s \
+             WHERE s.tenant_id = $1 AND s.user_id = $2 AND s.revoked_at IS NULL \
+             AND (s.expires_at > $3 \
+                 OR EXISTS (SELECT 1 FROM auth_codes c WHERE c.tenant_id = s.tenant_id \
+                     AND c.user_id = s.user_id AND c.session_public_id = s.public_id \
+                     AND c.used_at IS NULL AND c.expires_at > $3) \
+                 OR EXISTS (SELECT 1 FROM refresh_tokens r WHERE r.tenant_id = s.tenant_id \
+                     AND r.user_id = s.user_id AND r.session_public_id = s.public_id \
+                     AND r.revoked_at IS NULL AND r.expires_at > $3)) \
+             ORDER BY s.created_at, s.public_id",
+        )
+        .bind(tenant.0)
+        .bind(user.0)
+        .bind(at)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut sessions = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let expires_at: OffsetDateTime = row.try_get("expires_at")?;
+            let active = expires_at > at;
+            // `current` needs the cookie's own session to be live as a browser session. An administrator's
+            // listing passes no hash, so nothing in it is current.
+            let is_current = match current {
+                Some(hash) => active && hash_col(row, "id_hash")?.as_str() == hash.as_str(),
+                None => false,
+            };
+            sessions.push(super::SessionSummary {
+                public_id: row.try_get("public_id")?,
+                created_at: row.try_get("created_at")?,
+                expires_at,
+                current: is_current,
+                active,
+            });
+        }
+        Ok(sessions)
     }
 
     async fn session_not_revoked(
         &self,
-        _tenant: &TenantId,
-        _user: &UserId,
-        _public_id: Uuid,
+        tenant: &TenantId,
+        user: &UserId,
+        public_id: Uuid,
     ) -> Result<bool, StoreError> {
-        unimplemented!("issue 16: explicit session revocation check is not implemented yet")
+        // Only `revoked_at` is read: expiry never makes a session revoked here, and a missing row is `false`.
+        let not_revoked: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM sessions WHERE tenant_id = $1 AND user_id = $2 \
+             AND public_id = $3 AND revoked_at IS NULL)",
+        )
+        .bind(tenant.0)
+        .bind(user.0)
+        .bind(public_id)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(not_revoked)
     }
 
     async fn revoke_session_audited(
         &self,
-        _tenant: &TenantId,
-        _user: &UserId,
-        _public_id: Uuid,
-        _actor: super::SessionActor<'_>,
-        _audit: AuditEvent,
+        tenant: &TenantId,
+        user: &UserId,
+        public_id: Uuid,
+        actor: super::SessionActor<'_>,
+        audit: AuditEvent,
     ) -> Result<super::SessionRevocation, StoreError> {
-        unimplemented!("issue 16: session revocation is not implemented yet")
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .execute(&mut *tx)
+            .await?;
+        // The actor is checked under the locks before the target is looked at, so a refused actor learns nothing.
+        let Some(at) = begin_session_mutation_tx(&mut tx, tenant.0, user.0, actor, &audit).await?
+        else {
+            tx.rollback().await?;
+            return Ok(super::SessionRevocation::Refused);
+        };
+        let revoked_at: Option<Option<OffsetDateTime>> = sqlx::query_scalar(
+            "SELECT revoked_at FROM sessions WHERE tenant_id = $1 AND user_id = $2 AND public_id = $3",
+        )
+        .bind(tenant.0)
+        .bind(user.0)
+        .bind(public_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        match revoked_at {
+            None => {
+                tx.rollback().await?;
+                return Ok(super::SessionRevocation::NotFound);
+            }
+            Some(Some(_)) => {
+                tx.rollback().await?;
+                return Ok(super::SessionRevocation::AlreadyEnded);
+            }
+            Some(None) => {}
+        }
+        // Clients and families of the session's grants are locked before any grant row is written.
+        lock_grant_parents_tx(&mut tx, tenant, user.0, Some(public_id)).await?;
+        sqlx::query(
+            "UPDATE sessions SET revoked_at = $1 WHERE tenant_id = $2 AND user_id = $3 AND public_id = $4",
+        )
+        .bind(at)
+        .bind(tenant.0)
+        .bind(user.0)
+        .bind(public_id)
+        .execute(&mut *tx)
+        .await?;
+        // Spent or revoked by link, in the same transaction. A grant of another session is never named here.
+        let auth_codes = sqlx::query(
+            "UPDATE auth_codes SET used_at = $1 WHERE tenant_id = $2 AND user_id = $3 \
+             AND session_public_id = $4 AND used_at IS NULL",
+        )
+        .bind(at)
+        .bind(tenant.0)
+        .bind(user.0)
+        .bind(public_id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        let refresh_tokens = sqlx::query(
+            "UPDATE refresh_tokens SET revoked_at = $1 WHERE tenant_id = $2 AND user_id = $3 \
+             AND session_public_id = $4 AND revoked_at IS NULL",
+        )
+        .bind(at)
+        .bind(tenant.0)
+        .bind(user.0)
+        .bind(public_id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        audit_tx(&mut tx, tenant.0, &audit, at).await?;
+        tx.commit().await?;
+        Ok(super::SessionRevocation::Revoked(super::SessionEnd {
+            auth_codes,
+            refresh_tokens,
+        }))
     }
 
     async fn revoke_user_sessions_audited(
         &self,
-        _tenant: &TenantId,
-        _user: &UserId,
-        _actor: super::SessionActor<'_>,
-        _audit: AuditEvent,
+        tenant: &TenantId,
+        user: &UserId,
+        actor: super::SessionActor<'_>,
+        audit: AuditEvent,
     ) -> Result<Option<super::UserSessionsEnd>, StoreError> {
-        unimplemented!("issue 16: user-wide session revocation is not implemented yet")
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .execute(&mut *tx)
+            .await?;
+        let Some(at) = begin_session_mutation_tx(&mut tx, tenant.0, user.0, actor, &audit).await?
+        else {
+            tx.rollback().await?;
+            return Ok(None);
+        };
+        lock_grant_parents_tx(&mut tx, tenant, user.0, None).await?;
+        // The generation is bumped first among the writes. A user who is missing ends nothing and writes nothing.
+        let bumped = sqlx::query(
+            "UPDATE users SET access_generation = access_generation + 1 WHERE tenant_id = $1 AND id = $2",
+        )
+        .bind(tenant.0)
+        .bind(user.0)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if bumped != 1 {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+        let sessions = sqlx::query(
+            "UPDATE sessions SET revoked_at = $1 WHERE tenant_id = $2 AND user_id = $3 \
+             AND revoked_at IS NULL",
+        )
+        .bind(at)
+        .bind(tenant.0)
+        .bind(user.0)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        // Every unspent code and every current refresh token of the user ends, linked or not.
+        let auth_codes = sqlx::query(
+            "UPDATE auth_codes SET used_at = $1 WHERE tenant_id = $2 AND user_id = $3 AND used_at IS NULL",
+        )
+        .bind(at)
+        .bind(tenant.0)
+        .bind(user.0)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        let refresh_tokens = sqlx::query(
+            "UPDATE refresh_tokens SET revoked_at = $1 WHERE tenant_id = $2 AND user_id = $3 \
+             AND revoked_at IS NULL",
+        )
+        .bind(at)
+        .bind(tenant.0)
+        .bind(user.0)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        audit_tx(&mut tx, tenant.0, &audit, at).await?;
+        tx.commit().await?;
+        Ok(Some(super::UserSessionsEnd {
+            sessions,
+            auth_codes,
+            refresh_tokens,
+        }))
     }
 
     async fn create_refresh_token(&self, token: RefreshTokenRow) -> Result<(), StoreError> {
@@ -2775,7 +3093,7 @@ impl Store for PgStore {
             .execute(&mut *tx)
             .await?;
         require_enabled_locked_tx(&mut tx, token.tenant_id.0, token.user_id.0).await?;
-        insert_refresh_tx(&mut tx, &token).await?;
+        insert_refresh_tx(&mut tx, &token, None).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -2874,7 +3192,7 @@ impl Store for PgStore {
              AND used_at IS NULL AND expires_at > $1 AND client_id = $4 AND redirect_uri = $5 \
              AND code_challenge IS NOT DISTINCT FROM $6 \
              RETURNING code_hash, tenant_id, client_id, user_id, redirect_uri, scope, nonce, \
-             code_challenge, auth_time, expires_at, used_at",
+             code_challenge, auth_time, expires_at, used_at, session_public_id",
         )
         .bind(now())
         .bind(tenant.0)
@@ -2887,6 +3205,8 @@ impl Store for PgStore {
         let Some(row) = row else {
             return Ok(None);
         };
+        // The successor inherits the spent code's session link, read from the row this transaction locked.
+        let session_public_id: Option<Uuid> = row.try_get("session_public_id")?;
         let code = auth_code_from_row(&row)?;
         // The UPDATE may have waited for the row lock, and the clock read before it is then stale.
         // The code is spent only if it is still unexpired now that the lock is held.
@@ -2906,7 +3226,7 @@ impl Store for PgStore {
                 tx.rollback().await?;
                 return Ok(None);
             }
-            insert_refresh_tx(&mut tx, successor).await?;
+            insert_refresh_tx(&mut tx, successor, session_public_id).await?;
         }
         audit_tx(&mut tx, tenant.0, &audit, at).await?;
         tx.commit().await?;
@@ -2982,7 +3302,7 @@ impl Store for PgStore {
             "UPDATE refresh_tokens SET revoked_at = $1, rotated_at = $1 WHERE tenant_id = $2 \
              AND token_hash = $3 AND revoked_at IS NULL AND expires_at > $1 AND client_id = $4 \
              RETURNING token_hash, tenant_id, client_id, user_id, family_id, scope, auth_time, \
-             expires_at, revoked_at",
+             expires_at, revoked_at, session_public_id",
         )
         .bind(at)
         .bind(tenant.0)
@@ -3002,6 +3322,8 @@ impl Store for PgStore {
             }
             return Ok(None);
         };
+        // The successor inherits the parent's session link, read from the row this transaction locked.
+        let session_public_id: Option<Uuid> = row.try_get("session_public_id")?;
         let rotated = refresh_token_from_row(&row)?;
         // The UPDATE may have waited for the row lock. A token that expired in that wait is refused.
         let checked = now();
@@ -3020,7 +3342,7 @@ impl Store for PgStore {
                 tx.rollback().await?;
                 return Ok(None);
             }
-            insert_refresh_tx(&mut tx, successor).await?;
+            insert_refresh_tx(&mut tx, successor, session_public_id).await?;
         }
         audit_tx(&mut tx, tenant.0, &audit, checked).await?;
         tx.commit().await?;
