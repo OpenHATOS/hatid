@@ -9,7 +9,7 @@
 use askama::Template;
 use axum::Json;
 use axum::body::Bytes;
-use axum::extract::{Query, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
 use base64::Engine as _;
@@ -29,10 +29,10 @@ use super::{
     put_ceremony, render, reports_non_resident, require_resident_key, same_origin, take_ceremony,
 };
 use crate::AppState;
-use crate::session::{RECENT_SIGN_IN, SessionUser, is_recent};
+use crate::session::{RECENT_SIGN_IN, SessionUser, clear_cookie, is_recent};
 use crate::store::{
     AccountChange, AuditEvent, CREDENTIAL_REGISTERED, PasskeyRemoval, PasskeyRow, RecentSession,
-    StoreError, now,
+    SessionActor, SessionRevocation, SessionSummary, StoreError, now,
 };
 
 /// Where a sign-in returns the browser to after the account page asked for one.
@@ -56,6 +56,7 @@ const MAX_NAME_CHARS: usize = 64;
 struct AccountPage {
     username: String,
     passkeys: Vec<PasskeyView>,
+    sessions: Vec<SessionView>,
     recent: bool,
     notice: &'static str,
 }
@@ -67,6 +68,22 @@ struct PasskeyView {
     created: String,
     last_used: String,
 }
+
+/// One row of the session list. `id` is the session's public ID, the only handle the page names. The page
+/// shows when it began, when it expires, and whether it is active or expired but still holding grants.
+struct SessionView {
+    id: String,
+    created: String,
+    expires: String,
+    current: bool,
+    active: bool,
+    status: &'static str,
+}
+
+/// The sign-out confirmation. It is a page only: the change happens on the POST.
+#[derive(Template)]
+#[template(path = "signout.html")]
+struct SignOutPage {}
 
 /// The page's query: `?notice=`, one of a fixed set of codes that each name a message.
 #[derive(Deserialize)]
@@ -142,11 +159,20 @@ pub async fn page(
             last_used: row.last_used_at.map_or_else(String::new, format_time),
         })
         .collect();
+    let sessions = match state
+        .store
+        .list_sessions(&state.tenant.id, &user.user_id, Some(&user.session_hash))
+        .await
+    {
+        Ok(rows) => rows.iter().map(session_view).collect(),
+        Err(err) => return internal_error(err),
+    };
     account_response(render(
         StatusCode::OK,
         &AccountPage {
             username: user.username.clone(),
             passkeys,
+            sessions,
             recent: is_recent(user.auth_time, now()),
             notice: notice_text(query.notice.as_deref()),
         },
@@ -329,6 +355,198 @@ async fn remove_passkey(
     }
 }
 
+/// `GET /signout`: a confirmation page with the button that signs this browser out. It changes nothing, so a
+/// link or an image cannot sign anyone out.
+pub async fn sign_out_page() -> Response {
+    account_response(render(StatusCode::OK, &SignOutPage {}))
+}
+
+/// `POST /signout`: ends the session this browser is using, whatever sign-in it began under, and clears its
+/// cookie. It needs no recent sign-in. Without a live session the browser is sent to sign in.
+pub async fn sign_out(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    user: Option<SessionUser>,
+) -> Response {
+    account_response(sign_out_now(&state, &headers, user).await)
+}
+
+async fn sign_out_now(
+    state: &AppState,
+    headers: &HeaderMap,
+    user: Option<SessionUser>,
+) -> Response {
+    if !same_origin(state, headers) {
+        return message_page(StatusCode::FORBIDDEN, "Request refused", CROSS_ORIGIN);
+    }
+    let Some(user) = user else {
+        return Redirect::to(SIGNIN_FOR_ACCOUNT).into_response();
+    };
+    let current = match current_session_id(state, &user).await {
+        Ok(Some(id)) => id,
+        Ok(None) => return Redirect::to(SIGNIN_FOR_ACCOUNT).into_response(),
+        Err(err) => return internal_error(err),
+    };
+    match end_session(state, &user, current).await {
+        Ok(SessionRevocation::Revoked(_)) => signed_out(state),
+        Ok(_) => Redirect::to(SIGNIN_FOR_ACCOUNT).into_response(),
+        Err(err) => internal_error(err),
+    }
+}
+
+/// `POST /account/sessions/{session}/revoke`: ends one of the signed-in user's own sessions. Ending the
+/// session this browser is using signs it out and clears its cookie. Another user's session, a malformed
+/// ID, and a session already ended are reported on the account page, and nothing else changes.
+pub async fn revoke_session(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    user: Option<SessionUser>,
+    Path(session): Path<String>,
+) -> Response {
+    account_response(revoke_one(&state, &headers, user, &session).await)
+}
+
+async fn revoke_one(
+    state: &AppState,
+    headers: &HeaderMap,
+    user: Option<SessionUser>,
+    session: &str,
+) -> Response {
+    if !same_origin(state, headers) {
+        return message_page(StatusCode::FORBIDDEN, "Request refused", CROSS_ORIGIN);
+    }
+    let Some(user) = user else {
+        return Redirect::to(SIGNIN_FOR_ACCOUNT).into_response();
+    };
+    let Ok(target) = Uuid::parse_str(session) else {
+        return see_account("session-missing");
+    };
+    let current = match current_session_id(state, &user).await {
+        Ok(Some(id)) => id,
+        Ok(None) => return Redirect::to(SIGNIN_FOR_ACCOUNT).into_response(),
+        Err(err) => return internal_error(err),
+    };
+    match end_session(state, &user, target).await {
+        Ok(SessionRevocation::Revoked(_)) if target == current => signed_out(state),
+        Ok(SessionRevocation::Revoked(_)) => see_account("session-ended"),
+        Ok(SessionRevocation::AlreadyEnded) => see_account("session-already-ended"),
+        Ok(SessionRevocation::NotFound) => see_account("session-missing"),
+        Ok(SessionRevocation::Refused) => Redirect::to(SIGNIN_FOR_ACCOUNT).into_response(),
+        Err(err) => internal_error(err),
+    }
+}
+
+/// `POST /account/sessions/revoke-all`: ends every session of the signed-in user, this one included, and
+/// clears this browser's cookie. Other users are untouched.
+pub async fn revoke_all_sessions(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    user: Option<SessionUser>,
+) -> Response {
+    account_response(revoke_all_now(&state, &headers, user).await)
+}
+
+async fn revoke_all_now(
+    state: &AppState,
+    headers: &HeaderMap,
+    user: Option<SessionUser>,
+) -> Response {
+    if !same_origin(state, headers) {
+        return message_page(StatusCode::FORBIDDEN, "Request refused", CROSS_ORIGIN);
+    }
+    let Some(user) = user else {
+        return Redirect::to(SIGNIN_FOR_ACCOUNT).into_response();
+    };
+    let audit = AuditEvent {
+        actor: Some(user.user_id.clone()),
+        action: "user.sessions.revoke_all".to_owned(),
+        detail: json!({ "user_id": user.user_id.0.to_string() }),
+    };
+    match state
+        .store
+        .revoke_user_sessions_audited(
+            &state.tenant.id,
+            &user.user_id,
+            SessionActor::SelfSession {
+                current: &user.session_hash,
+            },
+            audit,
+        )
+        .await
+    {
+        Ok(Some(_)) => signed_out(state),
+        Ok(None) => Redirect::to(SIGNIN_FOR_ACCOUNT).into_response(),
+        Err(err) => internal_error(err),
+    }
+}
+
+/// Ends one session of the user, acting through the browser's own session. The store checks the acting
+/// session under the user's lock, and audits the end only when it happens.
+async fn end_session(
+    state: &AppState,
+    user: &SessionUser,
+    target: Uuid,
+) -> Result<SessionRevocation, StoreError> {
+    let audit = AuditEvent {
+        actor: Some(user.user_id.clone()),
+        action: "user.session.revoke".to_owned(),
+        detail: json!({ "user_id": user.user_id.0.to_string(), "session_id": target.to_string() }),
+    };
+    state
+        .store
+        .revoke_session_audited(
+            &state.tenant.id,
+            &user.user_id,
+            target,
+            SessionActor::SelfSession {
+                current: &user.session_hash,
+            },
+            audit,
+        )
+        .await
+}
+
+/// The public ID of the session this browser is using, if it is still active.
+async fn current_session_id(
+    state: &AppState,
+    user: &SessionUser,
+) -> Result<Option<Uuid>, StoreError> {
+    let rows = state
+        .store
+        .list_sessions(&state.tenant.id, &user.user_id, Some(&user.session_hash))
+        .await?;
+    Ok(rows
+        .into_iter()
+        .find(|row| row.current)
+        .map(|row| row.public_id))
+}
+
+/// The page that follows an end of this browser's session: a fixed message, and the cookie cleared with the
+/// attributes the cookie was set with.
+fn signed_out(state: &AppState) -> Response {
+    let mut response = message_page(
+        StatusCode::OK,
+        "Signed out",
+        "This browser is signed out. Sign in again to continue.",
+    );
+    response
+        .headers_mut()
+        .append(header::SET_COOKIE, clear_cookie(&state.config));
+    response
+}
+
+/// One session as the account page shows it.
+fn session_view(row: &SessionSummary) -> SessionView {
+    SessionView {
+        id: row.public_id.to_string(),
+        created: format_time(row.created_at),
+        expires: format_time(row.expires_at),
+        current: row.current,
+        active: row.active,
+        status: if row.active { "active" } else { "expired" },
+    }
+}
+
 /// The session a change may rest on, or the 401 that asks for a sign-in again.
 fn recent_user(user: Option<SessionUser>) -> Result<SessionUser, ApiError> {
     match user {
@@ -359,6 +577,9 @@ fn notice_text(code: Option<&str>) -> &'static str {
             "You cannot remove your last passkey. Add another passkey first, then remove this one."
         }
         Some("missing") => "That passkey is no longer on this account.",
+        Some("session-ended") => "Session ended.",
+        Some("session-already-ended") => "That session had already ended.",
+        Some("session-missing") => "That session is no longer on this account.",
         _ => "",
     }
 }

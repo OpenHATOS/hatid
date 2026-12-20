@@ -167,17 +167,35 @@ fn session_row(
 
 /// The `Set-Cookie` value that carries the session `raw`.
 fn session_cookie(state: &AppState, raw: &str) -> HeaderValue {
-    let secure = if is_https(&state.config) {
-        "; Secure"
-    } else {
-        ""
-    };
+    let secure = secure_attribute(&state.config);
     let cookie = format!(
         "{}={raw}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}{secure}",
         cookie_name(&state.config),
         SESSION_TTL.whole_seconds(),
     );
     HeaderValue::from_str(&cookie).expect("the cookie is built from ASCII")
+}
+
+/// The `Set-Cookie` value that ends the session cookie in the browser. It has the same name, path, and
+/// attributes as the cookie a sign-in sets, so the browser replaces that cookie with an empty one that
+/// expires now. It names no session value.
+///
+/// # Panics
+///
+/// Never panics in practice: the cookie is built only from ASCII text.
+#[must_use]
+pub fn clear_cookie(config: &Config) -> HeaderValue {
+    let cookie = format!(
+        "{}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{}",
+        cookie_name(config),
+        secure_attribute(config),
+    );
+    HeaderValue::from_str(&cookie).expect("the cookie is built from ASCII")
+}
+
+/// `; Secure` under https, and nothing under plain http.
+fn secure_attribute(config: &Config) -> &'static str {
+    if is_https(config) { "; Secure" } else { "" }
 }
 
 /// Whether a sign-in at `auth_time` is still recent at `at`: not older than [`RECENT_SIGN_IN`], and not
@@ -290,6 +308,26 @@ mod tests {
         assert_eq!(
             cookie_name(&config("http://localhost:8080")),
             "hatid_session"
+        );
+    }
+
+    #[test]
+    fn clear_cookie_matches_the_session_cookie_under_https() {
+        assert_eq!(
+            clear_cookie(&config("https://id.example.org"))
+                .to_str()
+                .expect("ASCII"),
+            "__Host-hatid_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0; Secure"
+        );
+    }
+
+    #[test]
+    fn clear_cookie_under_loopback_http_has_no_secure_attribute() {
+        assert_eq!(
+            clear_cookie(&config("http://localhost:8080"))
+                .to_str()
+                .expect("ASCII"),
+            "hatid_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"
         );
     }
 

@@ -104,6 +104,18 @@ pub fn router(state: AppState) -> Router {
         .route("/account/passkeys/start", post(account::add_start))
         .route("/account/passkeys/finish", post(account::add_finish))
         .route("/account/passkeys/remove", post(account::remove))
+        .route(
+            "/account/sessions/revoke-all",
+            post(account::revoke_all_sessions),
+        )
+        .route(
+            "/account/sessions/{session}/revoke",
+            post(account::revoke_session),
+        )
+        .route(
+            "/signout",
+            get(account::sign_out_page).post(account::sign_out),
+        )
         .route("/assets/{name}", get(assets::serve))
         .merge(crate::oidc::router())
         .merge(crate::admin_api::router())

@@ -479,8 +479,14 @@ async fn reset_replaces_every_credential_session_and_refresh_token(backend: Back
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert_eq!(body["error"], "invalid_grant");
 
-    // Access tokens are stateless and last ten minutes. Under the documented policy, one minted
-    // before the reset still reads the profile until it expires.
+    // A reset moves the user's access generation on, so a bearer minted before it is refused at
+    // userinfo. Its signature is still valid offline until it expires, which the keyring's JWKS proves:
+    // the server's own check is what ends it, not the signature.
+    let claims = verified_access_claims(&server, &old_access).await;
+    assert!(
+        claims["exp"].as_i64().expect("an expiry") > OffsetDateTime::now_utc().unix_timestamp(),
+        "the old access token still verifies offline until it expires"
+    );
     let profile = plain_client()
         .get(server.base.join("userinfo").expect("path"))
         .header(AUTHORIZATION, format!("Bearer {old_access}"))
@@ -489,11 +495,47 @@ async fn reset_replaces_every_credential_session_and_refresh_token(backend: Back
         .expect("GET /userinfo");
     assert_eq!(
         profile.status(),
-        StatusCode::OK,
-        "documented: access tokens last until expiry"
+        StatusCode::UNAUTHORIZED,
+        "a bearer minted before the reset is refused at userinfo"
     );
 
     assert_reset_audit(&server, &admin, &carol, &token).await;
+}
+
+/// Verifies an access token's signature against the server's JWKS, offline, and returns its claims. It checks
+/// the signature and expiry only; whether the server still honours the token is a separate check.
+async fn verified_access_claims(server: &TestServer, access: &str) -> Value {
+    let jwks = plain_client()
+        .get(server.base.join("/jwks").expect("jwks path"))
+        .send()
+        .await
+        .expect("request the JWKS")
+        .json::<Value>()
+        .await
+        .expect("JWKS JSON");
+    let kid = jsonwebtoken::decode_header(access)
+        .expect("the access token has a header")
+        .kid
+        .expect("the access token names its key");
+    let key = jwks["keys"]
+        .as_array()
+        .expect("the JWKS lists keys")
+        .iter()
+        .find(|key| key["kid"] == kid)
+        .expect("the JWKS publishes the key the access token names");
+    let decoding = jsonwebtoken::DecodingKey::from_ec_components(
+        key["x"].as_str().expect("x coordinate"),
+        key["y"].as_str().expect("y coordinate"),
+    )
+    .expect("a P-256 key");
+    let issuer = server.base.as_str().trim_end_matches('/');
+    let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::ES256);
+    validation.set_issuer(&[issuer]);
+    validation.validate_aud = false;
+    validation.set_required_spec_claims(&["exp"]);
+    jsonwebtoken::decode::<Value>(access, &decoding, &validation)
+        .expect("the access token verifies against the JWKS")
+        .claims
 }
 
 /// The reset's audit trail: one issue by the administrator, one completion by the user, and no event that
