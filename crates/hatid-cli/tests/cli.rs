@@ -2558,10 +2558,16 @@ async fn lifecycle_on(server: &TestServer, sandbox: &Sandbox, tokens: &TokenSet,
     assert_eq!(body["enabled"], false);
     assert_no_secrets(&disabled, tokens);
 
+    // The reply states the state the server returned, never a comparison with an earlier listing.
     let again = run(sandbox.command(&["user", "disable", "bobby"])).await;
     assert_eq!(again.status.code(), Some(0), "{}", stderr_text(&again));
     assert!(
-        stdout_text(&again).contains("already disabled"),
+        stdout_text(&again).starts_with("User bobby is disabled.\n"),
+        "{}",
+        stdout_text(&again)
+    );
+    assert!(
+        !stdout_text(&again).contains("Nothing changed"),
         "{}",
         stdout_text(&again)
     );
@@ -2578,7 +2584,7 @@ async fn lifecycle_on(server: &TestServer, sandbox: &Sandbox, tokens: &TokenSet,
         stderr_text(&disabled)
     );
     assert!(
-        stdout_text(&disabled).contains("Disabled user bobby."),
+        stdout_text(&disabled).starts_with("User bobby is disabled.\n"),
         "{}",
         stdout_text(&disabled)
     );
@@ -2617,10 +2623,28 @@ async fn lifecycle_on(server: &TestServer, sandbox: &Sandbox, tokens: &TokenSet,
         stderr_text(&restored)
     );
     assert!(
+        stdout_text(&restored).starts_with("User bobby is enabled.\n"),
+        "{}",
+        stdout_text(&restored)
+    );
+    assert!(
         stdout_text(&restored).contains("Enabled: yes"),
         "{}",
         stdout_text(&restored)
     );
+    let enabled_again = run(sandbox.command(&["user", "enable", "bobby"])).await;
+    assert_eq!(
+        enabled_again.status.code(),
+        Some(0),
+        "{}",
+        stderr_text(&enabled_again)
+    );
+    assert!(
+        stdout_text(&enabled_again).starts_with("User bobby is enabled.\n"),
+        "{}",
+        stdout_text(&enabled_again)
+    );
+    assert!(!stdout_text(&enabled_again).contains("Nothing changed"));
 
     enrollment_of_disabled_on(sandbox).await;
 }
@@ -2801,4 +2825,601 @@ async fn user_lifecycle() {
 #[tokio::test]
 async fn user_lifecycle_postgres() {
     user_lifecycle_on(Backend::Postgres).await;
+}
+
+/// The ID of the group `name`, as `group list --json` names it.
+async fn listed_group_id(sandbox: &Sandbox, name: &str) -> String {
+    let listed = run(sandbox.command(&["--json", "group", "list"])).await;
+    assert_eq!(listed.status.code(), Some(0), "{}", stderr_text(&listed));
+    stdout_json(&listed)
+        .as_array()
+        .expect("the group list is a JSON array")
+        .iter()
+        .find(|group| group["name"] == name)
+        .and_then(|group| group["id"].as_str().map(str::to_owned))
+        .unwrap_or_else(|| panic!("no group named {name}"))
+}
+
+/// Checks that neither stream carries a raw escape byte: the CLI escapes what the server sends.
+fn assert_no_raw_escape(output: &Output, what: &str) {
+    for (stream, bytes) in [("stdout", &output.stdout), ("stderr", &output.stderr)] {
+        assert!(
+            !String::from_utf8_lossy(bytes).contains('\u{1b}'),
+            "{what}: the {stream} carries a raw escape byte"
+        );
+    }
+}
+
+/// A group ID no group has.
+const UNKNOWN_GROUP: &str = "00000000-0000-4000-8000-000000000002";
+
+async fn group_lifecycle_on(backend: Backend) {
+    let Some(server) = start(backend).await else {
+        return;
+    };
+    let (browser, _passkey) = register_admin_with_passkey(&server, "alice").await;
+    let (sandbox, tokens) = admin_sandbox(&server, &browser).await;
+    let bob_id = add_user(
+        &sandbox,
+        &["bob", "--email", "bob@example.test", "--name", "Bob"],
+    )
+    .await;
+    let carol_id = add_user(&sandbox, &["carol"]).await;
+
+    let engineering_id = group_create_and_read_on(&sandbox, &tokens).await;
+    let holder_id = group_ambiguity_on(&sandbox, &engineering_id).await;
+    group_update_on(&sandbox, &engineering_id).await;
+    group_membership_on(&sandbox, &engineering_id, &bob_id, &carol_id).await;
+    group_delete_on(&sandbox, &engineering_id, &holder_id, &carol_id).await;
+    group_last_admin_on(&server, &sandbox, &bob_id).await;
+    no_sign_in_group_on(&server, &bob_id).await;
+}
+
+/// Create, list and show. Each selector form reads the same group, a duplicate and a reserved name are
+/// refused, and a name with a control character is refused without a raw escape in either stream.
+async fn group_create_and_read_on(sandbox: &Sandbox, tokens: &TokenSet) -> String {
+    let created = run(sandbox.command(&["--json", "group", "add", "Engineering"])).await;
+    assert_eq!(created.status.code(), Some(0), "{}", stderr_text(&created));
+    let body = stdout_json(&created);
+    assert_eq!(body["name"], "Engineering");
+    assert_eq!(body["built_in"], false);
+    let engineering_id = body["id"].as_str().expect("a group ID").to_owned();
+    assert_no_secrets(&created, tokens);
+
+    let sales = run(sandbox.command(&["group", "add", "Sales"])).await;
+    assert_eq!(sales.status.code(), Some(0), "{}", stderr_text(&sales));
+    assert!(
+        stdout_text(&sales).starts_with("Created group Sales.\n"),
+        "{}",
+        stdout_text(&sales)
+    );
+
+    assert_api_refusal(
+        &run(sandbox.command(&["group", "add", "hatid-admins"])).await,
+        422,
+        "the built-in name",
+    );
+    assert_api_refusal(
+        &run(sandbox.command(&["group", "add", "Engineering"])).await,
+        409,
+        "a name another group holds",
+    );
+    assert_api_refusal(
+        &run(sandbox.command(&["group", "add", " Padded "])).await,
+        422,
+        "a name with edge whitespace",
+    );
+    let escaped = run(sandbox.command(&["group", "add", "Bad\u{1b}[2J"])).await;
+    assert_api_refusal(&escaped, 422, "a name with a control character");
+    assert_no_raw_escape(&escaped, "a refused control-character name");
+
+    let listed = run(sandbox.command(&["--json", "group", "list"])).await;
+    assert_eq!(listed.status.code(), Some(0), "{}", stderr_text(&listed));
+    let groups = stdout_json(&listed);
+    let names: Vec<&str> = groups
+        .as_array()
+        .expect("the group list is a JSON array")
+        .iter()
+        .filter_map(|group| group["name"].as_str())
+        .collect();
+    assert!(names.contains(&"hatid-admins"), "{names:?}");
+    assert!(names.contains(&"Engineering"), "{names:?}");
+    assert!(names.contains(&"Sales"), "{names:?}");
+    let built_in = groups
+        .as_array()
+        .expect("an array")
+        .iter()
+        .find(|group| group["name"] == "hatid-admins")
+        .expect("the built-in group is listed");
+    assert_eq!(built_in["built_in"], true);
+
+    let table = run(sandbox.command(&["group", "list"])).await;
+    assert!(
+        stdout_text(&table).contains("Engineering"),
+        "{}",
+        stdout_text(&table)
+    );
+
+    let by_name = run(sandbox.command(&["--json", "group", "show", "Engineering"])).await;
+    assert_eq!(by_name.status.code(), Some(0), "{}", stderr_text(&by_name));
+    let shown = stdout_json(&by_name);
+    assert_eq!(shown["id"], engineering_id.as_str());
+    for args in [
+        vec!["--json", "group", "show", "--group-name", "Engineering"],
+        vec![
+            "--json",
+            "group",
+            "show",
+            "--group-id",
+            engineering_id.as_str(),
+        ],
+        vec!["--json", "group", "show", engineering_id.as_str()],
+    ] {
+        let again = run(sandbox.command(&args)).await;
+        assert_eq!(
+            again.status.code(),
+            Some(0),
+            "{args:?}: {}",
+            stderr_text(&again)
+        );
+        assert_eq!(stdout_json(&again), shown, "{args:?} names the same group");
+    }
+
+    let text = run(sandbox.command(&["group", "show", "Engineering"])).await;
+    assert_eq!(text.status.code(), Some(0), "{}", stderr_text(&text));
+    let out = stdout_text(&text);
+    assert!(out.contains("Name: Engineering"), "{out}");
+    assert!(out.contains("Built-in: no"), "{out}");
+    assert!(out.contains(&format!("ID: {engineering_id}")), "{out}");
+
+    let built_in_text = run(sandbox.command(&["group", "show", "hatid-admins"])).await;
+    assert!(stdout_text(&built_in_text).contains("Built-in: yes"));
+
+    engineering_id
+}
+
+/// A second group named with the first group's ID. The positional text names two groups, so every
+/// command that takes it is refused and changes nothing. The two flags pick each group. Returns the
+/// holder's ID.
+async fn group_ambiguity_on(sandbox: &Sandbox, engineering_id: &str) -> String {
+    let holder = run(sandbox.command(&["--json", "group", "add", engineering_id])).await;
+    assert_eq!(holder.status.code(), Some(0), "{}", stderr_text(&holder));
+    let holder_id = stdout_json(&holder)["id"]
+        .as_str()
+        .expect("a group ID")
+        .to_owned();
+    assert_ne!(holder_id, engineering_id);
+
+    let commands: [&[&str]; 6] = [
+        &["group", "show", engineering_id],
+        &["group", "update", engineering_id, "--name", "Changed"],
+        &["group", "delete", engineering_id],
+        &["group", "members", engineering_id],
+        &["group", "add-member", engineering_id, "bob"],
+        &["group", "remove-member", engineering_id, "bob"],
+    ];
+    for args in commands {
+        let refused = run(sandbox.command(args)).await;
+        assert_eq!(
+            refused.status.code(),
+            Some(1),
+            "{args:?}: {}",
+            stderr_text(&refused)
+        );
+        assert!(
+            stderr_text(&refused).contains("ambiguous"),
+            "{args:?}: {}",
+            stderr_text(&refused)
+        );
+        assert!(stdout_text(&refused).is_empty(), "{args:?} prints nothing");
+    }
+
+    let by_name =
+        run(sandbox.command(&["--json", "group", "show", "--group-name", engineering_id])).await;
+    assert_eq!(by_name.status.code(), Some(0), "{}", stderr_text(&by_name));
+    assert_eq!(stdout_json(&by_name)["id"], holder_id.as_str());
+
+    let by_id =
+        run(sandbox.command(&["--json", "group", "show", "--group-id", engineering_id])).await;
+    assert_eq!(by_id.status.code(), Some(0), "{}", stderr_text(&by_id));
+    let engineering = stdout_json(&by_id);
+    assert_eq!(engineering["id"], engineering_id);
+    assert_eq!(
+        engineering["name"], "Engineering",
+        "the refused update changed nothing"
+    );
+    holder_id
+}
+
+/// Rename keeps the ID. The built-in group, a name another group holds, a reserved name, a bad name and
+/// a missing name are refused.
+async fn group_update_on(sandbox: &Sandbox, engineering_id: &str) {
+    let renamed = run(sandbox.command(&[
+        "--json",
+        "group",
+        "update",
+        "Engineering",
+        "--name",
+        "Platform",
+    ]))
+    .await;
+    assert_eq!(renamed.status.code(), Some(0), "{}", stderr_text(&renamed));
+    let body = stdout_json(&renamed);
+    assert_eq!(body["name"], "Platform");
+    assert_eq!(body["id"], engineering_id);
+
+    let text = run(sandbox.command(&[
+        "group",
+        "update",
+        "--group-id",
+        engineering_id,
+        "--name",
+        "Platform Team",
+    ]))
+    .await;
+    assert_eq!(text.status.code(), Some(0), "{}", stderr_text(&text));
+    assert!(
+        stdout_text(&text).starts_with("Updated group Platform Team.\n"),
+        "{}",
+        stdout_text(&text)
+    );
+    let back =
+        run(sandbox.command(&["group", "update", "Platform Team", "--name", "Platform"])).await;
+    assert_eq!(back.status.code(), Some(0), "{}", stderr_text(&back));
+
+    assert_api_refusal(
+        &run(sandbox.command(&["group", "update", "hatid-admins", "--name", "Renamed"])).await,
+        409,
+        "renaming the built-in group",
+    );
+    assert_api_refusal(
+        &run(sandbox.command(&["group", "update", "Platform", "--name", "Sales"])).await,
+        409,
+        "a name another group holds",
+    );
+    assert_api_refusal(
+        &run(sandbox.command(&["group", "update", "Platform", "--name", "hatid-admins"])).await,
+        422,
+        "the built-in name",
+    );
+    let escaped =
+        run(sandbox.command(&["group", "update", "Platform", "--name", "Bad\u{1b}"])).await;
+    assert_api_refusal(&escaped, 422, "a control character");
+    assert_no_raw_escape(&escaped, "a refused control-character rename");
+    assert_usage_error(
+        &run(sandbox.command(&["group", "update", "Platform"])).await,
+        "an update that names no new name",
+    );
+
+    let shown =
+        run(sandbox.command(&["--json", "group", "show", "--group-id", engineering_id])).await;
+    assert_eq!(
+        stdout_json(&shown)["name"],
+        "Platform",
+        "the refusals changed nothing"
+    );
+}
+
+/// Members: add and remove by each selector, the JSON and text replies, the idempotent status, the
+/// unknown user and group, and the selector refusals.
+async fn group_membership_on(
+    sandbox: &Sandbox,
+    engineering_id: &str,
+    bob_id: &str,
+    carol_id: &str,
+) {
+    let empty = run(sandbox.command(&["--json", "group", "members", "Platform"])).await;
+    assert_eq!(empty.status.code(), Some(0), "{}", stderr_text(&empty));
+    assert_eq!(stdout_json(&empty), json!([]));
+
+    let carol_added = run(sandbox.command(&[
+        "--json",
+        "group",
+        "add-member",
+        "--group-name",
+        "Platform",
+        "--username",
+        "carol",
+    ]))
+    .await;
+    assert_eq!(
+        carol_added.status.code(),
+        Some(0),
+        "{}",
+        stderr_text(&carol_added)
+    );
+    assert_eq!(
+        stdout_json(&carol_added),
+        json!({"group_id": engineering_id, "user_id": carol_id, "member": true, "changed": true})
+    );
+
+    let bob_added = run(sandbox.command(&["group", "add-member", "Platform", "bob"])).await;
+    assert_eq!(
+        bob_added.status.code(),
+        Some(0),
+        "{}",
+        stderr_text(&bob_added)
+    );
+    let out = stdout_text(&bob_added);
+    assert!(out.starts_with("Added bob to Platform.\n"), "{out}");
+    assert!(out.contains("Member: yes"), "{out}");
+
+    let bob_again = run(sandbox.command(&["group", "add-member", "Platform", "bob"])).await;
+    assert_eq!(
+        bob_again.status.code(),
+        Some(0),
+        "{}",
+        stderr_text(&bob_again)
+    );
+    let out = stdout_text(&bob_again);
+    assert!(
+        out.starts_with("bob is already a member of Platform. Nothing changed.\n"),
+        "{out}"
+    );
+
+    let bob_json = run(sandbox.command(&[
+        "--json",
+        "group",
+        "add-member",
+        "--group-id",
+        engineering_id,
+        "--id",
+        bob_id,
+    ]))
+    .await;
+    assert_eq!(
+        bob_json.status.code(),
+        Some(0),
+        "{}",
+        stderr_text(&bob_json)
+    );
+    assert_eq!(
+        stdout_json(&bob_json),
+        json!({"group_id": engineering_id, "user_id": bob_id, "member": true, "changed": false})
+    );
+
+    let members = run(sandbox.command(&["--json", "group", "members", "Platform"])).await;
+    let mut names: Vec<String> = stdout_json(&members)
+        .as_array()
+        .expect("the member list is a JSON array")
+        .iter()
+        .filter_map(|user| user["username"].as_str().map(str::to_owned))
+        .collect();
+    names.sort();
+    assert_eq!(names, ["bob", "carol"]);
+
+    let carol_removed = run(sandbox.command(&[
+        "--json",
+        "group",
+        "remove-member",
+        "Platform",
+        "--username",
+        "carol",
+    ]))
+    .await;
+    assert_eq!(
+        carol_removed.status.code(),
+        Some(0),
+        "{}",
+        stderr_text(&carol_removed)
+    );
+    assert_eq!(
+        stdout_json(&carol_removed),
+        json!({"group_id": engineering_id, "user_id": carol_id, "member": false, "changed": true})
+    );
+    let carol_again = run(sandbox.command(&["group", "remove-member", "Platform", "carol"])).await;
+    assert_eq!(
+        carol_again.status.code(),
+        Some(0),
+        "{}",
+        stderr_text(&carol_again)
+    );
+    assert!(
+        stdout_text(&carol_again)
+            .starts_with("carol is not a member of Platform. Nothing changed.\n"),
+        "{}",
+        stdout_text(&carol_again)
+    );
+
+    let bob_removed = run(sandbox.command(&["group", "remove-member", "Platform", "bob"])).await;
+    assert_eq!(
+        bob_removed.status.code(),
+        Some(0),
+        "{}",
+        stderr_text(&bob_removed)
+    );
+    assert!(stdout_text(&bob_removed).starts_with("Removed bob from Platform.\n"));
+
+    let unknown_user = run(sandbox.command(&["group", "add-member", "Platform", "nobody"])).await;
+    assert_eq!(
+        unknown_user.status.code(),
+        Some(1),
+        "{}",
+        stderr_text(&unknown_user)
+    );
+    assert!(stderr_text(&unknown_user).contains("no user named nobody"));
+    assert_api_refusal(
+        &run(sandbox.command(&[
+            "group",
+            "add-member",
+            "Platform",
+            "--id",
+            "00000000-0000-4000-8000-000000000001",
+        ]))
+        .await,
+        404,
+        "an unknown user ID",
+    );
+    assert_api_refusal(
+        &run(sandbox.command(&["group", "add-member", "--group-id", UNKNOWN_GROUP, "bob"])).await,
+        404,
+        "an unknown group ID",
+    );
+    assert_usage_error(
+        &run(sandbox.command(&[
+            "group",
+            "add-member",
+            "Platform",
+            "bob",
+            "--username",
+            "bob",
+        ]))
+        .await,
+        "a user named twice",
+    );
+    assert_usage_error(
+        &run(sandbox.command(&["group", "add-member", "--group-name", "Platform", "bob"])).await,
+        "a group named twice",
+    );
+    let no_user = run(sandbox.command(&["group", "add-member", "Platform"])).await;
+    assert_eq!(no_user.status.code(), Some(1), "{}", stderr_text(&no_user));
+    assert!(stderr_text(&no_user).contains("give exactly one of"));
+}
+
+/// Delete: the JSON reply, a deleted group's ID is gone, a group's users are kept, and the built-in group
+/// cannot be deleted.
+async fn group_delete_on(sandbox: &Sandbox, engineering_id: &str, holder_id: &str, carol_id: &str) {
+    let deleted =
+        run(sandbox.command(&["--json", "group", "delete", "--group-name", engineering_id])).await;
+    assert_eq!(deleted.status.code(), Some(0), "{}", stderr_text(&deleted));
+    assert_eq!(
+        stdout_json(&deleted),
+        json!({"id": holder_id, "deleted": true})
+    );
+
+    assert_api_refusal(
+        &run(sandbox.command(&["group", "show", "--group-id", holder_id])).await,
+        404,
+        "showing a deleted group",
+    );
+
+    let sales_id = listed_group_id(sandbox, "Sales").await;
+    let carol_in = run(sandbox.command(&["group", "add-member", "Sales", "carol"])).await;
+    assert_eq!(
+        carol_in.status.code(),
+        Some(0),
+        "{}",
+        stderr_text(&carol_in)
+    );
+    let sales = run(sandbox.command(&["group", "delete", "Sales"])).await;
+    assert_eq!(sales.status.code(), Some(0), "{}", stderr_text(&sales));
+    assert!(
+        stdout_text(&sales).starts_with("Deleted group Sales.\n"),
+        "{}",
+        stdout_text(&sales)
+    );
+    assert_api_refusal(
+        &run(sandbox.command(&["group", "show", "--group-id", sales_id.as_str()])).await,
+        404,
+        "showing the deleted Sales group",
+    );
+    let carol = run(sandbox.command(&["--json", "user", "show", "--id", carol_id])).await;
+    assert_eq!(
+        carol.status.code(),
+        Some(0),
+        "the users of a deleted group are kept: {}",
+        stderr_text(&carol)
+    );
+
+    assert_api_refusal(
+        &run(sandbox.command(&["group", "delete", "hatid-admins"])).await,
+        409,
+        "deleting the built-in group",
+    );
+}
+
+/// The built-in group's last usable administrator. A member with no passkey is not usable, so the last
+/// usable administrator cannot leave; once `bob` has a passkey, alice may leave and her sign-in is refused.
+async fn group_last_admin_on(server: &TestServer, sandbox: &Sandbox, bob_id: &str) {
+    let alice_id = listed_id(sandbox, "alice").await;
+
+    let joined = run(sandbox.command(&["group", "add-member", "hatid-admins", "bob"])).await;
+    assert_eq!(joined.status.code(), Some(0), "{}", stderr_text(&joined));
+    assert!(stdout_text(&joined).starts_with("Added bob to hatid-admins.\n"));
+
+    assert_api_refusal(
+        &run(sandbox.command(&["group", "remove-member", "hatid-admins", "alice"])).await,
+        409,
+        "removing the last usable administrator",
+    );
+    let still = run(sandbox.command(&["--json", "user", "show", "--id", alice_id.as_str()])).await;
+    assert_eq!(
+        stdout_json(&still)["is_admin"],
+        true,
+        "the refusal changed nothing"
+    );
+
+    let bob: UserId = serde_json::from_value(json!(bob_id)).expect("a user ID");
+    let _passkey = enroll_user_passkey(server, bob).await;
+
+    let removed = run(sandbox.command(&[
+        "--json",
+        "group",
+        "remove-member",
+        "hatid-admins",
+        "--username",
+        "alice",
+    ]))
+    .await;
+    assert_eq!(removed.status.code(), Some(0), "{}", stderr_text(&removed));
+    assert_eq!(
+        stdout_json(&removed),
+        json!({"group_id": listed_group_id(sandbox, "hatid-admins").await, "user_id": alice_id, "member": false, "changed": true})
+    );
+
+    // Alice's sign-in still carries the administrator scope, but the admin API checks current membership.
+    assert_api_refusal(
+        &run(sandbox.command(&["group", "list"])).await,
+        403,
+        "a former administrator's group list",
+    );
+    assert_api_refusal(
+        &run(sandbox.command(&["group", "show", "Platform"])).await,
+        403,
+        "a former administrator's group show",
+    );
+    assert_api_refusal(
+        &run(sandbox.command(&["group", "add-member", "Platform", "bob"])).await,
+        403,
+        "a former administrator's membership change",
+    );
+}
+
+/// With no stored sign-in, every group command exits 2 and prints the sign-in hint, nothing else.
+async fn no_sign_in_group_on(server: &TestServer, bob_id: &str) {
+    let sandbox = Sandbox::new();
+    sandbox.write_config(server.base.as_str());
+    for args in [
+        vec!["group", "list"],
+        vec!["group", "add", "Ghost"],
+        vec!["group", "show", "hatid-admins"],
+        vec!["group", "update", "Ghost", "--name", "Wraith"],
+        vec!["group", "delete", "Ghost"],
+        vec!["group", "members", "Ghost"],
+        vec!["group", "add-member", "Ghost", bob_id],
+        vec!["group", "remove-member", "Ghost", bob_id],
+    ] {
+        let out = run(sandbox.command(&args)).await;
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{args:?}: {}",
+            stderr_text(&out)
+        );
+        assert_eq!(stderr_text(&out), NOT_SIGNED_IN, "{args:?}");
+        assert!(
+            stdout_text(&out).is_empty(),
+            "{args:?} prints nothing to stdout"
+        );
+    }
+}
+
+#[tokio::test]
+async fn group_lifecycle() {
+    group_lifecycle_on(Backend::Sqlite).await;
+}
+
+#[tokio::test]
+async fn group_lifecycle_postgres() {
+    group_lifecycle_on(Backend::Postgres).await;
 }
