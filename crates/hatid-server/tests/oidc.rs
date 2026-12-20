@@ -1071,43 +1071,8 @@ fn now() -> OffsetDateTime {
 
 /// Starts a session whose `created_at` is three days ago and returns a client that presents it.
 async fn old_session_client(server: &TestServer) -> (reqwest::Client, OffsetDateTime) {
-    let state = &server.app_state;
-    let user = state
-        .store
-        .list_users(&state.tenant.id)
-        .await
-        .expect("list users")
-        .into_iter()
-        .next()
-        .expect("the admin exists");
     let started = now() - Duration::days(3);
-    let raw = "old-session-cookie-value";
-    state
-        .store
-        .create_session(SessionRow {
-            id_hash: SecretHash::of(raw),
-            tenant_id: state.tenant.id.clone(),
-            user_id: user.id,
-            created_at: started,
-            expires_at: now() + Duration::days(10),
-        })
-        .await
-        .expect("store the old session");
-    let cookie = format!(
-        "{}={raw}",
-        hatid_server::session::cookie_name(&state.config)
-    );
-    let mut headers = reqwest::header::HeaderMap::new();
-    headers.insert(
-        reqwest::header::COOKIE,
-        cookie.parse().expect("a cookie header"),
-    );
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .default_headers(headers)
-        .build()
-        .expect("build a client");
-    (client, started)
+    (session_client_at(server, started).await, started)
 }
 
 /// ID tokens report when the session began, not when the code was issued, and refresh keeps it.
@@ -1171,6 +1136,404 @@ async fn id_token_auth_time_is_session_time(backend: Backend) {
     assert_eq!(claims["auth_time"], started.unix_timestamp());
 }
 
+/// The CLI's `/authorize` path with `extra` parameters appended to the standard request.
+fn cli_path_with(extra: &[(&str, &str)]) -> String {
+    let mut pairs = cli_request(CHALLENGE);
+    pairs.extend_from_slice(extra);
+    authorize_path(&pairs)
+}
+
+/// A client holding a session for the store's first user, created at `started`.
+async fn session_client_at(server: &TestServer, started: OffsetDateTime) -> reqwest::Client {
+    let state = &server.app_state;
+    let user = state
+        .store
+        .list_users(&state.tenant.id)
+        .await
+        .expect("list users")
+        .into_iter()
+        .next()
+        .expect("the admin exists");
+    let raw = format!("session-{}", started.unix_timestamp_nanos());
+    state
+        .store
+        .create_session(SessionRow {
+            id_hash: SecretHash::of(&raw),
+            tenant_id: state.tenant.id.clone(),
+            user_id: user.id,
+            created_at: started,
+            expires_at: now() + Duration::days(10),
+        })
+        .await
+        .expect("store the session");
+    let cookie = format!(
+        "{}={raw}",
+        hatid_server::session::cookie_name(&state.config)
+    );
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        reqwest::header::COOKIE,
+        cookie.parse().expect("a cookie header"),
+    );
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .default_headers(headers)
+        .build()
+        .expect("build a client")
+}
+
+/// The code from a sign-in redirect. The redirect must be the registered callback, carry `state`,
+/// and not be a path on this server.
+fn callback_code(server: &TestServer, redirect: &str) -> String {
+    let target = server.base.join(redirect).expect("the redirect is a URL");
+    assert!(
+        target.as_str().starts_with(REDIRECT),
+        "the sign-in redirects to the client's callback: {target}"
+    );
+    assert_eq!(param(&target, "state").as_deref(), Some("xyz"));
+    param(&target, "code").expect("the redirect carries a code")
+}
+
+/// A session cookie never satisfies `max_age=0`, however fresh it is. A positive `max_age` is
+/// compared with the exact age, and a request without `max_age` is unchanged.
+async fn max_age_is_strict_for_existing_sessions(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (fresh, _passkey) = register_admin_with_passkey(&server, "alice").await;
+
+    // A session from moments ago must not skip max_age=0.
+    let path = cli_path_with(&[("max_age", "0")]);
+    let target = authorize_target(&server, &fresh, &path).await;
+    assert_eq!(
+        target.path(),
+        "/signin",
+        "a fresh session skipped max_age=0"
+    );
+    assert_eq!(param(&target, "return_to").as_deref(), Some(path.as_str()));
+    assert!(param(&target, "code").is_none());
+
+    // Two seconds is over max_age=1 and well within max_age=30. The wide positive limit keeps the
+    // check clear of scheduling delay; the exact boundaries are covered by the unit tests.
+    let aged = session_client_at(&server, now() - Duration::seconds(2)).await;
+    let target = authorize_target(&server, &aged, &cli_path_with(&[("max_age", "1")])).await;
+    assert_eq!(
+        target.path(),
+        "/signin",
+        "a session two seconds old is over max_age=1"
+    );
+    let target = authorize_target(&server, &aged, &cli_path_with(&[("max_age", "30")])).await;
+    assert!(
+        param(&target, "code").is_some(),
+        "a session two seconds old is within max_age=30"
+    );
+
+    // Three days old, with no limit: the session still authorizes.
+    let (stale, _started) = old_session_client(&server).await;
+    let target = authorize_target(&server, &stale, &cli_path_with(&[])).await;
+    assert!(
+        param(&target, "code").is_some(),
+        "without max_age there is no age check"
+    );
+}
+
+/// A stale session goes to sign-in, and the passkey sign-in completes the same request. The
+/// sign-in's redirect is the client's callback with a code, for `max_age=0` as for a positive limit.
+async fn signin_completes_the_request_it_was_started_for(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (_fresh, mut passkey) = register_admin_with_passkey(&server, "alice").await;
+    let (stale, started) = old_session_client(&server).await;
+
+    for max_age in ["0", "3600"] {
+        let path = cli_path_with(&[("max_age", max_age)]);
+        let target = authorize_target(&server, &stale, &path).await;
+        assert_eq!(target.path(), "/signin", "max_age={max_age}");
+        assert_eq!(param(&target, "return_to").as_deref(), Some(path.as_str()));
+
+        let before = now();
+        let (_signed_in, redirect) = signin_with_return_to(&server, &mut passkey, &path).await;
+        let code = callback_code(&server, &redirect);
+        let issued = redeem(&server, &code, VERIFIER).await;
+        assert_eq!(
+            issued.status,
+            StatusCode::OK,
+            "max_age={max_age}: {}",
+            issued.body
+        );
+        let claims =
+            verified_id_claims(&server, issued.body["id_token"].as_str().expect("ID token")).await;
+        let auth_time = claims["auth_time"]
+            .as_i64()
+            .expect("auth_time is an integer");
+        assert!(
+            auth_time >= before.unix_timestamp() && auth_time > started.unix_timestamp(),
+            "max_age={max_age}: the ID token reports the new sign-in: {auth_time}"
+        );
+    }
+}
+
+/// The continuation does not depend on the browser returning promptly. A code from a sign-in that
+/// finished one and a half seconds earlier still redeems.
+async fn delayed_continuation_still_authorizes(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (_fresh, mut passkey) = register_admin_with_passkey(&server, "alice").await;
+    let path = cli_path_with(&[("max_age", "0")]);
+    let (_client, redirect) = signin_with_return_to(&server, &mut passkey, &path).await;
+
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    let code = callback_code(&server, &redirect);
+    let issued = redeem(&server, &code, VERIFIER).await;
+    assert_eq!(issued.status, StatusCode::OK, "{}", issued.body);
+}
+
+/// A finished sign-in ceremony cannot finish again. The session cookie a sign-in sets does not satisfy
+/// `max_age=0` on its own. The code redeems once.
+async fn continuation_proof_cannot_be_replayed(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (_fresh, mut passkey) = register_admin_with_passkey(&server, "alice").await;
+    let path = cli_path_with(&[("max_age", "0")]);
+    let (signed_in, redirect) = signin_with_return_to(&server, &mut passkey, &path).await;
+    let code = callback_code(&server, &redirect);
+
+    let anonymous = plain_client();
+    let (status, started) = post_json(
+        &anonymous,
+        &server,
+        "/signin/passkey/start",
+        json!({"return_to": path}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{started}");
+    let credential = passkey.sign_in(&server.base, &started["options"], UserHandle::Owner);
+    let finish = json!({"ceremony_id": started["ceremony_id"], "credential": credential});
+    let (status, first) = post_json(
+        &anonymous,
+        &server,
+        "/signin/passkey/finish",
+        finish.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    callback_code(&server, first["redirect"].as_str().expect("a redirect"));
+
+    let (status, replayed) = post_json(&anonymous, &server, "/signin/passkey/finish", finish).await;
+    assert!(
+        !status.is_success(),
+        "a finished ceremony finished again: {replayed}"
+    );
+    assert!(
+        replayed.get("redirect").is_none(),
+        "a second redirect: {replayed}"
+    );
+
+    let target = authorize_target(&server, &signed_in, &path).await;
+    assert_eq!(
+        target.path(),
+        "/signin",
+        "the sign-in cookie alone satisfied max_age=0"
+    );
+
+    assert_eq!(
+        redeem(&server, &code, VERIFIER).await.status,
+        StatusCode::OK
+    );
+    assert_ne!(
+        redeem(&server, &code, VERIFIER).await.status,
+        StatusCode::OK
+    );
+}
+
+/// A return path that client validation refuses is not continued. The sign-in goes back to the path,
+/// which then shows the usual error, and no code is issued.
+async fn unregistered_return_is_not_continued(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (_fresh, mut passkey) = register_admin_with_passkey(&server, "alice").await;
+    let path = authorize_path(&[
+        ("response_type", "code"),
+        ("client_id", "no-such-client"),
+        ("redirect_uri", REDIRECT),
+        ("scope", "openid"),
+        ("state", "xyz"),
+        ("code_challenge", CHALLENGE),
+        ("code_challenge_method", "S256"),
+    ]);
+    let (_client, redirect) = signin_with_return_to(&server, &mut passkey, &path).await;
+    assert_eq!(
+        redirect, path,
+        "a request that fails client validation is not continued"
+    );
+}
+
+/// A sign-in whose continued authorization request fails on the server is a 500 from the finish
+/// request, with no redirect. The client row here cannot be read, which is the lookup failure the
+/// continuation reports. The browser must not be sent back to `/authorize`, where `max_age=0` asks
+/// for another sign-in.
+async fn signin_continuation_server_failure_is_a_500(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (_fresh, mut passkey) = register_admin_with_passkey(&server, "alice").await;
+    register_client(
+        &server,
+        ClientRow {
+            redirect_uris_json: "not json".to_owned(),
+            ..public_client(
+                "broken-redirects",
+                r#"["authorization_code"]"#,
+                r#"["openid"]"#,
+            )
+        },
+    )
+    .await;
+    let path = authorize_path(&[
+        ("response_type", "code"),
+        ("client_id", "broken-redirects"),
+        ("redirect_uri", REDIRECT),
+        ("scope", "openid"),
+        ("state", "xyz"),
+        ("code_challenge", CHALLENGE),
+        ("code_challenge_method", "S256"),
+        ("max_age", "0"),
+    ]);
+    let (_client, status, finished) =
+        signin_attempt(&server, &mut passkey, &path, UserHandle::Owner).await;
+    assert_eq!(
+        status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "a server failure is not a redirect: {finished}"
+    );
+    assert!(
+        finished.get("redirect").is_none(),
+        "no redirect follows a server failure: {finished}"
+    );
+}
+
+/// `prompt=none` never shows a sign-in page: a missing session, a stale one, or a fresh one that
+/// `max_age=0` refuses all answer `login_required` at the client's redirect URI, with `state`. A
+/// fresh session without the limit still authorizes.
+async fn prompt_none_reports_login_required(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (fresh, _passkey) = register_admin_with_passkey(&server, "alice").await;
+    let (stale, _started) = old_session_client(&server).await;
+    let anonymous = plain_client();
+
+    for (client, extra) in [
+        (&anonymous, vec![("prompt", "none")]),
+        (&stale, vec![("prompt", "none"), ("max_age", "3600")]),
+        (&fresh, vec![("prompt", "none"), ("max_age", "0")]),
+    ] {
+        let target = authorize_target(&server, client, &cli_path_with(&extra)).await;
+        assert!(
+            target.as_str().starts_with(REDIRECT),
+            "error goes to the client: {target}"
+        );
+        assert_eq!(
+            param(&target, "error").as_deref(),
+            Some("login_required"),
+            "{extra:?}"
+        );
+        assert_eq!(param(&target, "state").as_deref(), Some("xyz"));
+        assert!(param(&target, "code").is_none());
+    }
+
+    let target = authorize_target(&server, &fresh, &cli_path_with(&[("prompt", "none")])).await;
+    assert!(
+        param(&target, "code").is_some(),
+        "a fresh session authorizes with prompt=none"
+    );
+}
+
+/// `max_age` must be a non-negative integer and may appear once. `prompt=none` cannot be combined
+/// with another value. Each mistake is `invalid_request` at the client, with `state`.
+async fn max_age_and_prompt_values_are_validated(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (fresh, _passkey) = register_admin_with_passkey(&server, "alice").await;
+
+    let bad: [Vec<(&str, &str)>; 5] = [
+        vec![("max_age", "-1")],
+        vec![("max_age", "soon")],
+        vec![("max_age", "")],
+        vec![("max_age", "60"), ("max_age", "3600")],
+        vec![("prompt", "none login")],
+    ];
+    for extra in &bad {
+        let target = authorize_target(&server, &fresh, &cli_path_with(extra)).await;
+        assert_eq!(
+            param(&target, "error").as_deref(),
+            Some("invalid_request"),
+            "{extra:?}"
+        );
+        assert_eq!(param(&target, "state").as_deref(), Some("xyz"));
+    }
+}
+
+/// The sign-in finish response sets a cookie and names a redirect that may carry an authorization
+/// code, so no cache may store it. The check runs on the real finish request, for both a continued
+/// authorization request and a plain return path.
+async fn signin_finish_response_is_not_cacheable(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (_fresh, passkey) = register_admin_with_passkey(&server, "alice").await;
+    let anonymous = plain_client();
+    let continued = cli_path_with(&[("max_age", "0")]);
+
+    for (return_to, continues) in [(continued.as_str(), true), ("/", false)] {
+        let (status, started) = post_json(
+            &anonymous,
+            &server,
+            "/signin/passkey/start",
+            json!({"return_to": return_to}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{started}");
+        let credential = passkey.sign_in(&server.base, &started["options"], UserHandle::Owner);
+        let response = anonymous
+            .post(
+                server
+                    .base
+                    .join("/signin/passkey/finish")
+                    .expect("finish path"),
+            )
+            .json(&json!({"ceremony_id": started["ceremony_id"], "credential": credential}))
+            .send()
+            .await
+            .expect("send the finish request");
+        assert_eq!(response.status(), StatusCode::OK, "{return_to}");
+        assert_eq!(
+            header_text(&response, CACHE_CONTROL).as_deref(),
+            Some("no-store"),
+            "{return_to}: the finish response must not be cached"
+        );
+        assert!(
+            header_text(&response, reqwest::header::SET_COOKIE).is_some(),
+            "{return_to}: the finish response sets the session cookie"
+        );
+        let body = response
+            .json::<Value>()
+            .await
+            .expect("the finish body is JSON");
+        let redirect = body["redirect"].as_str().expect("a redirect");
+        if continues {
+            callback_code(&server, redirect);
+        } else {
+            assert_eq!(redirect, "/", "a plain return path is followed as it is");
+        }
+    }
+}
+
 macro_rules! on_both_backends {
     ($($case:ident),+ $(,)?) => {
         mod sqlite {
@@ -1215,4 +1578,13 @@ on_both_backends!(
     token_server_failure_is_a_json_500,
     openid_only_token_names_the_user_without_groups,
     confidential_client_partial_pkce_is_refused,
+    max_age_is_strict_for_existing_sessions,
+    signin_completes_the_request_it_was_started_for,
+    delayed_continuation_still_authorizes,
+    continuation_proof_cannot_be_replayed,
+    unregistered_return_is_not_continued,
+    signin_continuation_server_failure_is_a_500,
+    prompt_none_reports_login_required,
+    max_age_and_prompt_values_are_validated,
+    signin_finish_response_is_not_cacheable,
 );

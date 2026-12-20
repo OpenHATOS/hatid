@@ -282,7 +282,7 @@ pub async fn finish(
         Err(other) => return Err(other.into()),
     };
 
-    let cookie = session::start(&state, user.id).await?;
+    let (cookie, _) = session::start(&state, user.id).await?;
     Ok((
         [
             (header::SET_COOKIE, cookie),

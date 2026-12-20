@@ -4,7 +4,7 @@
 use askama::Template;
 use axum::Json;
 use axum::extract::{Query, State};
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -12,6 +12,7 @@ use uuid::Uuid;
 use webauthn_rs::prelude::{DiscoverableAuthentication, Passkey, PublicKeyCredential};
 
 use crate::AppState;
+use crate::oidc::authorize;
 use crate::session;
 use crate::store::now;
 
@@ -89,12 +90,14 @@ pub async fn start(
     }))
 }
 
-/// `POST /signin/passkey/finish`: verifies the assertion, records the use, and starts a session.
+/// `POST /signin/passkey/finish`: verifies the assertion, records the use, and starts a session. If
+/// the sign-in was started for an authorization request, that request is completed here, as the user
+/// just signed in, and the redirect is the client's validated callback.
 ///
 /// # Errors
 ///
 /// Returns 410 for an expired ceremony, 401 when the passkey is unknown or fails verification, and
-/// 500 when the store fails.
+/// 500 when the store fails or the sign-in's authorization request cannot be completed.
 pub async fn finish(
     State(state): State<AppState>,
     Json(request): Json<FinishRequest>,
@@ -145,10 +148,27 @@ pub async fn finish(
         .get_user(&state.tenant.id, &row.user_id)
         .await?
         .ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, SIGNIN_FAILED))?;
-    let cookie = session::start(&state, user.id).await?;
+    // The assertion is verified and the session exists before anything is authorized. The authorization
+    // request this sign-in was started for, if any, is completed now, as this user, so no later request
+    // has to pass the freshness check again. Any other return path is followed as it is.
+    let (cookie, auth_time) = session::start(&state, user.id.clone()).await?;
+    let just_signed_in = session::SessionUser {
+        user_id: user.id,
+        username: user.username,
+        auth_time,
+    };
+    let redirect =
+        match authorize::continue_after_signin(&state, &pending.return_to, just_signed_in).await? {
+            Some(location) => location,
+            None => pending.return_to,
+        };
+    // The redirect may carry an authorization code, so no cache may store this response.
     Ok((
-        [(header::SET_COOKIE, cookie)],
-        Json(json!({ "redirect": pending.return_to })),
+        [
+            (header::SET_COOKIE, cookie),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+        ],
+        Json(json!({ "redirect": redirect })),
     )
         .into_response())
 }
