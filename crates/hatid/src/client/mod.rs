@@ -27,7 +27,8 @@ use url::Url;
 pub use admin::AdminClient;
 pub use login::{LoginOptions, login_loopback, refresh};
 pub use store::{
-    FileStore, KeyringStore, TokenStore, default_store, keyring_available, validate_profile,
+    FileStore, KeyringStore, ScopedKeyringStore, TokenStore, default_store, keyring_available,
+    validate_key, validate_profile,
 };
 
 /// A token set is refreshed when its access token expires within this many seconds.

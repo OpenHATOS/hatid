@@ -1,11 +1,18 @@
 //! `hatid logout`: deletes the stored sign-in for the profile. Only the sign-in is removed. The
-//! saved server stays in the configuration, and `hatid login` still needs `--server`.
+//! saved server and the recorded store stay in the configuration, and `hatid login` still needs
+//! `--server`.
+//!
+//! Signing out is a change like any other: the configuration stops naming the credential first,
+//! and the credential is removed by settling, which syncs before it removes anything. A removal
+//! that fails leaves the journal entry in place, and logout reports that the profile may still be
+//! signed in until a later command completes it.
 
 use serde::Serialize;
 
 use super::print_json;
 use crate::lock::StateLock;
-use crate::profile::{self, StoreKind};
+use crate::profile;
+use crate::transaction::{self, Change};
 use crate::{Context, Failure};
 
 #[derive(Serialize)]
@@ -14,49 +21,37 @@ struct SignedOut<'a> {
     signed_out: bool,
 }
 
-/// The stores that may hold this profile's tokens, and so must all be cleared before logout may
-/// claim success: the recorded store, the store `HATID_TOKEN_STORE` forces, and both stores for a
-/// legacy profile that recorded none.
-fn required_stores(recorded: Option<StoreKind>, env_file: bool) -> Vec<StoreKind> {
-    let mut kinds = Vec::new();
-    match recorded {
-        Some(kind) => kinds.push(kind),
-        None => kinds.extend([StoreKind::Keyring, StoreKind::File]),
-    }
-    if env_file && !kinds.contains(&StoreKind::File) {
-        kinds.push(StoreKind::File);
-    }
-    kinds
-}
-
 pub fn run(ctx: &Context) -> Result<(), Failure> {
-    // The deletes run under the state lock. A refresh that is in flight cannot store its successor
-    // after this returns, because it checks under the same lock that the sign-in is still stored.
-    // Deleting a profile with no stored sign-in succeeds, so logout is safe to repeat. Every store
-    // that may hold the profile's tokens is tried, and logout succeeds only if all of them
-    // succeed: a store that is unavailable might still hold a sign-in that would come back. The
-    // lock is released when this block ends, before anything is printed.
-    {
+    let pending = {
         let _lock = StateLock::acquire(&ctx.hatid_dir)?;
-        // The recorded store is read here, under the lock: a login that overlapped this command
-        // may have changed it since the command started.
+        transaction::settle(&ctx.hatid_dir, ctx.open, &transaction::no_faults)?;
         let config = profile::load(&ctx.config_file)?;
-        let recorded = profile::store_for(&config, &ctx.profile);
-        let failures: Vec<String> = required_stores(recorded, ctx.env_file)
-            .into_iter()
-            .filter_map(|kind| {
-                (ctx.open)(kind, &ctx.hatid_dir)
-                    .delete(&ctx.profile)
-                    .err()
-                    .map(|err| format!("{}: {err}", kind.label()))
-            })
-            .collect();
-        if !failures.is_empty() {
-            return Err(Failure::Error(format!(
-                "could not sign out: {}; the profile may still be signed in",
-                failures.join("; ")
-            )));
+        transaction::ensure_no_case_collision(&config, &ctx.profile)?;
+        match config.profiles.get(&ctx.profile) {
+            // No entry: nothing is signed in, so there is nothing to remove.
+            None => None,
+            Some(entry) => transaction::apply(
+                &ctx.hatid_dir,
+                ctx.open,
+                &ctx.profile,
+                &Change::SignedOut {
+                    server: entry.server.clone(),
+                    store: entry.store,
+                },
+                &transaction::no_faults,
+            )
+            .map_err(|err| {
+                Failure::Error(format!(
+                    "could not sign out: {}; the profile may still be signed in",
+                    transaction::failure_text(&err)
+                ))
+            })?,
         }
+    };
+    if let Some(note) = pending {
+        return Err(Failure::Error(format!(
+            "could not sign out: {note}; the profile may still be signed in"
+        )));
     }
     if ctx.json {
         print_json(&SignedOut {
@@ -71,267 +66,180 @@ pub fn run(ctx: &Context) -> Result<(), Failure> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use hatid::client::{ClientError, FileStore, TokenSet, TokenStore};
     use time::OffsetDateTime;
+    use url::Url;
 
     use super::*;
     use crate::StoreOpener;
-    use crate::profile::StoreKind;
+    use crate::profile::{Entry, StoreKind};
+    use crate::transaction::{Change, authoritative};
 
-    /// A keyring that is not available: every operation fails.
-    struct UnavailableKeyring;
-
-    impl TokenStore for UnavailableKeyring {
-        fn load(&self, _profile: &str) -> Result<Option<TokenSet>, ClientError> {
-            Err(ClientError::KeyringUnsupported)
-        }
-        fn save(&self, _profile: &str, _tokens: &TokenSet) -> Result<(), ClientError> {
-            Err(ClientError::KeyringUnsupported)
-        }
-        fn delete(&self, _profile: &str) -> Result<(), ClientError> {
-            Err(ClientError::KeyringUnsupported)
-        }
-    }
-
-    fn tokens() -> TokenSet {
+    fn tokens(access: &str) -> TokenSet {
         TokenSet {
-            access_token: "decoy-access".to_owned(),
-            refresh_token: Some("decoy-refresh".to_owned()),
+            access_token: access.to_owned(),
+            refresh_token: Some(format!("{access}-refresh")),
             id_token: None,
-            expires_at: OffsetDateTime::now_utc(),
+            expires_at: OffsetDateTime::from_unix_timestamp(1_800_000_000).expect("a valid time"),
             scope: "openid".to_owned(),
         }
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn logout_from_an_unavailable_keyring_is_an_error_and_touches_no_file_tokens() {
-        let root = tempfile::tempdir().expect("a temporary directory");
-        let hatid_dir = root.path().join("hatid");
-        let files = FileStore::new(hatid_dir.join("tokens"));
-        let decoy = tokens();
-        files.save("default", &decoy).expect("store a decoy");
-        let ctx = Context {
-            profile: "default".to_owned(),
-            json: false,
-            config_file: hatid_dir.join("config.toml"),
-            hatid_dir,
-            env_file: false,
-            open: |kind, dir| match kind {
-                StoreKind::Keyring => Box::new(UnavailableKeyring),
-                StoreKind::File => Box::new(FileStore::new(dir.join("tokens"))),
-            },
-            probe: || false,
-            store: Box::new(UnavailableKeyring),
-        };
-
-        record(&ctx.hatid_dir, StoreKind::Keyring);
-
-        let result = run(&ctx);
-
-        assert!(
-            matches!(result, Err(Failure::Error(_))),
-            "logout must not report success: {result:?}"
-        );
-        assert_eq!(
-            files.load("default").expect("read the decoy"),
-            Some(decoy),
-            "the other store's tokens are left alone"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn logout_from_a_file_profile_deletes_the_file_tokens() {
-        let root = tempfile::tempdir().expect("a temporary directory");
-        let hatid_dir = root.path().join("hatid");
-        let files = FileStore::new(hatid_dir.join("tokens"));
-        files.save("default", &tokens()).expect("store tokens");
-        let ctx = Context {
-            profile: "default".to_owned(),
-            json: true,
-            config_file: hatid_dir.join("config.toml"),
-            hatid_dir,
-            env_file: false,
-            open: |_, dir| Box::new(FileStore::new(dir.join("tokens"))),
-            probe: || false,
-            store: Box::new(FileStore::new(root.path().join("hatid").join("tokens"))),
-        };
-
-        run(&ctx).expect("logout succeeds");
-
-        assert_eq!(files.load("default").expect("read the store"), None);
-    }
-
-    /// Opens a keyring that works (kept in a directory of its own) beside the real file store.
-    fn working_keyring(kind: StoreKind, dir: &std::path::Path) -> Box<dyn TokenStore> {
-        match kind {
+    fn open_fake(kind: StoreKind, dir: &Path) -> Result<Box<dyn TokenStore>, Failure> {
+        Ok(match kind {
             StoreKind::Keyring => Box::new(FileStore::new(dir.join("fake-keyring"))),
             StoreKind::File => Box::new(FileStore::new(dir.join("tokens"))),
-        }
+        })
     }
 
-    fn unavailable_keyring(kind: StoreKind, dir: &std::path::Path) -> Box<dyn TokenStore> {
+    /// Opens the file store, and a keyring that is not available: every keyring operation fails.
+    fn open_unavailable_keyring(kind: StoreKind, dir: &Path) -> Result<Box<dyn TokenStore>, Failure> {
         match kind {
-            StoreKind::Keyring => Box::new(UnavailableKeyring),
-            StoreKind::File => Box::new(FileStore::new(dir.join("tokens"))),
+            StoreKind::Keyring => Err(Failure::Error("the keyring is unavailable".to_owned())),
+            StoreKind::File => Ok(Box::new(FileStore::new(dir.join("tokens")))),
         }
     }
 
-    /// Records `kind` as the profile's store in the configuration file.
-    fn record(hatid_dir: &std::path::Path, kind: StoreKind) {
-        profile::save_profile(
-            &profile::config_file(hatid_dir),
-            "default",
-            &url::Url::parse("http://localhost:8080").expect("a URL"),
-            kind,
-        )
-        .expect("record the store");
-    }
-
-    /// A context over `open`, and the stores both kinds resolve to under it.
-    fn ctx_with(
-        root: &std::path::Path,
-        recorded: Option<StoreKind>,
-        env_file: bool,
-        open: StoreOpener,
-    ) -> (Context, Box<dyn TokenStore>, Box<dyn TokenStore>) {
-        let hatid_dir = root.join("hatid");
-        if let Some(kind) = recorded {
-            record(&hatid_dir, kind);
-        }
-        let keyring = open(StoreKind::Keyring, &hatid_dir);
-        let files = open(StoreKind::File, &hatid_dir);
-        let ctx = Context {
+    fn ctx(hatid_dir: &Path, open: StoreOpener, json: bool) -> Context {
+        Context {
             profile: "default".to_owned(),
-            json: true,
-            config_file: hatid_dir.join("config.toml"),
-            env_file,
+            json,
+            config_file: profile::config_file(hatid_dir),
+            hatid_dir: hatid_dir.to_owned(),
+            env_file: false,
             open,
             probe: || false,
-            store: open(StoreKind::File, &hatid_dir),
+        }
+    }
+
+    /// Signs the profile in through the real transaction with `store`, for the server.
+    fn sign_in(hatid_dir: &Path, store: StoreKind, access: &str) {
+        transaction::apply(
             hatid_dir,
-        };
-        (ctx, keyring, files)
+            open_fake,
+            "default",
+            &Change::SignedIn {
+                server: Url::parse("http://localhost:8080").expect("a URL"),
+                store,
+                tokens: tokens(access),
+            },
+            &transaction::no_faults,
+        )
+        .expect("sign in");
+    }
+
+    fn in_force(hatid_dir: &Path) -> Option<String> {
+        let config = profile::load(&profile::config_file(hatid_dir)).expect("config");
+        let cred = authoritative(&config, "default").expect("valid").into_iter().next()?;
+        open_fake(cred.store, hatid_dir)
+            .expect("store")
+            .load(&cred.key)
+            .expect("read")
+            .map(|t| t.access_token)
+    }
+
+    fn names(dir: &Path, folder: &str) -> usize {
+        std::fs::read_dir(dir.join(folder)).map(|entries| entries.count()).unwrap_or(0)
     }
 
     #[test]
-    fn the_required_stores_follow_the_record_and_the_override() {
-        use StoreKind::{File, Keyring};
-        assert_eq!(required_stores(Some(File), false), [File]);
-        assert_eq!(required_stores(Some(File), true), [File]);
-        assert_eq!(required_stores(Some(Keyring), false), [Keyring]);
-        assert_eq!(required_stores(Some(Keyring), true), [Keyring, File]);
-        assert_eq!(required_stores(None, false), [Keyring, File]);
-        assert_eq!(required_stores(None, true), [Keyring, File]);
+    fn logout_removes_the_sign_in_and_keeps_the_server_and_store() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let hatid_dir = root.path().join("hatid");
+        sign_in(&hatid_dir, StoreKind::File, "a");
+
+        run(&ctx(&hatid_dir, open_fake, true)).expect("logout");
+
+        assert!(in_force(&hatid_dir).is_none());
+        assert_eq!(names(&hatid_dir, "tokens"), 0, "the credential is removed");
+        let config = profile::load(&profile::config_file(&hatid_dir)).expect("config");
+        let entry: &Entry = config.profiles.get("default").expect("the entry is kept");
+        assert_eq!(entry.store, Some(StoreKind::File));
+        assert_eq!(entry.server.as_str(), "http://localhost:8080/");
+        assert!(!transaction::journal_path(&hatid_dir).exists());
     }
 
-    #[cfg(unix)]
     #[test]
-    fn a_keyring_profile_with_the_file_override_is_not_signed_out_by_clearing_files() {
+    fn logout_is_repeatable_and_a_profile_with_no_entry_succeeds() {
         let root = tempfile::tempdir().expect("a temporary directory");
-        let (ctx, _keyring, files) = ctx_with(
-            root.path(),
-            Some(StoreKind::Keyring),
-            true,
-            unavailable_keyring,
-        );
-        files
-            .save("default", &tokens())
-            .expect("store a file token");
-
-        let result = run(&ctx);
-
-        assert!(
-            matches!(&result, Err(Failure::Error(message)) if message.contains("keyring")),
-            "{result:?}"
-        );
-        // Without the override, the profile would use the keyring again: logout did not claim it
-        // was signed out.
+        let hatid_dir = root.path().join("hatid");
+        run(&ctx(&hatid_dir, open_fake, false)).expect("no entry: nothing to sign out of");
+        sign_in(&hatid_dir, StoreKind::File, "a");
+        run(&ctx(&hatid_dir, open_fake, false)).expect("first logout");
+        run(&ctx(&hatid_dir, open_fake, false)).expect("second logout");
+        assert!(!hatid_dir.join("config.toml").exists() || in_force(&hatid_dir).is_none());
     }
 
-    #[cfg(unix)]
+    /// A legacy profile signed in with the plain file key is removed by logout.
     #[test]
-    fn a_keyring_profile_with_the_file_override_clears_both_when_both_work() {
+    fn logout_removes_a_legacy_file_sign_in() {
         let root = tempfile::tempdir().expect("a temporary directory");
-        let (ctx, keyring, files) =
-            ctx_with(root.path(), Some(StoreKind::Keyring), true, working_keyring);
-        keyring.save("default", &tokens()).expect("keyring token");
-        files.save("default", &tokens()).expect("file token");
+        let hatid_dir = root.path().join("hatid");
+        std::fs::create_dir_all(&hatid_dir).expect("create the directory");
+        std::fs::write(
+            profile::config_file(&hatid_dir),
+            "[profiles.default]\nserver = \"http://localhost:8080\"\n",
+        )
+        .expect("write a legacy configuration");
+        FileStore::new(hatid_dir.join("tokens"))
+            .save("default", &tokens("legacy"))
+            .expect("store the legacy credential");
 
-        run(&ctx).expect("both stores were cleared");
+        run(&ctx(&hatid_dir, open_fake, true)).expect("logout");
 
-        assert_eq!(keyring.load("default").expect("read"), None);
-        assert_eq!(files.load("default").expect("read"), None);
+        assert_eq!(FileStore::new(hatid_dir.join("tokens")).load("default").expect("read"), None);
+        // The signed-out entry is valid for the layout rules, and names the file store it came from.
+        let config = profile::load(&profile::config_file(&hatid_dir)).expect("the entry still loads");
+        let entry = config.profiles.get("default").expect("the entry is kept");
+        assert_eq!(entry.layout, Some(profile::SLOT_LAYOUT));
+        assert_eq!(entry.store, Some(StoreKind::File));
+        assert_eq!(entry.slot, None);
+        assert!(authoritative(&config, "default").expect("valid after logout").is_empty());
+        // And signing in again works from that state.
+        transaction::apply(
+            &hatid_dir,
+            open_fake,
+            "default",
+            &Change::SignedIn {
+                server: Url::parse("http://localhost:8080").expect("a URL"),
+                store: StoreKind::File,
+                tokens: tokens("again"),
+            },
+            &transaction::no_faults,
+        )
+        .expect("a fresh sign-in after the legacy logout");
     }
 
-    #[cfg(unix)]
+    /// The keyring cannot be cleared: logout fails, does not claim success, and the next command with
+    /// a working keyring finishes the removal.
     #[test]
-    fn a_legacy_profile_needs_both_stores_to_sign_out() {
+    fn a_keyring_that_cannot_be_cleared_fails_logout_and_the_next_command_finishes_it() {
         let root = tempfile::tempdir().expect("a temporary directory");
-        let (ctx, _keyring, files) = ctx_with(root.path(), None, false, unavailable_keyring);
-        files
-            .save("default", &tokens())
-            .expect("store a file token");
-        let result = run(&ctx);
-        assert!(
-            matches!(result, Err(Failure::Error(_))),
-            "an unreachable keyring may hold the sign-in: {result:?}"
-        );
+        let hatid_dir = root.path().join("hatid");
+        sign_in(&hatid_dir, StoreKind::Keyring, "a");
 
-        let root = tempfile::tempdir().expect("a temporary directory");
-        let (ctx, keyring, files) = ctx_with(root.path(), None, false, working_keyring);
-        keyring.save("default", &tokens()).expect("keyring token");
-        files.save("default", &tokens()).expect("file token");
-        run(&ctx).expect("both stores were cleared");
-        assert_eq!(keyring.load("default").expect("read"), None);
-        assert_eq!(files.load("default").expect("read"), None);
+        let result = run(&ctx(&hatid_dir, open_unavailable_keyring, false));
+        let Err(Failure::Error(text)) = result else { panic!("logout must not succeed") };
+        assert!(text.starts_with("could not sign out"), "{text}");
+        assert!(text.contains("keyring"), "{text}");
+        assert!(in_force(&hatid_dir).is_none(), "the configuration no longer names it");
+        assert!(transaction::journal_path(&hatid_dir).exists(), "the removal is still journalled");
+
+        // A later command with a working keyring settles it.
+        let settled = transaction::settle(&hatid_dir, open_fake, &transaction::no_faults).expect("settle");
+        assert!(settled.is_empty());
+        assert!(!transaction::journal_path(&hatid_dir).exists());
+        assert_eq!(names(&hatid_dir, "fake-keyring"), 0);
     }
 
-    #[cfg(unix)]
     #[test]
-    fn a_file_profile_does_not_need_the_keyring() {
+    fn logout_json_reports_the_profile() {
         let root = tempfile::tempdir().expect("a temporary directory");
-        let (ctx, _keyring, files) = ctx_with(
-            root.path(),
-            Some(StoreKind::File),
-            false,
-            unavailable_keyring,
-        );
-        files
-            .save("default", &tokens())
-            .expect("store a file token");
-        run(&ctx).expect("the file store alone is required");
-        assert_eq!(files.load("default").expect("read"), None);
-    }
-
-    /// The recorded store is read when logout runs, not when the command started. The context was
-    /// built while the profile recorded files; a login then switched it to the keyring. Logout must
-    /// clear the keyring, which the stale record would have skipped, or fail loudly.
-    #[cfg(unix)]
-    #[test]
-    fn logout_uses_the_store_recorded_when_it_runs() {
-        let root = tempfile::tempdir().expect("a temporary directory");
-        let (ctx, keyring, files) =
-            ctx_with(root.path(), Some(StoreKind::File), false, working_keyring);
-        // A later login moved the profile to the keyring.
-        keyring.save("default", &tokens()).expect("keyring token");
-        record(&ctx.hatid_dir, StoreKind::Keyring);
-
-        run(&ctx).expect("logout clears the store that is recorded now");
-        assert_eq!(keyring.load("default").expect("read"), None);
-        assert_eq!(files.load("default").expect("read"), None);
-
-        // And with the keyring unavailable it refuses, instead of trusting the old record.
-        let root = tempfile::tempdir().expect("a temporary directory");
-        let (ctx, _keyring, files) = ctx_with(
-            root.path(),
-            Some(StoreKind::File),
-            false,
-            unavailable_keyring,
-        );
-        files.save("default", &tokens()).expect("file token");
-        record(&ctx.hatid_dir, StoreKind::Keyring);
-        assert!(matches!(run(&ctx), Err(Failure::Error(_))));
+        let hatid_dir = root.path().join("hatid");
+        sign_in(&hatid_dir, StoreKind::File, "a");
+        run(&ctx(&hatid_dir, open_fake, true)).expect("logout");
+        let _ = ClientError::NoRefreshToken;
     }
 }

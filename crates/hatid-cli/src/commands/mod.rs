@@ -11,7 +11,9 @@ use serde::Serialize;
 use url::Url;
 
 use crate::lock::StateLock;
-use crate::{Context, Failure, binding, profile};
+use crate::profile::{self, StoreKind};
+use crate::transaction::{self, Ref};
+use crate::{Context, Failure, binding};
 
 /// A client for the profile's server, with a usable access token.
 ///
@@ -23,77 +25,107 @@ pub async fn admin_client(ctx: &Context) -> Result<AdminClient, Failure> {
     Ok(AdminClient::new(server, current.access_token))
 }
 
+/// A sign-in as the configuration names it: the server, the credential it lives in, and its tokens.
+/// Read under the state lock, and compared again after any refresh.
+#[derive(Debug)]
+pub struct SignIn {
+    pub server: Url,
+    pub cred: Ref,
+    pub tokens: TokenSet,
+}
+
 /// The configured server and a sign-in that is fresh enough to use, decided under the state lock.
 ///
 /// Refresh tokens rotate, so two processes that refresh the same token at once make the second a
-/// replay, and the server revokes the whole family, including the successor the first one stored.
-/// So the lock is taken once, the sign-in is loaded once under it, and any refresh runs while the
-/// lock is still held. The lock is therefore held across the refresh request, which is bounded by
-/// the HTTP timeout. Login and logout take the same lock, so nothing can replace the sign-in between
-/// the load and the store. The lock is released when this returns.
+/// replay, and the server revokes the whole family. So the lock is taken once, the configuration
+/// and the credential it names are read once under it, and any refresh runs while the lock is still
+/// held. The lock is therefore held across the refresh request, which is bounded by the HTTP timeout.
+/// Before anything else, a journal left by an interrupted change is settled, so the sign-in read is
+/// the one in force.
 async fn current_sign_in(ctx: &Context) -> Result<(Url, TokenSet), Failure> {
     let _lock = StateLock::acquire(&ctx.hatid_dir)?;
-    let (server, snapshot) = load_sign_in(ctx)?;
-    if !snapshot.needs_refresh() {
-        return Ok((server, snapshot));
+    transaction::settle(&ctx.hatid_dir, ctx.open, &transaction::no_faults)?;
+    let snapshot = load_sign_in(ctx)?;
+    if !snapshot.tokens.needs_refresh() {
+        return Ok((snapshot.server, snapshot.tokens));
     }
-    let refreshed = refresh(&server, CLI_CLIENT_ID, &snapshot).await;
-    let renewed = store_refreshed_locked(ctx, &snapshot, refreshed, &server)?;
-    Ok((server, renewed))
+    let refreshed = refresh(&snapshot.server, CLI_CLIENT_ID, &snapshot.tokens).await;
+    let renewed = store_refreshed_locked(ctx, &snapshot, refreshed)?;
+    Ok((snapshot.server, renewed))
 }
 
-/// The configured server and the stored sign-in. The caller must hold the state lock. The server URL
-/// must be usable, and the stored token must belong to the server, before anything else happens with it.
-fn load_sign_in(ctx: &Context) -> Result<(Url, TokenSet), Failure> {
-    let config = profile::load(&ctx.config_file)?;
-    let stored = ctx.store.load(&ctx.profile)?;
-    let server = profile::server_for(&config, &ctx.profile)
-        .cloned()
-        .ok_or(Failure::NotSignedIn)?;
-    let tokens = stored.ok_or(Failure::NotSignedIn)?;
-    binding::check_usable(&server)?;
-    binding::require_issued_by(&tokens.access_token, &server)?;
-    Ok((server, tokens))
-}
-
-/// Decides what a refresh leaves behind, after the request has finished. The lock is taken here,
-/// after the HTTP call, and is released when this returns.
+/// The sign-in in force, or `None` when the profile is signed out. The caller must hold the state
+/// lock. The server URL must be usable, and the stored token must belong to the server, before
+/// anything else happens with it.
 ///
-/// - Nothing is stored any more (a logout won): any successor is discarded, and the result is
-///   not signed in, whether the refresh succeeded or failed.
-/// - The stored sign-in is still the snapshot: a successful refresh is checked and saved; a failed
-///   refresh is reported and nothing is saved.
-/// - Anything else changed the stored sign-in: nothing is saved and nothing is used, so the command
-///   never runs as a different account than the one it refreshed.
-#[cfg(test)]
-fn store_refreshed(
-    ctx: &Context,
-    snapshot: &TokenSet,
-    refreshed: Result<TokenSet, ClientError>,
-    server: &Url,
-) -> Result<TokenSet, Failure> {
-    let _lock = StateLock::acquire(&ctx.hatid_dir)?;
-    store_refreshed_locked(ctx, snapshot, refreshed, server)
+/// The store is opened for the kind the configuration names. With `HATID_TOKEN_STORE=file` the file
+/// store is read at the same key, which keeps the documented override: it never reads the keyring.
+pub fn load_sign_in_opt(ctx: &Context) -> Result<Option<SignIn>, Failure> {
+    let config = profile::load(&ctx.config_file)?;
+    transaction::ensure_no_case_collision(&config, &ctx.profile)?;
+    let Some(entry) = config.profiles.get(&ctx.profile) else {
+        return Ok(None);
+    };
+    let Some(cred) = transaction::authoritative(&config, &ctx.profile)?
+        .into_iter()
+        .next()
+    else {
+        return Ok(None);
+    };
+    let read = if ctx.env_file {
+        Ref {
+            store: StoreKind::File,
+            ..cred
+        }
+    } else {
+        cred
+    };
+    let store = (ctx.open)(read.store, &ctx.hatid_dir)?;
+    let Some(tokens) = store.load(&read.key)? else {
+        return Ok(None);
+    };
+    binding::check_usable(&entry.server)?;
+    binding::require_issued_by(&tokens.access_token, &entry.server)?;
+    Ok(Some(SignIn {
+        server: entry.server.clone(),
+        cred: read,
+        tokens,
+    }))
 }
 
-/// [`store_refreshed`] for a caller that already holds the state lock.
-fn store_refreshed_locked(
+/// [`load_sign_in_opt`], where a missing sign-in is [`Failure::NotSignedIn`].
+pub fn load_sign_in(ctx: &Context) -> Result<SignIn, Failure> {
+    load_sign_in_opt(ctx)?.ok_or(Failure::NotSignedIn)
+}
+
+/// Decides what a refresh leaves behind, after the request has finished. The caller holds the state
+/// lock, which was held across the request.
+///
+/// - Nothing is signed in any more (a logout won): any successor is discarded, and the result is
+///   not signed in, whether the refresh succeeded or failed.
+/// - The same credential and the same tokens are still in force: a successful refresh is checked and
+///   saved over that credential; a failed refresh is reported and nothing is saved.
+/// - Anything else changed the sign-in: nothing is saved and nothing is used, so the command never
+///   runs as a different account than the one it refreshed.
+pub fn store_refreshed_locked(
     ctx: &Context,
-    snapshot: &TokenSet,
+    snapshot: &SignIn,
     refreshed: Result<TokenSet, ClientError>,
-    server: &Url,
 ) -> Result<TokenSet, Failure> {
-    let Some(current) = ctx.store.load(&ctx.profile)? else {
+    let Some(current) = load_sign_in_opt(ctx)? else {
         return Err(Failure::NotSignedIn);
     };
-    if current != *snapshot {
+    if current.server != snapshot.server
+        || current.cred != snapshot.cred
+        || current.tokens != snapshot.tokens
+    {
         return Err(Failure::Error(
             "the stored sign-in changed during the refresh; run the command again".to_owned(),
         ));
     }
     let renewed = refreshed?;
-    binding::require_issued_by(&renewed.access_token, server)?;
-    ctx.store.save(&ctx.profile, &renewed)?;
+    binding::require_issued_by(&renewed.access_token, &snapshot.server)?;
+    (ctx.open)(snapshot.cred.store, &ctx.hatid_dir)?.save(&snapshot.cred.key, &renewed)?;
     Ok(renewed)
 }
 
@@ -109,16 +141,18 @@ pub fn print_json<T: Serialize>(value: &T) -> Result<(), Failure> {
 mod tests {
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Barrier, Mutex};
 
     use base64::Engine as _;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    use hatid::client::FileStore;
+    use hatid::client::{FileStore, TokenStore};
     use time::OffsetDateTime;
 
     use super::*;
+    use crate::profile::StoreKind;
+    use crate::transaction::{Change, no_faults};
 
     const SERVER: &str = "http://localhost:8080/";
 
@@ -136,27 +170,59 @@ mod tests {
         )
     }
 
-    fn sign_in(access: String) -> TokenSet {
+    fn sign_in_tokens(access: String, refresh: &str, expires_in: time::Duration) -> TokenSet {
         TokenSet {
             access_token: access,
-            refresh_token: Some("refresh".to_owned()),
+            refresh_token: Some(refresh.to_owned()),
             id_token: None,
-            expires_at: OffsetDateTime::now_utc(),
-            scope: "openid".to_owned(),
+            expires_at: OffsetDateTime::now_utc() + expires_in,
+            scope: "openid offline_access".to_owned(),
         }
     }
 
-    fn context(hatid_dir: &Path) -> Context {
+    /// Fake stores: the file store, and a directory standing in for the keyring.
+    fn fake_open(kind: StoreKind, dir: &Path) -> Result<Box<dyn TokenStore>, Failure> {
+        Ok(match kind {
+            StoreKind::Keyring => Box::new(FileStore::new(dir.join("fake-keyring"))),
+            StoreKind::File => Box::new(FileStore::new(dir.join("tokens"))),
+        })
+    }
+
+    fn context(hatid_dir: &Path, server_url: &Url) -> Context {
+        let _ = server_url;
         Context {
             profile: "default".to_owned(),
             json: false,
             hatid_dir: hatid_dir.to_owned(),
-            config_file: hatid_dir.join("config.toml"),
+            config_file: profile::config_file(hatid_dir),
             env_file: false,
-            open: |_, dir| Box::new(FileStore::new(dir.join("tokens"))),
+            open: fake_open,
             probe: || false,
-            store: Box::new(FileStore::new(hatid_dir.join("tokens"))),
         }
+    }
+
+    /// Signs `profile` in at `server_url` with `tokens` through the real transaction, so the
+    /// configuration names the slot the tokens are saved in.
+    fn sign_in(ctx: &Context, server_url: &Url, tokens: TokenSet) {
+        transaction::apply(
+            &ctx.hatid_dir,
+            fake_open,
+            &ctx.profile,
+            &Change::SignedIn {
+                server: server_url.clone(),
+                store: StoreKind::File,
+                tokens,
+            },
+            &no_faults,
+        )
+        .expect("sign in");
+    }
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime")
     }
 
     fn refresh_failure() -> ClientError {
@@ -166,104 +232,80 @@ mod tests {
         }
     }
 
+    fn fixture(root: &Path) -> (Context, PathBuf) {
+        let hatid_dir = root.join("hatid");
+        (context(&hatid_dir, &server()), hatid_dir)
+    }
+
     #[test]
     fn a_logout_during_a_failed_refresh_is_not_signed_in() {
         let root = tempfile::tempdir().expect("a temporary directory");
-        let ctx = context(&root.path().join("hatid"));
-        let snapshot = sign_in(token(SERVER.trim_end_matches('/'), "old"));
+        let (ctx, hatid_dir) = fixture(root.path());
+        sign_in(&ctx, &server(), sign_in_tokens(token(SERVER.trim_end_matches('/'), "old"), "r", time::Duration::ZERO));
+        let snapshot = load_sign_in(&ctx).expect("the sign-in");
+        // Logout runs while the refresh is in flight.
+        transaction::apply(&hatid_dir, fake_open, "default", &Change::SignedOut { server: server(), store: Some(StoreKind::File) }, &no_faults).expect("logout");
 
-        // The stored sign-in is gone: logout ran while the refresh was in flight.
-        let result = store_refreshed(&ctx, &snapshot, Err(refresh_failure()), &server());
+        let result = store_refreshed_locked(&ctx, &snapshot, Err(refresh_failure()));
 
         assert!(matches!(result, Err(Failure::NotSignedIn)), "{result:?}");
-        assert!(ctx.store.load("default").expect("read the store").is_none());
+        assert!(load_sign_in_opt(&ctx).expect("read").is_none());
     }
 
     #[test]
     fn a_logout_during_a_successful_refresh_discards_the_successor() {
         let root = tempfile::tempdir().expect("a temporary directory");
-        let ctx = context(&root.path().join("hatid"));
-        let snapshot = sign_in(token(SERVER.trim_end_matches('/'), "old"));
-        let renewed = sign_in(token(SERVER.trim_end_matches('/'), "new"));
+        let (ctx, hatid_dir) = fixture(root.path());
+        sign_in(&ctx, &server(), sign_in_tokens(token(SERVER.trim_end_matches('/'), "old"), "r", time::Duration::ZERO));
+        let snapshot = load_sign_in(&ctx).expect("the sign-in");
+        transaction::apply(&hatid_dir, fake_open, "default", &Change::SignedOut { server: server(), store: Some(StoreKind::File) }, &no_faults).expect("logout");
+        let renewed = sign_in_tokens(token(SERVER.trim_end_matches('/'), "new"), "r2", time::Duration::hours(1));
 
-        let result = store_refreshed(&ctx, &snapshot, Ok(renewed), &server());
+        let result = store_refreshed_locked(&ctx, &snapshot, Ok(renewed));
 
         assert!(matches!(result, Err(Failure::NotSignedIn)), "{result:?}");
-        assert!(ctx.store.load("default").expect("read the store").is_none());
+        assert!(load_sign_in_opt(&ctx).expect("read").is_none());
     }
 
     #[test]
     fn a_failed_refresh_with_the_sign_in_still_stored_keeps_the_snapshot() {
         let root = tempfile::tempdir().expect("a temporary directory");
-        let ctx = context(&root.path().join("hatid"));
-        let snapshot = sign_in(token(SERVER.trim_end_matches('/'), "old"));
-        ctx.store
-            .save("default", &snapshot)
-            .expect("store the snapshot");
+        let (ctx, _) = fixture(root.path());
+        sign_in(&ctx, &server(), sign_in_tokens(token(SERVER.trim_end_matches('/'), "old"), "r", time::Duration::ZERO));
+        let snapshot = load_sign_in(&ctx).expect("the sign-in");
 
-        let result = store_refreshed(&ctx, &snapshot, Err(refresh_failure()), &server());
+        let result = store_refreshed_locked(&ctx, &snapshot, Err(refresh_failure()));
 
-        assert!(
-            matches!(result, Err(Failure::Error(_))),
-            "the refresh error is reported: {result:?}"
-        );
-        assert_eq!(
-            ctx.store.load("default").expect("read the store"),
-            Some(snapshot),
-            "nothing is replaced by a failed refresh"
-        );
+        assert!(matches!(result, Err(Failure::Error(_))), "{result:?}");
+        assert_eq!(load_sign_in(&ctx).expect("read").tokens, snapshot.tokens);
     }
 
     #[test]
     fn a_successful_refresh_with_the_sign_in_still_stored_saves_the_successor() {
         let root = tempfile::tempdir().expect("a temporary directory");
-        let ctx = context(&root.path().join("hatid"));
-        let snapshot = sign_in(token(SERVER.trim_end_matches('/'), "old"));
-        let renewed = sign_in(token(SERVER.trim_end_matches('/'), "new"));
-        ctx.store
-            .save("default", &snapshot)
-            .expect("store the snapshot");
+        let (ctx, _) = fixture(root.path());
+        sign_in(&ctx, &server(), sign_in_tokens(token(SERVER.trim_end_matches('/'), "old"), "r", time::Duration::ZERO));
+        let snapshot = load_sign_in(&ctx).expect("the sign-in");
+        let renewed = sign_in_tokens(token(SERVER.trim_end_matches('/'), "new"), "r2", time::Duration::hours(1));
 
-        let result = store_refreshed(&ctx, &snapshot, Ok(renewed.clone()), &server());
+        let result = store_refreshed_locked(&ctx, &snapshot, Ok(renewed.clone()));
 
         assert_eq!(result.expect("the successor is used"), renewed);
-        assert_eq!(
-            ctx.store.load("default").expect("read the store"),
-            Some(renewed)
-        );
+        assert_eq!(load_sign_in(&ctx).expect("read").tokens, renewed);
     }
 
-    /// Another process has already refreshed the sign-in, and its fresh successor is stored. The
-    /// refresh that holds the lock must use that successor and send no request. A request with the
-    /// old token would be a replay, and the server would revoke the whole family.
+    /// Another process has already refreshed the sign-in, and its fresh successor is in force. The
+    /// command uses that successor and sends no request: a request with the old token would be a
+    /// replay, and the server would revoke the whole family.
     #[test]
     fn an_expiring_sign_in_already_renewed_by_another_process_is_used_without_refreshing() {
         let root = tempfile::tempdir().expect("a temporary directory");
-        let ctx = context(&root.path().join("hatid"));
-        profile::save_profile(
-            &ctx.config_file,
-            "default",
-            &server(),
-            profile::StoreKind::File,
-        )
-        .expect("configure the profile");
+        let (ctx, _) = fixture(root.path());
         let issuer = SERVER.trim_end_matches('/');
-        let renewed = TokenSet {
-            access_token: token(issuer, "new"),
-            refresh_token: Some("next".to_owned()),
-            id_token: None,
-            expires_at: OffsetDateTime::now_utc() + time::Duration::hours(1),
-            scope: "openid".to_owned(),
-        };
-        ctx.store
-            .save("default", &renewed)
-            .expect("store the successor");
+        let renewed = sign_in_tokens(token(issuer, "new"), "next", time::Duration::hours(1));
+        sign_in(&ctx, &server(), renewed.clone());
 
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("a runtime");
-        let (_, current) = runtime
+        let (_, current) = runtime()
             .block_on(current_sign_in(&ctx))
             .expect("the stored successor is used");
         assert_eq!(current, renewed);
@@ -423,37 +465,18 @@ mod tests {
         let issuer = idp.issuer.clone();
         let renewed_access = token(&issuer, "new");
         let hatid_dir = root.path().join("hatid");
-        let setup = context(&hatid_dir);
         let server_url = Url::parse(&format!("{issuer}/")).expect("a valid URL");
-        profile::save_profile(
-            &setup.config_file,
-            "default",
-            &server_url,
-            profile::StoreKind::File,
-        )
-        .expect("configure the profile");
-        let stale = TokenSet {
-            access_token: token(&issuer, "old"),
-            refresh_token: Some("r0".to_owned()),
-            id_token: None,
-            expires_at: OffsetDateTime::now_utc() + time::Duration::seconds(10),
-            scope: "openid offline_access".to_owned(),
-        };
-        setup
-            .store
-            .save("default", &stale)
-            .expect("store the sign-in");
+        let setup = context(&hatid_dir, &server_url);
+        let stale = sign_in_tokens(token(&issuer, "old"), "r0", time::Duration::seconds(10));
+        sign_in(&setup, &server_url, stale);
 
         let barrier = Arc::new(Barrier::new(2));
         let processes: Vec<_> = (0..2)
             .map(|_| {
-                let (dir, barrier) = (hatid_dir.clone(), barrier.clone());
+                let (dir, barrier, issuer) = (hatid_dir.clone(), barrier.clone(), issuer.clone());
                 std::thread::spawn(move || {
-                    let ctx = context(&dir);
-                    let runtime = tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                        .expect("a runtime");
+                    let ctx = context(&dir, &Url::parse(&format!("{issuer}/")).expect("a URL"));
+                    let runtime = runtime();
                     barrier.wait();
                     runtime
                         .block_on(current_sign_in(&ctx))
@@ -479,52 +502,56 @@ mod tests {
                 renewed_access
             );
         }
-        let stored = setup
-            .store
-            .load("default")
-            .expect("read the store")
-            .expect("a stored sign-in");
-        assert_eq!(stored.access_token, renewed_access);
+        assert_eq!(
+            load_sign_in(&setup).expect("read").tokens.access_token,
+            renewed_access
+        );
     }
 
-    /// Another account is stored while this process refreshes. Its sign-in is neither used nor
+    /// Another account is signed in while this process refreshes. Its sign-in is neither used nor
     /// replaced, and the refreshed successor is discarded.
     #[test]
-    fn a_different_account_stored_during_the_refresh_is_not_used() {
+    fn a_different_account_signed_in_during_the_refresh_is_not_used() {
         let root = tempfile::tempdir().expect("a temporary directory");
-        let ctx = context(&root.path().join("hatid"));
-        let snapshot = sign_in(token(SERVER.trim_end_matches('/'), "old"));
-        let other = sign_in(token(SERVER.trim_end_matches('/'), "someone-else"));
-        let renewed = sign_in(token(SERVER.trim_end_matches('/'), "new"));
-        ctx.store
-            .save("default", &other)
-            .expect("store the other account");
+        let (ctx, _) = fixture(root.path());
+        sign_in(&ctx, &server(), sign_in_tokens(token(SERVER.trim_end_matches('/'), "old"), "r", time::Duration::ZERO));
+        let snapshot = load_sign_in(&ctx).expect("the sign-in");
+        let other = sign_in_tokens(token(SERVER.trim_end_matches('/'), "someone-else"), "o", time::Duration::hours(1));
+        sign_in(&ctx, &server(), other.clone());
+        let renewed = sign_in_tokens(token(SERVER.trim_end_matches('/'), "new"), "r2", time::Duration::hours(1));
 
-        let result = store_refreshed(&ctx, &snapshot, Ok(renewed), &server());
+        let result = store_refreshed_locked(&ctx, &snapshot, Ok(renewed));
 
         assert!(matches!(result, Err(Failure::Error(_))), "{result:?}");
-        assert_eq!(
-            ctx.store.load("default").expect("read the store"),
-            Some(other)
-        );
+        assert_eq!(load_sign_in(&ctx).expect("read").tokens, other);
     }
 
     #[test]
     fn a_successor_from_another_server_is_not_saved() {
         let root = tempfile::tempdir().expect("a temporary directory");
-        let ctx = context(&root.path().join("hatid"));
-        let snapshot = sign_in(token(SERVER.trim_end_matches('/'), "old"));
-        let foreign = sign_in(token("https://other.example", "new"));
-        ctx.store
-            .save("default", &snapshot)
-            .expect("store the snapshot");
+        let (ctx, _) = fixture(root.path());
+        sign_in(&ctx, &server(), sign_in_tokens(token(SERVER.trim_end_matches('/'), "old"), "r", time::Duration::ZERO));
+        let snapshot = load_sign_in(&ctx).expect("the sign-in");
+        let foreign = sign_in_tokens(token("https://other.example", "new"), "r2", time::Duration::hours(1));
 
-        let result = store_refreshed(&ctx, &snapshot, Ok(foreign), &server());
+        let result = store_refreshed_locked(&ctx, &snapshot, Ok(foreign));
 
         assert!(matches!(result, Err(Failure::Error(_))), "{result:?}");
-        assert_eq!(
-            ctx.store.load("default").expect("read the store"),
-            Some(snapshot)
-        );
+        assert_eq!(load_sign_in(&ctx).expect("read").tokens, snapshot.tokens);
+    }
+
+    /// A stored token issued by another server is refused before any request leaves: the command
+    /// names the mismatch and sends nothing with the token.
+    #[test]
+    fn a_stored_token_from_another_issuer_is_refused_before_any_request() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let (ctx, _) = fixture(root.path());
+        let foreign = sign_in_tokens(token("https://other.example", "x"), "r", time::Duration::hours(1));
+        sign_in(&ctx, &server(), foreign);
+
+        let result = runtime().block_on(current_sign_in(&ctx));
+
+        let Err(Failure::Error(text)) = result else { panic!("a mismatched issuer is refused") };
+        assert_eq!(text, binding::MISMATCH);
     }
 }

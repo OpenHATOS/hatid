@@ -639,6 +639,9 @@ async fn logout_beats_a_refresh_on(backend: Backend) {
     let store = sandbox.token_store();
 
     for round in 0..5 {
+        // Each round plants the expired sign-in where a legacy profile keeps it (the plain file
+        // key). A logout in an earlier round moved the profile to the slot layout, so reset it.
+        sandbox.write_config(server.base.as_str());
         let tokens = cli_login(&server, &browser).await;
         store
             .save("default", &expired(&tokens))

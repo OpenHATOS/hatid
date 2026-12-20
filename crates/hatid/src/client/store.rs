@@ -14,9 +14,15 @@
 //!
 //! # Profile names
 //!
-//! A profile name is one ordinary file-name component: 1 to 64 ASCII letters, digits, `.`, `_` or
-//! `-`. It may not be `.` or `..`, end in `.`, or use a Windows device name (`CON`, `PRN`, `AUX`,
-//! `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`, in any case, before the first `.`).
+//! A profile name is one ordinary file-name component: 1 to 64 ASCII lower-case letters, digits,
+//! `.`, `_` or `-`. Upper-case letters are refused, so no two names can differ only by case, which
+//! matters on case-insensitive file systems (APFS, NTFS) and in the Windows credential store. It may
+//! not be `.` or `..`, end in `.`, or use a Windows device name (`CON`, `PRN`, `AUX`, `NUL`,
+//! `COM1`–`COM9`, `LPT1`–`LPT9`, in any case, before the first `.`).
+//!
+//! A stored credential is addressed by a *key*: either a profile name, or `profile@slot` where the
+//! slot is 32 lower-case hexadecimal digits (see [`validate_key`]). `@` is not a legal profile
+//! character, so a slot key can never equal a profile name.
 //!
 //! # Platforms
 //!
@@ -56,6 +62,9 @@ const SERVICE: &str = "hatid";
 /// The longest profile name, in bytes.
 const MAX_PROFILE_LEN: usize = 64;
 
+/// The length of a slot: 32 lower-case hexadecimal digits (a UUID without dashes).
+const SLOT_LEN: usize = 32;
+
 /// How long the keyring probe may take before the keyring counts as unavailable.
 const PROBE_LIMIT: Duration = Duration::from_secs(5);
 
@@ -77,11 +86,35 @@ pub fn validate_profile(profile: &str) -> Result<(), ClientError> {
     }
 }
 
+/// Whether `key` may address a stored credential: a valid profile name, or `profile@slot` with a
+/// valid profile name and a slot of 32 lower-case hexadecimal digits.
+///
+/// # Errors
+///
+/// Returns [`ClientError::InvalidProfile`] for a key that breaks these rules.
+pub fn validate_key(key: &str) -> Result<(), ClientError> {
+    let valid = match key.split_once('@') {
+        None => profile_is_valid(key),
+        Some((profile, slot)) => {
+            profile_is_valid(profile)
+                && slot.len() == SLOT_LEN
+                && slot
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        }
+    };
+    if valid {
+        Ok(())
+    } else {
+        Err(ClientError::InvalidProfile(key.to_owned()))
+    }
+}
+
 fn profile_is_valid(profile: &str) -> bool {
     let length_ok = (1..=MAX_PROFILE_LEN).contains(&profile.len());
-    let characters_ok = profile
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'));
+    let characters_ok = profile.bytes().all(|byte| {
+        byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'.' | b'_' | b'-')
+    });
     let dots_ok = profile != "." && profile != ".." && !profile.ends_with('.');
     let base = profile
         .split('.')
@@ -125,6 +158,12 @@ fn keyring_entry(profile: &str) -> Result<keyring::Entry, ClientError> {
     validate_profile(profile)?;
     check_keyring_supported(std::env::consts::OS)?;
     Ok(keyring::Entry::new(SERVICE, profile)?)
+}
+
+/// The keyring entry for an account name, on a platform with a native store.
+fn keyring_account_entry(account: &str) -> Result<keyring::Entry, ClientError> {
+    check_keyring_supported(std::env::consts::OS)?;
+    Ok(keyring::Entry::new(SERVICE, account)?)
 }
 
 /// Stores one token set per profile name.
@@ -184,6 +223,79 @@ impl TokenStore for KeyringStore {
     }
 }
 
+/// The OS credential store with every account name prefixed by `scope`, so two configuration
+/// directories that share one OS account never read or delete each other's entries. The account
+/// for a key is `<scope>:<key>`. Keys are validated by [`validate_key`].
+///
+/// The public [`KeyringStore`] keeps its unscoped accounts, so existing callers are unaffected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopedKeyringStore {
+    scope: String,
+}
+
+impl ScopedKeyringStore {
+    /// A keyring store whose accounts are prefixed with `scope`. A scope is 1 to 64 ASCII letters,
+    /// digits, `-` or `_`, so it never contains the `:` that separates it from the key: the first
+    /// `:` of an account always ends the scope, and two scopes never produce the same account.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`std::io::ErrorKind::InvalidInput`] error for a scope outside those rules.
+    pub fn new(scope: impl Into<String>) -> Result<Self, ClientError> {
+        let scope = scope.into();
+        let valid = (1..=64).contains(&scope.len())
+            && scope
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'));
+        if valid {
+            Ok(Self { scope })
+        } else {
+            Err(ClientError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "a keyring scope is 1 to 64 ASCII letters, digits, '-' or '_'",
+            )))
+        }
+    }
+
+    /// The keyring account name for `key`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::InvalidProfile`] when `key` is not a valid key.
+    pub fn account(&self, key: &str) -> Result<String, ClientError> {
+        validate_key(key)?;
+        Ok(format!("{}:{key}", self.scope))
+    }
+}
+
+impl TokenStore for ScopedKeyringStore {
+    fn load(&self, key: &str) -> Result<Option<TokenSet>, ClientError> {
+        match keyring_account_entry(&self.account(key)?)?.get_password() {
+            Ok(json) => Ok(Some(serde_json::from_str(&json)?)),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    fn save(&self, key: &str, ts: &TokenSet) -> Result<(), ClientError> {
+        let entry = keyring_account_entry(&self.account(key)?)?;
+        let json = serde_json::to_string(ts)?;
+        #[cfg(windows)]
+        {
+            check_windows_payload(&json)?;
+        }
+        entry.set_password(&json)?;
+        Ok(())
+    }
+
+    fn delete(&self, key: &str) -> Result<(), ClientError> {
+        match keyring_account_entry(&self.account(key)?)?.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(err) => Err(err.into()),
+        }
+    }
+}
+
 /// Refuses a payload the Windows credential store would reject, with a clear error.
 #[cfg(any(windows, test))]
 fn check_windows_payload(json: &str) -> Result<(), ClientError> {
@@ -209,14 +321,14 @@ impl FileStore {
         Self { dir: dir.into() }
     }
 
-    /// The file name for `profile`, checked to be one normal path component.
-    fn file_name(profile: &str) -> Result<String, ClientError> {
-        validate_profile(profile)?;
-        let name = format!("{profile}.json");
+    /// The file name for `key`, checked to be one normal path component.
+    fn file_name(key: &str) -> Result<String, ClientError> {
+        validate_key(key)?;
+        let name = format!("{key}.json");
         let mut parts = Path::new(&name).components();
         match (parts.next(), parts.next()) {
             (Some(Component::Normal(_)), None) => Ok(name),
-            _ => Err(ClientError::InvalidProfile(profile.to_owned())),
+            _ => Err(ClientError::InvalidProfile(key.to_owned())),
         }
     }
 }
@@ -442,14 +554,19 @@ impl TokenDir {
         Ok(Some(bytes))
     }
 
-    /// Removes the file `name`. A missing file is not an error.
+    /// Removes the file `name`. A missing file is not an error. The directory is synced through
+    /// the open handle whether or not this call removed anything: an earlier call may have removed
+    /// the file without its directory reaching the disk, and the caller drops its record of the file
+    /// only after this returns.
     fn remove(&self, name: &std::ffi::OsStr) -> Result<(), ClientError> {
         use rustix::fs::{AtFlags, unlinkat};
         match unlinkat(&self.fd, name, AtFlags::empty()) {
-            Ok(()) => Ok(()),
-            Err(err) if err == rustix::io::Errno::NOENT => Ok(()),
-            Err(err) => Err(std::io::Error::from(err).into()),
+            Ok(()) => {}
+            Err(err) if err == rustix::io::Errno::NOENT => {}
+            Err(err) => return Err(std::io::Error::from(err).into()),
         }
+        rustix::fs::fsync(&self.fd).map_err(std::io::Error::from)?;
+        Ok(())
     }
 
     /// Writes `bytes` as the file `target`, owner-only and atomically. The bytes go first to
@@ -485,6 +602,9 @@ impl TokenDir {
             file.write_all(bytes)?;
             file.sync_all()?;
             renameat(&self.fd, temp, &self.fd, target).map_err(std::io::Error::from)?;
+            // The rename is durable only once the directory is synced: sync it through the handle
+            // the rename was made in, so the new token is on disk before the caller relies on it.
+            rustix::fs::fsync(&self.fd).map_err(std::io::Error::from)?;
             Ok(())
         })();
         drop(file);
