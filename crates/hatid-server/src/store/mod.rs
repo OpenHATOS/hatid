@@ -1138,6 +1138,55 @@ pub trait Store: Send + Sync {
         client: ClientCheck<'_>,
     ) -> Result<bool, StoreError>;
 
+    /// RFC 7009 access-token revocation. The subject user's row is locked first, then the client, and the
+    /// client's current credential must still match `client` (a stale or deleted client is
+    /// [`Revocation::ClientRefused`]; the grant need not still be allowed). `client.client_id` must equal the
+    /// token's client, or nothing changes. Records a JTI tombstone for `(tenant, user, client)`, expiring at
+    /// the token's own expiry capped to the access lifetime. Only a newly recorded tombstone writes the
+    /// `token.access_revoked` audit event. The JTI is stored only as its hash. Expiry is never read as
+    /// revocation.
+    async fn revoke_access_token(
+        &self,
+        tenant: &TenantId,
+        user: &UserId,
+        client: ClientCredentialCheck<'_>,
+        jti: &str,
+        token_expires_at: OffsetDateTime,
+    ) -> Result<Revocation, StoreError>;
+    /// RFC 7009 refresh-token revocation. Ends the whole family of `token_hash`: every unrevoked token of it
+    /// is revoked, and a grant tombstone (keyed by [`grant_ref`]) records that its access tokens are dead.
+    /// The token may be current or rotated, but must be unexpired and belong to `client.client_id`; otherwise
+    /// nothing changes and the result is [`Revocation::Unchanged`] (no audit). A family that already ended
+    /// is also unchanged, with no audit.
+    /// For a token of that client, the client's current credential is re-read under its lock first, so a
+    /// stale credential is [`Revocation::ClientRefused`]. Audits `token.family_revoked` only when something
+    /// ended. Lock order: user, client, then the family.
+    async fn revoke_refresh_family(
+        &self,
+        tenant: &TenantId,
+        client: ClientCredentialCheck<'_>,
+        token_hash: &SecretHash,
+    ) -> Result<Revocation, StoreError>;
+    /// Whether a tombstone unexpired at `at` revokes an access token of `(tenant, user, client_id)` with this
+    /// `jti` or this public `grant_ref`. Takes no lock and reads only unexpired rows. A token of another
+    /// owner, tenant or client matches no row. Callers pass the current time; tests pass an explicit one.
+    async fn access_token_revoked(
+        &self,
+        tenant: &TenantId,
+        user: &UserId,
+        client_id: &str,
+        jti: &str,
+        grant_ref: Option<&str>,
+        at: OffsetDateTime,
+    ) -> Result<bool, StoreError>;
+    /// Deletes expired tombstones: at most `limit` rows from each of the two tables, oldest first, by the
+    /// indexed expiry. Returns the total deleted. Live rows are never deleted.
+    async fn purge_revocation_tombstones(
+        &self,
+        now: OffsetDateTime,
+        limit: u32,
+    ) -> Result<u64, StoreError>;
+
     /// Stores a signing key.
     async fn add_signing_key(&self, key: SigningKeyRow) -> Result<(), StoreError>;
     /// Stores the key only if its tenant has no active key. The check and the insert are atomic,
@@ -1211,6 +1260,78 @@ impl fmt::Debug for ClientCheck<'_> {
             .field("client_id", &self.client_id)
             .field("grant", &self.grant)
             .field("secret_hash", &redacted_option(self.secret_hash))
+            .finish()
+    }
+}
+
+/// The public grant reference that names a refresh family in access tokens and in revocation tombstones: a
+/// domain-separated SHA-256 of the internal family ID, fixed for the family's life. Every token of a family
+/// derives the same reference, rotation included. The internal ID never leaves the store. A legacy ID embeds
+/// a token hash, so it must not appear in a token, a response or a log.
+#[must_use]
+pub fn grant_ref(family_id: &str) -> String {
+    hash_secret(&format!("hatid:access-grant:v1:{family_id}"))
+        .as_str()
+        .to_owned()
+}
+
+/// The outcome of a revocation the store checked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Revocation {
+    /// The store recorded a tombstone or ended live tokens, and appended its audit event.
+    Revoked,
+    /// Nothing changed. This covers an unknown, another client's, expired, or already ended token, and
+    /// an already recorded tombstone. No audit event is written.
+    Unchanged,
+    /// The client's current credential no longer matches the one the request authenticated with. Nothing
+    /// changed.
+    ClientRefused,
+}
+
+/// The client a revocation request authenticated as. Unlike [`ClientCheck`], it does not require the client
+/// to still allow a grant: an RFC 7009 revocation must still work for a client whose grant was removed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ClientCredentialCheck<'a> {
+    /// The client that presents the token.
+    pub client_id: &'a str,
+    /// The secret hash the client authenticated with: `None` for a public client.
+    pub secret_hash: Option<&'a str>,
+}
+
+impl fmt::Debug for ClientCredentialCheck<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClientCredentialCheck")
+            .field("client_id", &self.client_id)
+            .field("secret_hash", &redacted_option(self.secret_hash))
+            .finish()
+    }
+}
+
+/// The access token an administrator acts with, as the store checks it under its lock. A revoked JTI or a
+/// revoked grant refuses the authority, as a revoked session does. So does a token whose own expiry has passed
+/// by the time the mutation holds the lock: the expiry is compared with a fresh clock read under the lock, not
+/// with the time the request was authorized. Expiry is not revocation, so an expired token that was never
+/// revoked is refused only by this expiry check, not by the revocation check.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AccessIdentity {
+    /// The client the access token was issued to.
+    pub client_id: String,
+    /// The token's `jti`. Never printed.
+    pub jti: String,
+    /// The token's public grant reference, when it names a refresh family. Never printed.
+    pub grant_ref: Option<String>,
+    /// The token's verified expiry.
+    pub expires_at: OffsetDateTime,
+}
+
+/// Redacted: the JTI and the grant reference are never printed, only the client and the expiry.
+impl fmt::Debug for AccessIdentity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AccessIdentity")
+            .field("client_id", &self.client_id)
+            .field("jti", &"<redacted>")
+            .field("grant_ref", &self.grant_ref.as_ref().map(|_| "<redacted>"))
+            .field("expires_at", &self.expires_at)
             .finish()
     }
 }
@@ -1540,6 +1661,10 @@ pub struct AdminAuthority {
     /// The public ID of the session the administrator's token was minted in (`sid`), if any. The store
     /// refuses the authority once that session is explicitly revoked.
     pub session: Option<Uuid>,
+    /// The access token the administrator acted with, when its JTI or grant may be revoked precisely. The
+    /// store refuses the authority once either is revoked for this administrator, client and tenant. `None`
+    /// for a token that carries no such identifiers, which keeps the generation-only rule.
+    pub access: Option<AccessIdentity>,
 }
 
 /// Redacted: the session ID is a credential-linked identifier, so only whether one is present is shown.
@@ -1549,6 +1674,7 @@ impl std::fmt::Debug for AdminAuthority {
             .field("admin", &self.admin)
             .field("access_generation", &self.access_generation)
             .field("session", &self.session.map(|_| "<redacted>"))
+            .field("access", &self.access)
             .finish()
     }
 }

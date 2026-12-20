@@ -21,7 +21,9 @@ use super::{
     SigningKeyRow, StoreError, TenantRow, USERNAME_TAKEN, UserRow, VerifiedPasskey, hash_secret,
     now,
 };
-use super::{GroupDelete, GroupWrite, Membership, UserDelete, UserPatch, UserState, UserWrite};
+use super::{
+    GroupDelete, GroupWrite, Membership, Revocation, UserDelete, UserPatch, UserState, UserWrite,
+};
 
 fn past() -> OffsetDateTime {
     now() - Duration::hours(1)
@@ -7207,6 +7209,7 @@ async fn admin_session_revoke_refuses_stale_authority(store: DynStore) {
     let target = listed(&store, &tenant.id, &alice.id, "cookie-a").await[0].public_id;
     let stale = AdminAuthority {
         session: None,
+        access: None,
         admin: root.id.clone(),
         access_generation: 99,
     };
@@ -7761,6 +7764,7 @@ async fn refused_revoke_all_bumps_nothing_and_writes_no_event(store: DynStore) {
 
     let stale = AdminAuthority {
         session: None,
+        access: None,
         admin: root.id.clone(),
         access_generation: 99,
     };
@@ -7956,6 +7960,7 @@ async fn admin_actor_is_refused_before_the_target_is_looked_up(store: DynStore) 
 
     let stale = AdminAuthority {
         session: None,
+        access: None,
         admin: third.id.clone(),
         access_generation: 99,
     };
@@ -8029,6 +8034,7 @@ async fn admin_actor_is_refused_before_the_target_is_looked_up(store: DynStore) 
         .access_generation;
     let disabled_admin = AdminAuthority {
         session: None,
+        access: None,
         admin: helper.id.clone(),
         access_generation: helper_generation,
     };
@@ -8653,10 +8659,939 @@ async fn revoke_all_ends_mixed_linked_and_unlinked_grants_and_spares_other_users
     );
 }
 
+// ---- Access token and refresh family revocation (issue #16, RFC 7009) ----
+
+/// A revocation request for `client_id`, a public client, with no secret.
+fn public_cred(client_id: &str) -> super::ClientCredentialCheck<'_> {
+    super::ClientCredentialCheck {
+        client_id,
+        secret_hash: None,
+    }
+}
+
+/// An access token's own expiry in these cases: far away, so the tombstone bound is what ends it.
+fn long_lived() -> OffsetDateTime {
+    now() + Duration::hours(1)
+}
+
+/// The public grant reference of the family that `refresh_token(raw)` starts.
+fn family_ref_of(raw: &str) -> String {
+    super::grant_ref(&format!("family-{raw}"))
+}
+
+/// Whether a live tombstone revokes `jti` of `user` at `client_id`, with no grant reference.
+async fn access_revoked(
+    store: &DynStore,
+    tenant: &TenantId,
+    user: &UserId,
+    client_id: &str,
+    jti: &str,
+) -> bool {
+    store
+        .access_token_revoked(tenant, user, client_id, jti, None, now())
+        .await
+        .expect("access state")
+}
+
+/// Whether a live tombstone revokes an access token of `user` whose grant reference is `grant`.
+async fn grant_revoked(
+    store: &DynStore,
+    tenant: &TenantId,
+    user: &UserId,
+    client_id: &str,
+    grant: &str,
+) -> bool {
+    store
+        .access_token_revoked(tenant, user, client_id, "unrelated-jti", Some(grant), now())
+        .await
+        .expect("access state")
+}
+
+/// Revoking an access token records one JTI tombstone, is idempotent, and leaves the refresh family live.
+async fn access_revocation_is_precise_and_audited_once(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    new_client(&store, &tenant.id, "hatid-cli").await;
+    store
+        .create_refresh_token(refresh_token(&tenant.id, &alice.id, "unrelated"))
+        .await
+        .expect("an unrelated refresh family");
+
+    let first = store
+        .revoke_access_token(
+            &tenant.id,
+            &alice.id,
+            public_cred("hatid-cli"),
+            "jti-one",
+            long_lived(),
+        )
+        .await
+        .expect("revoke an access token");
+    assert_eq!(
+        first,
+        Revocation::Revoked,
+        "the first revocation is recorded"
+    );
+    assert!(
+        access_revoked(&store, &tenant.id, &alice.id, "hatid-cli", "jti-one").await,
+        "the revoked JTI is dead"
+    );
+    assert!(
+        !access_revoked(&store, &tenant.id, &alice.id, "hatid-cli", "jti-two").await,
+        "another JTI of the same user is untouched"
+    );
+    let again = store
+        .revoke_access_token(
+            &tenant.id,
+            &alice.id,
+            public_cred("hatid-cli"),
+            "jti-one",
+            long_lived(),
+        )
+        .await
+        .expect("revoke again");
+    assert_eq!(
+        again,
+        Revocation::Unchanged,
+        "a second revocation changes nothing"
+    );
+    assert_eq!(
+        audit_count(&store, &tenant.id, "token.access_revoked").await,
+        1,
+        "one audit event for the one change"
+    );
+    assert!(
+        store
+            .peek_refresh_token(&tenant.id, &hash_secret("unrelated"))
+            .await
+            .expect("peek")
+            .is_some(),
+        "an access revocation leaves the refresh family live"
+    );
+}
+
+/// A JTI tombstone matches only its own user, client and tenant.
+async fn access_revocation_is_scoped_to_its_owner_client_and_tenant(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let other_tenant = new_tenant(&store, "other").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    let bob = new_user_in(&store, &tenant.id, "bob").await;
+    new_client(&store, &tenant.id, "hatid-cli").await;
+    new_client(&store, &tenant.id, "second-cli").await;
+    store
+        .revoke_access_token(
+            &tenant.id,
+            &alice.id,
+            public_cred("hatid-cli"),
+            "jti-a",
+            long_lived(),
+        )
+        .await
+        .expect("revoke alice's token");
+
+    assert!(
+        !access_revoked(&store, &tenant.id, &bob.id, "hatid-cli", "jti-a").await,
+        "another user's token with the same JTI is not revoked"
+    );
+    assert!(
+        !access_revoked(&store, &tenant.id, &alice.id, "second-cli", "jti-a").await,
+        "another client's token is not revoked"
+    );
+    assert!(
+        !store
+            .access_token_revoked(
+                &other_tenant.id,
+                &alice.id,
+                "hatid-cli",
+                "jti-a",
+                None,
+                now()
+            )
+            .await
+            .expect("state"),
+        "another tenant is not revoked"
+    );
+}
+
+/// The access revocation authenticates the current credential, but the grant may have been removed.
+async fn access_revocation_needs_the_current_credential_but_not_the_grant(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let admin = new_user_in(&store, &tenant.id, "admin").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    store
+        .create_client_audited(
+            &tenant.id,
+            confidential_client("app-s", "old-s"),
+            client_audit(&admin.id, "client.create", "app-s"),
+        )
+        .await
+        .expect("register");
+    let old = hash_secret("old-s");
+    let new = hash_secret("new-s");
+    store
+        .rotate_client_secret_audited(
+            &tenant.id,
+            "app-s",
+            &new,
+            client_audit(&admin.id, "client.secret.rotate", "app-s"),
+        )
+        .await
+        .expect("rotate the secret");
+
+    let stale = store
+        .revoke_access_token(
+            &tenant.id,
+            &alice.id,
+            super::ClientCredentialCheck {
+                client_id: "app-s",
+                secret_hash: Some(old.as_str()),
+            },
+            "jti-s",
+            long_lived(),
+        )
+        .await
+        .expect("a stale credential is answered");
+    assert_eq!(
+        stale,
+        Revocation::ClientRefused,
+        "a stale secret is refused"
+    );
+    assert!(
+        !access_revoked(&store, &tenant.id, &alice.id, "app-s", "jti-s").await,
+        "a refused revocation records nothing"
+    );
+    assert_eq!(
+        audit_count(&store, &tenant.id, "token.access_revoked").await,
+        0,
+        "a refused revocation writes no audit event"
+    );
+
+    // The client no longer allows the grant, but its current secret still revokes.
+    store
+        .upsert_client(
+            &tenant.id,
+            ClientRow {
+                grant_types_json: "[\"authorization_code\"]".to_owned(),
+                secret_hash: Some(new.as_str().to_owned()),
+                ..confidential_client("app-s", "new-s")
+            },
+        )
+        .await
+        .expect("remove the refresh grant");
+    let granted_away = store
+        .revoke_access_token(
+            &tenant.id,
+            &alice.id,
+            super::ClientCredentialCheck {
+                client_id: "app-s",
+                secret_hash: Some(new.as_str()),
+            },
+            "jti-s",
+            long_lived(),
+        )
+        .await
+        .expect("revoke with the current secret");
+    assert_eq!(
+        granted_away,
+        Revocation::Revoked,
+        "a removed grant does not stop a revocation by the current credential"
+    );
+}
+
+/// Revoking a rotated, unexpired token ends its whole family and the family's access tokens.
+async fn family_revocation_ends_current_and_rotated_tokens_and_their_access(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    new_client(&store, &tenant.id, "hatid-cli").await;
+    store
+        .create_refresh_token(refresh_token(&tenant.id, &alice.id, "chain-1"))
+        .await
+        .expect("create refresh token");
+    rotate_to(&store, &tenant.id, &alice.id, "chain-1", "chain-2").await;
+    let current = rotate_to(&store, &tenant.id, &alice.id, "chain-2", "chain-3").await;
+    store
+        .create_refresh_token(refresh_token(&tenant.id, &alice.id, "unrelated"))
+        .await
+        .expect("an unrelated family");
+
+    let outcome = store
+        .revoke_refresh_family(
+            &tenant.id,
+            public_cred("hatid-cli"),
+            &hash_secret("chain-1"),
+        )
+        .await
+        .expect("revoke by a rotated token");
+    assert_eq!(
+        outcome,
+        Revocation::Revoked,
+        "a rotated, unexpired token names its family"
+    );
+    for raw in ["chain-1", "chain-2", "chain-3"] {
+        assert!(
+            store
+                .peek_refresh_token(&tenant.id, &hash_secret(raw))
+                .await
+                .expect("peek")
+                .is_none(),
+            "{raw} is not current after its family was revoked"
+        );
+    }
+    assert!(
+        store
+            .peek_refresh_token(&tenant.id, &hash_secret("unrelated"))
+            .await
+            .expect("peek")
+            .is_some(),
+        "an unrelated family stays live"
+    );
+    assert_eq!(
+        super::grant_ref(&current.family_id),
+        family_ref_of("chain-1"),
+        "the successor has the same public grant reference across rotation"
+    );
+    assert!(
+        grant_revoked(
+            &store,
+            &tenant.id,
+            &alice.id,
+            "hatid-cli",
+            &family_ref_of("chain-1")
+        )
+        .await,
+        "the family's access tokens are dead"
+    );
+    assert!(
+        !grant_revoked(
+            &store,
+            &tenant.id,
+            &alice.id,
+            "hatid-cli",
+            &family_ref_of("unrelated")
+        )
+        .await,
+        "the unrelated family's access tokens are untouched"
+    );
+    assert_eq!(
+        audit_count(&store, &tenant.id, "token.family_revoked").await,
+        1,
+        "the family revocation is audited once"
+    );
+}
+
+/// A repeated, unknown, foreign-client or expired token changes nothing and writes no audit event.
+async fn family_revocation_is_idempotent_and_a_no_op_for_unknown_foreign_and_expired(
+    store: DynStore,
+) {
+    let tenant = new_tenant(&store, "default").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    new_client(&store, &tenant.id, "hatid-cli").await;
+    new_client(&store, &tenant.id, "second-cli").await;
+    store
+        .create_refresh_token(refresh_token(&tenant.id, &alice.id, "chain-1"))
+        .await
+        .expect("create refresh token");
+    rotate_to(&store, &tenant.id, &alice.id, "chain-1", "chain-2").await;
+    store
+        .create_refresh_token(client_refresh(
+            &tenant.id,
+            &alice.id,
+            "second-cli",
+            "second-1",
+            "openid offline_access",
+        ))
+        .await
+        .expect("another client's token");
+    let mut expired = refresh_token(&tenant.id, &alice.id, "expired-1");
+    expired.expires_at = past();
+    store
+        .create_refresh_token(expired)
+        .await
+        .expect("an expired token");
+
+    assert_eq!(
+        revoke_family(&store, &tenant.id, "hatid-cli", "chain-1").await,
+        Revocation::Revoked
+    );
+    assert_eq!(
+        revoke_family(&store, &tenant.id, "hatid-cli", "chain-1").await,
+        Revocation::Unchanged,
+        "an already ended family is unchanged"
+    );
+    assert_eq!(
+        revoke_family(&store, &tenant.id, "hatid-cli", "never-issued").await,
+        Revocation::Unchanged,
+        "an unknown token is unchanged"
+    );
+    assert_eq!(
+        revoke_family(&store, &tenant.id, "hatid-cli", "second-1").await,
+        Revocation::Unchanged,
+        "another client's token is unchanged"
+    );
+    assert!(
+        store
+            .peek_refresh_token(&tenant.id, &hash_secret("second-1"))
+            .await
+            .expect("peek")
+            .is_some(),
+        "another client's family stays live"
+    );
+    assert_eq!(
+        revoke_family(&store, &tenant.id, "hatid-cli", "expired-1").await,
+        Revocation::Unchanged,
+        "an expired token is unchanged"
+    );
+    assert!(
+        !grant_revoked(
+            &store,
+            &tenant.id,
+            &alice.id,
+            "hatid-cli",
+            &family_ref_of("expired-1")
+        )
+        .await,
+        "an expired token records no grant tombstone"
+    );
+    assert_eq!(
+        audit_count(&store, &tenant.id, "token.family_revoked").await,
+        1,
+        "only the change is audited"
+    );
+}
+
+/// Revoke a family by `raw` for `client_id`, with no secret.
+async fn revoke_family(
+    store: &DynStore,
+    tenant: &TenantId,
+    client_id: &str,
+    raw: &str,
+) -> Revocation {
+    store
+        .revoke_refresh_family(tenant, public_cred(client_id), &hash_secret(raw))
+        .await
+        .expect("revoke family")
+}
+
+/// A stale client secret refuses a family revocation; the family stays live until the current secret asks.
+async fn family_revocation_refuses_a_stale_credential_and_keeps_the_family(store: DynStore) {
+    let (tenant, _admin) = chain_with_rotated_secret(&store).await;
+    let old = hash_secret("old-r");
+    let new = hash_secret("new-r");
+
+    let stale = store
+        .revoke_refresh_family(
+            &tenant,
+            super::ClientCredentialCheck {
+                client_id: "app-r",
+                secret_hash: Some(old.as_str()),
+            },
+            &hash_secret("chain-r2"),
+        )
+        .await
+        .expect("a stale credential is answered");
+    assert_eq!(
+        stale,
+        Revocation::ClientRefused,
+        "a stale secret is refused"
+    );
+    assert!(
+        store
+            .peek_refresh_token(&tenant, &hash_secret("chain-r2"))
+            .await
+            .expect("peek")
+            .is_some(),
+        "the family stays live after a refused revocation"
+    );
+    let current = store
+        .revoke_refresh_family(
+            &tenant,
+            super::ClientCredentialCheck {
+                client_id: "app-r",
+                secret_hash: Some(new.as_str()),
+            },
+            &hash_secret("chain-r2"),
+        )
+        .await
+        .expect("the current secret revokes");
+    assert_eq!(
+        current,
+        Revocation::Revoked,
+        "the current secret revokes the family"
+    );
+}
+
+/// A replay ends the family's access tokens, audited only as reuse, and a second replay adds nothing.
+async fn replay_ends_the_family_access_without_a_second_audit(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    new_client(&store, &tenant.id, "hatid-cli").await;
+    store
+        .create_refresh_token(refresh_token(&tenant.id, &alice.id, "chain-1"))
+        .await
+        .expect("create refresh token");
+    rotate_to(&store, &tenant.id, &alice.id, "chain-1", "chain-2").await;
+    rotate_to(&store, &tenant.id, &alice.id, "chain-2", "chain-3").await;
+
+    let replayed = store
+        .replay_refresh_token(
+            &tenant.id,
+            &hash_secret("chain-1"),
+            refresh_check("hatid-cli"),
+        )
+        .await
+        .expect("replay the first token");
+    assert!(replayed, "the replay revokes the family");
+    assert!(
+        grant_revoked(
+            &store,
+            &tenant.id,
+            &alice.id,
+            "hatid-cli",
+            &family_ref_of("chain-1")
+        )
+        .await,
+        "the replayed family's access tokens are dead"
+    );
+    assert_eq!(
+        audit_count(&store, &tenant.id, "token.family_revoked").await,
+        0,
+        "the replay adds no family-revocation audit event"
+    );
+    assert_eq!(
+        audit_count(&store, &tenant.id, "token.reuse_detected").await,
+        1,
+        "the replay is audited once, as reuse"
+    );
+
+    let again = store
+        .replay_refresh_token(
+            &tenant.id,
+            &hash_secret("chain-1"),
+            refresh_check("hatid-cli"),
+        )
+        .await
+        .expect("replay again");
+    assert!(!again, "a second replay finds no current token");
+    assert_eq!(
+        audit_count(&store, &tenant.id, "token.reuse_detected").await,
+        1,
+        "a second replay writes no event"
+    );
+}
+
+/// An administrator whose access token was precisely revoked is refused under the actor lock.
+async fn admin_authority_is_refused_once_its_access_token_is_revoked(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let root = new_user_in(&store, &tenant.id, "root").await;
+    make_enrolled_admin(&store, &tenant.id, &root.id, "cred-root").await;
+    let dave = new_user_in(&store, &tenant.id, "dave").await;
+    let eve = new_user_in(&store, &tenant.id, "eve").await;
+    new_client(&store, &tenant.id, "hatid-cli").await;
+    let authority = AdminAuthority {
+        admin: root.id.clone(),
+        access_generation: 0,
+        session: None,
+        access: Some(super::AccessIdentity {
+            client_id: "hatid-cli".to_owned(),
+            jti: "jti-admin".to_owned(),
+            grant_ref: None,
+            expires_at: long_lived(),
+        }),
+    };
+    set_enabled_as(
+        store.clone(),
+        tenant.id.clone(),
+        dave.id.clone(),
+        false,
+        authority.clone(),
+    )
+    .await
+    .expect("control: a live access authority acts");
+
+    store
+        .revoke_access_token(
+            &tenant.id,
+            &root.id,
+            public_cred("hatid-cli"),
+            "jti-admin",
+            long_lived(),
+        )
+        .await
+        .expect("revoke the administrator's token");
+    let refused = set_enabled_as(
+        store.clone(),
+        tenant.id.clone(),
+        eve.id.clone(),
+        false,
+        authority,
+    )
+    .await;
+    assert_eq!(
+        outcome_kind(&refused),
+        "Forbidden",
+        "a revoked access token refuses the mutation: {refused:?}"
+    );
+    assert!(
+        user_is_enabled(&store, &tenant.id, &eve.id).await,
+        "eve stays enabled"
+    );
+}
+
+/// An administrator whose refresh family was revoked is refused under the actor lock.
+async fn admin_authority_is_refused_once_its_grant_is_revoked(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let root = new_user_in(&store, &tenant.id, "root").await;
+    make_enrolled_admin(&store, &tenant.id, &root.id, "cred-root").await;
+    let frank = new_user_in(&store, &tenant.id, "frank").await;
+    new_client(&store, &tenant.id, "hatid-cli").await;
+    store
+        .create_refresh_token(refresh_token(&tenant.id, &root.id, "root-chain"))
+        .await
+        .expect("the administrator's refresh token");
+    let authority = AdminAuthority {
+        admin: root.id.clone(),
+        access_generation: 0,
+        session: None,
+        access: Some(super::AccessIdentity {
+            client_id: "hatid-cli".to_owned(),
+            jti: "jti-grant".to_owned(),
+            grant_ref: Some(family_ref_of("root-chain")),
+            expires_at: long_lived(),
+        }),
+    };
+    let ended = revoke_family(&store, &tenant.id, "hatid-cli", "root-chain").await;
+    assert_eq!(ended, Revocation::Revoked, "the family is revoked");
+
+    let refused = set_enabled_as(
+        store.clone(),
+        tenant.id.clone(),
+        frank.id.clone(),
+        false,
+        authority,
+    )
+    .await;
+    assert_eq!(
+        outcome_kind(&refused),
+        "Forbidden",
+        "a revoked grant refuses the mutation: {refused:?}"
+    );
+    assert!(
+        user_is_enabled(&store, &tenant.id, &frank.id).await,
+        "frank stays enabled"
+    );
+}
+
+/// Expired tombstones are deleted in bounded batches, and no earlier than the access lifetime ends.
+async fn revocation_tombstones_expire_within_the_access_lifetime_and_cleanup_is_bounded(
+    store: DynStore,
+) {
+    let tenant = new_tenant(&store, "default").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    new_client(&store, &tenant.id, "hatid-cli").await;
+    store
+        .create_refresh_token(refresh_token(&tenant.id, &alice.id, "fam-x"))
+        .await
+        .expect("refresh token");
+    for jti in ["jti-1", "jti-2"] {
+        store
+            .revoke_access_token(
+                &tenant.id,
+                &alice.id,
+                public_cred("hatid-cli"),
+                jti,
+                long_lived(),
+            )
+            .await
+            .expect("revoke");
+    }
+    assert_eq!(
+        revoke_family(&store, &tenant.id, "hatid-cli", "fam-x").await,
+        Revocation::Revoked
+    );
+
+    let early = now() + Duration::minutes(9);
+    assert_eq!(
+        store
+            .purge_revocation_tombstones(early, 100)
+            .await
+            .expect("purge early"),
+        0,
+        "no tombstone is deleted before the access lifetime ends"
+    );
+    let late = now() + Duration::minutes(11);
+    assert_eq!(
+        store
+            .purge_revocation_tombstones(late, 1)
+            .await
+            .expect("purge once"),
+        2,
+        "one call deletes at most one row per table: one JTI row and one grant row"
+    );
+    assert_eq!(
+        store
+            .purge_revocation_tombstones(late, 1)
+            .await
+            .expect("purge again"),
+        1,
+        "the second JTI row waits for the next batch"
+    );
+    assert_eq!(
+        store
+            .purge_revocation_tombstones(late, 1)
+            .await
+            .expect("purge the rest"),
+        0,
+        "nothing is left to delete"
+    );
+}
+
+/// Deleting a user or a client removes that owner's tombstones and leaves every other owner's in place.
+async fn deleting_a_user_or_client_removes_only_its_tombstones(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let root = new_user_in(&store, &tenant.id, "root").await;
+    make_enrolled_admin(&store, &tenant.id, &root.id, "cred-root").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    let bob = new_user_in(&store, &tenant.id, "bob").await;
+    new_client(&store, &tenant.id, "hatid-cli").await;
+    new_client(&store, &tenant.id, "second-cli").await;
+    store
+        .revoke_access_token(
+            &tenant.id,
+            &alice.id,
+            public_cred("hatid-cli"),
+            "jti-a",
+            long_lived(),
+        )
+        .await
+        .expect("alice's tombstone");
+    store
+        .revoke_access_token(
+            &tenant.id,
+            &bob.id,
+            public_cred("hatid-cli"),
+            "jti-b",
+            long_lived(),
+        )
+        .await
+        .expect("bob's tombstone");
+    store
+        .revoke_access_token(
+            &tenant.id,
+            &bob.id,
+            public_cred("second-cli"),
+            "jti-c",
+            long_lived(),
+        )
+        .await
+        .expect("bob's second-client tombstone");
+
+    let authority = AdminAuthority {
+        admin: root.id.clone(),
+        access_generation: 0,
+        session: None,
+        access: None,
+    };
+    store
+        .delete_user_audited(
+            &tenant.id,
+            &alice.id,
+            &authority,
+            AuditEvent {
+                actor: Some(root.id.clone()),
+                action: "user.delete".to_owned(),
+                detail: json!({ "user_id": alice.id.0.to_string() }),
+            },
+        )
+        .await
+        .expect("delete alice");
+    store
+        .delete_client_audited(
+            &tenant.id,
+            "second-cli",
+            AuditEvent {
+                actor: Some(root.id.clone()),
+                action: "client.delete".to_owned(),
+                detail: json!({ "client_id": "second-cli" }),
+            },
+        )
+        .await
+        .expect("delete second-cli");
+
+    assert!(
+        access_revoked(&store, &tenant.id, &bob.id, "hatid-cli", "jti-b").await,
+        "bob's tombstone survives both deletions"
+    );
+    assert!(
+        access_revoked(&store, &tenant.id, &bob.id, "second-cli", "jti-c").await,
+        "deleting a client neither revives nor discards its live revocation"
+    );
+    assert_eq!(
+        store
+            .purge_revocation_tombstones(now() + Duration::minutes(11), 100)
+            .await
+            .expect("purge"),
+        2,
+        "alice's tombstone cascaded with her; bob's two remain until they expire"
+    );
+}
+
+/// An administrator whose own access token has expired by the time the mutation holds the lock is refused,
+/// even though nothing revoked the token. A token still inside its expiry is accepted.
+async fn admin_authority_is_refused_once_its_access_token_expires(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let root = new_user_in(&store, &tenant.id, "root").await;
+    make_enrolled_admin(&store, &tenant.id, &root.id, "cred-root").await;
+    let gina = new_user_in(&store, &tenant.id, "gina").await;
+    let hugo = new_user_in(&store, &tenant.id, "hugo").await;
+    new_client(&store, &tenant.id, "hatid-cli").await;
+    let identity = |expires_at| super::AccessIdentity {
+        client_id: "hatid-cli".to_owned(),
+        jti: "jti-expiring".to_owned(),
+        grant_ref: None,
+        expires_at,
+    };
+    let authority = |expires_at| AdminAuthority {
+        admin: root.id.clone(),
+        access_generation: 0,
+        session: None,
+        access: Some(identity(expires_at)),
+    };
+
+    let expired = set_enabled_as(
+        store.clone(),
+        tenant.id.clone(),
+        gina.id.clone(),
+        false,
+        authority(now() - Duration::seconds(1)),
+    )
+    .await;
+    assert_eq!(
+        outcome_kind(&expired),
+        "Forbidden",
+        "an access token past its expiry refuses the mutation: {expired:?}"
+    );
+    assert!(
+        user_is_enabled(&store, &tenant.id, &gina.id).await,
+        "gina stays enabled"
+    );
+    set_enabled_as(
+        store.clone(),
+        tenant.id.clone(),
+        hugo.id.clone(),
+        false,
+        authority(long_lived()),
+    )
+    .await
+    .expect("control: a token inside its expiry acts");
+}
+
+/// A family revoked through one tenant never ends a token of another tenant with the same hash.
+async fn family_revocation_never_reaches_another_tenant(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let other = new_tenant(&store, "other").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    new_client(&store, &tenant.id, "hatid-cli").await;
+    new_client(&store, &other.id, "hatid-cli").await;
+    store
+        .create_refresh_token(refresh_token(&tenant.id, &alice.id, "t1"))
+        .await
+        .expect("refresh token");
+
+    assert_eq!(
+        revoke_family(&store, &other.id, "hatid-cli", "t1").await,
+        Revocation::Unchanged,
+        "another tenant's revocation finds no token"
+    );
+    assert!(
+        store
+            .peek_refresh_token(&tenant.id, &hash_secret("t1"))
+            .await
+            .expect("peek")
+            .is_some(),
+        "the token stays live in its own tenant"
+    );
+    assert_eq!(
+        revoke_family(&store, &tenant.id, "hatid-cli", "t1").await,
+        Revocation::Revoked,
+        "the owning tenant revokes it"
+    );
+}
+
+/// The public grant reference is a stable domain-separated digest that carries neither the legacy family
+/// prefix nor the token hash it embeds.
+#[test]
+fn grant_ref_hides_the_legacy_family_and_is_stable() {
+    let token_hash = hash_secret("some-token").as_str().to_owned();
+    let family = format!("legacy:{token_hash}");
+    let reference = super::grant_ref(&family);
+    assert_eq!(
+        reference.len(),
+        64,
+        "a grant reference is 64 hex characters"
+    );
+    assert!(
+        !reference.contains(&token_hash),
+        "the reference does not carry the legacy token hash"
+    );
+    assert!(
+        !reference.contains("legacy"),
+        "the reference does not carry the legacy prefix"
+    );
+    assert_eq!(
+        reference,
+        super::grant_ref(&family),
+        "the reference is stable"
+    );
+    assert_ne!(
+        reference,
+        hash_secret(&family).as_str(),
+        "the reference is domain separated from a plain digest of the family"
+    );
+    assert_ne!(
+        reference,
+        super::grant_ref("legacy:other"),
+        "distinct families get distinct references"
+    );
+}
+
+/// The JTI and the grant reference never appear in the debug output of an access identity.
+#[test]
+fn access_identity_debug_redacts_the_jti_and_the_grant() {
+    let identity = super::AccessIdentity {
+        client_id: "hatid-cli".to_owned(),
+        jti: "jti-secret-1".to_owned(),
+        grant_ref: Some("ab".repeat(32)),
+        expires_at: long_lived(),
+    };
+    let shown = format!("{identity:?}");
+    assert!(shown.contains("hatid-cli"), "the client stays visible");
+    assert!(
+        !shown.contains("jti-secret-1"),
+        "the JTI is redacted: {shown}"
+    );
+    assert!(
+        !shown.contains(&"ab".repeat(32)),
+        "the grant reference is redacted: {shown}"
+    );
+}
+
 macro_rules! contract_cases {
     ($fresh:ident) => {
         contract_cases!(@each $fresh;
             users_are_tenant_scoped,
+            access_revocation_is_precise_and_audited_once,
+            access_revocation_is_scoped_to_its_owner_client_and_tenant,
+            access_revocation_needs_the_current_credential_but_not_the_grant,
+            family_revocation_ends_current_and_rotated_tokens_and_their_access,
+            family_revocation_is_idempotent_and_a_no_op_for_unknown_foreign_and_expired,
+            family_revocation_refuses_a_stale_credential_and_keeps_the_family,
+            replay_ends_the_family_access_without_a_second_audit,
+            admin_authority_is_refused_once_its_access_token_is_revoked,
+            admin_authority_is_refused_once_its_grant_is_revoked,
+            admin_authority_is_refused_once_its_access_token_expires,
+            revocation_tombstones_expire_within_the_access_lifetime_and_cleanup_is_bounded,
+            deleting_a_user_or_client_removes_only_its_tombstones,
+            family_revocation_never_reaches_another_tenant,
             duplicate_username_is_conflict,
             create_user_audited_writes_user_and_event,
             create_user_audited_rolls_back_when_audit_fails,
@@ -9475,6 +10410,7 @@ fn enrollment_for(raw: &str) -> NewEnrollment {
 fn authority(admin: &UserId) -> AdminAuthority {
     AdminAuthority {
         session: None,
+        access: None,
         admin: admin.clone(),
         access_generation: 0,
     }
@@ -11928,11 +12864,13 @@ async fn lifecycle_refuses_every_actor_that_is_not_a_current_enabled_administrat
     assert!(frank_now.enabled, "frank is enabled again");
     let stale = AdminAuthority {
         session: None,
+        access: None,
         admin: frank.id.clone(),
         access_generation: 0,
     };
     let current = AdminAuthority {
         session: None,
+        access: None,
         admin: frank.id.clone(),
         access_generation: frank_now.access_generation,
     };
@@ -11945,6 +12883,7 @@ async fn lifecycle_refuses_every_actor_that_is_not_a_current_enabled_administrat
     let unknown = UserId(Uuid::new_v4());
     let unknown_by = AdminAuthority {
         session: None,
+        access: None,
         admin: unknown.clone(),
         access_generation: 0,
     };
@@ -16195,6 +17134,7 @@ async fn postgres_enable_ends_rows_written_out_of_band_while_disabled() {
     );
     let current = AdminAuthority {
         session: None,
+        access: None,
         admin: carol.clone(),
         access_generation: generation_of(&store, &tenant, &carol).await,
     };
@@ -16423,6 +17363,7 @@ async fn postgres_reenable_behind_the_lock_leaves_a_stale_authority_refused() {
     );
     let current = AdminAuthority {
         session: None,
+        access: None,
         admin: carol.clone(),
         access_generation: 1,
     };
@@ -16500,6 +17441,7 @@ async fn present_as(
         StaleActor::GenerationNotHeld => (
             AdminAuthority {
                 session: None,
+                access: None,
                 admin: fx.root.clone(),
                 access_generation: 7,
             },
@@ -16510,6 +17452,7 @@ async fn present_as(
             (
                 AdminAuthority {
                     session: None,
+                    access: None,
                     admin: fx.root.clone(),
                     access_generation: 1,
                 },
@@ -16547,6 +17490,7 @@ async fn present_as(
             (
                 AdminAuthority {
                     session: None,
+                    access: None,
                     admin: fx.root.clone(),
                     access_generation: 1,
                 },
@@ -17197,6 +18141,7 @@ async fn admin_authority_session_must_be_live_and_its_own(store: DynStore) {
         admin: root.clone(),
         access_generation: 0,
         session,
+        access: None,
     };
 
     let live = set_enabled_as(
@@ -17282,6 +18227,7 @@ async fn queued_admin_mutation_refuses_a_revoked_session(defaults: &[(&str, &str
         admin: root.clone(),
         access_generation: 0,
         session: Some(root_sid),
+        access: None,
     };
 
     let mut rival = PgConnection::connect_with(&options)
@@ -17369,6 +18315,7 @@ async fn sqlite_admin_mutation_pinned_behind_the_write_lock_refuses_a_revoked_se
         admin: root.clone(),
         access_generation: 0,
         session: Some(root_sid),
+        access: None,
     };
 
     let mut rival = sqlx::SqliteConnection::connect(&url)

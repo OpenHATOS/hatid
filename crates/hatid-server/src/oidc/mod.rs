@@ -27,7 +27,7 @@ use crate::store::UserRow;
 /// How long an authorization code can be redeemed.
 const AUTH_CODE_TTL: Duration = Duration::seconds(60);
 /// Lifetime of an access token and of an ID token.
-const ACCESS_TOKEN_TTL: Duration = Duration::minutes(10);
+pub(crate) const ACCESS_TOKEN_TTL: Duration = Duration::minutes(10);
 const ID_TOKEN_TTL: Duration = Duration::minutes(10);
 /// Lifetime of a refresh token, counted from the grant that issued it.
 const REFRESH_TOKEN_TTL: Duration = Duration::days(30);

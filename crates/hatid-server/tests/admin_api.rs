@@ -1033,6 +1033,7 @@ async fn admins_group(server: &TestServer) -> GroupId {
 fn authority_of(admin: &UserId) -> AdminAuthority {
     AdminAuthority {
         session: None,
+        access: None,
         admin: admin.clone(),
         access_generation: 0,
     }
@@ -3582,6 +3583,10 @@ async fn direct_session(
 /// The administrator's `sid` claim is judged by that session's explicit revocation alone: a live session, a
 /// session that has expired but was never revoked, and a token with no `sid` are accepted; a revoked, malformed,
 /// unknown or another user's session is refused as unauthorized.
+#[expect(
+    clippy::too_many_lines,
+    reason = "the session cases read in order: live, expired, legacy, and each refusal"
+)]
 async fn admin_routes_judge_the_session_a_token_names(backend: Backend) {
     let Some(server) = start_or_skip(backend).await else {
         return;
@@ -3665,6 +3670,7 @@ async fn admin_routes_judge_the_session_a_token_names(backend: Backend) {
         admin: alice.clone(),
         access_generation: 0,
         session: None,
+        access: None,
     };
     server
         .app_state

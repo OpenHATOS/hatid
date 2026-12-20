@@ -2434,6 +2434,7 @@ async fn revoking_one_session_ends_only_its_bearer(backend: Backend) {
         admin: alice.clone(),
         access_generation: 0,
         session: None,
+        access: None,
     };
     let audit = AuditEvent {
         actor: Some(alice.clone()),

@@ -88,6 +88,7 @@ impl FromRequestParts<AppState> for AdminPrincipal {
             admin: user_id.clone(),
             access_generation: claims.access_generation,
             session,
+            access: None,
         };
         Ok(Self { user_id, authority })
     }

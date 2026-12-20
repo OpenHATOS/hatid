@@ -3417,6 +3417,46 @@ impl Store for PgStore {
         Ok(revoked)
     }
 
+    async fn revoke_access_token(
+        &self,
+        _tenant: &TenantId,
+        _user: &UserId,
+        _client: super::ClientCredentialCheck<'_>,
+        _jti: &str,
+        _token_expires_at: OffsetDateTime,
+    ) -> Result<super::Revocation, StoreError> {
+        unimplemented!("revocation: access token tombstone not implemented yet")
+    }
+
+    async fn revoke_refresh_family(
+        &self,
+        _tenant: &TenantId,
+        _client: super::ClientCredentialCheck<'_>,
+        _token_hash: &SecretHash,
+    ) -> Result<super::Revocation, StoreError> {
+        unimplemented!("revocation: family revocation not implemented yet")
+    }
+
+    async fn access_token_revoked(
+        &self,
+        _tenant: &TenantId,
+        _user: &UserId,
+        _client_id: &str,
+        _jti: &str,
+        _grant_ref: Option<&str>,
+        _at: OffsetDateTime,
+    ) -> Result<bool, StoreError> {
+        unimplemented!("revocation: access state query not implemented yet")
+    }
+
+    async fn purge_revocation_tombstones(
+        &self,
+        _now: OffsetDateTime,
+        _limit: u32,
+    ) -> Result<u64, StoreError> {
+        unimplemented!("revocation: cleanup not implemented yet")
+    }
+
     async fn add_signing_key(&self, key: SigningKeyRow) -> Result<(), StoreError> {
         sqlx::query(
             "INSERT INTO signing_keys (kid, tenant_id, alg, sealed_private_key, public_jwk_json, \
