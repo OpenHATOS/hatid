@@ -785,31 +785,6 @@ async fn duplicate_tenant_slug_is_conflict(store: DynStore) {
     assert!(matches!(err, StoreError::Conflict(_)), "{err:?}");
 }
 
-async fn set_issuer_if_unlocked_respects_lock(store: DynStore) {
-    let tenant = new_tenant(&store, "default").await;
-    assert!(
-        store
-            .set_issuer_if_unlocked(&tenant.id, "https://moved.example")
-            .await
-            .expect("unlocked update")
-    );
-
-    store.lock_issuer(&tenant.id).await.expect("lock issuer");
-    assert!(
-        !store
-            .set_issuer_if_unlocked(&tenant.id, "https://again.example")
-            .await
-            .expect("locked update")
-    );
-    let current = store
-        .default_tenant()
-        .await
-        .expect("read tenant")
-        .expect("tenant exists");
-    assert_eq!(current.issuer, "https://moved.example");
-    assert!(current.issuer_locked);
-}
-
 fn signing_key(tenant: &TenantId, kid: &str) -> SigningKeyRow {
     SigningKeyRow {
         kid: kid.to_owned(),
@@ -2246,14 +2221,13 @@ async fn stale_issuer_completion_rolls_back(store: DynStore) {
         .create_setup_token(&tenant.id, &stale, future(), true)
         .await
         .expect("create token");
-    // Another startup moved the still-unlocked issuer from the one this process verified.
+    // The stored issuer changed after this process verified it, through the explicit migration
+    // path. The completion must still refuse to finish against the old expected issuer.
     let moved = "https://moved.example";
-    assert!(
-        store
-            .set_issuer_if_unlocked(&tenant.id, moved)
-            .await
-            .expect("move issuer")
-    );
+    store
+        .set_issuer(&tenant.id, moved)
+        .await
+        .expect("move issuer");
     let audit_before = audit_actions(&store, &tenant.id).await.len();
     let admin = UserId(Uuid::new_v4());
 
@@ -2423,7 +2397,6 @@ macro_rules! contract_cases {
             secret_hash_rejects_malformed_digest,
             refresh_token_rotates,
             duplicate_tenant_slug_is_conflict,
-            set_issuer_if_unlocked_respects_lock,
             add_signing_key_if_none_inserts_once,
             complete_bootstrap_commits_every_write,
             complete_bootstrap_rolls_back_on_duplicate_credential,

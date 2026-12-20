@@ -1,10 +1,11 @@
 //! First-run bootstrap: makes sure the default tenant, its signing key, the admin group and the CLI
 //! client exist, and mints a one-hour setup link while no administrator exists.
 //!
-//! Every step checks before it writes, so a restart changes nothing that already exists. A locked
-//! issuer refuses first. The stored keys must open with the master key before the issuer can
-//! move. Two bootstraps may run at once against one database. The conditional writes in the store
-//! make the racing steps converge on one tenant and one initial key.
+//! Every step checks before it writes, so a restart changes nothing that already exists. The issuer
+//! is fixed by the first start: once the default tenant exists, a start with a different issuer is
+//! refused before any write, whether or not an administrator or passkey exists. Two bootstraps may
+//! run at once against one database. The conditional writes in the store make the racing steps
+//! converge on one tenant and one initial key, and a racing start with another issuer is refused.
 
 use std::fmt;
 
@@ -63,11 +64,12 @@ impl fmt::Debug for Bootstrap {
     reason = "BootstrapError is the name fixed by the server design"
 )]
 pub enum BootstrapError {
-    /// The stored issuer is locked and the configured issuer differs.
+    /// The default tenant already exists in the database with another issuer. The first start fixed
+    /// that issuer, and ordinary startup never moves it. Nothing was written.
     #[error(
-        "issuer is locked to `{stored}`, but the configured issuer is `{configured}`. To change the issuer, run `hatid-server change-issuer`."
+        "the default tenant's issuer in the database is fixed to `{stored}` by the first start, but this server is configured for `{configured}`. Set `HATID_ISSUER` to `{stored}` (or the matching configuration value) and restart. Changing the issuer of an existing database is not supported yet; that migration is pending."
     )]
-    IssuerLocked {
+    IssuerFixed {
         /// The issuer stored for the tenant.
         stored: String,
         /// The issuer from the configuration.
@@ -92,9 +94,9 @@ pub enum BootstrapError {
 ///
 /// # Errors
 ///
-/// Returns [`BootstrapError::IssuerLocked`] if the stored issuer is locked and differs from the
-/// configured one, [`BootstrapError::Signing`] if the stored keys cannot be opened with `master`,
-/// and [`BootstrapError::Store`] or [`BootstrapError::Link`] for other failures.
+/// Returns [`BootstrapError::IssuerFixed`] if the default tenant exists with an issuer other than
+/// the configured one, [`BootstrapError::Signing`] if the stored keys cannot be opened with
+/// `master`, and [`BootstrapError::Store`] or [`BootstrapError::Link`] for other failures.
 pub async fn run(
     store: &DynStore,
     master: &MasterKey,
@@ -106,9 +108,8 @@ pub async fn run(
         None => create_default_tenant(store, issuer).await?,
     };
 
-    // A locked issuer refuses first. Then the keys must be in place and must open with this master
-    // key. Only after that may the issuer move, so a failed startup leaves the issuer as it was.
-    refuse_locked_change(&tenant, issuer)?;
+    // A differing issuer is refused before any write: no key, setup token or issuer change.
+    refuse_issuer_change(&tenant, issuer)?;
     if store.active_signing_keys(&tenant.id).await?.is_empty() {
         // Atomic in the store, so a racing bootstrap cannot add a second initial key. Whichever
         // key ends up stored, the load below checks it.
@@ -118,7 +119,6 @@ pub async fn run(
     }
     // Loading proves every active key opens with this master key and matches its public half.
     Keyring::load(store, master, tenant.id.clone()).await?;
-    let tenant = reconcile_issuer(store, tenant, issuer).await?;
 
     store.ensure_group(&tenant.id, ADMINS_GROUP).await?;
     ensure_cli_client(store, &tenant.id).await?;
@@ -134,7 +134,7 @@ pub async fn run(
 /// Mints a fresh one-hour setup link on the default tenant's stored issuer, the same issuer its
 /// tokens carry. This is the local recovery path, so it works whether or not an administrator
 /// exists. The token is a deliberate recovery token, not an automatic startup token, so it still
-/// completes setup after the issuer is locked. It needs an existing default tenant, which [`run`] creates.
+/// completes setup after the passkey locks the issuer. It needs an existing default tenant, which [`run`] creates.
 ///
 /// # Errors
 ///
@@ -163,40 +163,17 @@ async fn create_default_tenant(
     }
 }
 
-/// The early diagnostic for a locked issuer. It reads only the row already loaded. The conditional
-/// update in [`reconcile_issuer`] still decides for a lock taken after this read.
-fn refuse_locked_change(tenant: &TenantRow, issuer: &str) -> Result<(), BootstrapError> {
-    if tenant.issuer != issuer && tenant.issuer_locked {
-        return Err(BootstrapError::IssuerLocked {
+/// Refuses a configured issuer that differs from the stored one. The stored issuer is fixed by the
+/// first start and is never written again by startup, so this check needs no lock and no write.
+/// A racing first start with another issuer loses here too, because it reads the winner's row.
+fn refuse_issuer_change(tenant: &TenantRow, issuer: &str) -> Result<(), BootstrapError> {
+    if tenant.issuer != issuer {
+        return Err(BootstrapError::IssuerFixed {
             stored: tenant.issuer.clone(),
             configured: issuer.to_owned(),
         });
     }
     Ok(())
-}
-
-/// Moves an unlocked issuer to `issuer`. The update succeeds only while the tenant is unlocked,
-/// so a lock taken by another process after the read cannot be overwritten.
-async fn reconcile_issuer(
-    store: &DynStore,
-    mut tenant: TenantRow,
-    issuer: &str,
-) -> Result<TenantRow, BootstrapError> {
-    if tenant.issuer == issuer {
-        return Ok(tenant);
-    }
-    if store.set_issuer_if_unlocked(&tenant.id, issuer).await? {
-        issuer.clone_into(&mut tenant.issuer);
-        return Ok(tenant);
-    }
-    let current = store.default_tenant().await?.ok_or(StoreError::NotFound)?;
-    if current.issuer == issuer {
-        return Ok(current);
-    }
-    Err(BootstrapError::IssuerLocked {
-        stored: current.issuer,
-        configured: issuer.to_owned(),
-    })
 }
 
 async fn ensure_cli_client(store: &DynStore, tenant: &TenantId) -> Result<(), StoreError> {
@@ -555,11 +532,22 @@ mod tests {
         let err = run(&store, &master, &moved)
             .await
             .expect_err("a locked issuer must not change");
-        assert!(err.to_string().contains("change-issuer"), "{err}");
+        let text = err.to_string();
         assert!(
-            matches!(err, BootstrapError::IssuerLocked { .. }),
-            "{err:?}"
+            text.contains("http://localhost:8080"),
+            "stored issuer named: {text}"
         );
+        assert!(
+            text.contains("https://other.example"),
+            "configured issuer named: {text}"
+        );
+        assert!(text.contains("HATID_ISSUER"), "names the setting: {text}");
+        assert!(text.contains("restart"), "says how to recover: {text}");
+        assert!(
+            !err.to_string().contains("change-issuer"),
+            "no command for the issuer change exists yet: {err}"
+        );
+        assert!(matches!(err, BootstrapError::IssuerFixed { .. }), "{err:?}");
         assert_eq!(
             store
                 .default_tenant()
@@ -571,18 +559,39 @@ mod tests {
         );
     }
 
+    /// Counts the rows of a table on the SQLite file behind `cfg`.
+    async fn count_rows(cfg: &Config, table: &str) -> i64 {
+        let pool = SqlitePool::connect(&cfg.database_url)
+            .await
+            .expect("second connection");
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT COUNT(*) FROM {table}")))
+            .fetch_one(&pool)
+            .await
+            .expect("count rows")
+    }
+
+    /// A first start has finished, but no passkey exists, so the issuer is still unlocked. A later
+    /// start with another issuer must be refused, and must write nothing: no issuer change, no key,
+    /// and no new setup token.
     #[tokio::test]
-    async fn bootstrap_issuer_unlocked_updates() {
+    async fn unlocked_tenant_keeps_its_issuer_against_a_differing_start() {
         let dir = tempdir().expect("temp dir");
         let cfg = config(dir.path(), None);
         let (store, master) = open(&cfg).await;
-        run(&store, &master, &cfg).await.expect("first run");
+        let first = run(&store, &master, &cfg).await.expect("first run");
+        assert!(!first.tenant.issuer_locked, "no passkey yet");
+        let keys_before = count_rows(&cfg, "signing_keys").await;
+        let tokens_before = count_rows(&cfg, "setup_tokens").await;
 
         let moved = config(dir.path(), Some("https://other.example"));
-        let boot = run(&store, &master, &moved)
+        let err = run(&store, &master, &moved)
             .await
-            .expect("unlocked issuer changes");
-        assert_eq!(boot.tenant.issuer, "https://other.example");
+            .expect_err("an unlocked issuer must not move on a differing start");
+        let text = err.to_string();
+        assert!(text.contains("http://localhost:8080"), "{text}");
+        assert!(text.contains("https://other.example"), "{text}");
+        assert!(!text.contains("change-issuer"), "{text}");
+
         assert_eq!(
             store
                 .default_tenant()
@@ -590,14 +599,110 @@ mod tests {
                 .expect("query")
                 .expect("tenant")
                 .issuer,
-            "https://other.example"
+            "http://localhost:8080"
         );
-        let link = boot.setup_link.expect("no admin yet, so a link");
-        assert!(
-            link.as_str()
-                .starts_with("https://other.example/setup?token="),
-            "{link}"
-        );
+        assert_eq!(count_rows(&cfg, "signing_keys").await, keys_before);
+        assert_eq!(count_rows(&cfg, "setup_tokens").await, tokens_before);
+    }
+
+    /// Two first starts with different issuers begin at one barrier against one database. Exactly
+    /// one may succeed, the one whose issuer is stored. The other is refused, and writes nothing
+    /// beyond the winner's rows. Repeated over fresh databases to cover several interleavings.
+    #[test]
+    fn concurrent_differently_configured_first_starts_fix_one_issuer() {
+        for round in 0..10 {
+            let dir = tempdir().expect("temp dir");
+            let configs = [
+                config(dir.path(), None),
+                config(dir.path(), Some("https://other.example")),
+            ];
+            let master = MasterKey::load_or_create(dir.path(), None).expect("master key");
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
+            let stores: Vec<DynStore> = rt.block_on(async {
+                let mut stores = Vec::new();
+                for cfg in &configs {
+                    stores.push(connect(&cfg.database_url).await.expect("open store"));
+                }
+                stores
+            });
+
+            let start = std::sync::Barrier::new(stores.len());
+            let results: Vec<Result<Bootstrap, BootstrapError>> = std::thread::scope(|scope| {
+                let handles: Vec<_> = stores
+                    .iter()
+                    .zip(&configs)
+                    .map(|(store, cfg)| {
+                        let (start, master) = (&start, &master);
+                        scope.spawn(move || {
+                            tokio::runtime::Builder::new_current_thread()
+                                .enable_all()
+                                .build()
+                                .expect("runtime")
+                                .block_on(async {
+                                    start.wait();
+                                    run(store, master, cfg).await
+                                })
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|handle| handle.join().expect("bootstrap thread"))
+                    .collect()
+            });
+
+            let winners: Vec<&Bootstrap> = results.iter().filter_map(|r| r.as_ref().ok()).collect();
+            assert_eq!(
+                winners.len(),
+                1,
+                "round {round}: exactly one start succeeds"
+            );
+            let winner = winners[0];
+            // Pair each result with the config that produced it, so the expected loser issuer is
+            // the losing config's own issuer, whichever of the two configs won.
+            let refused: Vec<(&Config, &BootstrapError)> = configs
+                .iter()
+                .zip(&results)
+                .filter_map(|(cfg, r)| r.as_ref().err().map(|err| (cfg, err)))
+                .collect();
+            assert_eq!(
+                refused.len(),
+                1,
+                "round {round}: exactly one start is refused"
+            );
+            let (losing_cfg, err) = refused[0];
+            assert!(
+                matches!(
+                    err,
+                    BootstrapError::IssuerFixed { stored, configured }
+                        if *stored == winner.tenant.issuer && configured == losing_cfg.issuer_str()
+                ),
+                "round {round}: the loser is refused with IssuerFixed {{ stored: winner, configured: its own issuer }}, got {err:?}"
+            );
+            let db_issuer = rt.block_on(async {
+                stores[0]
+                    .default_tenant()
+                    .await
+                    .expect("query")
+                    .expect("tenant")
+                    .issuer
+            });
+            assert_eq!(winner.tenant.issuer, db_issuer, "round {round}");
+            assert_eq!(rt.block_on(count_rows(&configs[0], "tenants")), 1);
+            assert_eq!(
+                rt.block_on(count_rows(&configs[0], "signing_keys")),
+                1,
+                "round {round}"
+            );
+            assert_eq!(
+                rt.block_on(count_rows(&configs[0], "setup_tokens")),
+                1,
+                "round {round}"
+            );
+        }
     }
 
     /// Makes every insert into `signing_keys` first store `rival` and then skip the insert itself,
@@ -646,8 +751,7 @@ mod tests {
         let rival = generate_es256(&other, tenant.id.clone());
         install_rival_key_trigger(&cfg.database_url, &rival).await;
 
-        let moved = config(dir.path(), Some("https://other.example"));
-        let err = run(&store, &master, &moved)
+        let err = run(&store, &master, &cfg)
             .await
             .expect_err("a key the master key cannot open must fail startup");
         assert!(matches!(err, BootstrapError::Signing(_)), "{err:?}");
@@ -672,10 +776,8 @@ mod tests {
         let encoded = STANDARD.encode([1u8; 32]);
         let wrong = MasterKey::load_or_create(dir.path(), Some(encoded.as_str()))
             .expect("a well-formed env key");
-        // A different configured issuer is attempted too. The key failure must come before the
-        // write, so the stored issuer stays as it was.
-        let moved = config(dir.path(), Some("https://other.example"));
-        let err = run(&store, &wrong, &moved)
+        // The key failure must come before any write, so the stored issuer stays as it was.
+        let err = run(&store, &wrong, &cfg)
             .await
             .expect_err("a wrong master key must fail startup");
         assert!(matches!(err, BootstrapError::Signing(_)), "{err:?}");
@@ -701,7 +803,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn setup_link_uses_the_stored_issuer() {
+    async fn setup_link_uses_the_db_issuer() {
         let dir = tempdir().expect("temp dir");
         let cfg = config(dir.path(), None);
         let (store, master) = open(&cfg).await;

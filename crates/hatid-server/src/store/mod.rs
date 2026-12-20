@@ -134,7 +134,8 @@ pub struct TenantRow {
     pub slug: String,
     /// Issuer URL that tokens from this tenant carry.
     pub issuer: String,
-    /// Once locked, the issuer may not change without the `change-issuer` command.
+    /// Set by the first passkey. It tells first setup from recovery; it does not decide whether the
+    /// issuer may change, because startup never changes a stored issuer (see `bootstrap`).
     pub issuer_locked: bool,
     /// When the tenant was created, in UTC.
     pub created_at: OffsetDateTime,
@@ -336,16 +337,10 @@ pub trait Store: Send + Sync {
     async fn default_tenant(&self) -> Result<Option<TenantRow>, StoreError>;
     /// Creates a tenant with a new ID and an unlocked issuer.
     async fn create_tenant(&self, slug: &str, issuer: &str) -> Result<TenantRow, StoreError>;
-    /// Replaces the tenant's issuer URL, whether or not it is locked. The explicit issuer-change
-    /// operation uses this.
+    /// Replaces the tenant's issuer URL, whether or not it is locked. Only the explicit, offline
+    /// issuer-migration path may call this. Ordinary startup never does: it refuses a differing
+    /// issuer instead (see `bootstrap`).
     async fn set_issuer(&self, tenant: &TenantId, issuer: &str) -> Result<(), StoreError>;
-    /// Replaces the tenant's issuer URL only while it is unlocked. The check and the write are one
-    /// statement. Returns `true` if the tenant was updated, and `false` if it is locked or missing.
-    async fn set_issuer_if_unlocked(
-        &self,
-        tenant: &TenantId,
-        issuer: &str,
-    ) -> Result<bool, StoreError>;
     /// Marks the tenant's issuer as locked.
     async fn lock_issuer(&self, tenant: &TenantId) -> Result<(), StoreError>;
 

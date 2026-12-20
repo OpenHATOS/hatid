@@ -279,7 +279,7 @@ async fn consume_setup_token_tx(
 
 /// Locks the tenant's issuer, but only if it still equals `expected_issuer` and, for an automatic
 /// token, is still unlocked. This conditional update serializes concurrent setup completions and
-/// issuer changes. Returns `true` when this call locked the issuer.
+/// issuer checks. Returns `true` when this call locked the issuer.
 async fn lock_issuer_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     tenant: &str,
@@ -566,20 +566,6 @@ impl Store for SqliteStore {
             .execute(&self.pool)
             .await?;
         Ok(())
-    }
-
-    async fn set_issuer_if_unlocked(
-        &self,
-        tenant: &TenantId,
-        issuer: &str,
-    ) -> Result<bool, StoreError> {
-        let result =
-            sqlx::query("UPDATE tenants SET issuer = ?1 WHERE id = ?2 AND issuer_locked = 0")
-                .bind(issuer)
-                .bind(tenant.0.to_string())
-                .execute(&self.pool)
-                .await?;
-        Ok(result.rows_affected() == 1)
     }
 
     async fn lock_issuer(&self, tenant: &TenantId) -> Result<(), StoreError> {
