@@ -1,7 +1,7 @@
 //! PostgreSQL backend. Columns use native `UUID`, `TIMESTAMPTZ`, `BOOLEAN` and `BYTEA` types.
 
 use async_trait::async_trait;
-use hatid::{GroupId, TenantId, UserId};
+use hatid::{ADMINS_GROUP, GroupId, TenantId, UserId};
 use sqlx::Row;
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions, PgRow};
 use time::OffsetDateTime;
@@ -699,6 +699,195 @@ async fn complete_reset_tx(
     }))
 }
 
+/// Takes the tenant's lifecycle lock: a transaction-scoped advisory lock keyed by the tenant. Every
+/// administrator lifecycle write of the tenant takes it first, before any user or group row, so
+/// membership and account-lifecycle writes serialize with one another. It is not a row lock, so it does
+/// not depend on any table's foreign keys. Token and credential transactions never take it, so the lock
+/// order cannot form a cycle with them.
+async fn lock_lifecycle_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tenant: Uuid,
+) -> Result<(), StoreError> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("tenant-admin:{tenant}"))
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+/// Reads a user row of the tenant and locks it until the caller's transaction ends. The row carries the
+/// current `enabled` state and access generation, read under the lock.
+async fn user_locked_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tenant: Uuid,
+    user: Uuid,
+) -> Result<Option<UserRow>, StoreError> {
+    let row = sqlx::query(
+        "SELECT id, tenant_id, username, email, email_verified, display_name, created_at, enabled, \
+         access_generation FROM users WHERE tenant_id = $1 AND id = $2 FOR UPDATE",
+    )
+    .bind(tenant)
+    .bind(user)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(row.as_ref().map(user_from_row).transpose()?)
+}
+
+/// Reads a group row of the tenant and locks it until the caller's transaction ends.
+async fn group_locked_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tenant: Uuid,
+    group: Uuid,
+) -> Result<Option<super::GroupRow>, StoreError> {
+    let row = sqlx::query(
+        "SELECT id, tenant_id, name FROM groups WHERE tenant_id = $1 AND id = $2 FOR UPDATE",
+    )
+    .bind(tenant)
+    .bind(group)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(row.as_ref().map(group_from_row).transpose()?)
+}
+
+/// Reads a group row.
+fn group_from_row(row: &PgRow) -> Result<super::GroupRow, sqlx::Error> {
+    Ok(super::GroupRow {
+        id: GroupId(row.try_get("id")?),
+        tenant_id: TenantId(row.try_get("tenant_id")?),
+        name: row.try_get("name")?,
+    })
+}
+
+/// Whether the user is a usable administrator: a member of the built-in group, enabled, and holding at
+/// least one passkey. Read under the lifecycle lock.
+async fn is_usable_admin_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tenant: Uuid,
+    user: Uuid,
+) -> Result<bool, StoreError> {
+    let usable: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM group_members gm \
+         JOIN groups g ON g.tenant_id = gm.tenant_id AND g.id = gm.group_id \
+         JOIN users u ON u.tenant_id = gm.tenant_id AND u.id = gm.principal_id \
+         WHERE g.tenant_id = $1 AND g.name = $2 AND u.id = $3 AND u.enabled \
+         AND EXISTS (SELECT 1 FROM passkeys p WHERE p.tenant_id = u.tenant_id AND p.user_id = u.id))",
+    )
+    .bind(tenant)
+    .bind(ADMINS_GROUP)
+    .bind(user)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(usable)
+}
+
+/// Counts the tenant's usable administrators (see [`is_usable_admin_tx`]).
+async fn usable_admin_count_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tenant: Uuid,
+) -> Result<i64, StoreError> {
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM group_members gm \
+         JOIN groups g ON g.tenant_id = gm.tenant_id AND g.id = gm.group_id \
+         JOIN users u ON u.tenant_id = gm.tenant_id AND u.id = gm.principal_id \
+         WHERE g.tenant_id = $1 AND g.name = $2 AND u.enabled \
+         AND EXISTS (SELECT 1 FROM passkeys p WHERE p.tenant_id = u.tenant_id AND p.user_id = u.id)",
+    )
+    .bind(tenant)
+    .bind(ADMINS_GROUP)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(count)
+}
+
+/// Whether taking `user` out of the usable administrators (by removal, disable or delete) would leave the
+/// tenant with none. Only a usable administrator can be the last one.
+async fn last_usable_admin_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tenant: Uuid,
+    user: Uuid,
+) -> Result<bool, StoreError> {
+    Ok(
+        is_usable_admin_tx(tx, tenant, user).await?
+            && usable_admin_count_tx(tx, tenant).await? <= 1,
+    )
+}
+
+/// Ends every live credential of the user, for a disable or an enable: sessions are deleted, unused
+/// authorization codes are spent, live refresh tokens are revoked, unspent enrollment and reset links are
+/// revoked, and user-bound ceremonies are deleted. Passkeys, group memberships and external identities
+/// are kept. Called under the user's row lock.
+async fn end_live_state_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tenant: Uuid,
+    user: Uuid,
+    at: OffsetDateTime,
+) -> Result<(), StoreError> {
+    sqlx::query("DELETE FROM sessions WHERE tenant_id = $1 AND user_id = $2")
+        .bind(tenant)
+        .bind(user)
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query(
+        "UPDATE auth_codes SET used_at = $3 WHERE tenant_id = $1 AND user_id = $2 AND used_at IS NULL",
+    )
+    .bind(tenant)
+    .bind(user)
+    .bind(at)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query(
+        "UPDATE refresh_tokens SET revoked_at = $3 WHERE tenant_id = $1 AND user_id = $2 \
+         AND revoked_at IS NULL",
+    )
+    .bind(tenant)
+    .bind(user)
+    .bind(at)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query(
+        "UPDATE enrollment_tokens SET revoked_at = $3 WHERE tenant_id = $1 AND user_id = $2 \
+         AND used_at IS NULL AND revoked_at IS NULL",
+    )
+    .bind(tenant)
+    .bind(user)
+    .bind(at)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query("DELETE FROM webauthn_ceremonies WHERE tenant_id = $1 AND user_id = $2")
+        .bind(tenant)
+        .bind(user)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+/// Deletes every row that depends on the user, then the user row. The principal row is kept as a
+/// tombstone, so audit events that name the user keep their actor.
+async fn delete_user_rows_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tenant: Uuid,
+    user: Uuid,
+) -> Result<(), StoreError> {
+    for statement in [
+        "DELETE FROM group_members WHERE tenant_id = $1 AND principal_id = $2",
+        "DELETE FROM passkeys WHERE tenant_id = $1 AND user_id = $2",
+        "DELETE FROM sessions WHERE tenant_id = $1 AND user_id = $2",
+        "DELETE FROM auth_codes WHERE tenant_id = $1 AND user_id = $2",
+        "DELETE FROM refresh_tokens WHERE tenant_id = $1 AND user_id = $2",
+        "DELETE FROM external_identities WHERE tenant_id = $1 AND user_id = $2",
+        "DELETE FROM enrollment_tokens WHERE tenant_id = $1 AND user_id = $2",
+        "DELETE FROM webauthn_ceremonies WHERE tenant_id = $1 AND user_id = $2",
+        "DELETE FROM users WHERE tenant_id = $1 AND id = $2",
+    ] {
+        sqlx::query(statement)
+            .bind(tenant)
+            .bind(user)
+            .execute(&mut **tx)
+            .await?;
+    }
+    Ok(())
+}
+
 #[async_trait]
 impl Store for PgStore {
     async fn default_tenant(&self) -> Result<Option<TenantRow>, StoreError> {
@@ -1258,6 +1447,358 @@ impl Store for PgStore {
         insert_auth_code_tx(&mut tx, &code).await?;
         tx.commit().await?;
         Ok(true)
+    }
+
+    async fn update_user_audited(
+        &self,
+        tenant: &TenantId,
+        user: &UserId,
+        patch: super::UserPatch,
+        audit: AuditEvent,
+    ) -> Result<super::UserWrite, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        // READ COMMITTED is set before the first lock, so a lock wait does not fix an older snapshot.
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .execute(&mut *tx)
+            .await?;
+        lock_lifecycle_tx(&mut tx, tenant.0).await?;
+        let Some(current) = user_locked_tx(&mut tx, tenant.0, user.0).await? else {
+            return Ok(super::UserWrite::NoSuchUser);
+        };
+        // The email rule is shared with every backend: see `UserPatch::apply`.
+        let Some(next) = patch.apply(&current) else {
+            return Ok(super::UserWrite::VerifiedWithoutEmail);
+        };
+        if next == current {
+            return Ok(super::UserWrite::Updated(current));
+        }
+        if next.username != current.username {
+            let taken: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM users WHERE tenant_id = $1 AND username = $2 AND id <> $3)",
+            )
+            .bind(tenant.0)
+            .bind(&next.username)
+            .bind(user.0)
+            .fetch_one(&mut *tx)
+            .await?;
+            if taken {
+                return Ok(super::UserWrite::UsernameTaken);
+            }
+        }
+        sqlx::query(
+            "UPDATE users SET username = $3, email = $4, email_verified = $5, display_name = $6 \
+             WHERE tenant_id = $1 AND id = $2",
+        )
+        .bind(tenant.0)
+        .bind(user.0)
+        .bind(&next.username)
+        .bind(next.email.as_deref())
+        .bind(next.email_verified)
+        .bind(next.display_name.as_deref())
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| unique_violation(err, USERNAME_TAKEN))?;
+        audit_tx(&mut tx, tenant.0, &audit, now()).await?;
+        tx.commit().await?;
+        Ok(super::UserWrite::Updated(next))
+    }
+
+    async fn set_user_enabled_audited(
+        &self,
+        tenant: &TenantId,
+        user: &UserId,
+        enabled: bool,
+        audit: AuditEvent,
+    ) -> Result<super::UserState, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .execute(&mut *tx)
+            .await?;
+        lock_lifecycle_tx(&mut tx, tenant.0).await?;
+        let Some(current) = user_locked_tx(&mut tx, tenant.0, user.0).await? else {
+            return Ok(super::UserState::NoSuchUser);
+        };
+        if current.enabled == enabled {
+            return Ok(super::UserState::Unchanged(current));
+        }
+        if !enabled && last_usable_admin_tx(&mut tx, tenant.0, user.0).await? {
+            return Ok(super::UserState::LastAdministrator);
+        }
+        // Read after the locks, so the stamps reflect any wait.
+        let at = now();
+        // Ends live state on both transitions. A disable ends it so nothing stays live; an enable ends any
+        // row that reached the tables past the guards, so no such row survives the enable.
+        end_live_state_tx(&mut tx, tenant.0, user.0, at).await?;
+        if enabled {
+            sqlx::query("UPDATE users SET enabled = TRUE WHERE tenant_id = $1 AND id = $2")
+                .bind(tenant.0)
+                .bind(user.0)
+                .execute(&mut *tx)
+                .await?;
+        } else {
+            // The generation moves on, so an access token issued before this disable stays refused after a
+            // re-enable.
+            sqlx::query(
+                "UPDATE users SET enabled = FALSE, access_generation = access_generation + 1 \
+                 WHERE tenant_id = $1 AND id = $2",
+            )
+            .bind(tenant.0)
+            .bind(user.0)
+            .execute(&mut *tx)
+            .await?;
+        }
+        audit_tx(&mut tx, tenant.0, &audit, at).await?;
+        let row = user_locked_tx(&mut tx, tenant.0, user.0)
+            .await?
+            .ok_or(StoreError::NotFound)?;
+        tx.commit().await?;
+        Ok(super::UserState::Changed(row))
+    }
+
+    async fn delete_user_audited(
+        &self,
+        tenant: &TenantId,
+        user: &UserId,
+        audit: AuditEvent,
+    ) -> Result<super::UserDelete, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .execute(&mut *tx)
+            .await?;
+        lock_lifecycle_tx(&mut tx, tenant.0).await?;
+        if user_locked_tx(&mut tx, tenant.0, user.0).await?.is_none() {
+            return Ok(super::UserDelete::NoSuchUser);
+        }
+        if last_usable_admin_tx(&mut tx, tenant.0, user.0).await? {
+            return Ok(super::UserDelete::LastAdministrator);
+        }
+        delete_user_rows_tx(&mut tx, tenant.0, user.0).await?;
+        audit_tx(&mut tx, tenant.0, &audit, now()).await?;
+        tx.commit().await?;
+        Ok(super::UserDelete::Deleted)
+    }
+
+    async fn create_group_audited(
+        &self,
+        tenant: &TenantId,
+        id: GroupId,
+        name: &str,
+        audit: AuditEvent,
+    ) -> Result<super::GroupWrite, StoreError> {
+        if name == ADMINS_GROUP {
+            return Ok(super::GroupWrite::Reserved);
+        }
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .execute(&mut *tx)
+            .await?;
+        lock_lifecycle_tx(&mut tx, tenant.0).await?;
+        let taken: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM groups WHERE tenant_id = $1 AND name = $2)",
+        )
+        .bind(tenant.0)
+        .bind(name)
+        .fetch_one(&mut *tx)
+        .await?;
+        if taken {
+            return Ok(super::GroupWrite::NameTaken);
+        }
+        sqlx::query("INSERT INTO groups (id, tenant_id, name) VALUES ($1, $2, $3)")
+            .bind(id.0)
+            .bind(tenant.0)
+            .bind(name)
+            .execute(&mut *tx)
+            .await
+            .map_err(|err| unique_violation(err, "group already exists"))?;
+        audit_tx(&mut tx, tenant.0, &audit, now()).await?;
+        tx.commit().await?;
+        Ok(super::GroupWrite::Done(super::GroupRow {
+            id,
+            tenant_id: tenant.clone(),
+            name: name.to_owned(),
+        }))
+    }
+
+    async fn rename_group_audited(
+        &self,
+        tenant: &TenantId,
+        group: &GroupId,
+        name: &str,
+        audit: AuditEvent,
+    ) -> Result<super::GroupWrite, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .execute(&mut *tx)
+            .await?;
+        lock_lifecycle_tx(&mut tx, tenant.0).await?;
+        let Some(current) = group_locked_tx(&mut tx, tenant.0, group.0).await? else {
+            return Ok(super::GroupWrite::NoSuchGroup);
+        };
+        if current.name == ADMINS_GROUP || name == ADMINS_GROUP {
+            return Ok(super::GroupWrite::Reserved);
+        }
+        if current.name == name {
+            return Ok(super::GroupWrite::Done(current));
+        }
+        let taken: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM groups WHERE tenant_id = $1 AND name = $2 AND id <> $3)",
+        )
+        .bind(tenant.0)
+        .bind(name)
+        .bind(group.0)
+        .fetch_one(&mut *tx)
+        .await?;
+        if taken {
+            return Ok(super::GroupWrite::NameTaken);
+        }
+        sqlx::query("UPDATE groups SET name = $3 WHERE tenant_id = $1 AND id = $2")
+            .bind(tenant.0)
+            .bind(group.0)
+            .bind(name)
+            .execute(&mut *tx)
+            .await?;
+        audit_tx(&mut tx, tenant.0, &audit, now()).await?;
+        tx.commit().await?;
+        Ok(super::GroupWrite::Done(super::GroupRow {
+            name: name.to_owned(),
+            ..current
+        }))
+    }
+
+    async fn delete_group_audited(
+        &self,
+        tenant: &TenantId,
+        group: &GroupId,
+        audit: AuditEvent,
+    ) -> Result<super::GroupDelete, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .execute(&mut *tx)
+            .await?;
+        lock_lifecycle_tx(&mut tx, tenant.0).await?;
+        let Some(current) = group_locked_tx(&mut tx, tenant.0, group.0).await? else {
+            return Ok(super::GroupDelete::NoSuchGroup);
+        };
+        if current.name == ADMINS_GROUP {
+            return Ok(super::GroupDelete::Reserved);
+        }
+        sqlx::query("DELETE FROM group_members WHERE tenant_id = $1 AND group_id = $2")
+            .bind(tenant.0)
+            .bind(group.0)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM groups WHERE tenant_id = $1 AND id = $2")
+            .bind(tenant.0)
+            .bind(group.0)
+            .execute(&mut *tx)
+            .await?;
+        audit_tx(&mut tx, tenant.0, &audit, now()).await?;
+        tx.commit().await?;
+        Ok(super::GroupDelete::Deleted)
+    }
+
+    async fn get_group(
+        &self,
+        tenant: &TenantId,
+        group: &GroupId,
+    ) -> Result<Option<super::GroupRow>, StoreError> {
+        let row =
+            sqlx::query("SELECT id, tenant_id, name FROM groups WHERE tenant_id = $1 AND id = $2")
+                .bind(tenant.0)
+                .bind(group.0)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(row.as_ref().map(group_from_row).transpose()?)
+    }
+
+    async fn list_groups(&self, tenant: &TenantId) -> Result<Vec<super::GroupRow>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT id, tenant_id, name FROM groups WHERE tenant_id = $1 ORDER BY name",
+        )
+        .bind(tenant.0)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.iter().map(group_from_row).collect::<Result<_, _>>()?)
+    }
+
+    async fn group_members(
+        &self,
+        tenant: &TenantId,
+        group: &GroupId,
+    ) -> Result<Vec<UserRow>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT u.id, u.tenant_id, u.username, u.email, u.email_verified, u.display_name, \
+             u.created_at, u.enabled, u.access_generation FROM group_members gm \
+             JOIN groups g ON g.tenant_id = gm.tenant_id AND g.id = gm.group_id \
+             JOIN users u ON u.tenant_id = gm.tenant_id AND u.id = gm.principal_id \
+             WHERE g.tenant_id = $1 AND g.id = $2 ORDER BY u.username",
+        )
+        .bind(tenant.0)
+        .bind(group.0)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.iter().map(user_from_row).collect::<Result<_, _>>()?)
+    }
+
+    async fn set_membership_audited(
+        &self,
+        tenant: &TenantId,
+        group: &GroupId,
+        user: &UserId,
+        present: bool,
+        audit: AuditEvent,
+    ) -> Result<super::Membership, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .execute(&mut *tx)
+            .await?;
+        lock_lifecycle_tx(&mut tx, tenant.0).await?;
+        // The user's row is locked before the group's, the order every lifecycle write uses. Both are read
+        // under their locks, and the group is checked first so NoSuchGroup takes precedence.
+        let user_row = user_locked_tx(&mut tx, tenant.0, user.0).await?;
+        let Some(group_row) = group_locked_tx(&mut tx, tenant.0, group.0).await? else {
+            return Ok(super::Membership::NoSuchGroup);
+        };
+        if user_row.is_none() {
+            return Ok(super::Membership::NoSuchUser);
+        }
+        let member: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM group_members WHERE group_id = $1 AND principal_id = $2)",
+        )
+        .bind(group.0)
+        .bind(user.0)
+        .fetch_one(&mut *tx)
+        .await?;
+        if present {
+            if member {
+                return Ok(super::Membership::Unchanged);
+            }
+            sqlx::query(
+                "INSERT INTO group_members (group_id, principal_id, tenant_id) VALUES ($1, $2, $3)",
+            )
+            .bind(group.0)
+            .bind(user.0)
+            .bind(tenant.0)
+            .execute(&mut *tx)
+            .await?;
+        } else {
+            if !member {
+                return Ok(super::Membership::Unchanged);
+            }
+            if group_row.name == ADMINS_GROUP
+                && last_usable_admin_tx(&mut tx, tenant.0, user.0).await?
+            {
+                return Ok(super::Membership::LastAdministrator);
+            }
+            sqlx::query("DELETE FROM group_members WHERE group_id = $1 AND principal_id = $2")
+                .bind(group.0)
+                .bind(user.0)
+                .execute(&mut *tx)
+                .await?;
+        }
+        audit_tx(&mut tx, tenant.0, &audit, now()).await?;
+        tx.commit().await?;
+        Ok(super::Membership::Changed)
     }
 
     async fn list_audit(&self, tenant: &TenantId) -> Result<Vec<AuditRow>, StoreError> {
