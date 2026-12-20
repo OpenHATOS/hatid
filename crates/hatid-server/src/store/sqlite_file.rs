@@ -32,6 +32,11 @@
 //!   in turn). An inner `mode=memory`, `ro`, `rw` or a true `immutable` creates nothing. An inner
 //!   `mode=rwc` that would create the file is written as `mode=rw` in the name `SQLx` opens, after
 //!   the file is made, so SQLite cannot create a replacement.
+//! - An inner `mode=rwc` is planned whatever the outer mode is: SQLite checks it against the incoming
+//!   flags by number, and an outer `mode=memory` passes that check. Only the proven case is planned,
+//!   an outer `mode=rwc` with exactly one `mode` option. Any other inner `mode=rwc`, under a memory or
+//!   read-only outer mode or with a repeated `mode`, is refused with an explicit error, and nothing is
+//!   created, even when the file exists.
 //! - Refused with an explicit error when SQLite would create a missing file and cannot place it: a
 //!   `vfs` option, or a `file:` URI option other than `mode`. An existing file is opened as before,
 //!   with the same rewrite. A plain path, or a `file:` URI whose only option is `mode`, is never
@@ -67,6 +72,7 @@ const DANGLING: &str =
 const QUERY_REFUSED: &str = "a file: URI with query options cannot create a new database privately; use a plain path, or create the file first";
 const VFS_REFUSED: &str = "a vfs option cannot create a new database privately; use the default VFS, or create the file first";
 const URI_REFUSED: &str = "this file: URI cannot be checked for a private create; use a plain path";
+const MODE_REFUSED: &str = "this file: URI's mode options cannot be checked for a private create (an unknown value, mode=rwc with a memory or read-only outer mode, or a repeated mode); use a plain path with mode=rwc, or create the file first";
 
 /// What the open does about the file, before `SQLx` opens it.
 enum Plan {
@@ -152,18 +158,21 @@ fn plan(options: &SqliteConnectOptions) -> Plan {
     // that also asks for creation, so read-only is asked again without creation.
     let flags = options.clone().filename(FLAGS_ONLY_NAME);
     let url = flags.to_url_lossy();
-    if query(&url, "mode").as_deref() != Some("rwc") || query(&url, "immutable").is_some() {
+    if query(&url, "immutable").is_some() {
+        // SQLx wraps the whole name as a literal path, and SQLite opens it read-only: nothing is created.
         return Plan::Leave;
     }
+    // The create flag SQLx passes: `mode=rwc` in its URL, and not read-only, which takes it away. An
+    // outer `mode=memory` passes no create flag that can make a file, so it is not create-eligible here.
+    // Any inner `mode=rwc` is still checked below, whatever the outer mode is.
     let without_creation = flags.create_if_missing(false).to_url_lossy();
-    if query(&without_creation, "mode").as_deref() == Some("ro") {
-        return Plan::Leave;
-    }
+    let outer_create = query(&url, "mode").as_deref() == Some("rwc")
+        && query(&without_creation, "mode").as_deref() != Some("ro");
     if query_has_key(&url, "vfs") {
         // SQLx writes the whole name into the path of a URI with `?vfs=`, so SQLite opens it literally
         // and reads no inner option: only SQLx's create flag decides, and the literal name is the file.
         // The one literal name that is memory is `:memory:`, which SQLite never opens as a file.
-        if text == ":memory:" {
+        if !outer_create || text == ":memory:" {
             return Plan::Leave;
         }
         // A create-eligible custom VFS: a missing file is refused, and an existing file is opened
@@ -174,25 +183,68 @@ fn plan(options: &SqliteConnectOptions) -> Plan {
             filename: None,
         };
     }
+    // The URI options SQLite reads after `?`, for a `file:` name only; a plain name is not a URI.
+    let options = if text.starts_with("file:") {
+        uri_options(text)
+    } else {
+        Vec::new()
+    };
+    // SQLite takes an inner `mode=rwc` as a create whatever the outer flags are. Its check of the mode
+    // against the incoming flags is by number, and an incoming memory flag passes it, so the mode is
+    // never left to SQLite: it is planned here, or refused.
+    let inner_rwc = options
+        .iter()
+        .any(|opt| opt.name.as_deref() == Some("mode") && opt.value.as_deref() == Some("rwc"));
     match sqlite_target(text) {
+        // SQLite opens no file for this name: memory, the temporary database, or a host it refuses.
         Target::Leave => Plan::Leave,
-        Target::Refuse(reason) => Plan::Refuse {
-            path: None,
-            reason,
-            filename: None,
-        },
+        Target::Refuse(reason) => {
+            if outer_create || inner_rwc {
+                Plan::Refuse {
+                    path: None,
+                    reason,
+                    filename: None,
+                }
+            } else {
+                Plan::Leave
+            }
+        }
         Target::Path { path, query } => {
-            // The URI options SQLite reads after `?`. None when the name has no query.
-            let options = if query { uri_options(text) } else { Vec::new() };
-            // SQLite's own flags for this name: an inner `mode` can take the create flag away (or
-            // add it, when the outer URL had no `rwc`). Only the create flag decides what is made.
-            let Some(flags) = sqlite_flags(&options) else {
-                // SQLite refuses the mode before it opens a file.
+            if immutable_is_set(&options) {
+                // An immutable file is opened read-only, and SQLite never creates it.
                 return Plan::Leave;
-            };
-            if flags & OPEN_CREATE == 0 || flags & OPEN_MEMORY != 0 || immutable_is_set(&options) {
-                // Nothing is created: a read-only, memory, or immutable name, as before.
-                return Plan::Leave;
+            }
+            if inner_rwc {
+                // A single inner `rwc` under an outer create is rewritten to `rw` below, which is only
+                // proven for one mode. Repeated modes, or a memory or read-only outer mode, are refused.
+                let modes = options
+                    .iter()
+                    .filter(|opt| opt.name.as_deref() == Some("mode"))
+                    .count();
+                if !outer_create || modes != 1 {
+                    return Plan::Refuse {
+                        path: None,
+                        reason: MODE_REFUSED,
+                        filename: None,
+                    };
+                }
+            } else {
+                // Without an inner `rwc`, only the outer create flag can create, and an inner mode can
+                // take it away. SQLite's own flags for the name decide what is made.
+                if !outer_create {
+                    return Plan::Leave;
+                }
+                let Some(flags) = sqlite_flags(&options) else {
+                    // SQLite refuses an unknown mode or cache before it opens a file; refused anyway.
+                    return Plan::Refuse {
+                        path: None,
+                        reason: MODE_REFUSED,
+                        filename: None,
+                    };
+                };
+                if flags & OPEN_CREATE == 0 || flags & OPEN_MEMORY != 0 {
+                    return Plan::Leave;
+                }
             }
             let filename = query.then(|| rewrite_rwc(text));
             if options.iter().any(|opt| opt.name.as_deref() == Some("vfs")) {
@@ -547,19 +599,65 @@ mod tests {
         std::env::var_os(CHILD_DIR).map(PathBuf::from)
     }
 
-    /// Runs `test` in a child test process with umask `0777`, in `dir`. The umask is set only there.
-    fn under_umask_0777(test: &str, dir: &Path) {
-        let status = Command::new("sh")
+    /// Runs `test` in a child test process with umask `umask`, in `dir`, which is also its working
+    /// directory. The umask is set only in the child. The child must run exactly one test and pass it:
+    /// a selector that matches nothing exits 0, so the output is checked as well.
+    fn under_umask(test: &str, dir: &Path, umask: &str) {
+        let selector = format!("store::sqlite_file::tests::{test}");
+        let output = Command::new("sh")
             .arg("-c")
             .arg("umask \"$1\" && shift && exec \"$0\" \"$@\"")
             .arg(std::env::current_exe().expect("the test binary"))
-            .arg("0777")
-            .args(["--exact", test, "--test-threads=1", "--nocapture"])
+            .arg(umask)
+            .args([
+                "--exact",
+                selector.as_str(),
+                "--test-threads=1",
+                "--nocapture",
+            ])
             .env(CHILD_TEST, test)
             .env(CHILD_DIR, dir)
-            .status()
+            .current_dir(dir)
+            .output()
             .expect("start the child test process");
-        assert!(status.success(), "{test} under umask 0777 failed: {status}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "{test} under umask {umask} failed: {}\n{stdout}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            stdout.contains("running 1 test\n")
+                && stdout.contains("test result: ok. 1 passed; 0 failed"),
+            "{test} under umask {umask} did not run exactly one passed test:\n{stdout}"
+        );
+    }
+
+    /// Makes a directory for one case. Its mode is set explicitly, because the child runs under a
+    /// restrictive umask that would otherwise leave it unusable.
+    fn make_dir(path: &Path) {
+        fs::create_dir(path).expect("a case directory");
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("its mode");
+    }
+
+    /// The entries in `dir`, sorted by name.
+    fn entries(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .expect("read dir")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Opens `options` the way the store does, and returns the error if it cannot open.
+    fn open(options: &SqliteConnectOptions) -> Result<(), sqlx::Error> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(options.connect()).map(drop)
     }
 
     fn options(url: &str) -> SqliteConnectOptions {
@@ -819,6 +917,147 @@ mod tests {
             return;
         }
         let dir = tempfile::tempdir().expect("temp dir");
-        under_umask_0777(CASE, dir.path());
+        under_umask(CASE, dir.path(), "0777");
+    }
+
+    /// The exact inner `mode` forms from review that SQLite could take as a create: an inner `mode=rwc`
+    /// under an outer `mode=memory`, or with the `mode` repeated. SQLite checks the inner mode against
+    /// the incoming flags by number, and the memory flag passes that check, so none of these is left to
+    /// SQLite. Each is refused with a configuration error, and creates nothing, under umask 0022 and 0777.
+    /// The ordinary forms still open as before.
+    #[test]
+    fn coderabbit_inner_rwc_urls_create_no_file_under_any_umask() {
+        const CASE: &str = "coderabbit_inner_rwc_urls_create_no_file_under_any_umask";
+        if let Some(dir) = child_dir(CASE) {
+            let refused = [
+                "sqlite://file:{d}/x.db%3Fmode=rwc?mode=memory",
+                "sqlite://file:{d}/x.db%3Fmode=memory%26mode=rwc?mode=rwc",
+                "sqlite://file:{d}/x.db%3Fmode=memory%26mode=rwc",
+                "sqlite://file:{d}/x.db%3Fmode=rwc",
+            ];
+            for (index, template) in refused.iter().enumerate() {
+                let case = dir.join(format!("refused-{index}"));
+                make_dir(&case);
+                let url = template.replace("{d}", &case.display().to_string());
+                let err = create_private(options(&url)).expect_err("the form is refused");
+                assert!(
+                    matches!(err, sqlx::Error::Configuration(_)),
+                    "{url} is refused with a configuration error, not {err}"
+                );
+                assert!(entries(&case).is_empty(), "{url} left {:?}", entries(&case));
+            }
+
+            // Ordinary forms: a memory-only open creates nothing; an outer `rwc` with an inner `rwc`
+            // creates the file owner-only.
+            let memory = dir.join("memory-only");
+            make_dir(&memory);
+            for template in [
+                "sqlite://file:{d}/x.db?mode=memory",
+                "sqlite://file:{d}/x.db%3Fmode=memory?mode=rwc",
+            ] {
+                let url = template.replace("{d}", &memory.display().to_string());
+                let checked = create_private(options(&url)).expect("a memory form is not refused");
+                open(&checked).expect("the memory database opens");
+                assert!(
+                    entries(&memory).is_empty(),
+                    "{url} left {:?}",
+                    entries(&memory)
+                );
+            }
+            let ordinary = dir.join("ordinary");
+            make_dir(&ordinary);
+            let url = format!(
+                "sqlite://file:{}/x.db%3Fmode=rwc?mode=rwc",
+                ordinary.display()
+            );
+            let checked = create_private(options(&url)).expect("an ordinary create is planned");
+            open(&checked).expect("the created file opens");
+            let db = ordinary.join("x.db");
+            assert_eq!(
+                fs::metadata(&db).expect("created").permissions().mode() & 0o7777,
+                0o600
+            );
+            assert_eq!(entries(&ordinary), ["x.db"]);
+            return;
+        }
+        let dir = tempfile::tempdir().expect("temp dir");
+        for umask in ["0022", "0777"] {
+            let run = dir.path().join(umask);
+            make_dir(&run);
+            under_umask(CASE, &run, umask);
+        }
+    }
+
+    /// With an outer `vfs`, `SQLx` wraps the whole name as a literal path, so SQLite reads no inner option.
+    /// The literal name is the file. A missing file is never created, whatever the inner options say,
+    /// including `immutable` variants and memory-like names; `:memory:` itself stays in memory.
+    #[test]
+    fn outer_vfs_literal_names_create_no_file_under_any_umask() {
+        const CASE: &str = "outer_vfs_literal_names_create_no_file_under_any_umask";
+        if let Some(dir) = child_dir(CASE) {
+            for (index, url) in [
+                "sqlite://file:x.db%3Fmode=memory?mode=rwc&vfs=unix",
+                "sqlite://file:x.db%3Fmode=rwc?mode=rwc&vfs=unix",
+                "sqlite://file:x.db%3Fimmutable=1?mode=rwc&vfs=unix",
+                "sqlite://file:x.db%3Fimmutable=2147483648?mode=rwc&vfs=unix",
+                "sqlite://file:x.db%3Fimmutable=1%26mode=rwc?mode=rwc&vfs=unix",
+                "sqlite://file::memory:?mode=rwc&vfs=unix",
+                "sqlite://file:x.db%3Fmode=rwc?vfs=unix",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let case = dir.join(format!("vfs-{index}"));
+                make_dir(&case);
+                std::env::set_current_dir(&case).expect("enter the case directory");
+                let result = create_private(options(url)).and_then(|checked| open(&checked));
+                assert!(result.is_err(), "{url} must not open a new file");
+                assert!(entries(&case).is_empty(), "{url} left {:?}", entries(&case));
+            }
+            // `:memory:` under a vfs is still memory: it opens, and nothing is created.
+            let memory = dir.join("vfs-memory");
+            make_dir(&memory);
+            std::env::set_current_dir(&memory).expect("enter the case directory");
+            let checked = create_private(options("sqlite://%3Amemory%3A?mode=rwc&vfs=unix"))
+                .expect("memory is not refused");
+            open(&checked).expect("the memory database opens");
+            assert!(
+                entries(&memory).is_empty(),
+                "memory left {:?}",
+                entries(&memory)
+            );
+            return;
+        }
+        let dir = tempfile::tempdir().expect("temp dir");
+        for umask in ["0022", "0777"] {
+            let run = dir.path().join(umask);
+            make_dir(&run);
+            under_umask(CASE, &run, umask);
+        }
+    }
+
+    /// Inner `mode` sequences SQLite can take as a create are refused when the outer flags cannot
+    /// vouch for them: a memory or read-only outer mode, or a repeated `mode`.
+    #[test]
+    fn inner_rwc_that_sqlite_could_take_as_a_create_is_refused_explicitly() {
+        for url in [
+            "sqlite://file:/srv/x.db%3Fmode=rwc?mode=memory",
+            "sqlite://file:/srv/x.db%3Fmode=memory%26mode=rwc?mode=rwc",
+            "sqlite://file:/srv/x.db%3Fmode=memory%26mode=rwc",
+            "sqlite://file:/srv/x.db%3Fmode=rwc",
+            "sqlite://file:/srv/x.db%3Fmode=rwc%26mode=ro?mode=rwc",
+        ] {
+            assert!(
+                matches!(plan(&options(url)), Plan::Refuse { path: None, .. }),
+                "{url} is refused explicitly"
+            );
+        }
+        // Memory-only forms with no inner rwc are left to SQLite, which creates nothing.
+        for url in [
+            "sqlite://file:/srv/x.db?mode=memory",
+            "sqlite://file:/srv/x.db%3Fmode=memory?mode=rwc",
+        ] {
+            assert!(matches!(plan(&options(url)), Plan::Leave), "{url} is left");
+        }
     }
 }
