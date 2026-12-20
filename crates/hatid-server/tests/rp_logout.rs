@@ -11,7 +11,8 @@ use hatid::{CLI_CLIENT_ID, UserId};
 use hatid_server::store::{ClientRow, NewUser, SecretHash, SessionRow};
 use reqwest::StatusCode;
 use reqwest::header::{
-    CACHE_CONTROL, CONTENT_TYPE, COOKIE, HeaderMap, LOCATION, ORIGIN, REFERRER_POLICY, SET_COOKIE,
+    CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, COOKIE, HeaderMap, LOCATION, ORIGIN,
+    REFERRER_POLICY, SET_COOKIE,
 };
 use reqwest::redirect::Policy;
 use serde_json::{Value, json};
@@ -1272,6 +1273,298 @@ async fn unsupported_methods_keep_the_logout_headers(backend: Backend) {
     }
 }
 
+/// The strict policy every page carries, with `form-action` naming only this server.
+const STRICT_POLICY: &str = "default-src 'self'; script-src 'self'; style-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
+
+fn csp_of(response: &reqwest::Response) -> String {
+    response
+        .headers()
+        .get(CONTENT_SECURITY_POLICY)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// The confirmation page for a registered return may post its form to this server and to the RP's own origin, and
+/// nothing else. The rest of the strict policy is unchanged, and no path, query, state or hint reaches the header.
+async fn confirmation_allows_only_the_registered_callback_origin(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    register_rp(&server).await;
+    let alice = new_user(&server, "alice").await;
+    let current = live(&server, &alice).await;
+    let browser = browser_for(&current);
+
+    let asked = get_end_session(
+        &server,
+        &browser,
+        &[
+            ("client_id", CLIENT),
+            ("post_logout_redirect_uri", REGISTERED),
+            ("state", "secret-state"),
+        ],
+    )
+    .await;
+    let page = browser
+        .get(
+            server
+                .base
+                .join(&confirm_path_of(&server, &asked))
+                .expect("confirm path"),
+        )
+        .send()
+        .await
+        .expect("GET the confirmation page");
+    assert_eq!(page.status(), StatusCode::OK);
+    let csp = csp_of(&page);
+    assert_eq!(
+        csp,
+        STRICT_POLICY.replace(
+            "form-action 'self'",
+            "form-action 'self' http://127.0.0.1:5000"
+        ),
+        "the confirmation page admits only the validated callback origin"
+    );
+    assert!(
+        !csp.contains("after-logout") && !csp.contains("secret-state"),
+        "no path, query or state reaches the policy: {csp}"
+    );
+}
+
+/// A confirmation with no return to follow keeps the strict policy: `form-action 'self'` only.
+async fn confirmation_without_a_return_keeps_the_strict_policy(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    register_rp(&server).await;
+    let alice = new_user(&server, "alice").await;
+    let current = live(&server, &alice).await;
+    let browser = browser_for(&current);
+
+    let asked = get_end_session(&server, &browser, &[]).await;
+    let page = browser
+        .get(
+            server
+                .base
+                .join(&confirm_path_of(&server, &asked))
+                .expect("confirm path"),
+        )
+        .send()
+        .await
+        .expect("GET the confirmation page");
+    assert_eq!(page.status(), StatusCode::OK);
+    assert_eq!(csp_of(&page), STRICT_POLICY, "no return, no extra origin");
+}
+
+/// A registration removed before the confirmation page is shown leaves that page on the strict policy.
+async fn removed_registration_leaves_the_confirmation_strict(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    register_rp(&server).await;
+    let alice = new_user(&server, "alice").await;
+    let current = live(&server, &alice).await;
+    let browser = browser_for(&current);
+
+    let asked = get_end_session(
+        &server,
+        &browser,
+        &[
+            ("client_id", CLIENT),
+            ("post_logout_redirect_uri", REGISTERED),
+        ],
+    )
+    .await;
+    let tenant = server.app_state.tenant.id.clone();
+    server
+        .app_state
+        .store
+        .upsert_client(
+            &tenant,
+            ClientRow {
+                id: CLIENT.to_owned(),
+                name: CLIENT.to_owned(),
+                client_type: "public".to_owned(),
+                secret_hash: None,
+                redirect_uris_json: json!(["http://127.0.0.1/callback"]).to_string(),
+                grant_types_json: json!(["authorization_code"]).to_string(),
+                scopes_json: json!(["openid"]).to_string(),
+                skip_consent: true,
+                post_logout_redirect_uris_json: "[]".to_owned(),
+            },
+        )
+        .await
+        .expect("remove the post-logout URI");
+    let page = browser
+        .get(
+            server
+                .base
+                .join(&confirm_path_of(&server, &asked))
+                .expect("confirm path"),
+        )
+        .send()
+        .await
+        .expect("GET the confirmation page");
+    assert_eq!(page.status(), StatusCode::OK);
+    assert_eq!(
+        csp_of(&page),
+        STRICT_POLICY,
+        "a removed registration adds no origin"
+    );
+}
+
+/// Ordinary pages, including the logout's own local answers, keep the strict policy unchanged.
+async fn ordinary_pages_keep_the_strict_policy(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let response = plain_client()
+        .put(server.base.join("end_session").expect("path"))
+        .send()
+        .await
+        .expect("PUT the logout route");
+    assert_eq!(csp_of(&response), STRICT_POLICY, "a local error page");
+}
+
+/// Registers the public RP with exactly `uris` as its post-logout list, written as stored.
+async fn register_rp_with(server: &TestServer, uris: &[&str]) {
+    let tenant = server.app_state.tenant.id.clone();
+    server
+        .app_state
+        .store
+        .upsert_client(
+            &tenant,
+            ClientRow {
+                id: CLIENT.to_owned(),
+                name: CLIENT.to_owned(),
+                client_type: "public".to_owned(),
+                secret_hash: None,
+                redirect_uris_json: json!(["http://127.0.0.1/callback"]).to_string(),
+                grant_types_json: json!(["authorization_code"]).to_string(),
+                scopes_json: json!(["openid"]).to_string(),
+                skip_consent: true,
+                post_logout_redirect_uris_json: json!(uris).to_string(),
+            },
+        )
+        .await
+        .expect("register the RP");
+}
+
+/// A registration removed while the confirmation page is served, then restored before the user submits, still ends
+/// with the local page. The page was served without the return, so the POST never redirects.
+async fn registration_restored_after_the_page_stays_local(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    register_rp(&server).await;
+    let alice = new_user(&server, "alice").await;
+    let current = live(&server, &alice).await;
+    let browser = browser_for(&current);
+
+    let asked = get_end_session(
+        &server,
+        &browser,
+        &[
+            ("client_id", CLIENT),
+            ("post_logout_redirect_uri", REGISTERED),
+            ("state", "later"),
+        ],
+    )
+    .await;
+    register_rp_with(&server, &[]).await;
+    let action = form_action_of(
+        &browser
+            .get(
+                server
+                    .base
+                    .join(&confirm_path_of(&server, &asked))
+                    .expect("confirm path"),
+            )
+            .send()
+            .await
+            .expect("GET the confirmation")
+            .text()
+            .await
+            .expect("the page"),
+    );
+    register_rp(&server).await;
+
+    let done = confirm(&server, &browser, &action, &origin_of(&server)).await;
+    assert_eq!(done.status(), StatusCode::OK, "the local signed-out page");
+    assert!(
+        done.headers().get(LOCATION).is_none(),
+        "the return dropped at the page is never followed"
+    );
+    assert!(
+        !still_signed_in(&server, &current).await,
+        "the session ended"
+    );
+}
+
+/// A stored post-logout URI with no admissible shape, such as cleartext on a public host, never produces a redirect:
+/// not from the confirmation, and not from a direct GET that binds the session.
+async fn invalid_registered_target_stays_local(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let legacy = "http://app.example/after-logout";
+    register_rp_with(&server, &[legacy]).await;
+    let alice = new_user(&server, "alice").await;
+    let current = live(&server, &alice).await;
+    let browser = browser_for(&current);
+
+    let asked = get_end_session(
+        &server,
+        &browser,
+        &[
+            ("client_id", CLIENT),
+            ("post_logout_redirect_uri", legacy),
+            ("state", "x"),
+        ],
+    )
+    .await;
+    let page = browser
+        .get(
+            server
+                .base
+                .join(&confirm_path_of(&server, &asked))
+                .expect("confirm path"),
+        )
+        .send()
+        .await
+        .expect("GET the confirmation");
+    assert_eq!(csp_of(&page), STRICT_POLICY, "no admissible origin");
+    let action = form_action_of(&page.text().await.expect("the page"));
+    let done = confirm(&server, &browser, &action, &origin_of(&server)).await;
+    assert_eq!(done.status(), StatusCode::OK, "the local signed-out page");
+    assert!(done.headers().get(LOCATION).is_none(), "no redirect");
+
+    let second = live(&server, &alice).await;
+    let (sid, auth_time) = listed(&server, &alice, &second).await;
+    let hint = id_hint(&server, &alice, sid, auth_time, Duration::minutes(10));
+    let direct = get_end_session(
+        &server,
+        &browser_for(&second),
+        &[
+            ("id_token_hint", &hint),
+            ("client_id", CLIENT),
+            ("post_logout_redirect_uri", legacy),
+            ("state", "y"),
+        ],
+    )
+    .await;
+    assert!(
+        direct.headers().get(LOCATION).is_none(),
+        "a direct GET also stays local for an invalid stored URI, got {:?}",
+        direct.status()
+    );
+    assert!(
+        !still_signed_in(&server, &second).await,
+        "the session ended"
+    );
+}
+
 macro_rules! on_both_backends {
     ($($case:ident),+ $(,)?) => {
         mod sqlite {
@@ -1315,4 +1608,10 @@ on_both_backends!(
     blind_post_expired_mismatch_is_a_local_error,
     blind_post_expired_match_keeps_the_return,
     post_with_the_cookie_still_asks_first,
+    confirmation_allows_only_the_registered_callback_origin,
+    confirmation_without_a_return_keeps_the_strict_policy,
+    removed_registration_leaves_the_confirmation_strict,
+    ordinary_pages_keep_the_strict_policy,
+    registration_restored_after_the_page_stays_local,
+    invalid_registered_target_stays_local,
 );

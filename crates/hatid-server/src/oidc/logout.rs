@@ -19,10 +19,14 @@
 //! The raw `id_token_hint` never leaves the request. It is not stored, echoed, placed in a redirect, a form, a log
 //! or an audit row. The pending confirmation holds only validated values and parsed binding claims, and it is taken
 //! exactly once. Every answer is `no-store`. Pages and redirects keep the default `no-referrer`, except the
-//! confirmation page, which sends `same-origin` so its form POST keeps the origin the confirmation check needs.
+//! confirmation page, which sends `same-origin` so its form POST keeps the origin the confirmation check needs. That
+//! page's `form-action` also admits the origin of its validated return, and only that origin: a redirect hop after the
+//! form POST is checked against `form-action`. Any doubt leaves the strict policy.
 //!
 //! A `POST` is accepted from any origin, because a relying party's `POST` comes from its own site. The confirmation
 //! `POST` requires this server's own origin.
+
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 use askama::Template;
 use axum::body::{Body, to_bytes};
@@ -38,6 +42,7 @@ use crate::AppState;
 use crate::session::{SessionUser, clear_cookie, current_user};
 use crate::store::{AuditEvent, ClientRow, SessionActor, SessionRevocation, now};
 use crate::web::account::{current_session_id, signed_out};
+use crate::web::csp;
 use crate::web::{CEREMONY_EXPIRED, message_page, put_ceremony, render, same_origin};
 
 /// The ceremony kind that marks a pending logout confirmation.
@@ -284,6 +289,16 @@ async fn confirm_form(state: &AppState, headers: &HeaderMap, id: &str) -> Reply 
                     pending.state = None;
                 }
             }
+            // The page's policy is decided before the record is stored. A return whose origin cannot be admitted
+            // is dropped here, so the POST can never redirect to it through the strict policy.
+            let policy = if let Some(policy) = callback_policy(state, &pending).await {
+                policy
+            } else {
+                pending.client_id = None;
+                pending.redirect = None;
+                pending.state = None;
+                HeaderValue::from_static(csp::POLICY)
+            };
             // Bind the page to this session with a fresh one-use record, so its POST can refuse any other session.
             let bound = Pending {
                 session: Some(user.session_hash.as_str().to_owned()),
@@ -293,10 +308,10 @@ async fn confirm_form(state: &AppState, headers: &HeaderMap, id: &str) -> Reply 
                 .await
                 .map_err(|_| internal())?;
             let action = format!("/end_session/confirm/{next}");
-            Ok(confirm_response(render(
-                StatusCode::OK,
-                &ConfirmPage { action },
-            )))
+            Ok(confirm_response(
+                render(StatusCode::OK, &ConfirmPage { action }),
+                policy,
+            ))
         }
     }
 }
@@ -402,7 +417,11 @@ async fn final_location(
         .await
         .map_err(crate::web::internal_error)?;
     match client {
-        Some(client) if is_registered(&client, &target.uri)? => {
+        // The URI must still be registered and must have an admissible shape. A legacy stored URI that fails the
+        // shape check gets the local page, the same as one that was removed.
+        Some(client)
+            if is_registered(&client, &target.uri)? && callback_origin(&target.uri).is_some() =>
+        {
             Ok(Some(with_state(&target.uri, target.state.as_deref())?))
         }
         _ => Ok(None),
@@ -603,12 +622,79 @@ fn see_other(location: &str) -> Response {
     no_store((StatusCode::SEE_OTHER, [(header::LOCATION, value)]).into_response())
 }
 
-/// The confirmation page, with the same-origin referrer policy. Its form POST keeps the issuer origin, which the
-/// origin check needs.
-fn confirm_response(mut response: Response) -> Response {
+/// The confirmation page's policy when its pending return can be followed: the client still registers that exact
+/// URI now, and the URI has an admissible shape. The policy then admits that URI's origin. `None` when there is no
+/// return or it cannot be admitted, so the caller keeps no return.
+async fn callback_policy(state: &AppState, pending: &Pending) -> Option<HeaderValue> {
+    let (Some(client_id), Some(uri)) = (&pending.client_id, &pending.redirect) else {
+        return None;
+    };
+    let client = state
+        .store
+        .get_client(&state.tenant.id, client_id)
+        .await
+        .ok()??;
+    if !is_registered(&client, uri).unwrap_or(false) {
+        return None;
+    }
+    csp::with_callback_origin(&callback_origin(uri)?)
+}
+
+/// The exact origin of a post-logout URI, for the confirmation page's `form-action`. `None` unless the URI has a
+/// shape the registration allows: `https`, or `http` on the numeric loopback addresses.
+fn callback_origin(uri: &str) -> Option<url::Origin> {
+    let url = Url::parse(uri).ok()?;
+    let allowed = match (url.scheme(), url.host()) {
+        ("https", Some(_)) => true,
+        ("http", Some(url::Host::Ipv4(address))) => address == Ipv4Addr::LOCALHOST,
+        ("http", Some(url::Host::Ipv6(address))) => address == Ipv6Addr::LOCALHOST,
+        _ => false,
+    };
+    let origin = url.origin();
+    (allowed && origin.is_tuple()).then_some(origin)
+}
+
+/// The confirmation page, with the same-origin referrer policy and the policy the caller chose.
+fn confirm_response(mut response: Response, policy: HeaderValue) -> Response {
     response.headers_mut().insert(
         header::REFERRER_POLICY,
         HeaderValue::from_static("same-origin"),
     );
     response
+        .headers_mut()
+        .insert(header::CONTENT_SECURITY_POLICY, policy);
+    response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::callback_origin;
+
+    fn serialized(uri: &str) -> Option<String> {
+        callback_origin(uri).map(|origin| origin.ascii_serialization())
+    }
+
+    #[test]
+    fn callback_origin_is_the_exact_origin_only_for_allowed_uris() {
+        assert_eq!(
+            serialized("https://app.example/callback?x=1#f").as_deref(),
+            Some("https://app.example")
+        );
+        assert_eq!(
+            serialized("https://127.0.0.1:8443/cb").as_deref(),
+            Some("https://127.0.0.1:8443")
+        );
+        assert_eq!(
+            serialized("http://127.0.0.1:5000/after-logout").as_deref(),
+            Some("http://127.0.0.1:5000")
+        );
+        assert_eq!(
+            serialized("http://[::1]:5000/after-logout").as_deref(),
+            Some("http://[::1]:5000")
+        );
+        assert_eq!(serialized("http://app.example/cb"), None);
+        assert_eq!(serialized("http://127.0.0.2:5000/cb"), None);
+        assert_eq!(serialized("myapp://callback"), None);
+        assert_eq!(serialized("not a uri"), None);
+    }
 }
