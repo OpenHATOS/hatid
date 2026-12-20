@@ -451,9 +451,10 @@ mod tests {
         );
     }
 
-    /// A new directory whose parent allows search and writing, but not reading, cannot have its
-    /// new entry synced. The first call fails. A retry while the parent is still unopenable also
-    /// fails, and does not report a durable key. Once the parent is openable, a retry succeeds.
+    /// A new directory whose parent allows search and writing, but not reading, cannot be made: the
+    /// parent must be opened for reading, because the sync of the chain needs it too. Both the first
+    /// call and a retry fail, and neither makes anything or reports a durable key. Once the parent is
+    /// openable, a retry succeeds.
     #[test]
     fn retry_while_the_parent_is_unopenable_is_still_an_error() {
         let root = tempdir().expect("temp dir");
@@ -475,8 +476,8 @@ mod tests {
             "a retry while the parent is unopenable must fail"
         );
         assert!(
-            leftovers(&data_dir).is_empty(),
-            "no temporary key file is left"
+            !data_dir.exists(),
+            "nothing is made under a parent that cannot be opened"
         );
 
         set_mode(&parent, 0o700);
@@ -620,6 +621,83 @@ mod tests {
                 &root.path().join(umask),
             );
         }
+    }
+
+    /// A parent another user could change is refused before any directory is made in it, and a
+    /// symbolic link to one is refused the same way. A sticky shared directory is trusted, and a
+    /// symbolic link to an owner-only or trusted directory is followed. Each case runs under a
+    /// restrictive umask, where a new directory needs a mode change by name, so the trust check is
+    /// what keeps that change away from a directory another user can write.
+    #[test]
+    fn parents_are_trusted_before_a_mode_is_changed_by_name() {
+        let root = tempdir().expect("temp dir");
+        for umask in ["0777", "0000"] {
+            let base = root.path().join(umask);
+            std::fs::create_dir(&base).expect("base dir");
+            set_mode(&base, 0o700);
+            run_under_umask(
+                umask,
+                "crypto::master_key::tests::child_trusted_parents",
+                "trusted",
+                &base,
+            );
+        }
+    }
+
+    /// The body of the child test for `trusted`. The parent test has made `base` owner-only.
+    #[test]
+    fn child_trusted_parents() {
+        let Some(base) = child_dir("trusted") else {
+            return;
+        };
+
+        // Writable by everyone and not sticky: another user can swap the entries, so nothing is
+        // made here and the parent keeps its mode.
+        let open = base.join("open");
+        std::fs::create_dir(&open).expect("open parent");
+        set_mode(&open, 0o777);
+        let refused = MasterKey::load_or_create(&open.join("data"), None);
+        assert!(
+            matches!(&refused, Err(MasterKeyError::Io(_))),
+            "an untrusted parent is refused: {refused:?}"
+        );
+        assert!(!open.join("data").exists(), "nothing is made in it");
+        assert_eq!(mode_of(&open), 0o777, "the untrusted parent is not changed");
+
+        // Writable by everyone, but sticky: only an entry's owner, the directory's owner or root can
+        // rename or remove an entry, so the entry this user makes cannot be swapped. It is trusted.
+        let sticky = base.join("sticky");
+        std::fs::create_dir(&sticky).expect("sticky parent");
+        set_mode(&sticky, 0o1777);
+        MasterKey::load_or_create(&sticky.join("data"), None).expect("a sticky parent is trusted");
+        assert_eq!(mode_of(&sticky.join("data")), 0o700);
+        assert_eq!(mode_of(&sticky.join("data").join(KEY_FILE)), 0o600);
+        assert_eq!(mode_of(&sticky), 0o1777, "the sticky parent is not changed");
+
+        // A symbolic link to an owner-only directory is followed. Its target keeps its mode, and the
+        // new directory below it is owner-only.
+        let real = base.join("real");
+        std::fs::create_dir(&real).expect("real dir");
+        set_mode(&real, 0o755);
+        std::os::unix::fs::symlink(&real, base.join("link")).expect("symlink");
+        MasterKey::load_or_create(&base.join("link").join("data"), None)
+            .expect("create through a trusted link");
+        assert_eq!(mode_of(&real), 0o755, "the link target keeps its mode");
+        assert_eq!(mode_of(&real.join("data")), 0o700);
+
+        // A symbolic link to a directory another user can write is refused before anything is made
+        // in its target, and the target keeps its mode.
+        let wide = base.join("wide");
+        std::fs::create_dir(&wide).expect("wide dir");
+        set_mode(&wide, 0o777);
+        std::os::unix::fs::symlink(&wide, base.join("wide-link")).expect("symlink");
+        let refused = MasterKey::load_or_create(&base.join("wide-link").join("data"), None);
+        assert!(
+            matches!(&refused, Err(MasterKeyError::Io(_))),
+            "a link to an untrusted directory is refused: {refused:?}"
+        );
+        assert!(!wide.join("data").exists(), "nothing is made in the target");
+        assert_eq!(mode_of(&wide), 0o777, "the link target is not changed");
     }
 
     /// The body of the child test for `nested`: creates nested directories under the child's umask.

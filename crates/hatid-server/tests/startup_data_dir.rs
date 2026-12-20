@@ -4,6 +4,10 @@
 //!
 //! The server's output is discarded: a first start prints a setup link, and the master key must
 //! never reach test output.
+//!
+//! The database file is pre-created here on purpose. Whether SQLite creates `hatid.db` inside the
+//! data directory under the umask is a separate issue, #35 (blocked by #3), so this PR does not
+//! change it.
 
 #![cfg(unix)]
 
@@ -230,8 +234,8 @@ fn an_unopenable_parent_fails_startup_and_still_fails_on_retry() {
     assert!(!status.success(), "the first start must fail");
     drop(first);
 
-    // The key file is published by the first start, so the retry reads it, and must still refuse
-    // to report the directory durable while the parent cannot be opened.
+    // The first start made nothing, so the retry starts from nothing. It must still fail, and must
+    // not report a directory durable that it cannot sync.
     let mut retry = setup.start("0777", &[]);
     let status = wait_exit(&mut retry);
     assert!(
@@ -239,12 +243,42 @@ fn an_unopenable_parent_fails_startup_and_still_fails_on_retry() {
         "a retry while the parent is unopenable must fail"
     );
     drop(retry);
+    assert!(
+        !data_dir.exists(),
+        "nothing is made under the closed parent"
+    );
 
     set_mode(&parent, 0o700);
     let mut repaired = setup.start("0777", &[]);
     wait_listening(&mut repaired, setup.addr)
         .expect("startup succeeds once the parent is openable");
     assert_eq!(mode_of(&data_dir.join("master.key")), 0o600);
+}
+
+/// A data directory whose parent is shared and writable by others, and not sticky, is refused
+/// before anything is made in it, under a restrictive umask. Another user could swap the new
+/// directory's entry before its mode is changed by name.
+#[test]
+fn an_untrusted_parent_refuses_startup_and_makes_nothing() {
+    let root = tempfile::tempdir().expect("temp dir");
+    let parent = root.path().join("parent");
+    fs::create_dir(&parent).expect("parent");
+    set_mode(&parent, 0o777);
+    let data_dir = parent.join("data");
+    let setup = Setup::new(root.path(), data_dir.clone());
+
+    let mut server = setup.start("0777", &[]);
+    let status = wait_exit(&mut server);
+    assert!(!status.success(), "an untrusted parent must fail startup");
+    assert!(
+        !data_dir.exists(),
+        "nothing is made in the untrusted parent"
+    );
+    assert_eq!(
+        mode_of(&parent),
+        0o777,
+        "the untrusted parent is not changed"
+    );
 }
 
 /// `setup-link` prepares the data directory before it reads the database. On a fresh data

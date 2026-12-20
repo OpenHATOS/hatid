@@ -19,10 +19,15 @@
 //! be closed for a moment, so a probe, a wait for its owner to be able to write it, or an open is
 //! retried for a short, bounded time (about one second), never more.
 //!
-//! The mode change is made by name, because the Linux `chmod` interface cannot refuse a symbolic
-//! link on its own. If another user can write to the parent, a swap of the new entry between its
-//! check and its change can point that one change at a directory the effective user owns. The
-//! change can only narrow or set that directory to `0700`.
+//! The mode change is made by name. Linux has no `chmod` that refuses a symbolic link (rustix
+//! returns `OPNOTSUPP` for a no-follow change), and a directory the umask left without owner access
+//! cannot be opened to change it through a handle. So the parent is checked first, and must be
+//! trusted: a directory owned by the effective user or by root, and not writable by group or
+//! others unless it is sticky. Only a trusted parent can have its entries changed by its owner or
+//! by root, so no other user can swap the new entry between the check and the change. A sticky
+//! shared directory, such as a root-owned `/tmp`, is trusted because another user cannot rename or
+//! remove an entry this user owns in it. An untrusted parent is refused before anything is made in
+//! it, and nothing in it or above it is changed.
 //!
 //! # Durability requirement
 //!
@@ -53,8 +58,10 @@ pub fn prepare(dir: &Path) -> io::Result<()> {
 ///
 /// # Errors
 ///
-/// Returns an error if a directory cannot be made, or if an existing ancestor cannot be searched,
-/// or if an entry on the way is not a real directory owned by the current user.
+/// Returns an error if a directory cannot be made, or if an existing ancestor cannot be opened for
+/// reading, or if an entry on the way is not a real directory owned by the current user, or if the
+/// directory a new entry would go in is not trusted (see the module documentation). Nothing is made
+/// in a directory that is not trusted.
 pub fn create(dir: &Path) -> io::Result<()> {
     platform::create(dir)
 }
@@ -83,7 +90,7 @@ mod platform {
     use std::time::Duration;
 
     use rustix::fs::{
-        AtFlags, FileType, Mode, OFlags, Stat, chmodat, fstat, mkdirat, openat, statat,
+        AtFlags, FileType, Mode, OFlags, RawMode, Stat, chmodat, fstat, mkdirat, openat, statat,
     };
     use rustix::io::Errno;
 
@@ -91,7 +98,7 @@ mod platform {
     const RACE_ATTEMPTS: u32 = 200;
     const RACE_PAUSE: Duration = Duration::from_millis(5);
     /// The mode of every directory this module creates.
-    const DIR_MODE: u32 = 0o700;
+    const DIR_MODE: RawMode = 0o700;
 
     pub(super) fn create(dir: &Path) -> io::Result<()> {
         let dir = std::path::absolute(dir)?;
@@ -110,10 +117,11 @@ mod platform {
             return Ok(());
         }
         settle(existing);
-        // A handle needs search permission on the existing ancestor, not read permission.
+        // Read permission is needed on the existing ancestor: the sync of the chain needs it as well,
+        // and `O_PATH` is not available on every Unix.
         let mut parent = rustix::fs::open(
             existing,
-            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
             Mode::empty(),
         )
         .map_err(io::Error::from)?;
@@ -160,6 +168,8 @@ mod platform {
 
     /// Makes `name` inside `parent` and returns a handle to it. Its mode is then `0700`.
     fn make_child(parent: &OwnedFd, name: &OsStr, shown: &Path) -> io::Result<OwnedFd> {
+        // Checked before anything is made or changed by name in `parent`.
+        check_trusted_parent(parent, shown)?;
         let owner_only = Mode::from_raw_mode(DIR_MODE);
         match mkdirat(parent, name, owner_only) {
             Ok(()) => {
@@ -168,9 +178,10 @@ mod platform {
                     statat(parent, name, AtFlags::SYMLINK_NOFOLLOW).map_err(io::Error::from)?;
                 check_owned_dir(&made, shown)?;
                 if made.st_mode & 0o7777 != DIR_MODE {
-                    // A restrictive umask removed owner bits. Setting the mode by name is the only
-                    // option here: the Linux backend cannot change a mode without following a
-                    // symbolic link. The identity is checked again once the mode is set.
+                    // A restrictive umask removed owner bits. The change is made by name, because
+                    // the Linux backend cannot change a mode without following a symbolic link, and
+                    // the parent is trusted, so no other user can swap the entry before the change.
+                    // The identity is checked again once the mode is set.
                     chmodat(parent, name, owner_only, AtFlags::empty()).map_err(io::Error::from)?;
                 }
                 let fd = open_child(parent, name)?;
@@ -225,6 +236,31 @@ mod platform {
     fn open_child(parent: &OwnedFd, name: &OsStr) -> io::Result<OwnedFd> {
         let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         openat(parent, name, flags, Mode::empty()).map_err(io::Error::from)
+    }
+
+    /// Refuses to make `shown` in a parent that another user could change. The held handle must be a
+    /// directory owned by the effective user or by root. It must not be writable by group or others,
+    /// unless it is sticky. In a sticky directory only an entry's owner, the directory's owner or root
+    /// can rename or remove an entry, so an entry this process makes cannot be swapped by another
+    /// user. A root-owned `/tmp` is the usual sticky case.
+    fn check_trusted_parent(parent: &OwnedFd, shown: &Path) -> io::Result<()> {
+        const STICKY: RawMode = 0o1000;
+        const GROUP_OR_OTHER_WRITE: RawMode = 0o022;
+        let stat = fstat(parent).map_err(io::Error::from)?;
+        let owner_trusted = stat.st_uid == rustix::process::geteuid().as_raw() || stat.st_uid == 0;
+        let shared_writable = stat.st_mode & GROUP_OR_OTHER_WRITE != 0;
+        let sticky = stat.st_mode & STICKY != 0;
+        if FileType::from_raw_mode(stat.st_mode).is_dir()
+            && owner_trusted
+            && (!shared_writable || sticky)
+        {
+            return Ok(());
+        }
+        Err(io::Error::other(format!(
+            "cannot make {}: its parent directory is not trusted (it must be owned by this user or \
+             root, and not writable by others unless sticky)",
+            shown.display()
+        )))
     }
 
     /// Refuses an entry that is not a real directory owned by the effective user.
