@@ -7,7 +7,8 @@ use reqwest::Method;
 use serde::de::DeserializeOwned;
 use url::Url;
 
-use crate::admin::{ApiError, CreateUserRequest, CreateUserResponse, User, WhoAmI};
+use crate::UserId;
+use crate::admin::{ApiError, CreateUserRequest, CreateUserResponse, EnrollmentLink, User, WhoAmI};
 
 use super::{ClientError, HttpClients, http_client, is_loopback, join_path, unsafe_url};
 
@@ -74,6 +75,22 @@ impl AdminClient {
         let response = self
             .request(Method::POST, &["api", "v1", "users"])?
             .json(request)
+            .send()
+            .await?;
+        decode(response).await
+    }
+
+    /// Issues a fresh enrollment link for an existing user who has no passkey yet. The link replaces
+    /// any earlier one for that user.
+    ///
+    /// # Errors
+    /// Returns [`ClientError::UnsafeUrl`] if the server URL breaks the transport rules,
+    /// [`ClientError::Api`] when the server refuses the request (unknown user, already enrolled, or
+    /// not an administrator), and transport errors otherwise.
+    pub async fn reissue_enrollment(&self, user: &UserId) -> Result<EnrollmentLink, ClientError> {
+        let id = user.to_string();
+        let response = self
+            .request(Method::POST, &["api", "v1", "users", &id, "enrollment"])?
             .send()
             .await?;
         decode(response).await
@@ -154,6 +171,24 @@ mod tests {
         assert_eq!(
             target.as_str(),
             "https://id.example.test/tenant/api/v1/whoami"
+        );
+    }
+
+    #[test]
+    fn reissue_targets_the_user_enrollment_path() {
+        let id =
+            UserId(uuid::Uuid::parse_str("8f3c2a1e-6b4d-4e2a-9c1f-0d5e7a9b2c3d").expect("uuid"));
+        let client = AdminClient::new(url("https://id.example.test/tenant/"), "token".to_owned());
+        let id_text = id.to_string();
+        let target = join_path(
+            &client.server,
+            "server URL",
+            &["api", "v1", "users", &id_text, "enrollment"],
+        )
+        .expect("a joined URL");
+        assert_eq!(
+            target.as_str(),
+            "https://id.example.test/tenant/api/v1/users/8f3c2a1e-6b4d-4e2a-9c1f-0d5e7a9b2c3d/enrollment"
         );
     }
 

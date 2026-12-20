@@ -13,10 +13,10 @@ use uuid::Uuid;
 use serde_json::json;
 
 use super::{
-    AuditEvent, AuditRow, AuthCodeRow, BootstrapCompletion, CREDENTIAL_REGISTERED,
-    CeremonyRow, ClientRow, CodeBinding, DynStore, EnrollmentCompletion, EnrollmentIssue,
-    NewEnrollment, NewUser, PasskeyRow, RefreshTokenRow, SecretHash, SessionRow, SigningKeyRow,
-    StoreError, TenantRow, USERNAME_TAKEN, UserRow, hash_secret, now,
+    AuditEvent, AuditRow, AuthCodeRow, BootstrapCompletion, CREDENTIAL_REGISTERED, CeremonyRow,
+    ClientRow, CodeBinding, DynStore, EnrollmentCompletion, EnrollmentIssue, NewEnrollment,
+    NewUser, PasskeyRow, RefreshTokenRow, SecretHash, SessionRow, SigningKeyRow, StoreError,
+    TenantRow, USERNAME_TAKEN, UserRow, hash_secret, now,
 };
 
 fn past() -> OffsetDateTime {
@@ -2602,13 +2602,11 @@ async fn enrollment_expired_is_refused(store: DynStore) {
         .await
         .expect("completion");
     assert!(outcome.is_none(), "an expired link completes nothing");
-    assert!(
-        store
-            .passkeys_for_user(&tenant.id, &carol)
-            .await
-            .expect("passkeys")
-            .is_empty()
-    );
+    let carol_passkeys = store
+        .passkeys_for_user(&tenant.id, &carol)
+        .await
+        .expect("passkeys");
+    assert_eq!(carol_passkeys.len(), 0, "an expired link stores no passkey");
 }
 
 async fn reissue_replaces_the_outstanding_link(store: DynStore) {
@@ -2757,13 +2755,11 @@ async fn enrollment_completion_is_bound_to_its_user(store: DynStore) {
         .await
         .expect("substituted completion");
     assert!(substituted.is_none(), "another user's passkey is refused");
-    assert!(
-        store
-            .passkeys_for_user(&tenant.id, &dave.id)
-            .await
-            .expect("dave's passkeys")
-            .is_empty()
-    );
+    let dave_passkeys = store
+        .passkeys_for_user(&tenant.id, &dave.id)
+        .await
+        .expect("dave's passkeys");
+    assert_eq!(dave_passkeys.len(), 0, "dave stores no passkey");
     assert!(
         store
             .peek_enrollment(&tenant.id, &SecretHash::of("link-carol-only"))
@@ -3145,8 +3141,12 @@ async fn postgres_enrollment_expiry_is_rechecked_after_waiting_for_the_user_lock
     let raw = "held-user-lock-link";
     let carol = enrollment_expiring_in_one_second(&store, &tenant.id, raw).await;
 
-    let mut rival = PgConnection::connect_with(&options).await.expect("rival connection");
-    let mut observer = PgConnection::connect_with(&options).await.expect("observer connection");
+    let mut rival = PgConnection::connect_with(&options)
+        .await
+        .expect("rival connection");
+    let mut observer = PgConnection::connect_with(&options)
+        .await
+        .expect("observer connection");
     let mut rival_tx = rival.begin().await.expect("begin rival transaction");
     sqlx::query("SELECT id FROM users WHERE tenant_id = $1 AND id = $2 FOR UPDATE")
         .bind(tenant.id.0)
@@ -3162,7 +3162,11 @@ async fn postgres_enrollment_expiry_is_rechecked_after_waiting_for_the_user_lock
         let carol_task = carol.clone();
         tokio::spawn(async move {
             store
-                .complete_enrollment(&tenant_id, &hash, enrollment_completion(&carol_task, "cred-user-wait"))
+                .complete_enrollment(
+                    &tenant_id,
+                    &hash,
+                    enrollment_completion(&carol_task, "cred-user-wait"),
+                )
                 .await
         })
     };
@@ -3207,8 +3211,12 @@ async fn postgres_enrollment_expiry_is_rechecked_after_waiting_for_the_token_loc
     let raw = "held-token-lock-link";
     let carol = enrollment_expiring_in_one_second(&store, &tenant.id, raw).await;
 
-    let mut rival = PgConnection::connect_with(&options).await.expect("rival connection");
-    let mut observer = PgConnection::connect_with(&options).await.expect("observer connection");
+    let mut rival = PgConnection::connect_with(&options)
+        .await
+        .expect("rival connection");
+    let mut observer = PgConnection::connect_with(&options)
+        .await
+        .expect("observer connection");
     let mut rival_tx = rival.begin().await.expect("begin rival transaction");
     sqlx::query("SELECT token_hash FROM enrollment_tokens WHERE token_hash = $1 FOR UPDATE")
         .bind(SecretHash::of(raw).as_str())
@@ -3223,7 +3231,11 @@ async fn postgres_enrollment_expiry_is_rechecked_after_waiting_for_the_token_loc
         let carol_task = carol.clone();
         tokio::spawn(async move {
             store
-                .complete_enrollment(&tenant_id, &hash, enrollment_completion(&carol_task, "cred-token-wait"))
+                .complete_enrollment(
+                    &tenant_id,
+                    &hash,
+                    enrollment_completion(&carol_task, "cred-token-wait"),
+                )
                 .await
         })
     };
@@ -3275,7 +3287,11 @@ async fn sqlite_enrollment_expiry_is_rechecked_after_waiting_for_the_write_lock(
         let hash = SecretHash::of(raw);
         tokio::spawn(async move {
             store
-                .complete_enrollment(&tenant_id, &hash, enrollment_completion(&carol, "cred-write-wait"))
+                .complete_enrollment(
+                    &tenant_id,
+                    &hash,
+                    enrollment_completion(&carol, "cred-write-wait"),
+                )
                 .await
         })
     };
@@ -3426,7 +3442,12 @@ async fn sqlite_cancelled_enrollment_write_leaves_no_open_transaction() {
     };
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     waiting.abort();
-    assert!(waiting.await.expect_err("the reissue was cancelled").is_cancelled());
+    assert!(
+        waiting
+            .await
+            .expect_err("the reissue was cancelled")
+            .is_cancelled()
+    );
     sqlx::query("COMMIT")
         .execute(&mut rival)
         .await

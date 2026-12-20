@@ -40,6 +40,7 @@ fn form_body(pairs: &[(&str, &str)]) -> String {
 struct Reply {
     status: StatusCode,
     www_authenticate: Option<String>,
+    cache_control: Option<String>,
     body: Value,
 }
 
@@ -50,10 +51,16 @@ async fn reply(response: reqwest::Response) -> Reply {
         .get(WWW_AUTHENTICATE)
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
+    let cache_control = response
+        .headers()
+        .get(reqwest::header::CACHE_CONTROL)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
     let body = response.json::<Value>().await.unwrap_or(Value::Null);
     Reply {
         status,
         www_authenticate,
+        cache_control,
         body,
     }
 }
@@ -218,10 +225,17 @@ async fn admin_creates_and_lists_users(backend: Backend) {
     );
     assert_eq!(carol.body["user"]["display_name"], "Carol");
     assert_eq!(carol.body["user"]["is_admin"], false);
+    let link = carol.body["enrollment_url"]
+        .as_str()
+        .expect("a created user gets an enrollment link");
+    assert!(
+        link.contains("/enroll?token="),
+        "the link opens the enrollment page: {link}"
+    );
     assert_eq!(
-        carol.body.get("enrollment_url"),
-        Some(&Value::Null),
-        "enrollment_url is present and explicitly null"
+        carol.cache_control.as_deref(),
+        Some("no-store"),
+        "a response that carries an enrollment link is never cached"
     );
 
     // The creation is audited in the same write: the administrator is the actor, and the detail

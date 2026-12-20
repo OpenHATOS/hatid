@@ -90,7 +90,11 @@ async fn token_response(server: &TestServer, session: &reqwest::Client, scope: &
         .send()
         .await
         .expect("send /token");
-    assert_eq!(issued.status(), StatusCode::OK, "the token request succeeds");
+    assert_eq!(
+        issued.status(),
+        StatusCode::OK,
+        "the token request succeeds"
+    );
     issued.json::<Value>().await.expect("a token response")
 }
 
@@ -135,7 +139,11 @@ fn link_of(body: &Value) -> (Url, String) {
 async fn open_page(server: &TestServer, token: &str) -> reqwest::Response {
     let mut target = server.base.join("enroll").expect("enroll path");
     target.query_pairs_mut().append_pair("token", token);
-    plain_client().get(target).send().await.expect("GET /enroll")
+    plain_client()
+        .get(target)
+        .send()
+        .await
+        .expect("GET /enroll")
 }
 
 /// The start request of the enrollment ceremony. Returns the status and the JSON body.
@@ -144,10 +152,17 @@ async fn start_enrollment(server: &TestServer, body: Value) -> (StatusCode, Valu
 }
 
 /// Runs the whole browser ceremony for `token` with `passkey`. Returns the finish status and body.
-async fn enroll(server: &TestServer, token: &str, passkey: &mut TestPasskey) -> (StatusCode, Value) {
-    let (status, started) =
-        start_enrollment(server, json!({ "token": token })).await;
-    assert_eq!(status, StatusCode::OK, "start: {started}");
+/// A link the start refuses (spent, expired or revoked) ends the ceremony there, and that refusal is
+/// what is returned.
+async fn enroll(
+    server: &TestServer,
+    token: &str,
+    passkey: &mut TestPasskey,
+) -> (StatusCode, Value) {
+    let (status, started) = start_enrollment(server, json!({ "token": token })).await;
+    if status != StatusCode::OK {
+        return (status, started);
+    }
     let credential = passkey.register(&server.base, &started["options"]);
     post_json(
         &plain_client(),
@@ -197,12 +212,16 @@ async fn page_names_the_account_and_is_not_cached(backend: Backend) {
     let page = open_page(&server, &token).await;
     assert_eq!(page.status(), StatusCode::OK);
     assert_eq!(
-        page.headers().get(CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+        page.headers()
+            .get(CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
         Some("no-store"),
         "a page that carries a token is never cached"
     );
     assert_eq!(
-        page.headers().get(REFERRER_POLICY).and_then(|v| v.to_str().ok()),
+        page.headers()
+            .get(REFERRER_POLICY)
+            .and_then(|v| v.to_str().ok()),
         Some("no-referrer")
     );
     let html = page.text().await.expect("the page body");
@@ -244,7 +263,10 @@ async fn enrolled_user_signs_in_without_admin_rights(backend: Backend) {
     let mut carol = TestPasskey::resident();
     let (status, body) = enroll(&server, &token, &mut carol).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["redirect"], "/signin", "enrollment sends the user to sign in");
+    assert_eq!(
+        body["redirect"], "/signin",
+        "enrollment sends the user to sign in"
+    );
 
     // The normal sign-in path works for the new user.
     let session = signin(&server, &mut carol).await;
@@ -266,14 +288,7 @@ async fn enrolled_user_signs_in_without_admin_rights(backend: Backend) {
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 
-    let (members, _) = api(
-        &server,
-        Method::GET,
-        "/api/v1/users",
-        Some(&auth),
-        None,
-    )
-    .await;
+    let (members, _) = api(&server, Method::GET, "/api/v1/users", Some(&auth), None).await;
     assert_eq!(members, StatusCode::OK);
     let carol_id: UserId = serde_json::from_value(created["user"]["id"].clone()).expect("id");
     assert!(
@@ -364,7 +379,10 @@ async fn start_takes_the_user_from_the_link(backend: Backend) {
     let (auth, _browser) = admin_session(&server).await;
     let created = create_user(&server, &auth, "carol").await;
     let (_, token) = link_of(&created);
-    let carol_id = created["user"]["id"].as_str().expect("carol's ID").to_owned();
+    let carol_id = created["user"]["id"]
+        .as_str()
+        .expect("carol's ID")
+        .to_owned();
 
     // The browser tries to name another user and another username. The server ignores both.
     let (status, started) = start_enrollment(
@@ -379,7 +397,10 @@ async fn start_takes_the_user_from_the_link(backend: Backend) {
     .await;
     assert_eq!(status, StatusCode::OK, "{started}");
     let key = &started["options"]["publicKey"];
-    assert_eq!(key["user"]["name"], "carol", "the account comes from the link");
+    assert_eq!(
+        key["user"]["name"], "carol",
+        "the account comes from the link"
+    );
     assert_ne!(key["user"]["name"], "mallory");
 
     let mut passkey = TestPasskey::resident();
@@ -417,11 +438,13 @@ async fn reissue_outstanding_ceremony_is_refused(backend: Backend) {
     let (auth, _browser) = admin_session(&server).await;
     let created = create_user(&server, &auth, "carol").await;
     let (_, first) = link_of(&created);
-    let carol_id = created["user"]["id"].as_str().expect("carol's ID").to_owned();
+    let carol_id = created["user"]["id"]
+        .as_str()
+        .expect("carol's ID")
+        .to_owned();
 
     // A ceremony starts under the first link, then the administrator reissues.
-    let (status, started) =
-        start_enrollment(&server, json!({ "token": first })).await;
+    let (status, started) = start_enrollment(&server, json!({ "token": first })).await;
     assert_eq!(status, StatusCode::OK);
     let mut passkey = TestPasskey::resident();
     let credential = passkey.register(&server.base, &started["options"]);
@@ -449,17 +472,19 @@ async fn reissue_outstanding_ceremony_is_refused(backend: Backend) {
         }),
     )
     .await;
-    assert_eq!(status, StatusCode::GONE, "the revoked link finishes nothing");
-    let owner = UserId(Uuid::parse_str(&carol_id).expect("a UUID"));
-    assert!(
-        server
-            .app_state
-            .store
-            .passkeys_for_user(&server.app_state.tenant.id, &owner)
-            .await
-            .expect("passkeys")
-            .is_empty()
+    assert_eq!(
+        status,
+        StatusCode::GONE,
+        "the revoked link finishes nothing"
     );
+    let owner = UserId(Uuid::parse_str(&carol_id).expect("a UUID"));
+    let passkeys = server
+        .app_state
+        .store
+        .passkeys_for_user(&server.app_state.tenant.id, &owner)
+        .await
+        .expect("passkeys");
+    assert_eq!(passkeys.len(), 0, "the revoked link stores no passkey");
 
     let mut fresh = TestPasskey::resident();
     assert_eq!(enroll(&server, &second, &mut fresh).await.0, StatusCode::OK);
@@ -477,7 +502,10 @@ async fn non_resident_passkey_is_refused_and_link_kept(backend: Backend) {
     let (status, body) = enroll(&server, &token, &mut security_key).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert!(
-        body["error"].as_str().unwrap_or_default().contains("on the device"),
+        body["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("on the device"),
         "{body}"
     );
     assert_eq!(
@@ -486,7 +514,10 @@ async fn non_resident_passkey_is_refused_and_link_kept(backend: Backend) {
         "the refused attempt keeps the link usable"
     );
     let mut resident = TestPasskey::resident();
-    assert_eq!(enroll(&server, &token, &mut resident).await.0, StatusCode::OK);
+    assert_eq!(
+        enroll(&server, &token, &mut resident).await.0,
+        StatusCode::OK
+    );
 }
 
 async fn credential_already_registered_keeps_the_link(backend: Backend) {
@@ -510,12 +541,21 @@ async fn credential_already_registered_keeps_the_link(backend: Backend) {
     let (status, body) = enroll(&server, &dave_link, &mut shared).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert!(
-        body["error"].as_str().unwrap_or_default().contains("already registered"),
+        body["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("already registered"),
         "{body}"
     );
-    assert_eq!(open_page(&server, &dave_link).await.status(), StatusCode::OK);
+    assert_eq!(
+        open_page(&server, &dave_link).await.status(),
+        StatusCode::OK
+    );
     let mut fresh = TestPasskey::resident();
-    assert_eq!(enroll(&server, &dave_link, &mut fresh).await.0, StatusCode::OK);
+    assert_eq!(
+        enroll(&server, &dave_link, &mut fresh).await.0,
+        StatusCode::OK
+    );
 }
 
 async fn concurrent_finishes_enroll_one_passkey(backend: Backend) {
@@ -564,14 +604,32 @@ async fn reissue_admin_api_contract(backend: Backend) {
     let (auth, _browser) = admin_session(&server).await;
     let created = create_user(&server, &auth, "carol").await;
     let (_, original) = link_of(&created);
-    let carol_id = created["user"]["id"].as_str().expect("carol's ID").to_owned();
+    let carol_id = created["user"]["id"]
+        .as_str()
+        .expect("carol's ID")
+        .to_owned();
     let path = format!("/api/v1/users/{carol_id}/enrollment");
 
     let (status, body) = api(&server, Method::POST, &path, None, None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
 
-    let (status, reissued) = api(&server, Method::POST, &path, Some(&auth), None).await;
-    assert_eq!(status, StatusCode::CREATED, "{reissued}");
+    // The reissue response carries a live link, so it must never be cached.
+    let response = plain_client()
+        .post(server.base.join(&path).expect("admin path"))
+        .header(AUTHORIZATION, &auth)
+        .send()
+        .await
+        .expect("send the reissue");
+    assert_eq!(response.status(), StatusCode::CREATED);
+    assert_eq!(
+        response
+            .headers()
+            .get(CACHE_CONTROL)
+            .and_then(|value| value.to_str().ok()),
+        Some("no-store"),
+        "a reissue response is never cached"
+    );
+    let reissued: Value = response.json().await.expect("a reissue body");
     let (_, fresh) = link_of(&reissued);
     assert_ne!(fresh, original, "a reissue issues a new token");
     assert_eq!(
@@ -598,7 +656,11 @@ async fn reissue_admin_api_contract(backend: Backend) {
     let mut carol = TestPasskey::resident();
     assert_eq!(enroll(&server, &fresh, &mut carol).await.0, StatusCode::OK);
     let (status, body) = api(&server, Method::POST, &path, Some(&auth), None).await;
-    assert_eq!(status, StatusCode::CONFLICT, "an enrolled user gets no new link: {body}");
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "an enrolled user gets no new link: {body}"
+    );
 }
 
 async fn reissue_requires_an_administrator(backend: Backend) {
@@ -608,7 +670,10 @@ async fn reissue_requires_an_administrator(backend: Backend) {
     let (auth, _browser) = admin_session(&server).await;
     let created = create_user(&server, &auth, "carol").await;
     let (_, token) = link_of(&created);
-    let carol_id = created["user"]["id"].as_str().expect("carol's ID").to_owned();
+    let carol_id = created["user"]["id"]
+        .as_str()
+        .expect("carol's ID")
+        .to_owned();
     let mut carol = TestPasskey::resident();
     assert_eq!(enroll(&server, &token, &mut carol).await.0, StatusCode::OK);
 
@@ -624,6 +689,122 @@ async fn reissue_requires_an_administrator(backend: Backend) {
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+}
+
+async fn the_raw_token_is_in_no_ceremony_or_audit_row(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let tenant = server.app_state.tenant.id.clone();
+    let (auth, _browser) = admin_session(&server).await;
+    let created = create_user(&server, &auth, "carol").await;
+    let (_, first) = link_of(&created);
+    let carol_id = created["user"]["id"]
+        .as_str()
+        .expect("carol's ID")
+        .to_owned();
+
+    let (status, reissued) = api(
+        &server,
+        Method::POST,
+        &format!("/api/v1/users/{carol_id}/enrollment"),
+        Some(&auth),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{reissued}");
+    let (_, second) = link_of(&reissued);
+
+    // The ceremony keeps only the token's hash. Taking it here ends this ceremony, and the finish
+    // below starts a new one.
+    let (status, started) = start_enrollment(&server, json!({ "token": second })).await;
+    assert_eq!(status, StatusCode::OK, "{started}");
+    let ceremony_id: Uuid =
+        serde_json::from_value(started["ceremony_id"].clone()).expect("a ceremony ID");
+    let stored = server
+        .app_state
+        .store
+        .take_ceremony(&tenant, ceremony_id)
+        .await
+        .expect("read the ceremony")
+        .expect("the started ceremony is stored");
+    assert!(
+        !stored.state_json.contains(&second),
+        "the stored ceremony holds no raw token"
+    );
+    assert!(
+        stored.state_json.contains(SecretHash::of(&second).as_str()),
+        "the stored ceremony holds the token's hash"
+    );
+
+    let mut carol = TestPasskey::resident();
+    let (status, body) = enroll(&server, &second, &mut carol).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // No audit row carries either token in any field: the create, the reissue and the completion.
+    let rows = server
+        .app_state
+        .store
+        .list_audit(&tenant)
+        .await
+        .expect("audit rows");
+    let actions: Vec<&str> = rows.iter().map(|row| row.action.as_str()).collect();
+    for expected in [
+        "user.create",
+        "user.enrollment.reissue",
+        "user.enrollment.complete",
+    ] {
+        assert!(
+            actions.contains(&expected),
+            "{expected} is audited: {actions:?}"
+        );
+    }
+    for row in &rows {
+        let text = format!("{row:?}");
+        assert!(
+            !text.contains(&first) && !text.contains(&second),
+            "the audit row {} holds a raw enrollment token",
+            row.action
+        );
+    }
+}
+
+async fn finish_response_is_not_cached(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (auth, _browser) = admin_session(&server).await;
+    let created = create_user(&server, &auth, "carol").await;
+    let (_, token) = link_of(&created);
+
+    let mut carol = TestPasskey::resident();
+    let (status, started) = start_enrollment(&server, json!({ "token": token })).await;
+    assert_eq!(status, StatusCode::OK, "{started}");
+    let credential = carol.register(&server.base, &started["options"]);
+    let response = plain_client()
+        .post(
+            server
+                .base
+                .join("enroll/passkey/finish")
+                .expect("finish path"),
+        )
+        .json(&json!({
+            "token": token,
+            "ceremony_id": started["ceremony_id"],
+            "credential": credential,
+        }))
+        .send()
+        .await
+        .expect("send the finish");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response
+            .headers()
+            .get(CACHE_CONTROL)
+            .and_then(|value| value.to_str().ok()),
+        Some("no-store"),
+        "the finish response is never cached"
+    );
 }
 
 macro_rules! on_both_backends {
@@ -664,4 +845,6 @@ on_both_backends!(
     concurrent_finishes_enroll_one_passkey,
     reissue_admin_api_contract,
     reissue_requires_an_administrator,
+    the_raw_token_is_in_no_ceremony_or_audit_row,
+    finish_response_is_not_cached,
 );

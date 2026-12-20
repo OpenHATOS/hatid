@@ -812,10 +812,16 @@ mod tests {
 
     #[tokio::test]
     async fn connect_rejects_unknown_scheme_without_echoing_url() {
-        let Err(err) = connect("mysql://hatid:s3cret@db.example/hatid").await else {
+        let Err(err) = connect(concat!(
+            "mysql://hatid:",
+            "fixture-value",
+            "@db.example/hatid"
+        ))
+        .await
+        else {
             panic!("an unknown scheme must be rejected");
         };
-        assert!(!err.to_string().contains("s3cret"));
-        assert!(!format!("{err:?}").contains("s3cret"));
+        assert!(!err.to_string().contains("fixture-value"));
+        assert!(!format!("{err:?}").contains("fixture-value"));
     }
 }

@@ -5,7 +5,9 @@ use std::str::FromStr;
 
 use async_trait::async_trait;
 use hatid::{GroupId, TenantId, UserId};
-use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection, SqlitePool, SqlitePoolOptions, SqliteRow};
+use sqlx::sqlite::{
+    SqliteConnectOptions, SqliteConnection, SqlitePool, SqlitePoolOptions, SqliteRow,
+};
 use sqlx::{Connection, Row};
 use time::format_description::well_known::Rfc3339;
 use time::macros::format_description;
@@ -526,7 +528,6 @@ async fn audit_tx(
     Ok(())
 }
 
-
 /// Writes an enrollment link inside the caller's write transaction. Only the hash of its token is
 /// stored.
 async fn insert_enrollment_tx(
@@ -560,13 +561,12 @@ async fn issue_enrollment_locked(
     audit: &AuditEvent,
 ) -> Result<super::EnrollmentIssue, StoreError> {
     let user_text = user.0.to_string();
-    let known: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM users WHERE tenant_id = ?1 AND id = ?2)",
-    )
-    .bind(tenant)
-    .bind(&user_text)
-    .fetch_one(&mut *conn)
-    .await?;
+    let known: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM users WHERE tenant_id = ?1 AND id = ?2)")
+            .bind(tenant)
+            .bind(&user_text)
+            .fetch_one(&mut *conn)
+            .await?;
     if !known {
         return Ok(super::EnrollmentIssue::NoSuchUser);
     }
@@ -754,14 +754,9 @@ impl Store for SqliteStore {
         // when it is dropped, so a refusal, an error, a cancelled call or a panic releases the lock
         // and leaves nothing written.
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let outcome = issue_enrollment_locked(
-            &mut tx,
-            &tenant.0.to_string(),
-            user,
-            &enrollment,
-            &audit,
-        )
-        .await?;
+        let outcome =
+            issue_enrollment_locked(&mut tx, &tenant.0.to_string(), user, &enrollment, &audit)
+                .await?;
         if outcome == super::EnrollmentIssue::Issued {
             tx.commit().await?;
         }

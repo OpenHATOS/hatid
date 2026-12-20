@@ -14,15 +14,16 @@ use webauthn_rs::prelude::{
     CreationChallengeResponse, PasskeyRegistration, RegisterPublicKeyCredential,
 };
 
-use super::setup::{
-    DUPLICATE_PASSKEY, NOT_RESIDENT, localhost_issuer_from_elsewhere, no_store,
-};
+use super::setup::{DUPLICATE_PASSKEY, NOT_RESIDENT, localhost_issuer_from_elsewhere, no_store};
 use super::{
-    ApiError, Started, encode_credential_id, internal_error, message_page, put_ceremony, render,
-    reports_non_resident, require_resident_key, take_ceremony, CEREMONY_EXPIRED,
+    ApiError, CEREMONY_EXPIRED, Started, encode_credential_id, internal_error, message_page,
+    put_ceremony, render, reports_non_resident, require_resident_key, take_ceremony,
 };
 use crate::AppState;
-use crate::store::{AuditEvent, CREDENTIAL_REGISTERED, EnrollmentCompletion, PasskeyRow, SecretHash, StoreError, now};
+use crate::store::{
+    AuditEvent, CREDENTIAL_REGISTERED, EnrollmentCompletion, PasskeyRow, SecretHash, StoreError,
+    now,
+};
 use hatid::UserId;
 
 /// Shown for an unknown, spent, revoked or expired link, and for a user who already has a passkey.
@@ -146,7 +147,10 @@ pub async fn start(
         .await?
         .ok_or_else(|| ApiError::new(StatusCode::GONE, ENROLLMENT_LINK_INVALID))?;
 
-    let display_name = user.display_name.clone().unwrap_or_else(|| user.username.clone());
+    let display_name = user
+        .display_name
+        .clone()
+        .unwrap_or_else(|| user.username.clone());
     let (mut options, registration) = state
         .webauthn
         .start_passkey_registration(user.id.0, &user.username, &display_name, None)

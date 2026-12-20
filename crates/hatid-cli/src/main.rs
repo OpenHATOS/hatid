@@ -68,6 +68,19 @@ enum UserCommand {
         #[arg(long)]
         name: Option<String>,
     },
+    /// Issue a new passkey enrollment link for a user who has no passkey yet. Any earlier link for
+    /// that user stops working. Name the user by username or user ID, for example
+    /// `hatid user enroll carol`, or use `--username` or `--id` to say which one is meant.
+    Enroll {
+        /// A username, or a user ID when no username has that text.
+        target: Option<String>,
+        /// Name the user by username only.
+        #[arg(long, value_name = "USERNAME", conflicts_with_all = ["target", "id"])]
+        username: Option<String>,
+        /// Name the user by user ID only.
+        #[arg(long, value_name = "USER_ID", conflicts_with_all = ["target", "username"])]
+        id: Option<String>,
+    },
 }
 
 /// Why a command stopped. `NotSignedIn` exits 2, and `Error` exits 1.
@@ -212,6 +225,14 @@ async fn run(cli: Cli) -> Result<(), Failure> {
                     name,
                 },
         } => commands::user::add(&ctx, username, email, name).await,
+        Command::User {
+            command:
+                UserCommand::Enroll {
+                    target,
+                    username,
+                    id,
+                },
+        } => commands::user::enroll(&ctx, target, username, id).await,
     }
 }
 
