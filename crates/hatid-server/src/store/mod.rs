@@ -260,6 +260,16 @@ pub struct SessionRow {
     pub expires_at: OffsetDateTime,
 }
 
+/// The stored passkey state a sign-in's assertion was verified against: the row's stable ID and the
+/// exact serialized state read from that row. A later write must find both unchanged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedPasskey {
+    /// The passkey row the assertion was matched to.
+    pub id: Uuid,
+    /// That row's `passkey_json` at the moment of verification, byte for byte.
+    pub passkey_json: String,
+}
+
 /// A registered passkey. Its tenant comes from the method call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PasskeyRow {
@@ -524,16 +534,27 @@ pub trait Store: Send + Sync {
 
     /// Stores a new session.
     async fn create_session(&self, session: SessionRow) -> Result<(), StoreError>;
-    /// Starts a session for a passkey sign-in, in one transaction under the user's lock: the passkey
-    /// with `credential_id` must still be registered to the session's user, and then its state and last
-    /// use are stored and the session is inserted. A reset that completed after the assertion was verified
-    /// therefore leaves no session behind. Returns `false` with nothing written when the passkey is gone.
+    /// Starts a session for a passkey sign-in, in one transaction under the user's lock. The row
+    /// `verified.id` must still belong to the session's user and must still hold exactly
+    /// `verified.passkey_json`, the state the assertion was verified against. Only then are `passkey_json`
+    /// and `used_at` stored and the session inserted. A reset (which replaces the row) or an overlapping
+    /// sign-in (which advanced the state) therefore leaves no session and writes nothing: the call
+    /// returns `false`, and a stale assertion can never move a counter backward.
     async fn create_session_with_passkey(
         &self,
         session: SessionRow,
-        credential_id: &str,
+        verified: &VerifiedPasskey,
         passkey_json: &str,
         used_at: OffsetDateTime,
+    ) -> Result<bool, StoreError>;
+    /// Starts a session for the passkey setup has just registered, in one transaction under the user's
+    /// lock. Only the row identity is checked: the row `passkey_id` must still belong to the session's
+    /// user. The passkey's state and last use are never written, so a newer state stored by a concurrent
+    /// sign-in survives. Returns `false` with nothing written when the row is gone.
+    async fn create_session_for_passkey(
+        &self,
+        session: SessionRow,
+        passkey_id: Uuid,
     ) -> Result<bool, StoreError>;
     /// Returns the session with this ID hash, or `None` if it is missing or expired.
     async fn get_session(

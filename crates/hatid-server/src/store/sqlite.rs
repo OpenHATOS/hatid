@@ -19,8 +19,8 @@ use super::sqlite_file;
 use super::{
     AuditEvent, AuditRow, AuthCodeRow, BootstrapCompletion, CREDENTIAL_REGISTERED, CeremonyRow,
     ClientRow, CodeBinding, NewUser, PasskeyRow, RefreshTokenRow, SecretHash, SessionRow,
-    SigningKeyRow, Store, StoreError, TenantRow, USERNAME_TAKEN, UserRow, continues,
-    continues_code, new_user_row, now, unique_violation,
+    SigningKeyRow, Store, StoreError, TenantRow, USERNAME_TAKEN, UserRow, VerifiedPasskey,
+    continues, continues_code, new_user_row, now, unique_violation,
 };
 
 /// Fixed-width UTC timestamp with nanoseconds, so text order matches time order.
@@ -1197,33 +1197,72 @@ impl Store for SqliteStore {
     async fn create_session_with_passkey(
         &self,
         session: SessionRow,
-        credential_id: &str,
+        verified: &VerifiedPasskey,
         passkey_json: &str,
         used_at: OffsetDateTime,
     ) -> Result<bool, StoreError> {
         let tenant = session.tenant_id.0.to_string();
         let user = session.user_id.0.to_string();
+        let row = verified.id.to_string();
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let owner: Option<String> = sqlx::query_scalar(
-            "SELECT user_id FROM passkeys WHERE tenant_id = ?1 AND credential_id = ?2",
+        // The row must still be this user's and must still hold the exact state the assertion was
+        // verified against. A replaced row has a new ID; an overlapping sign-in changed the state.
+        let current: Option<String> = sqlx::query_scalar(
+            "SELECT passkey_json FROM passkeys WHERE tenant_id = ?1 AND id = ?2 AND user_id = ?3",
         )
         .bind(&tenant)
-        .bind(credential_id)
+        .bind(&row)
+        .bind(&user)
         .fetch_optional(&mut *tx)
         .await?;
-        if owner.as_deref() != Some(user.as_str()) {
+        if current.as_deref() != Some(verified.passkey_json.as_str()) {
             return Ok(false);
         }
         sqlx::query(
             "UPDATE passkeys SET passkey_json = ?1, last_used_at = ?2 \
-             WHERE tenant_id = ?3 AND credential_id = ?4",
+             WHERE tenant_id = ?3 AND id = ?4",
         )
         .bind(passkey_json)
         .bind(encode_ts(used_at))
         .bind(&tenant)
-        .bind(credential_id)
+        .bind(&row)
         .execute(&mut *tx)
         .await?;
+        sqlx::query(
+            "INSERT INTO sessions (id_hash, tenant_id, user_id, created_at, expires_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+        )
+        .bind(session.id_hash.as_str())
+        .bind(&tenant)
+        .bind(&user)
+        .bind(encode_ts(session.created_at))
+        .bind(encode_ts(session.expires_at))
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    async fn create_session_for_passkey(
+        &self,
+        session: SessionRow,
+        passkey_id: Uuid,
+    ) -> Result<bool, StoreError> {
+        let tenant = session.tenant_id.0.to_string();
+        let user = session.user_id.0.to_string();
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        // Only the row identity is checked. The passkey's state and last use are never written here.
+        let owned: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM passkeys WHERE tenant_id = ?1 AND id = ?2 AND user_id = ?3",
+        )
+        .bind(&tenant)
+        .bind(passkey_id.to_string())
+        .bind(&user)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if owned.is_none() {
+            return Ok(false);
+        }
         sqlx::query(
             "INSERT INTO sessions (id_hash, tenant_id, user_id, created_at, expires_at) \
              VALUES (?1, ?2, ?3, ?4, ?5)",

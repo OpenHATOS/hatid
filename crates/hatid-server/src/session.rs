@@ -8,10 +8,11 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use hatid::UserId;
 use time::{Duration, OffsetDateTime};
+use uuid::Uuid;
 
 use crate::AppState;
 use crate::config::Config;
-use crate::store::{SecretHash, SessionRow, StoreError, now};
+use crate::store::{SecretHash, SessionRow, StoreError, VerifiedPasskey, now};
 use crate::web::internal_error;
 
 /// How long a session stays valid after sign-in.
@@ -101,26 +102,51 @@ pub async fn start(
 pub async fn start_with_passkey(
     state: &AppState,
     user_id: UserId,
-    credential_id: &str,
+    verified: &VerifiedPasskey,
     passkey_json: &str,
 ) -> Result<Option<NewSession>, StoreError> {
     let raw = random_value();
     let created_at = now();
-    let session_hash = SecretHash::of(&raw);
     let stored = state
         .store
         .create_session_with_passkey(
             session_row(state, &raw, user_id, created_at),
-            credential_id,
+            verified,
             passkey_json,
             created_at,
         )
         .await?;
-    Ok(stored.then(|| NewSession {
-        cookie: session_cookie(state, &raw),
+    Ok(stored.then(|| new_session(state, &raw, created_at)))
+}
+
+/// Starts a session for the passkey setup has just registered, identified by its row `passkey_id`. The
+/// store checks only that the row still belongs to `user_id`; it never writes the passkey's state, so a
+/// newer state from a concurrent sign-in is kept. `Ok(None)` means the row is gone, and nothing was stored.
+///
+/// # Errors
+///
+/// Returns [`StoreError`] if the store fails.
+pub async fn start_for_passkey(
+    state: &AppState,
+    user_id: UserId,
+    passkey_id: Uuid,
+) -> Result<Option<NewSession>, StoreError> {
+    let raw = random_value();
+    let created_at = now();
+    let stored = state
+        .store
+        .create_session_for_passkey(session_row(state, &raw, user_id, created_at), passkey_id)
+        .await?;
+    Ok(stored.then(|| new_session(state, &raw, created_at)))
+}
+
+/// The session a store just wrote for `raw`, which started at `created_at`.
+fn new_session(state: &AppState, raw: &str, created_at: OffsetDateTime) -> NewSession {
+    NewSession {
+        cookie: session_cookie(state, raw),
         auth_time: created_at,
-        session_hash,
-    }))
+        session_hash: SecretHash::of(raw),
+    }
 }
 
 /// The row for a session whose ID is `raw`, which started at `created_at`.

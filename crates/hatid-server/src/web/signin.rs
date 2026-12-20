@@ -14,6 +14,7 @@ use webauthn_rs::prelude::{DiscoverableAuthentication, Passkey, PublicKeyCredent
 use crate::AppState;
 use crate::oidc::authorize;
 use crate::session;
+use crate::store::VerifiedPasskey;
 
 use super::{ApiError, Started, encode_credential_id, put_ceremony, render, take_ceremony};
 
@@ -154,12 +155,16 @@ pub async fn finish(
         .get_user(&state.tenant.id, &row.user_id)
         .await?
         .ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, SIGNIN_FAILED))?;
-    // The passkey's new state and the session are stored in one transaction, under the user's lock. A
-    // reset that removed the passkey after the assertion was verified leaves no session behind.
-    let started =
-        session::start_with_passkey(&state, user.id.clone(), &row.credential_id, &passkey_json)
-            .await?
-            .ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, SIGNIN_FAILED))?;
+    // The assertion was verified against this exact row ID and state. The store stores the new state and
+    // the session under the user's lock only if the row still holds that state. A reset that replaced the
+    // row, or a concurrent sign-in that advanced the state, leaves no session and writes nothing.
+    let verified = VerifiedPasskey {
+        id: row.id,
+        passkey_json: row.passkey_json.clone(),
+    };
+    let started = session::start_with_passkey(&state, user.id.clone(), &verified, &passkey_json)
+        .await?
+        .ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, SIGNIN_FAILED))?;
     // The assertion is verified and the session exists before anything is authorized. The authorization
     // request this sign-in was started for, if any, is completed now, as this user, so no later request
     // has to pass the freshness check again. Any other return path is followed as it is.

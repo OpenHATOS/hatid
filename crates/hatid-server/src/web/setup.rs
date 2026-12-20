@@ -243,6 +243,8 @@ pub async fn finish(
     let user_id = UserId(pending.user_id);
     let passkey_json = serde_json::to_string(&passkey).map_err(ApiError::internal)?;
     let credential_id = encode_credential_id(passkey.cred_id().as_slice());
+    // The row's stable ID is what the session guard checks. Setup never rewrites the registered state.
+    let passkey_id = Uuid::new_v4();
     let outcome = state
         .store
         .complete_bootstrap(
@@ -254,10 +256,10 @@ pub async fn finish(
                 display_name: (!pending.display_name.is_empty())
                     .then(|| pending.display_name.clone()),
                 passkey: PasskeyRow {
-                    id: Uuid::new_v4(),
+                    id: passkey_id,
                     user_id,
                     credential_id: credential_id.clone(),
-                    passkey_json: passkey_json.clone(),
+                    passkey_json,
                     name: PASSKEY_NAME.to_owned(),
                     created_at: now(),
                     last_used_at: None,
@@ -283,9 +285,10 @@ pub async fn finish(
         Err(other) => return Err(other.into()),
     };
 
-    // The session is created with the same guard as sign-in: it is stored only while the passkey just
-    // registered is still the user's. A reset that won a race after setup committed leaves no session.
-    let started = session::start_with_passkey(&state, user.id, &credential_id, &passkey_json)
+    // The session is stored only while the row setup registered still belongs to the user, matched by its
+    // ID alone. A reset that won a race after setup committed leaves no session. The registered state is
+    // not rewritten, so a newer state stored by a concurrent sign-in survives.
+    let started = session::start_for_passkey(&state, user.id, passkey_id)
         .await?
         .ok_or_else(|| ApiError::internal("the passkey stored by setup is no longer registered"))?;
     Ok((

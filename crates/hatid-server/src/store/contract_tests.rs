@@ -17,7 +17,7 @@ use super::{
     CeremonyRow, ClientRow, CodeBinding, DynStore, EnrollmentCompletion, EnrollmentIssue,
     NewEnrollment, NewUser, PasskeyRemoval, PasskeyRow, RecentSession, RefreshTokenRow,
     ResetCompletion, ResetIssue, SecretHash, SessionRow, SigningKeyRow, StoreError, TenantRow,
-    USERNAME_TAKEN, UserRow, hash_secret, now,
+    USERNAME_TAKEN, UserRow, VerifiedPasskey, hash_secret, now,
 };
 
 fn past() -> OffsetDateTime {
@@ -4395,6 +4395,11 @@ async fn concurrent_removals_leave_one_passkey(store: DynStore) {
 async fn session_bound_sign_in_refuses_a_credential_a_reset_removed(store: DynStore) {
     let tenant = new_tenant(&store, "default").await;
     let (carol, admin) = reset_fixture(&store, &tenant.id).await;
+    let old = store
+        .passkeys_for_user(&tenant.id, &carol.id)
+        .await
+        .expect("passkeys")
+        .remove(0);
     reset_issue_outcome(&store, &tenant.id, &admin, &carol.id, "reset-signin").await;
     store
         .complete_reset(
@@ -4405,6 +4410,11 @@ async fn session_bound_sign_in_refuses_a_credential_a_reset_removed(store: DynSt
         .await
         .expect("reset")
         .expect("recovered");
+    let replacement = store
+        .passkeys_for_user(&tenant.id, &carol.id)
+        .await
+        .expect("passkeys")
+        .remove(0);
     let session = SessionRow {
         id_hash: hash_secret("late-sign-in"),
         tenant_id: tenant.id.clone(),
@@ -4414,10 +4424,18 @@ async fn session_bound_sign_in_refuses_a_credential_a_reset_removed(store: DynSt
     };
     assert!(
         !store
-            .create_session_with_passkey(session.clone(), "cred-carol-old", "{}", now())
+            .create_session_with_passkey(
+                session.clone(),
+                &VerifiedPasskey {
+                    id: old.id,
+                    passkey_json: old.passkey_json.clone(),
+                },
+                "{}",
+                now()
+            )
             .await
             .expect("sign-in after a reset"),
-        "an assertion by the superseded credential starts no session"
+        "an assertion by the superseded passkey starts no session"
     );
     assert!(
         store
@@ -4433,13 +4451,237 @@ async fn session_bound_sign_in_refuses_a_credential_a_reset_removed(store: DynSt
                     id_hash: hash_secret("ok-sign-in"),
                     ..session
                 },
-                "cred-carol-new",
+                &VerifiedPasskey {
+                    id: replacement.id,
+                    passkey_json: replacement.passkey_json.clone(),
+                },
                 "{}",
                 now()
             )
             .await
             .expect("sign-in with the new passkey"),
         "the replacement passkey signs in"
+    );
+}
+
+/// A sign-in verified against the passkey row that a reset then replaced writes nothing, even when the
+/// replacement reuses the superseded credential ID.
+async fn sign_in_verified_before_a_same_id_reset_writes_nothing(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let (carol, admin) = reset_fixture(&store, &tenant.id).await;
+    store
+        .update_passkey(&tenant.id, "cred-carol-old", "{\"counter\":1}", now())
+        .await
+        .expect("sign-in state before the reset");
+    let before = store
+        .passkeys_for_user(&tenant.id, &carol.id)
+        .await
+        .expect("passkeys")
+        .remove(0);
+    reset_issue_outcome(&store, &tenant.id, &admin, &carol.id, "same-id-link").await;
+    store
+        .complete_reset(
+            &tenant.id,
+            &hash_secret("same-id-link"),
+            reset_completion(&carol.id, "cred-carol-old"),
+        )
+        .await
+        .expect("reset")
+        .expect("recovered");
+    let replacement = store
+        .passkeys_for_user(&tenant.id, &carol.id)
+        .await
+        .expect("passkeys")
+        .remove(0);
+    assert_ne!(replacement.id, before.id, "the reset inserted a new row");
+    let session = SessionRow {
+        id_hash: hash_secret("stale-sign-in"),
+        tenant_id: tenant.id.clone(),
+        user_id: carol.id.clone(),
+        created_at: now(),
+        expires_at: future(),
+    };
+    assert!(
+        !store
+            .create_session_with_passkey(
+                session.clone(),
+                &VerifiedPasskey {
+                    id: before.id,
+                    passkey_json: before.passkey_json.clone(),
+                },
+                "{\"counter\":2}",
+                now()
+            )
+            .await
+            .expect("stale sign-in"),
+        "a sign-in verified against the replaced row starts no session"
+    );
+    assert!(
+        store
+            .get_session(&tenant.id, &session.id_hash)
+            .await
+            .expect("session")
+            .is_none(),
+        "no session is written for the replaced row"
+    );
+    let after = store
+        .passkeys_for_user(&tenant.id, &carol.id)
+        .await
+        .expect("passkeys")
+        .remove(0);
+    assert_eq!(
+        after.passkey_json, replacement.passkey_json,
+        "the replacement keeps its own state"
+    );
+    assert_eq!(after.last_used_at, replacement.last_used_at);
+}
+
+/// Two sign-ins verified against the same passkey state: the first stores its newer state, and the
+/// second, verified against the superseded state, is refused. The stored counter never moves backward.
+async fn overlapping_sign_ins_cannot_regress_a_passkey_state(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let (carol, _admin) = reset_fixture(&store, &tenant.id).await;
+    store
+        .update_passkey(&tenant.id, "cred-carol-old", "{\"counter\":1}", now())
+        .await
+        .expect("verified state");
+    // Both sign-ins were verified against this same stored state.
+    let verified = {
+        let row = store
+            .passkeys_for_user(&tenant.id, &carol.id)
+            .await
+            .expect("passkeys")
+            .remove(0);
+        VerifiedPasskey {
+            id: row.id,
+            passkey_json: row.passkey_json,
+        }
+    };
+    let first_at = now();
+    let first = SessionRow {
+        id_hash: hash_secret("first-sign-in"),
+        tenant_id: tenant.id.clone(),
+        user_id: carol.id.clone(),
+        created_at: first_at,
+        expires_at: future(),
+    };
+    assert!(
+        store
+            .create_session_with_passkey(first, &verified, "{\"counter\":3}", first_at)
+            .await
+            .expect("first sign-in"),
+        "the first sign-in stores its state"
+    );
+    let second = SessionRow {
+        id_hash: hash_secret("second-sign-in"),
+        tenant_id: tenant.id.clone(),
+        user_id: carol.id.clone(),
+        created_at: now(),
+        expires_at: future(),
+    };
+    assert!(
+        !store
+            .create_session_with_passkey(second.clone(), &verified, "{\"counter\":2}", now())
+            .await
+            .expect("second sign-in"),
+        "a sign-in verified against the superseded state is refused"
+    );
+    assert!(
+        store
+            .get_session(&tenant.id, &second.id_hash)
+            .await
+            .expect("session")
+            .is_none(),
+        "the refused sign-in writes no session"
+    );
+    let stored = store
+        .passkeys_for_user(&tenant.id, &carol.id)
+        .await
+        .expect("passkeys")
+        .remove(0);
+    assert_eq!(
+        stored.passkey_json, "{\"counter\":3}",
+        "the counter never moves backward"
+    );
+    assert_eq!(stored.last_used_at, Some(first_at));
+}
+
+/// Setup's session for the passkey it just registered is inserted without rewriting that passkey: a
+/// sign-in that stored a newer state first keeps its counter and its last use.
+async fn setup_session_keeps_a_newer_passkey_state(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let user = new_user_in(&store, &tenant.id, "dana").await;
+    let registered = PasskeyRow {
+        passkey_json: "{\"counter\":1}".to_owned(),
+        ..passkey_for(&user.id, "cred-setup")
+    };
+    let registered_id = registered.id;
+    store
+        .add_passkey(&tenant.id, registered)
+        .await
+        .expect("registered passkey");
+    let signed_in_at = now();
+    assert!(
+        store
+            .create_session_with_passkey(
+                SessionRow {
+                    id_hash: hash_secret("signed-in"),
+                    tenant_id: tenant.id.clone(),
+                    user_id: user.id.clone(),
+                    created_at: signed_in_at,
+                    expires_at: future(),
+                },
+                &VerifiedPasskey {
+                    id: registered_id,
+                    passkey_json: "{\"counter\":1}".to_owned(),
+                },
+                "{\"counter\":2}",
+                signed_in_at,
+            )
+            .await
+            .expect("sign-in"),
+        "the sign-in stores its newer state"
+    );
+    let setup = SessionRow {
+        id_hash: hash_secret("setup-session"),
+        tenant_id: tenant.id.clone(),
+        user_id: user.id.clone(),
+        created_at: signed_in_at + Duration::seconds(30),
+        expires_at: future(),
+    };
+    assert!(
+        !store
+            .create_session_for_passkey(
+                SessionRow {
+                    id_hash: hash_secret("setup-other-row"),
+                    ..setup.clone()
+                },
+                uuid::Uuid::new_v4(),
+            )
+            .await
+            .expect("setup for an unknown row"),
+        "setup refuses a row it did not register"
+    );
+    assert!(
+        store
+            .create_session_for_passkey(setup.clone(), registered_id)
+            .await
+            .expect("setup session"),
+        "setup's session is created for its registered passkey"
+    );
+    let stored = store
+        .passkeys_for_user(&tenant.id, &user.id)
+        .await
+        .expect("passkeys")
+        .remove(0);
+    assert_eq!(
+        stored.passkey_json, "{\"counter\":2}",
+        "setup's session keeps the newer state"
+    );
+    assert_eq!(
+        stored.last_used_at,
+        Some(signed_in_at),
+        "setup's session keeps the newer last use"
     );
 }
 
@@ -4571,6 +4813,9 @@ macro_rules! contract_cases {
             removal_is_scoped_to_the_session_user_and_checks_recency,
             concurrent_removals_leave_one_passkey,
             session_bound_sign_in_refuses_a_credential_a_reset_removed,
+            sign_in_verified_before_a_same_id_reset_writes_nothing,
+            overlapping_sign_ins_cannot_regress_a_passkey_state,
+            setup_session_keeps_a_newer_passkey_state,
             auth_code_needs_a_live_session_of_its_user,
         );
     };
@@ -6295,11 +6540,18 @@ async fn sign_in_refuses_a_credential_outside_the_session_user(store: DynStore) 
         .add_passkey(&other.id, passkey_for(&foreign_user.id, "cred-frank"))
         .await
         .expect("frank's passkey");
-    for (credential, label) in [
-        ("cred-erin", "another user"),
-        ("cred-frank", "another tenant"),
-    ] {
-        let hash = SecretHash::of(&format!("sign-in-{credential}"));
+    let erin_row = store
+        .passkeys_for_user(&tenant.id, &erin.id)
+        .await
+        .expect("erin's passkeys")
+        .remove(0);
+    let frank_row = store
+        .passkeys_for_user(&other.id, &foreign_user.id)
+        .await
+        .expect("frank's passkeys")
+        .remove(0);
+    for (row, label) in [(erin_row, "another user"), (frank_row, "another tenant")] {
+        let hash = SecretHash::of(&format!("sign-in-{}", row.credential_id));
         let session = SessionRow {
             id_hash: hash.clone(),
             tenant_id: tenant.id.clone(),
@@ -6307,9 +6559,13 @@ async fn sign_in_refuses_a_credential_outside_the_session_user(store: DynStore) 
             created_at: now(),
             expires_at: future(),
         };
+        let verified = VerifiedPasskey {
+            id: row.id,
+            passkey_json: row.passkey_json.clone(),
+        };
         assert!(
             !store
-                .create_session_with_passkey(session, credential, "{}", now())
+                .create_session_with_passkey(session, &verified, "{}", now())
                 .await
                 .expect("sign-in"),
             "a credential of {label} signs no one in"
@@ -6579,6 +6835,11 @@ async fn reset_racing_a_removal_leaves_only_the_replacement(store: DynStore) {
 async fn reset_racing_sign_in_leaves_no_session_of_the_replaced_passkey(store: DynStore) {
     let tenant = new_tenant(&store, "default").await;
     let (carol, admin) = reset_fixture(&store, &tenant.id).await;
+    let old = store
+        .passkeys_for_user(&tenant.id, &carol.id)
+        .await
+        .expect("passkeys")
+        .remove(0);
     reset_issue_outcome(&store, &tenant.id, &admin, &carol.id, "signin-link").await;
     let hash = SecretHash::of("raced-sign-in");
     let sign_in = {
@@ -6586,6 +6847,10 @@ async fn reset_racing_sign_in_leaves_no_session_of_the_replaced_passkey(store: D
         let tenant_id = tenant.id.clone();
         let user = carol.id.clone();
         let hash = hash.clone();
+        let verified = VerifiedPasskey {
+            id: old.id,
+            passkey_json: old.passkey_json.clone(),
+        };
         tokio::spawn(async move {
             store
                 .create_session_with_passkey(
@@ -6596,7 +6861,7 @@ async fn reset_racing_sign_in_leaves_no_session_of_the_replaced_passkey(store: D
                         created_at: now(),
                         expires_at: future(),
                     },
-                    "cred-carol-old",
+                    &verified,
                     "{}",
                     now(),
                 )

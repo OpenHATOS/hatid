@@ -11,8 +11,8 @@ use super::postgres_tls;
 use super::{
     AuditEvent, AuditRow, AuthCodeRow, BootstrapCompletion, CREDENTIAL_REGISTERED, CeremonyRow,
     ClientRow, CodeBinding, NewUser, PasskeyRow, RefreshTokenRow, SecretHash, SessionRow,
-    SigningKeyRow, Store, StoreError, TenantRow, USERNAME_TAKEN, UserRow, continues,
-    continues_code, new_user_row, now, unique_violation,
+    SigningKeyRow, Store, StoreError, TenantRow, USERNAME_TAKEN, UserRow, VerifiedPasskey,
+    continues, continues_code, new_user_row, now, unique_violation,
 };
 
 pub(super) struct PgStore {
@@ -1085,7 +1085,7 @@ impl Store for PgStore {
     async fn create_session_with_passkey(
         &self,
         session: SessionRow,
-        credential_id: &str,
+        verified: &VerifiedPasskey,
         passkey_json: &str,
         used_at: OffsetDateTime,
     ) -> Result<bool, StoreError> {
@@ -1096,26 +1096,69 @@ impl Store for PgStore {
         if !lock_user_tx(&mut tx, session.tenant_id.0, session.user_id.0).await? {
             return Ok(false);
         }
-        let owner: Option<Uuid> = sqlx::query_scalar(
-            "SELECT user_id FROM passkeys WHERE tenant_id = $1 AND credential_id = $2",
+        // The row must still be this user's and must still hold the exact state the assertion was
+        // verified against. A replaced row has a new ID; an overlapping sign-in changed the state.
+        let current: Option<String> = sqlx::query_scalar(
+            "SELECT passkey_json FROM passkeys \
+             WHERE tenant_id = $1 AND id = $2 AND user_id = $3 FOR UPDATE",
         )
         .bind(session.tenant_id.0)
-        .bind(credential_id)
+        .bind(verified.id)
+        .bind(session.user_id.0)
         .fetch_optional(&mut *tx)
         .await?;
-        if owner != Some(session.user_id.0) {
+        if current.as_deref() != Some(verified.passkey_json.as_str()) {
             return Ok(false);
         }
         sqlx::query(
             "UPDATE passkeys SET passkey_json = $1, last_used_at = $2 \
-             WHERE tenant_id = $3 AND credential_id = $4",
+             WHERE tenant_id = $3 AND id = $4",
         )
         .bind(passkey_json)
         .bind(used_at)
         .bind(session.tenant_id.0)
-        .bind(credential_id)
+        .bind(verified.id)
         .execute(&mut *tx)
         .await?;
+        sqlx::query(
+            "INSERT INTO sessions (id_hash, tenant_id, user_id, created_at, expires_at) \
+             VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(session.id_hash.as_str())
+        .bind(session.tenant_id.0)
+        .bind(session.user_id.0)
+        .bind(session.created_at)
+        .bind(session.expires_at)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    async fn create_session_for_passkey(
+        &self,
+        session: SessionRow,
+        passkey_id: Uuid,
+    ) -> Result<bool, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .execute(&mut *tx)
+            .await?;
+        if !lock_user_tx(&mut tx, session.tenant_id.0, session.user_id.0).await? {
+            return Ok(false);
+        }
+        // Only the row identity is checked. The passkey's state and last use are never written here.
+        let owned: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM passkeys WHERE tenant_id = $1 AND id = $2 AND user_id = $3",
+        )
+        .bind(session.tenant_id.0)
+        .bind(passkey_id)
+        .bind(session.user_id.0)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if owned.is_none() {
+            return Ok(false);
+        }
         sqlx::query(
             "INSERT INTO sessions (id_hash, tenant_id, user_id, created_at, expires_at) \
              VALUES ($1, $2, $3, $4, $5)",
