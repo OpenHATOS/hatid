@@ -320,16 +320,29 @@ mod test_faults {
     thread_local! {
         static SYNTHETIC_DIR: Cell<Option<RawMode>> = const { Cell::new(None) };
         static SYNTHETIC_FILE: Cell<Option<RawMode>> = const { Cell::new(None) };
+        static SECRET_WRITES: Cell<usize> = const { Cell::new(0) };
     }
 
     /// Clears the synthetic modes when dropped.
     pub struct Synthetic;
 
-    /// Makes directories report `dir` and files report `file` (`None` leaves that kind alone).
+    /// Makes directories report `dir` and files report `file` (`None` leaves that kind alone). Also
+    /// starts the secret-write count from zero.
     pub fn synthesize(dir: Option<RawMode>, file: Option<RawMode>) -> Synthetic {
         SYNTHETIC_DIR.with(|cell| cell.set(dir));
         SYNTHETIC_FILE.with(|cell| cell.set(file));
+        SECRET_WRITES.with(|cell| cell.set(0));
         Synthetic
+    }
+
+    /// Records one attempt to write secret bytes into a token file.
+    pub fn note_secret_write() {
+        SECRET_WRITES.with(|cell| cell.set(cell.get() + 1));
+    }
+
+    /// How many secret writes were attempted since the last [`synthesize`].
+    pub fn secret_writes() -> usize {
+        SECRET_WRITES.with(Cell::get)
     }
 
     impl Drop for Synthetic {
@@ -467,6 +480,8 @@ impl TokenDir {
                     path: self.path.clone(),
                 });
             }
+            #[cfg(test)]
+            test_faults::note_secret_write();
             file.write_all(bytes)?;
             file.sync_all()?;
             renameat(&self.fd, temp, &self.fd, target).map_err(std::io::Error::from)?;
@@ -1289,6 +1304,11 @@ mod tests {
             fs::read_dir(&dir).expect("list").next().is_none(),
             "nothing was written"
         );
+        assert_eq!(
+            test_faults::secret_writes(),
+            0,
+            "no secret bytes were written"
+        );
     }
 
     /// On the same mount, a token file must not be written: its mode reads back `0644`, so the save
@@ -1314,6 +1334,11 @@ mod tests {
             assert!(
                 matches!(err, ClientError::OwnerOnlyNotEnforced { .. }),
                 "{err:?}"
+            );
+            assert_eq!(
+                test_faults::secret_writes(),
+                0,
+                "no secret bytes were written"
             );
         }
 

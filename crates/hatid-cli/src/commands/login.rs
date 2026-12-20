@@ -3,7 +3,9 @@
 
 use std::path::Path;
 
-use hatid::client::{LoginOptions, TokenSet, TokenStore, login_loopback, validate_profile};
+use hatid::client::{
+    ClientError, LoginOptions, TokenSet, TokenStore, login_loopback, validate_profile,
+};
 use hatid::{ADMIN_SCOPE, CLI_CLIENT_ID};
 use serde::Serialize;
 use url::Url;
@@ -119,20 +121,39 @@ pub fn commit_sign_in(
     let mut cleared: Option<Cleared> = None;
     if let Some(stale_kind) = stale_kind {
         let stale = open(stale_kind, hatid_dir);
-        let outcome = stale.load(profile_name).and_then(|old| {
-            if old.is_some() {
-                stale.delete(profile_name)?;
-            }
-            Ok(old)
-        });
-        match outcome {
+        match stale.load(profile_name) {
             Ok(Some(old)) => {
-                cleared = Some(Cleared {
-                    kind: stale_kind,
-                    store: stale,
-                    tokens: old,
-                });
+                // A file credential can only come back by a save, and a file store may refuse that
+                // save. Save it back to its own slot first: a refusal writes nothing and leaves the
+                // file in place. A credential known to be there that cannot be kept stops the login
+                // here, legacy or recorded, before anything is removed or the destination is written.
+                if stale_kind == StoreKind::File
+                    && let Err(err) = stale.save(profile_name, &old)
+                {
+                    return Err(Failure::Error(format!(
+                        "cannot keep the previous sign-in in the {} store ({err}); nothing was changed",
+                        stale_kind.label()
+                    )));
+                }
+                match stale.delete(profile_name) {
+                    Ok(()) => {
+                        cleared = Some(Cleared {
+                            kind: stale_kind,
+                            store: stale,
+                            tokens: old,
+                        });
+                    }
+                    Err(err) if required => {
+                        return Err(Failure::Error(format!(
+                            "cannot remove the previous sign-in from the {} store ({err}); nothing was changed",
+                            stale_kind.label()
+                        )));
+                    }
+                    Err(_) => {}
+                }
             }
+            // A store that cannot be read is unreachable: a recorded one fails the login, a legacy
+            // one is only a best-effort cleanup.
             Err(err) if required => {
                 return Err(Failure::Error(format!(
                     "cannot remove the previous sign-in from the {} store ({err}); nothing was changed",
@@ -151,7 +172,13 @@ pub fn commit_sign_in(
         }
     };
     if let Err(err) = store.save(profile_name, tokens) {
-        let failed = roll_back(profile_name, kind, &*store, Before::Held(previous), cleared);
+        // A refusal for owner-only storage comes before the destination is written, so it still
+        // holds what it held: there is nothing to put back there, and no retry of the old sign-in.
+        let before = match &err {
+            ClientError::OwnerOnlyNotEnforced { .. } => Before::Untouched,
+            _ => Before::Held(previous),
+        };
+        let failed = roll_back(profile_name, kind, &*store, before, cleared);
         return Err(Failure::Error(with_outcome(&err.to_string(), &failed)));
     }
     match profile::save_profile(&config_file, profile_name, server, kind) {
@@ -172,7 +199,7 @@ struct Cleared {
 
 /// What the destination store held before this change wrote to it.
 enum Before {
-    /// The change never reached the destination.
+    /// The change never reached the destination, or the destination refused it before writing.
     Untouched,
     /// The destination held this sign-in, or none.
     Held(Option<TokenSet>),
@@ -294,6 +321,31 @@ mod tests {
         match kind {
             StoreKind::Keyring => Box::new(SaveFails(keyring(dir))),
             StoreKind::File => Box::new(files(dir)),
+        }
+    }
+
+    /// A file store whose save is refused the way an owner-only refusal is, before anything is
+    /// written. Loads and deletes behave as the real store does.
+    struct RefusesSave(FileStore);
+
+    impl TokenStore for RefusesSave {
+        fn load(&self, profile: &str) -> Result<Option<TokenSet>, ClientError> {
+            self.0.load(profile)
+        }
+        fn save(&self, _p: &str, _t: &TokenSet) -> Result<(), ClientError> {
+            Err(ClientError::OwnerOnlyNotEnforced {
+                path: "synthetic".to_owned(),
+            })
+        }
+        fn delete(&self, profile: &str) -> Result<(), ClientError> {
+            self.0.delete(profile)
+        }
+    }
+
+    fn open_refusing_files(kind: StoreKind, dir: &Path) -> Box<dyn TokenStore> {
+        match kind {
+            StoreKind::Keyring => Box::new(keyring(dir)),
+            StoreKind::File => Box::new(RefusesSave(files(dir))),
         }
     }
 
@@ -621,5 +673,79 @@ mod tests {
             "{text}"
         );
         assert_eq!(files(&hatid_dir).load("default").expect("read"), None);
+    }
+
+    /// A legacy profile's file credential that is known to exist but cannot be written back stops
+    /// the login before the destination is written, even though the keyring save would succeed: the
+    /// config is not changed and the old file is intact.
+    #[test]
+    fn a_legacy_file_credential_that_cannot_be_kept_stops_the_login_before_the_keyring_write() {
+        let (_root, hatid_dir) = setup();
+        files(&hatid_dir)
+            .save("default", &tokens("old"))
+            .expect("the legacy file credential");
+
+        let text = message(commit_probing(
+            open_refusing_files,
+            &hatid_dir,
+            "new",
+            false,
+            || true,
+        ));
+
+        assert!(text.contains("nothing was changed"), "{text}");
+        assert!(text.contains("file store"), "{text}");
+        assert_eq!(
+            keyring(&hatid_dir).load("default").expect("read"),
+            None,
+            "the keyring was never written"
+        );
+        assert_eq!(recorded(&hatid_dir), None, "the config is unchanged");
+        assert_eq!(
+            files(&hatid_dir)
+                .load("default")
+                .expect("read")
+                .map(|t| t.access_token),
+            Some("old".to_owned()),
+            "the legacy file credential is intact"
+        );
+    }
+
+    /// A destination that refuses its save before writing is not retried: rollback does not claim a
+    /// failed restoration, and the other store the switch cleared is still put back.
+    #[test]
+    fn a_refused_destination_save_is_not_retried_and_the_cleared_store_is_restored() {
+        let (_root, hatid_dir) = setup();
+        commit(open_working, &hatid_dir, "old", StoreKind::Keyring).expect("first login");
+        files(&hatid_dir)
+            .save("default", &tokens("file-old"))
+            .expect("a file token already there");
+
+        let text = message(commit_probing(
+            open_refusing_files,
+            &hatid_dir,
+            "new",
+            true,
+            || true,
+        ));
+
+        assert!(text.ends_with("the previous sign-in was kept"), "{text}");
+        assert!(!text.contains("could NOT"), "{text}");
+        assert_eq!(
+            keyring(&hatid_dir)
+                .load("default")
+                .expect("read")
+                .map(|t| t.access_token),
+            Some("old".to_owned()),
+            "the cleared keyring token is back"
+        );
+        assert_eq!(
+            files(&hatid_dir)
+                .load("default")
+                .expect("read")
+                .map(|t| t.access_token),
+            Some("file-old".to_owned())
+        );
+        assert_eq!(recorded(&hatid_dir), Some(StoreKind::Keyring));
     }
 }
