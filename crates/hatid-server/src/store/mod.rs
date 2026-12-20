@@ -674,13 +674,14 @@ pub trait Store: Send + Sync {
 
     /// Stores a new authorization code.
     async fn create_auth_code(&self, code: AuthCodeRow) -> Result<(), StoreError>;
-    /// Stores a new authorization code only if `session` is still a live session of the code's user, checked
-    /// under that user's lock. A reset that deletes sessions and spends codes under the same lock therefore
-    /// cannot be followed by a code it did not see. Returns `false` with nothing stored when the session has
-    /// ended. The code's client is then read under its row lock, after the user's: if the client is gone, or
-    /// its registration no longer allows the code's redirect URI, scope or the authorization code grant, or
-    /// it no longer skips consent, this returns [`StoreError::Conflict`] with [`CLIENT_CHANGED`] and stores
-    /// nothing.
+    /// Stores a new authorization code only if `session` is still a live session of the code's user. The user
+    /// is locked first, then the code's client under its row lock, and the session is checked after both
+    /// waits with a fresh clock, so a reset that deletes sessions and spends codes under the user's lock
+    /// cannot be followed by a code it did not see. The client is checked before the session: if it is gone,
+    /// or its registration no longer allows the code's redirect URI, scope or the authorization code grant,
+    /// or it no longer skips consent, this returns [`StoreError::Conflict`] with [`CLIENT_CHANGED`] and
+    /// stores nothing, whatever the session. Only a client that still admits the code can yield `Ok(false)`,
+    /// which stores nothing and means the session has ended.
     async fn create_auth_code_for_session(
         &self,
         code: AuthCodeRow,

@@ -1307,16 +1307,17 @@ impl Store for SqliteStore {
         let tenant = code.tenant_id.0.to_string();
         let user = code.user_id.0.to_string();
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        if !session_valid_tx(&mut tx, &tenant, session, &user, now(), None).await? {
-            return Ok(false);
-        }
-        // The client is read under the same write lock as the session, after it. A client that is gone, or
-        // whose registration no longer admits the code, stores nothing.
+        // The client is checked first, under the write lock, as on PostgreSQL: a client that is gone, or whose
+        // registration no longer admits the code, stores nothing and answers as a changed client, even when the
+        // session is also gone. Only a client that admits the code can answer a lost session.
         let Some(client) = client_in_tx(&mut tx, &tenant, &code.client_id).await? else {
             return Err(StoreError::Conflict(CLIENT_CHANGED.to_owned()));
         };
         if !admits_code_issue(&client, &code) {
             return Err(StoreError::Conflict(CLIENT_CHANGED.to_owned()));
+        }
+        if !session_valid_tx(&mut tx, &tenant, session, &user, now(), None).await? {
+            return Ok(false);
         }
         insert_auth_code_tx(&mut tx, &code).await?;
         tx.commit().await?;
@@ -2693,6 +2694,47 @@ mod refresh_family_tests {
         }
     }
 
+    /// A public client that admits the test's authorization code: the grant, redirect URI and scope the
+    /// code is redeemed with, and no consent step.
+    fn admitted_client(id: &str) -> ClientRow {
+        ClientRow {
+            redirect_uris_json: json!([REDIRECT]).to_string(),
+            grant_types_json: json!(["authorization_code"]).to_string(),
+            scopes_json: json!(["openid"]).to_string(),
+            skip_consent: true,
+            ..client(id)
+        }
+    }
+
+    /// Redeems `hash` as the `hatid-cli` public client at `REDIRECT`, with no challenge and no successor.
+    async fn redeem_hatid_cli(
+        store: &SqliteStore,
+        tenant: &TenantId,
+        hash: &SecretHash,
+        user: &UserId,
+    ) -> Option<AuthCodeRow> {
+        store
+            .redeem_auth_code(
+                tenant,
+                hash,
+                CodeBinding {
+                    client_id: "hatid-cli",
+                    grant: "authorization_code",
+                    secret_hash: None,
+                    redirect_uri: REDIRECT,
+                    challenge: None,
+                },
+                None,
+                AuditEvent {
+                    actor: Some(user.clone()),
+                    action: "token.issued".to_owned(),
+                    detail: json!({ "client_id": "hatid-cli" }),
+                },
+            )
+            .await
+            .expect("redeem the code")
+    }
+
     /// A code that expires one second after it is issued, and the lock holder that makes the
     /// redemption wait past that moment. A redemption computed its clock before it waited, so it must
     /// check the expiry again once it holds the write lock.
@@ -2710,26 +2752,40 @@ mod refresh_family_tests {
             .await
             .expect("user");
         store
-            .upsert_client(&tenant.id, client("hatid-cli"))
+            .upsert_client(&tenant.id, admitted_client("hatid-cli"))
             .await
             .expect("client");
+        let code_for = |code_hash: SecretHash, expires_at: time::OffsetDateTime| AuthCodeRow {
+            code_hash,
+            tenant_id: tenant.id.clone(),
+            client_id: "hatid-cli".to_owned(),
+            user_id: user.id.clone(),
+            redirect_uri: REDIRECT.to_owned(),
+            scope: "openid".to_owned(),
+            nonce: None,
+            code_challenge: None,
+            auth_time: now(),
+            expires_at,
+            used_at: None,
+        };
         let hash = hash_secret("code-expiring");
+        let expires_at = now() + Duration::seconds(1);
         store
-            .create_auth_code(AuthCodeRow {
-                code_hash: hash.clone(),
-                tenant_id: tenant.id.clone(),
-                client_id: "hatid-cli".to_owned(),
-                user_id: user.id.clone(),
-                redirect_uri: REDIRECT.to_owned(),
-                scope: "openid".to_owned(),
-                nonce: None,
-                code_challenge: None,
-                auth_time: now(),
-                expires_at: now() + Duration::seconds(1),
-                used_at: None,
-            })
+            .create_auth_code(code_for(hash.clone(), expires_at))
             .await
             .expect("create code");
+
+        // Control: under the same policy an unexpired code redeems, so the refusal below is the expiry alone.
+        let live_hash = hash_secret("code-live");
+        store
+            .create_auth_code(code_for(live_hash.clone(), now() + Duration::minutes(1)))
+            .await
+            .expect("create live code");
+        let live = redeem_hatid_cli(&store, &tenant.id, &live_hash, &user.id).await;
+        assert!(
+            live.is_some(),
+            "an unexpired code under the same policy redeems"
+        );
 
         // Another connection holds the write lock, so the redemption waits behind it.
         let holder_pool = SqlitePoolOptions::new()
@@ -2769,7 +2825,10 @@ mod refresh_family_tests {
                     .await
             })
         };
-        tokio::time::sleep(StdDuration::from_millis(1_500)).await;
+        // Hold the lock until the code's own deadline has passed, so the wait is bounded by the code's life.
+        let until_expired = (expires_at - now()).max(Duration::ZERO) + Duration::milliseconds(200);
+        tokio::time::sleep(StdDuration::try_from(until_expired).expect("a non-negative wait"))
+            .await;
         tx.commit().await.expect("release the write lock");
 
         let outcome = redeem_task.await.expect("join").expect("redeem");

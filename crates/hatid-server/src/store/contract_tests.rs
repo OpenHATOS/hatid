@@ -5733,16 +5733,42 @@ async fn delete_racing_redeem_leaves_no_grant_behind(store: DynStore) {
         )
         .await
         .expect("register");
+    // Control: a redemption that runs alone stores the successor built from its code. Without this, the
+    // race below could pass because its successor was never admitted.
+    let control = client_code(&tenant.id, &alice.id, "app-x", "code-control");
     store
-        .create_auth_code(client_code(&tenant.id, &alice.id, "app-x", "code-x"))
+        .create_auth_code(control.clone())
         .await
-        .expect("code");
-    let successor = client_refresh(
-        &tenant.id,
-        &alice.id,
-        "app-x",
-        "refresh-x2",
-        "openid offline_access",
+        .expect("control code");
+    let redeemed_first = store
+        .redeem_auth_code(
+            &tenant.id,
+            &hash_secret("code-control"),
+            public_binding("app-x"),
+            Some(code_continuation(&control, "refresh-control")),
+            issued_audit(&alice.id),
+        )
+        .await
+        .expect("control redemption");
+    assert!(
+        redeemed_first.is_some(),
+        "a redemption that runs first with its own successor redeems"
+    );
+    assert!(
+        store
+            .peek_refresh_token(&tenant.id, &hash_secret("refresh-control"))
+            .await
+            .expect("peek")
+            .is_some(),
+        "the control's successor is stored"
+    );
+
+    let code = client_code(&tenant.id, &alice.id, "app-x", "code-x");
+    store.create_auth_code(code.clone()).await.expect("code");
+    let successor = code_continuation(&code, "refresh-x2");
+    assert!(
+        super::continues_code(&code, &successor, now()),
+        "the racing successor is one a redemption stores, so the race can remove it"
     );
 
     let code_x = hash_secret("code-x");
@@ -5787,6 +5813,149 @@ async fn delete_racing_redeem_leaves_no_grant_behind(store: DynStore) {
             .is_none(),
         "no code of the deleted client remains"
     );
+}
+
+/// A code issue whose session is gone must still check the client's registration under its lock. When the
+/// client no longer registers the redirect URI, the issue is refused as a changed client, never reported as
+/// a lost session, because the caller would answer at that superseded URI. The controls: the lost session
+/// under an admitting client reports the lost session, and a live session stores its code.
+async fn code_issue_checks_the_registration_before_reporting_a_lost_session(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let admin = new_user_in(&store, &tenant.id, "admin").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    store
+        .create_client_audited(
+            &tenant.id,
+            public_client("app-s", "Session"),
+            client_audit(&admin.id, "client.create", "app-s"),
+        )
+        .await
+        .expect("register");
+    let live = hash_secret("session-live-s");
+    store
+        .create_session(SessionRow {
+            id_hash: live.clone(),
+            tenant_id: tenant.id.clone(),
+            user_id: alice.id.clone(),
+            created_at: now(),
+            expires_at: future(),
+        })
+        .await
+        .expect("create the live session");
+    // No row is stored under this hash, so the session is gone.
+    let gone = hash_secret("session-gone-s");
+
+    let lost_control = store
+        .create_auth_code_for_session(
+            client_code(&tenant.id, &alice.id, "app-s", "code-lost-s"),
+            &gone,
+        )
+        .await
+        .expect("a lost session under an admitting client is not an error");
+    assert!(
+        !lost_control,
+        "a lost session stores nothing and reports Ok(false)"
+    );
+
+    let live_stored = store
+        .create_auth_code_for_session(
+            client_code(&tenant.id, &alice.id, "app-s", "code-live-s"),
+            &live,
+        )
+        .await
+        .expect("a live session under an admitting client");
+    assert!(
+        live_stored,
+        "a live session under an admitting client stores its code"
+    );
+
+    store
+        .update_client_audited(
+            &tenant.id,
+            "app-s",
+            ClientPatch {
+                redirect_uris_json: Some(json!([]).to_string()),
+                ..ClientPatch::default()
+            },
+            client_audit(&admin.id, "client.update", "app-s"),
+        )
+        .await
+        .expect("remove the redirect");
+
+    let stale = store
+        .create_auth_code_for_session(
+            client_code(&tenant.id, &alice.id, "app-s", "code-stale-s"),
+            &gone,
+        )
+        .await;
+    assert!(
+        matches!(stale, Err(StoreError::Conflict(_))),
+        "a lost session under a client that no longer registers the redirect is a changed client: {stale:?}"
+    );
+    assert!(
+        store
+            .peek_auth_code(&tenant.id, &hash_secret("code-stale-s"))
+            .await
+            .expect("peek")
+            .is_none(),
+        "the refused code is not stored"
+    );
+}
+
+/// A client deleted after a request was checked is a changed client, whether or not the session is still live.
+/// Nothing is stored for either session.
+async fn deleted_client_is_refused_as_changed_whatever_the_session(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let admin = new_user_in(&store, &tenant.id, "admin").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    store
+        .create_client_audited(
+            &tenant.id,
+            public_client("app-d", "Deleted"),
+            client_audit(&admin.id, "client.create", "app-d"),
+        )
+        .await
+        .expect("register");
+    let live = hash_secret("session-live-d");
+    store
+        .create_session(SessionRow {
+            id_hash: live.clone(),
+            tenant_id: tenant.id.clone(),
+            user_id: alice.id.clone(),
+            created_at: now(),
+            expires_at: future(),
+        })
+        .await
+        .expect("create the live session");
+    let gone = hash_secret("session-gone-d");
+    store
+        .delete_client_audited(
+            &tenant.id,
+            "app-d",
+            client_audit(&admin.id, "client.delete", "app-d"),
+        )
+        .await
+        .expect("delete the client");
+    for (raw, session) in [
+        ("code-deleted-gone-d", &gone),
+        ("code-deleted-live-d", &live),
+    ] {
+        let deleted = store
+            .create_auth_code_for_session(client_code(&tenant.id, &alice.id, "app-d", raw), session)
+            .await;
+        assert!(
+            matches!(deleted, Err(StoreError::Conflict(_))),
+            "a deleted client is a changed client, whatever the session: {deleted:?}"
+        );
+        assert!(
+            store
+                .peek_auth_code(&tenant.id, &hash_secret(raw))
+                .await
+                .expect("peek")
+                .is_none(),
+            "{raw} is not stored"
+        );
+    }
 }
 
 /// A public client with a stored secret, or a confidential client without one, is refused at registration
@@ -6530,6 +6699,8 @@ macro_rules! contract_cases {
             rotation_refuses_a_rotated_secret_or_a_lost_refresh_grant,
             rotation_refuses_a_scope_the_client_no_longer_allows,
             delete_racing_redeem_leaves_no_grant_behind,
+            code_issue_checks_the_registration_before_reporting_a_lost_session,
+            deleted_client_is_refused_as_changed_whatever_the_session,
             client_lifecycle_is_tenant_scoped,
             client_mutations_roll_back_on_audit_failure,
             client_list_is_ordered_and_tenant_scoped,
@@ -6931,6 +7102,111 @@ async fn postgres_code_expiry_is_rechecked_after_waiting_for_the_row_lock() {
             .await
             .expect("read the code");
     assert!(spent_at.is_none(), "the refused code is not marked used");
+}
+
+/// The session ends while a code issue waits for the client's row lock. The session was read before the
+/// wait, so it must be checked again once the client is locked, and no code may be stored for the ended
+/// session. The control is the same issue with a live session and no rival, which stores its code.
+#[tokio::test]
+async fn postgres_session_expiry_is_rechecked_after_waiting_for_the_client_lock() {
+    let Ok(url) = std::env::var("HATID_TEST_POSTGRES_URL") else {
+        eprintln!("skipping PostgreSQL session expiry test: HATID_TEST_POSTGRES_URL is not set");
+        return;
+    };
+    let schema = create_postgres_schema(&url).await;
+    let options = PgConnectOptions::from_str(&url)
+        .expect("valid test PostgreSQL URL")
+        .options([("search_path", schema.as_str())]);
+    let app = format!("hatid-session-{}", Uuid::new_v4().simple());
+    let store: DynStore = Arc::new(
+        super::postgres::PgStore::connect_with(options.clone().application_name(&app))
+            .await
+            .expect("open PostgreSQL store"),
+    );
+    let tenant = new_tenant(&store, "default").await;
+    let user = new_user_in(&store, &tenant.id, "alice").await;
+    new_client(&store, &tenant.id, "hatid-cli").await;
+
+    let code_for = |raw: &str| AuthCodeRow {
+        code_hash: hash_secret(raw),
+        tenant_id: tenant.id.clone(),
+        client_id: "hatid-cli".to_owned(),
+        user_id: user.id.clone(),
+        redirect_uri: REDIRECT.to_owned(),
+        scope: "openid".to_owned(),
+        nonce: None,
+        code_challenge: None,
+        auth_time: now(),
+        expires_at: now() + Duration::minutes(1),
+        used_at: None,
+    };
+    let session_hash = hash_secret("session-expiring-pg");
+    let expires_at = now() + Duration::milliseconds(1_500);
+    store
+        .create_session(SessionRow {
+            id_hash: session_hash.clone(),
+            tenant_id: tenant.id.clone(),
+            user_id: user.id.clone(),
+            created_at: now(),
+            expires_at,
+        })
+        .await
+        .expect("create session");
+
+    let control = store
+        .create_auth_code_for_session(code_for("code-live-pg"), &session_hash)
+        .await
+        .expect("control issue");
+    assert!(control, "a live session with no rival stores its code");
+
+    let mut rival = PgConnection::connect_with(&options)
+        .await
+        .expect("rival connection");
+    let mut observer = PgConnection::connect_with(&options)
+        .await
+        .expect("observer connection");
+    let mut rival_tx = rival.begin().await.expect("begin rival transaction");
+    sqlx::query("SELECT id FROM clients WHERE tenant_id = $1 AND id = $2 FOR UPDATE")
+        .bind(tenant.id.0)
+        .bind("hatid-cli")
+        .fetch_one(&mut *rival_tx)
+        .await
+        .expect("rival locks the client");
+
+    let raced = code_for("code-raced-pg");
+    let raced_hash = raced.code_hash.clone();
+    let issue_task = {
+        let store = store.clone();
+        let session_hash = session_hash.clone();
+        tokio::spawn(async move {
+            store
+                .create_auth_code_for_session(raced, &session_hash)
+                .await
+        })
+    };
+    wait_for_lock_waiters(&mut observer, &app, 1).await;
+    assert!(
+        now() < expires_at,
+        "the session must still be live when the issue reaches the client lock"
+    );
+    // Hold the client lock until the session's own deadline has passed.
+    let until_expired = (expires_at - now()).max(Duration::ZERO) + Duration::milliseconds(200);
+    tokio::time::sleep(std::time::Duration::try_from(until_expired).expect("a non-negative wait"))
+        .await;
+    rival_tx.commit().await.expect("release the client");
+
+    let issued = issue_task.await.expect("join").expect("issue");
+    assert!(
+        !issued,
+        "a session that expired while the issue waited for the client lock stores no code"
+    );
+    let stored_rows: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM auth_codes WHERE code_hash = $1")
+            .bind(raced_hash.as_str())
+            .fetch_one(&mut observer)
+            .await
+            .expect("count the code");
+    assert_eq!(stored_rows, 0, "the refused code is not stored");
 }
 
 /// Seeds a version 3 PostgreSQL schema with the parents and legacy rows the family backfill groups.

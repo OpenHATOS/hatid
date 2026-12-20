@@ -1224,30 +1224,34 @@ impl Store for PgStore {
         sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             .execute(&mut *tx)
             .await?;
-        if !lock_user_tx(&mut tx, code.tenant_id.0, code.user_id.0).await? {
-            return Ok(false);
-        }
-        if !session_valid_tx(
-            &mut tx,
-            code.tenant_id.0,
-            session,
-            code.user_id.0,
-            now(),
-            None,
-        )
-        .await?
-        {
-            return Ok(false);
-        }
-        // The client is locked after the user, the order every token spend uses. A client that is gone,
-        // or whose registration no longer admits the code, stores nothing: the foreign key alone would
-        // allow a code for a client that was changed or removed after the request was checked.
-        let Some(client) = client_shared_tx(&mut tx, code.tenant_id.0, &code.client_id).await?
-        else {
+        // The user is locked first, the order every token spend uses. A missing user is not an answer yet: the
+        // client is still checked below, so a lost session is reported only for a client that admits the code.
+        let user_present = lock_user_tx(&mut tx, code.tenant_id.0, code.user_id.0).await?;
+        // The client is locked after the user. A client that is gone, or whose registration no longer admits
+        // the code, stores nothing and answers as a changed client, even when the session is also gone: the
+        // foreign key alone would allow a code for a client that was changed or removed after the request was
+        // checked, and a lost session must not be answered at a superseded redirect URI.
+        let client = client_shared_tx(&mut tx, code.tenant_id.0, &code.client_id).await?;
+        let Some(client) = client else {
             return Err(StoreError::Conflict(CLIENT_CHANGED.to_owned()));
         };
         if !admits_code_issue(&client, &code) {
             return Err(StoreError::Conflict(CLIENT_CHANGED.to_owned()));
+        }
+        // The session is checked once the client wait is over, with a fresh clock: a check made before the
+        // wait can be past its expiry by the time the code would be stored.
+        if !user_present
+            || !session_valid_tx(
+                &mut tx,
+                code.tenant_id.0,
+                session,
+                code.user_id.0,
+                now(),
+                None,
+            )
+            .await?
+        {
+            return Ok(false);
         }
         insert_auth_code_tx(&mut tx, &code).await?;
         tx.commit().await?;
