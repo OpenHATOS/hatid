@@ -386,7 +386,7 @@ impl fmt::Debug for ClientRow {
 }
 
 /// A stored authorization code. Only its hash is kept.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct AuthCodeRow {
     /// SHA-256 of the code.
     pub code_hash: SecretHash,
@@ -416,7 +416,7 @@ pub struct AuthCodeRow {
 }
 
 /// A stored refresh token. Only its hash is kept.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct RefreshTokenRow {
     /// SHA-256 of the token.
     pub token_hash: SecretHash,
@@ -440,6 +440,48 @@ pub struct RefreshTokenRow {
     /// The public ID of the session the token's grant belongs to, read from the store. The store writes its
     /// own link and ignores this field on write.
     pub session_public_id: Option<Uuid>,
+}
+
+// Manual `Debug`: the public session ID, the family ID (a legacy row may hold a token hash there),
+// the nonce and the PKCE challenge are shown only as present or absent. The hash has its own redaction.
+impl fmt::Debug for AuthCodeRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuthCodeRow")
+            .field("code_hash", &self.code_hash)
+            .field("tenant_id", &self.tenant_id)
+            .field("client_id", &self.client_id)
+            .field("user_id", &self.user_id)
+            .field("redirect_uri", &self.redirect_uri)
+            .field("scope", &self.scope)
+            .field("nonce", &redacted_option(self.nonce.as_deref()))
+            .field(
+                "code_challenge",
+                &redacted_option(self.code_challenge.as_deref()),
+            )
+            .field("auth_time", &self.auth_time)
+            .field("expires_at", &self.expires_at)
+            .field("used_at", &self.used_at)
+            .field("session_public_id", &redacted_uuid(self.session_public_id))
+            .finish()
+    }
+}
+
+// Manual `Debug`: see `AuthCodeRow`. The family ID is never printed.
+impl fmt::Debug for RefreshTokenRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RefreshTokenRow")
+            .field("token_hash", &self.token_hash)
+            .field("tenant_id", &self.tenant_id)
+            .field("client_id", &self.client_id)
+            .field("user_id", &self.user_id)
+            .field("family_id", &"[redacted]")
+            .field("scope", &self.scope)
+            .field("auth_time", &self.auth_time)
+            .field("expires_at", &self.expires_at)
+            .field("revoked_at", &self.revoked_at)
+            .field("session_public_id", &redacted_uuid(self.session_public_id))
+            .finish()
+    }
 }
 
 /// A browser session. Only the hash of its ID is kept.
@@ -1438,6 +1480,15 @@ pub(super) fn refuse_inconsistent(client: &ClientRow) -> Result<(), StoreError> 
 /// refusal.
 fn json_list(text: &str) -> Option<Vec<String>> {
     serde_json::from_str(text).ok()
+}
+
+/// `Some([redacted])` or `None`, for a value that is not printed.
+fn redacted_uuid(id: Option<Uuid>) -> &'static str {
+    if id.is_some() {
+        "Some([redacted])"
+    } else {
+        "None"
+    }
 }
 
 /// How a secret hash appears in debug output: its presence only.

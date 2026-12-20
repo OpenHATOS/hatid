@@ -74,10 +74,10 @@ Every reset link is a secret, like an enrollment link. Send it only to the user 
 
 ### Token lifetimes after a reset
 
-hatid's access tokens and ID tokens are signed and last 10 minutes. The server checks an access token against the user's current state only at its own endpoints: the user info endpoint and the admin API. There the user must be enabled, and the token's access generation must equal the user's current generation. A reset does not change the access generation, so the server does not refuse a token minted before a reset while the user stays enabled. A relying party that verifies a token offline, by its signature and expiry, does not consult the server at all. Revoking such tokens before they expire is tracked in issue #16.
+hatid's access tokens and ID tokens are signed and last 10 minutes. The server checks an access token against the user's current state at its own endpoints: the user info endpoint and the admin API. There the user must be enabled, the token's access generation must equal the user's current generation, and the token's own `jti`, and its grant when it has one, must not be revoked. A reset advances the access generation. A relying party that verifies a token offline, by its signature and expiry, does not consult the server at all, so it keeps accepting the token until it expires.
 
-- After a reset, the user's sessions and refresh tokens end at once. The user cannot get a new access token by refreshing, and cannot sign in with the old passkey.
-- An access token minted before the reset stays valid at the user info endpoint and the admin API until its 10-minute expiry, while the user remains enabled and at the same generation. The admin API also requires the `hatid:admin` scope in the token and the user's current `hatid-admins` membership, so a reset does not by itself remove administrator access.
+- After a reset, the user's browser sessions end, every refresh token and unused authorization code of the user is revoked, and the user cannot get a new access token by refreshing or sign in with the old passkey.
+- An access token minted before the reset is refused at the user info endpoint and the admin API at once. That includes an administrator's token: the reset also ends the administrator access that token gave.
 - An ID token minted before the reset is not checked by the server against the user's state. It stays valid for relying parties that verify it offline until its 10-minute expiry.
 - A token with no access generation claim, which is one issued before generations existed, counts as generation 0. The server accepts it only for a user whose generation is 0.
 
@@ -122,7 +122,7 @@ The last usable administrator cannot be disabled, and the server refuses with 40
 Two different checks apply, and the difference matters for relying parties:
 
 - **Immediately, at the server's own endpoints.** A disabled user cannot start or complete a browser sign-in, get or use an enrollment or reset link, change the account, create or redeem an authorization code, or refresh. The server's admin API and its user info endpoint check the user's current state on every call, so an access token the user already holds is refused there at once.
-- **Offline, at a relying party that verifies the token itself.** An access token and an ID token are signed JWTs that last 10 minutes. A relying party that checks only the signature and the expiry keeps accepting them until they expire, and that check does not consult the database. The disable therefore cannot revoke them early. Revoking them before they expire is tracked in issue #16. The generation rule above applies only to the server's own endpoints, which is why the server refuses at once while an offline check does not.
+- **Offline, at a relying party that verifies the token itself.** An access token and an ID token are signed JWTs that last 10 minutes. A relying party that checks only the signature and the expiry keeps accepting them until they expire, and that check does not consult the database. The disable therefore cannot revoke them early. The generation rule above applies only to the server's own endpoints, which is why the server refuses at once while an offline check does not.
 
 A deletion follows the same split. The server's own endpoints refuse a deleted user's access token at once, because the user no longer exists, while an offline check accepts an access or ID token until it expires.
 
@@ -170,7 +170,7 @@ The admin API does not read the claim. On each call it checks that the access to
 
 ### Scope of this release
 
-Service accounts and interactive consent are not part of these commands. The consent screen is tracked in issue #19, and revoking tokens before they expire in issue #16.
+Service accounts and interactive consent are not part of these commands. The consent screen is tracked in issue #19. Tokens verified offline cannot be revoked before they expire; see Lifetimes of tokens.
 
 ## Registering applications
 
@@ -180,7 +180,7 @@ An administrator registers the OAuth applications that sign in through hatid wit
 hatid app add <name> [--type confidential|public] --redirect <URI> [--redirect <URI>]... [--grant <GRANT>]... [--scope <SCOPE>]... [--require-consent] [--post-logout-redirect <URI>]...
 hatid app list
 hatid app show <client ID>
-hatid app update <client ID> [--name <NAME>] [--redirect <URI>]... [--grant <GRANT>]... [--scope <SCOPE>]... [--skip-consent | --require-consent] [--post-logout-redirect <URI>]... | --clear-post-logout-redirects]
+hatid app update <client ID> [--name <NAME>] [--redirect <URI>]... [--grant <GRANT>]... [--scope <SCOPE>]... [--skip-consent | --require-consent] ([--post-logout-redirect <URI>]... | [--clear-post-logout-redirects])
 hatid app delete <client ID>
 hatid app rotate-secret <client ID>
 ```
@@ -235,7 +235,7 @@ When `update` names a list flag, the list replaces the whole list. For example, 
 
 `hatid app update` changes only the fields that its flags name. Every other field is kept, so an update that renames an application keeps its redirects, grants, scopes and consent setting.
 
-`hatid app delete` removes the application with its authorization codes and refresh tokens. From that moment, a new sign-in, a code exchange, or a refresh with that application is refused. The access and ID tokens it already issued stay valid until they expire, which is at most 10 minutes. Revoking them early is tracked in issue #16.
+`hatid app delete` removes the application with its authorization codes and refresh tokens. From that moment, a new sign-in, a code exchange, or a refresh with that application is refused. The deletion does not revoke the access and ID tokens it already issued. The server's endpoints do not check the application, so an access token stays valid there until it expires, and an ID token is checked only offline until it expires. Both last at most 10 minutes.
 
 The built-in `hatid-cli` application, which the command-line client uses to sign in, is shown by `hatid app show hatid-cli` and listed by `hatid app list`. It cannot be updated, rotated or deleted, and each of those commands is refused with 409.
 
@@ -243,7 +243,7 @@ The built-in `hatid-cli` application, which the command-line client uses to sign
 
 A client secret appears in exactly two places: the output of `hatid app add` for a confidential application, and the output of `hatid app rotate-secret`. The text output and the `--json` output both show it there, once. No other command prints a secret or a hash, and the responses that carry a secret are not cached. `list`, `show`, `update` and `delete` never print one. An audit event never holds one either.
 
-### Lifetimes of tokens (#16)
+### Lifetimes of tokens
 
 An authorization code lasts 60 seconds and works once. An access token and an ID token last 10 minutes. A refresh token lasts 30 days, and each refresh issues a new one.
 
@@ -251,7 +251,7 @@ Authorization codes and refresh tokens are opaque, and the server checks them ag
 
 Access tokens are signed JWTs. The server's own admin API and user info endpoint check an access token against the database on each call. The subject must exist and be enabled, and the token's access generation must equal the user's current one. The admin API also requires the `hatid:admin` scope and current `hatid-admins` membership. So a deleted or disabled user's access token is refused there at once, and so is an administrator's token after the administrator leaves `hatid-admins`. Changing or deleting an application does not revoke its access tokens at these endpoints, and neither does rotating its secret. The admin API and the user info response follow current group membership, not the membership at the time of issue.
 
-An ID token is checked only offline, by signature and expiry, and keeps its claims until it expires. A relying party that verifies an access or ID token itself keeps accepting it until its 10-minute expiry. Revoking such tokens before they expire is tracked in issue #16.
+An ID token is checked only offline, by signature and expiry, and keeps its claims until it expires. A relying party that verifies an access or ID token itself keeps accepting it until its 10-minute expiry. hatid does not revoke such tokens before they expire.
 
 ## Ending browser sessions
 
@@ -267,15 +267,40 @@ hatid session revoke-all <username or user ID>
 
 `list` shows the sessions that are not ended, with each public session ID, when it began and ends, and its status. `active` means the session is unexpired. `expired (linked grant remains live)` means it has expired but still holds an authorization code or refresh token that has not been used up or ended. An ended session is not listed. With `--username` or `--id`, `revoke` takes the session ID as its only argument.
 
-`revoke` ends one session with its unused codes and its current refresh tokens. Ending a session that has already ended changes nothing, and the output says so. `revoke-all` ends every session of the user, spends the unused codes and revokes the refresh tokens. A user who has no live session still counts as a success. The last usable administrator may be ended this way.
+`revoke` ends one session. It spends the session's unused codes, revokes its linked refresh tokens, and refuses the access tokens minted in that session. Ending a session that has already ended changes nothing, and the output says so. A single-session `revoke` writes an audit event only when it newly ends the session; an already-ended session writes none. `revoke-all` ends every session of the user, spends all unused codes, revokes every current refresh token of the user, and advances the user's access generation. It is audited on every call, and it succeeds even when the user has no live session. The last usable administrator may be ended this way.
 
-Token policy after a revoke:
+Token policy, by command:
 
-- Access tokens issued before the call are refused by the admin API and by the user info endpoint, at once. This includes the stored sign-in of an administrator who revokes their own sessions, whose next command exits 1 with the 401 refusal. Sign in again to continue.
-- An access token that a relying party verifies offline by signature and expiry stays valid until it expires, as described under lifetimes of tokens.
+- `revoke` of one session: access tokens minted in that session are refused by the admin API and by the user info endpoint, at once. Access tokens of the user's other sessions, and access tokens with no session link, keep working there until they expire. Refresh tokens that are linked to that session end; refresh tokens with no session link are not affected.
+- `revoke-all`: every access token of the user is refused by the admin API and by the user info endpoint, at once, because the generation advances. This includes the stored sign-in of an administrator who revokes their own sessions, whose next command exits 1 with the 401 refusal. Sign in again to continue.
+- Under both commands, an access token or ID token that a relying party verifies offline by signature and expiry stays valid until it expires.
 - A fresh sign-in works after a revoke, so the user can sign in again at once.
 
 Every session command accepts `--json` before `session`. The JSON for `list` is the session list, with keys `id`, `created_at`, `expires_at`, `active` and `current`. No cookie value, token or hash is printed.
+
+## Revoking tokens and ending a relying party's logout
+
+The discovery document at `/.well-known/openid-configuration` advertises two endpoints for applications.
+
+### Revoking a token (`/revoke`)
+
+`POST /revoke` follows RFC 7009. The client authenticates as it does at `/token`: HTTP Basic, the form fields, or no secret for a public client. The token is then revoked by its kind:
+
+- A signed access token for this client ends that one token, by its `jti`. Its refresh family keeps working.
+- Any other token is treated as a refresh token. Its whole family ends: the current token, the tokens it was rotated to, and every access token the family issued.
+
+A well-formed, authenticated token request gets `200` with an empty body, whatever became of the token: unknown, expired, already ended, an ID token, or another client's. That answer reveals nothing about the token. Other answers: `400` for a malformed request, `413` for an oversized body, `405` for a method other than `POST`, `401` for failed client authentication, and `500` for a storage failure. The `token_type_hint` parameter is ignored. Responses are `no-store`.
+
+### Ending the browser session (`/end_session`)
+
+`GET` and `POST` `/end_session` follow OpenID Connect RP-Initiated Logout 1.0.
+
+- A `GET` ends the browser's session at once only when its `id_token_hint` is an ID token this server signed, names that very session by its `sid`, and matches the live session in the browser's cookie by subject and `auth_time`, with `aud` set to the client that asks. An ID token with no `sid` never does this.
+- Any other `GET`, and every `POST`, first asks the user on a confirmation page. A `POST` never ends a session by itself. A `POST` from another site does not see the browser's cookie, so it cannot end the session before the user confirms.
+- A `GET` with no live session in the browser shows the local signed-out page and redirects nowhere.
+- A redirect goes only to a post-logout redirect URI that the client registered exactly (see Post-logout redirect URIs). `state` is added once. The registration is read again when the redirect is built, so a URI removed in the meantime gets the signed-out page instead.
+- Ending a session here follows the same token policy as `hatid session revoke`, above. Logout is not subject to the last-administrator rule.
+- The raw `id_token_hint` is never stored, echoed, logged or audited.
 
 ## Managing passkeys on the account page
 
@@ -332,7 +357,13 @@ The `hatid` command keeps its state in one directory: `hatid/` under the platfor
 - **Where a sign-in is kept.** A new sign-in goes to the OS credential store when it works, otherwise to `tokens/`. The choice is recorded per profile, and later commands use the recorded store only. The keyring account is scoped to the configuration directory, so two directories under one OS account do not share entries.
 - **`HATID_TOKEN_STORE=file`** makes new sign-ins use files, and reads only file sign-ins. A profile whose sign-in is in the keyring is refused under this override, and nothing is read from `tokens/` in its place. To move such a profile to files, sign in again with the override set: `HATID_TOKEN_STORE=file hatid --profile <name> login --server <url>`. The keyring sign-in is then removed.
 - **Migration from earlier versions.** A sign-in stored in the keyring by an earlier version under the global account `default` is not adopted, because that account is shared by every configuration directory. Run `hatid login --server <url>` once for that profile. The old global entry is left in place; remove it with your OS keychain tool if you no longer need it. A sign-in stored in `tokens/` under the plain profile name is still read, and logout removes it.
-- **Logout** removes the sign-in the configuration names. The saved server and the recorded store are kept, so `hatid login` still needs `--server`.
+- **Logout** (`hatid logout`) first asks the server to revoke the stored refresh token, then removes the local sign-in whatever the server answers. The revocation uses `/revoke` above, so the refresh token's whole family ends, and the access tokens that family issued are refused by the user info endpoint and the admin API. Only the selected profile is revoked. The saved server and the recorded store are kept, so `hatid login` still needs `--server`.
+- **Remote status.** The output ends with one of these lines:
+  - `Remote revocation: confirmed by the server.` The server answered the revocation request with `200`. That means the server accepted the request. It does not show that the token was still active.
+  - `Remote revocation: not confirmed. The server may still accept the refresh token; the local sign-in was removed.` `unconfirmed` means the server was unreachable, timed out, or answered with a status other than `200`, or that the stored sign-in was refused before any request, so nothing was sent.
+  - `Remote revocation: not applicable, no refresh token was stored.` No request was made.
+
+  `hatid --json logout` prints `profile`, `signed_out` and `remote_revocation`, whose value is `confirmed`, `unconfirmed` or `not_applicable`. The exit code is 0 when the local sign-in is removed, whatever the remote status. A local failure is reported as before. A command that runs at the same moment as a logout can fail with `admin API error 401`, because the server has ended the access tokens of that refresh token's family.
 - **Recovery and safety.** A sign-in change writes the new sign-in first, then names it in `config.toml` (the commit point), then removes the old one. If the process stops in between, the next `hatid` command finishes the cleanup. `switch.journal` holds profile names, store names and slot keys, never tokens. On Unix, `hatid` uses a configuration directory only when you own it and no other user can write to it (`chmod go-w` fixes the mode), and it refuses a journal that is a link or is readable by others. On Windows these owner checks are not made. Each command syncs the configuration directory and its parents to disk before it changes a sign-in, so a power loss does not lose the directory that holds it. A configuration directory that does not exist yet is made only inside a parent you can read; otherwise the command stops before it makes anything. A parent you can search but not read is skipped by that sync, because `hatid` never makes anything in it, and it is never changed. Your configuration directory itself must always sync. Windows has no directory sync, so that guarantee does not hold there.
 
 ## Crates

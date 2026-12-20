@@ -9780,6 +9780,105 @@ fn access_identity_debug_redacts_the_jti_and_the_grant() {
     );
 }
 
+/// A stored authorization code's debug output shows its safe fields and never the session ID, nonce or PKCE
+/// challenge, which are shown only as present or absent.
+#[test]
+fn auth_code_row_debug_redacts_session_nonce_and_challenge() {
+    let session = Uuid::from_u128(0x5e55_1011_0000_0000_0000_0000_0000_0042);
+    let code = AuthCodeRow {
+        code_hash: hash_secret("code-secret-debug"),
+        tenant_id: TenantId(Uuid::from_u128(1)),
+        client_id: "hatid-cli".to_owned(),
+        user_id: UserId(Uuid::from_u128(2)),
+        redirect_uri: "http://127.0.0.1/callback".to_owned(),
+        scope: "openid".to_owned(),
+        nonce: Some("nonce-secret-debug".to_owned()),
+        code_challenge: Some("challenge-secret-debug".to_owned()),
+        auth_time: long_lived(),
+        expires_at: long_lived(),
+        used_at: None,
+        session_public_id: Some(session),
+    };
+    let shown = format!("{code:?}");
+    assert!(
+        shown.contains("hatid-cli"),
+        "the client stays visible: {shown}"
+    );
+    assert!(shown.contains("openid"), "the scope stays visible: {shown}");
+    assert!(
+        shown.contains("session_public_id: \"Some([redacted])\""),
+        "the session is shown only as present: {shown}"
+    );
+    assert!(
+        shown.contains("nonce: \"Some([redacted])\"")
+            && shown.contains("code_challenge: \"Some([redacted])\""),
+        "the nonce and challenge are shown only as present: {shown}"
+    );
+    for secret in [
+        session.to_string(),
+        "nonce-secret-debug".to_owned(),
+        "challenge-secret-debug".to_owned(),
+        hash_secret("code-secret-debug").as_str().to_owned(),
+    ] {
+        assert!(
+            !shown.contains(&secret),
+            "debug output leaks {secret}: {shown}"
+        );
+    }
+    let absent = AuthCodeRow {
+        nonce: None,
+        code_challenge: None,
+        session_public_id: None,
+        ..code
+    };
+    let shown = format!("{absent:?}");
+    assert!(
+        shown.contains("session_public_id: \"None\"") && shown.contains("nonce: \"None\""),
+        "absent values are shown as absent: {shown}"
+    );
+}
+
+/// A stored refresh token's debug output never shows its family ID or session ID.
+#[test]
+fn refresh_token_row_debug_redacts_family_and_session() {
+    let session = Uuid::from_u128(0x5e55_1011_0000_0000_0000_0000_0000_0043);
+    let token = RefreshTokenRow {
+        token_hash: hash_secret("refresh-secret-debug"),
+        tenant_id: TenantId(Uuid::from_u128(1)),
+        client_id: "hatid-cli".to_owned(),
+        user_id: UserId(Uuid::from_u128(2)),
+        family_id: "family-secret-debug".to_owned(),
+        scope: "openid offline_access".to_owned(),
+        auth_time: long_lived(),
+        expires_at: long_lived(),
+        revoked_at: None,
+        session_public_id: Some(session),
+    };
+    let shown = format!("{token:?}");
+    assert!(
+        shown.contains("hatid-cli"),
+        "the client stays visible: {shown}"
+    );
+    assert!(
+        shown.contains("family_id: \"[redacted]\""),
+        "the family is redacted: {shown}"
+    );
+    assert!(
+        shown.contains("session_public_id: \"Some([redacted])\""),
+        "the session is shown only as present: {shown}"
+    );
+    for secret in [
+        session.to_string(),
+        "family-secret-debug".to_owned(),
+        hash_secret("refresh-secret-debug").as_str().to_owned(),
+    ] {
+        assert!(
+            !shown.contains(&secret),
+            "debug output leaks {secret}: {shown}"
+        );
+    }
+}
+
 /// Whether a live tombstone revokes `jti` of `user` at `client_id` when read at `at`.
 async fn revoked_at(
     store: &DynStore,

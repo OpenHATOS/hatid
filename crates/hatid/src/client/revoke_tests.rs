@@ -128,8 +128,7 @@ fn serve(
     let reply = handler(&route, &body);
     let location = reply
         .location
-        .map(|location| format!("Location: {location}\r\n"))
-        .unwrap_or_default();
+        .map_or_else(String::new, |location| format!("Location: {location}\r\n"));
     let _ = write!(
         stream,
         "HTTP/1.1 {}\r\nContent-Type: application/json\r\n{location}Content-Length: {}\r\nConnection: close\r\n\r\n{}",

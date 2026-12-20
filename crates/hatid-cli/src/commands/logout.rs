@@ -18,7 +18,8 @@ use crate::{Context, Failure};
 #[derive(Serialize)]
 struct SignedOut<'a> {
     profile: &'a str,
-    signed_out: bool,
+    #[serde(rename = "signed_out")]
+    signed: bool,
     remote_revocation: Remote,
 }
 
@@ -27,7 +28,7 @@ pub async fn run(ctx: &Context) -> Result<(), Failure> {
     if ctx.json {
         print_json(&SignedOut {
             profile: &ctx.profile,
-            signed_out: true,
+            signed: true,
             remote_revocation: remote,
         })
     } else {
@@ -810,7 +811,7 @@ mod tests {
             .expect("nothing to sign out of");
 
         assert_eq!(remote, Remote::NotApplicable);
-        assert!(idp.log().is_empty());
+        assert_eq!(idp.log(), Vec::<(String, String)>::new());
     }
 
     /// Only the profile being signed out is revoked. Another profile's sign-in is neither revoked nor
