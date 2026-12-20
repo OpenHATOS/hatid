@@ -689,7 +689,7 @@ mod tests {
     use crate::AppState;
     use crate::session::SessionUser;
     use crate::store::{
-        NewUser, RefreshTokenRow, SecretHash, SessionEnd, SessionRevocation, SessionRow,
+        ClientRow, NewUser, RefreshTokenRow, SecretHash, SessionEnd, SessionRevocation, SessionRow,
         hash_secret, now,
     };
 
@@ -723,7 +723,90 @@ mod tests {
             .count()
     }
 
+    /// Links the stored refresh token `token_hash` to the session `public_id` on the test database in `dir`. The
+    /// store ignores a caller's link on write, so the link is set the way a redemption would have stored it.
+    async fn link_refresh_token(dir: &std::path::Path, token_hash: &SecretHash, public_id: Uuid) {
+        let mut conn = sqlx::SqliteConnection::connect(&format!(
+            "sqlite://{}/hatid.db?mode=rw",
+            dir.display()
+        ))
+        .await
+        .expect("open the test database");
+        sqlx::query("UPDATE refresh_tokens SET session_public_id = ? WHERE token_hash = ?")
+            .bind(public_id.to_string())
+            .bind(token_hash.as_str())
+            .execute(&mut conn)
+            .await
+            .expect("link the refresh token");
+    }
+
+    /// The `revoked_at` of the session row `session_hash` on the test database in `dir`, read without the store.
+    async fn raw_session_revoked_at(
+        dir: &std::path::Path,
+        session_hash: &SecretHash,
+    ) -> Option<String> {
+        let mut conn = sqlx::SqliteConnection::connect(&format!(
+            "sqlite://{}/hatid.db?mode=ro",
+            dir.display()
+        ))
+        .await
+        .expect("open the test database");
+        let revoked: Option<String> =
+            sqlx::query_scalar("SELECT revoked_at FROM sessions WHERE id_hash = ?")
+                .bind(session_hash.as_str())
+                .fetch_one(&mut conn)
+                .await
+                .expect("read the session row");
+        revoked
+    }
+
+    /// The relying party the stale logout names. The built-in CLI client has no post-logout URI, so a stale logout
+    /// to it would show the signed-out page whether or not the redirect was refused.
+    const LOGOUT_CLIENT: &str = "logout-rp";
+    const LOGOUT_REGISTERED: &str = "http://127.0.0.1/signed-out";
+
+    /// Registers [`LOGOUT_CLIENT`] with the one exact post-logout URI [`LOGOUT_REGISTERED`], and checks the stored list.
+    async fn register_logout_client(state: &AppState, tenant: &TenantId) {
+        state
+            .store
+            .upsert_client(
+                tenant,
+                ClientRow {
+                    id: LOGOUT_CLIENT.to_owned(),
+                    name: LOGOUT_CLIENT.to_owned(),
+                    client_type: "public".to_owned(),
+                    secret_hash: None,
+                    redirect_uris_json: serde_json::json!(["http://127.0.0.1/callback"])
+                        .to_string(),
+                    grant_types_json: serde_json::json!(["authorization_code", "refresh_token"])
+                        .to_string(),
+                    scopes_json: serde_json::json!(["openid", "offline_access"]).to_string(),
+                    skip_consent: true,
+                    post_logout_redirect_uris_json: serde_json::json!([LOGOUT_REGISTERED])
+                        .to_string(),
+                },
+            )
+            .await
+            .expect("register the relying party");
+        let registered = state
+            .store
+            .get_client(tenant, LOGOUT_CLIENT)
+            .await
+            .expect("read the relying party")
+            .expect("the relying party is registered");
+        assert_eq!(
+            serde_json::from_str::<Vec<String>>(&registered.post_logout_redirect_uris_json)
+                .expect("a JSON list of post-logout URIs"),
+            [LOGOUT_REGISTERED],
+            "the precondition: the registered post-logout URI is the stale target"
+        );
+    }
+
     #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one sequential walk: set up the live grant, expire the session, then check each row"
+    )]
     async fn a_stale_logout_of_a_session_expired_with_a_live_linked_grant_changes_nothing() {
         let (state, dir) = crate::test_state().await;
         let tenant = state.tenant.id.clone();
@@ -740,6 +823,7 @@ mod tests {
             )
             .await
             .expect("a user");
+        register_logout_client(&state, &tenant).await;
         // The browser's session is live, and a refresh token is linked to it.
         let session_hash = hash_secret("session-linked-raw");
         state
@@ -768,17 +852,29 @@ mod tests {
             .create_refresh_token(RefreshTokenRow {
                 token_hash: refresh_hash.clone(),
                 tenant_id: tenant.clone(),
-                client_id: "hatid-cli".to_owned(),
+                client_id: LOGOUT_CLIENT.to_owned(),
                 user_id: user.id.clone(),
                 family_id: "family-linked".to_owned(),
                 scope: "openid offline_access".to_owned(),
                 auth_time: now() - Duration::hours(1),
                 expires_at: now() + Duration::days(1),
                 revoked_at: None,
-                session_public_id: Some(public_id),
+                session_public_id: None,
             })
             .await
-            .expect("a linked refresh token");
+            .expect("a refresh token");
+        link_refresh_token(dir.path(), &refresh_hash, public_id).await;
+        let linked = state
+            .store
+            .peek_refresh_token(&tenant, &refresh_hash)
+            .await
+            .expect("read the refresh token")
+            .expect("the refresh token is stored");
+        assert_eq!(
+            linked.session_public_id,
+            Some(public_id),
+            "the precondition: the grant is linked to the live session"
+        );
         let browser = SessionUser {
             user_id: user.id.clone(),
             username: "alice".to_owned(),
@@ -789,8 +885,8 @@ mod tests {
         expire_session_row(dir.path(), &session_hash).await;
         let audit_before = revoke_audit_count(&state, &tenant).await;
         let target = Some(Target {
-            client: "hatid-cli".to_owned(),
-            uri: "http://127.0.0.1/callback".to_owned(),
+            client: LOGOUT_CLIENT.to_owned(),
+            uri: LOGOUT_REGISTERED.to_owned(),
             state: Some("s".to_owned()),
         });
 
@@ -813,6 +909,16 @@ mod tests {
             .expect("read the refresh token")
             .expect("the linked refresh token is still stored");
         assert_eq!(refresh.revoked_at, None, "the linked grant stays live");
+        assert_eq!(
+            refresh.session_public_id,
+            Some(public_id),
+            "the grant stays linked to its session"
+        );
+        assert_eq!(
+            raw_session_revoked_at(dir.path(), &session_hash).await,
+            None,
+            "the expired session is not revoked by the stale logout"
+        );
         assert_eq!(
             revoke_audit_count(&state, &tenant).await,
             audit_before,
