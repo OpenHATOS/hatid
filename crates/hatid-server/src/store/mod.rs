@@ -621,6 +621,10 @@ pub trait Store: Send + Sync {
 
     /// Applies `patch` to the user's details, and appends `audit` if anything changed, in one transaction.
     /// Nothing is written for a refused patch. A verified address needs an address.
+    #[expect(
+        unused_variables,
+        reason = "the PostgreSQL store implements this; the trait default only panics"
+    )]
     async fn update_user_audited(
         &self,
         tenant: &TenantId,
@@ -635,6 +639,10 @@ pub trait Store: Send + Sync {
     /// unspent enrollment and reset links are spent or revoked; user-bound ceremonies are deleted; the
     /// access generation is bumped. Passkeys and group memberships are kept. Enabling restores sign-in,
     /// but restores no ended credential. Disabling the last usable administrator is refused.
+    #[expect(
+        unused_variables,
+        reason = "the PostgreSQL store implements this; the trait default only panics"
+    )]
     async fn set_user_enabled_audited(
         &self,
         tenant: &TenantId,
@@ -648,6 +656,10 @@ pub trait Store: Send + Sync {
     /// authorization codes, refresh tokens, external identities, enrollment and reset links, user-bound
     /// ceremonies, and group memberships. The principal row stays as a tombstone so that audit events
     /// naming the user keep their actor. Deleting the last usable administrator is refused.
+    #[expect(
+        unused_variables,
+        reason = "the PostgreSQL store implements this; the trait default only panics"
+    )]
     async fn delete_user_audited(
         &self,
         tenant: &TenantId,
@@ -659,6 +671,10 @@ pub trait Store: Send + Sync {
 
     /// Creates a group with `id` and `name`, with `audit`, in one transaction. A name already in use is
     /// [`GroupWrite::NameTaken`]; the reserved administrators group name is [`GroupWrite::Reserved`].
+    #[expect(
+        unused_variables,
+        reason = "the PostgreSQL store implements this; the trait default only panics"
+    )]
     async fn create_group_audited(
         &self,
         tenant: &TenantId,
@@ -670,6 +686,10 @@ pub trait Store: Send + Sync {
     }
     /// Renames a group, with `audit`, in one transaction. The built-in administrators group can be neither
     /// renamed nor renamed to.
+    #[expect(
+        unused_variables,
+        reason = "the PostgreSQL store implements this; the trait default only panics"
+    )]
     async fn rename_group_audited(
         &self,
         tenant: &TenantId,
@@ -680,6 +700,10 @@ pub trait Store: Send + Sync {
         unimplemented!("issue #15: lifecycle store operation")
     }
     /// Deletes a group and its memberships, with `audit`, in one transaction. The users are kept.
+    #[expect(
+        unused_variables,
+        reason = "the PostgreSQL store implements this; the trait default only panics"
+    )]
     async fn delete_group_audited(
         &self,
         tenant: &TenantId,
@@ -689,6 +713,10 @@ pub trait Store: Send + Sync {
         unimplemented!("issue #15: lifecycle store operation")
     }
     /// Returns the group with this ID in this tenant.
+    #[expect(
+        unused_variables,
+        reason = "the PostgreSQL store implements this; the trait default only panics"
+    )]
     async fn get_group(
         &self,
         tenant: &TenantId,
@@ -697,10 +725,18 @@ pub trait Store: Send + Sync {
         unimplemented!("issue #15: lifecycle store operation")
     }
     /// Lists the tenant's groups, ordered by name.
+    #[expect(
+        unused_variables,
+        reason = "the PostgreSQL store implements this; the trait default only panics"
+    )]
     async fn list_groups(&self, tenant: &TenantId) -> Result<Vec<GroupRow>, StoreError> {
         unimplemented!("issue #15: lifecycle store operation")
     }
     /// Lists the members of a group, ordered by username. An unknown group has no members.
+    #[expect(
+        unused_variables,
+        reason = "the PostgreSQL store implements this; the trait default only panics"
+    )]
     async fn group_members(
         &self,
         tenant: &TenantId,
@@ -711,6 +747,10 @@ pub trait Store: Send + Sync {
     /// Adds the user to the group, or removes the user from it, with `audit`, in one transaction. Adding a
     /// member twice or removing a non-member changes nothing and writes no event. Removing the last usable
     /// administrator from the administrators group is refused.
+    #[expect(
+        unused_variables,
+        reason = "the PostgreSQL store implements this; the trait default only panics"
+    )]
     async fn set_membership_audited(
         &self,
         tenant: &TenantId,

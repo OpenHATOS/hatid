@@ -4,7 +4,7 @@
 use std::str::FromStr;
 
 use async_trait::async_trait;
-use hatid::{GroupId, TenantId, UserId};
+use hatid::{ADMINS_GROUP, GroupId, TenantId, UserId};
 use sqlx::sqlite::{
     SqliteConnectOptions, SqliteConnection, SqlitePool, SqlitePoolOptions, SqliteRow,
 };
@@ -18,9 +18,10 @@ use uuid::Uuid;
 use super::sqlite_file;
 use super::{
     AuditEvent, AuditRow, AuthCodeRow, BootstrapCompletion, CREDENTIAL_REGISTERED, CeremonyRow,
-    ClientCheck, ClientPatch, ClientRow, CodeBinding, NewUser, PasskeyRow, RefreshTokenRow,
-    SecretHash, SessionRow, SigningKeyRow, Store, StoreError, TenantRow, USERNAME_TAKEN, UserRow,
-    VerifiedPasskey, continues, continues_code, new_user_row, now, unique_violation,
+    ClientCheck, ClientPatch, ClientRow, CodeBinding, GroupRow, NewUser, PasskeyRow,
+    RefreshTokenRow, SecretHash, SessionRow, SigningKeyRow, Store, StoreError, TenantRow,
+    USERNAME_TAKEN, UserRow, VerifiedPasskey, continues, continues_code, new_user_row, now,
+    unique_violation,
 };
 use super::{
     CLIENT_CHANGED, CLIENT_TAKEN, PUBLIC_CLIENT_HAS_NO_SECRET, admits_client, admits_code_issue,
@@ -496,6 +497,11 @@ async fn revoke_replayed_family_tx(
     if owner != client_id || rotated.is_none() || family.is_empty() || expires_at <= at {
         return Ok(false);
     }
+    // A disabled user's families were ended by the disable, so a replay for that user revokes nothing
+    // and writes no event.
+    if enabled_tx(tx, tenant, &user).await? != Some(true) {
+        return Ok(false);
+    }
     let at_text = encode_ts(at);
     let revoked = sqlx::query(
         "UPDATE refresh_tokens SET revoked_at = ?1 WHERE tenant_id = ?2 AND client_id = ?3 \
@@ -592,14 +598,10 @@ async fn issue_enrollment_locked(
     audit: &AuditEvent,
 ) -> Result<super::EnrollmentIssue, StoreError> {
     let user_text = user.0.to_string();
-    let known: bool =
-        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM users WHERE tenant_id = ?1 AND id = ?2)")
-            .bind(tenant)
-            .bind(&user_text)
-            .fetch_one(&mut *conn)
-            .await?;
-    if !known {
-        return Ok(super::EnrollmentIssue::NoSuchUser);
+    match enabled_tx(conn, tenant, &user_text).await? {
+        None => return Ok(super::EnrollmentIssue::NoSuchUser),
+        Some(false) => return Ok(super::EnrollmentIssue::Disabled),
+        Some(true) => {}
     }
     let enrolled: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM passkeys WHERE tenant_id = ?1 AND user_id = ?2)",
@@ -637,6 +639,10 @@ async fn complete_enrollment_locked(
     completion: &super::EnrollmentCompletion,
 ) -> Result<Option<UserRow>, StoreError> {
     let user_text = completion.passkey.user_id.0.to_string();
+    // A disabled user's link is not spent, so it stays unused and the disable's revocation governs it.
+    if enabled_tx(conn, tenant, &user_text).await? != Some(true) {
+        return Ok(None);
+    }
     let enrolled: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM passkeys WHERE tenant_id = ?1 AND user_id = ?2)",
     )
@@ -678,7 +684,8 @@ async fn complete_enrollment_locked(
 }
 
 /// Whether `id_hash` is a session of `user` in the tenant, unexpired at `at`, and, when `max_age` is
-/// given, begun no more than `max_age` before `at`. Called only under the user's write lock.
+/// given, begun no more than `max_age` before `at`. The user must be enabled, so a session row left by a
+/// racing request is still refused for a disabled account. Called only under the user's write lock.
 async fn session_valid_tx(
     conn: &mut SqliteConnection,
     tenant: &str,
@@ -688,7 +695,9 @@ async fn session_valid_tx(
     max_age: Option<time::Duration>,
 ) -> Result<bool, StoreError> {
     let row = sqlx::query(
-        "SELECT user_id, created_at, expires_at FROM sessions WHERE tenant_id = ?1 AND id_hash = ?2",
+        "SELECT s.user_id, s.created_at, s.expires_at, u.enabled FROM sessions s \
+         JOIN users u ON u.tenant_id = s.tenant_id AND u.id = s.user_id \
+         WHERE s.tenant_id = ?1 AND s.id_hash = ?2",
     )
     .bind(tenant)
     .bind(id_hash.as_str())
@@ -698,10 +707,11 @@ async fn session_valid_tx(
         return Ok(false);
     };
     let owner: String = row.try_get("user_id")?;
+    let enabled: bool = row.try_get("enabled")?;
     let begun = col_ts(&row, "created_at")?;
     let expires = col_ts(&row, "expires_at")?;
     let fresh = max_age.is_none_or(|age| at - begun <= age);
-    Ok(owner == user && expires > at && begun <= at && fresh)
+    Ok(enabled && owner == user && expires > at && begun <= at && fresh)
 }
 
 /// Writes an authorization code row inside a transaction.
@@ -739,14 +749,10 @@ async fn issue_reset_locked(
     audit: &AuditEvent,
 ) -> Result<super::ResetIssue, StoreError> {
     let user_text = user.0.to_string();
-    let known: bool =
-        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM users WHERE tenant_id = ?1 AND id = ?2)")
-            .bind(tenant)
-            .bind(&user_text)
-            .fetch_one(&mut *conn)
-            .await?;
-    if !known {
-        return Ok(super::ResetIssue::NoSuchUser);
+    match enabled_tx(conn, tenant, &user_text).await? {
+        None => return Ok(super::ResetIssue::NoSuchUser),
+        Some(false) => return Ok(super::ResetIssue::Disabled),
+        Some(true) => {}
     }
     let enrolled: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM passkeys WHERE tenant_id = ?1 AND user_id = ?2)",
@@ -783,6 +789,9 @@ async fn complete_reset_locked(
     completion: &super::ResetCompletion,
 ) -> Result<Option<super::ResetOutcome>, StoreError> {
     let user_text = completion.passkey.user_id.0.to_string();
+    if enabled_tx(conn, tenant, &user_text).await? != Some(true) {
+        return Ok(None);
+    }
     let enrolled: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM passkeys WHERE tenant_id = ?1 AND user_id = ?2)",
     )
@@ -944,6 +953,188 @@ async fn remove_passkey_recent_locked(
     Ok(super::PasskeyRemoval::Removed)
 }
 
+/// Reads the user row inside the caller's write transaction.
+async fn user_row_tx(
+    conn: &mut SqliteConnection,
+    tenant: &str,
+    user: &str,
+) -> Result<Option<UserRow>, StoreError> {
+    let row = sqlx::query(
+        "SELECT id, tenant_id, username, email, email_verified, display_name, created_at, enabled, \
+         access_generation FROM users WHERE tenant_id = ?1 AND id = ?2",
+    )
+    .bind(tenant)
+    .bind(user)
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(row.as_ref().map(user_from_row).transpose()?)
+}
+
+/// Whether the user exists in the tenant and is enabled: `None` when there is no such user. Read under
+/// the caller's write lock, so the answer holds until that transaction ends.
+async fn enabled_tx(
+    conn: &mut SqliteConnection,
+    tenant: &str,
+    user: &str,
+) -> Result<Option<bool>, StoreError> {
+    let enabled: Option<bool> =
+        sqlx::query_scalar("SELECT enabled FROM users WHERE tenant_id = ?1 AND id = ?2")
+            .bind(tenant)
+            .bind(user)
+            .fetch_optional(&mut *conn)
+            .await?;
+    Ok(enabled)
+}
+
+/// Whether the user is a usable administrator: a member of the built-in group, enabled, and holding at
+/// least one passkey. An enabled administrator with no passkey cannot sign in, so it does not count.
+async fn is_usable_admin_tx(
+    conn: &mut SqliteConnection,
+    tenant: &str,
+    user: &str,
+) -> Result<bool, StoreError> {
+    let usable: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM group_members gm JOIN groups g ON g.id = gm.group_id \
+         JOIN users u ON u.tenant_id = gm.tenant_id AND u.id = gm.principal_id \
+         WHERE g.tenant_id = ?1 AND g.name = ?2 AND u.id = ?3 AND u.enabled = 1 \
+         AND EXISTS (SELECT 1 FROM passkeys p WHERE p.tenant_id = u.tenant_id AND p.user_id = u.id))",
+    )
+    .bind(tenant)
+    .bind(ADMINS_GROUP)
+    .bind(user)
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(usable)
+}
+
+/// Counts the tenant's usable administrators (see [`is_usable_admin_tx`]).
+async fn usable_admin_count_tx(
+    conn: &mut SqliteConnection,
+    tenant: &str,
+) -> Result<i64, StoreError> {
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM group_members gm JOIN groups g ON g.id = gm.group_id \
+         JOIN users u ON u.tenant_id = gm.tenant_id AND u.id = gm.principal_id \
+         WHERE g.tenant_id = ?1 AND g.name = ?2 AND u.enabled = 1 \
+         AND EXISTS (SELECT 1 FROM passkeys p WHERE p.tenant_id = u.tenant_id AND p.user_id = u.id)",
+    )
+    .bind(tenant)
+    .bind(ADMINS_GROUP)
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(count)
+}
+
+/// Whether taking `user` out of the usable administrators (by removal, disable or delete) would leave
+/// the tenant with none. Only a usable administrator can be the last one.
+async fn last_usable_admin_tx(
+    conn: &mut SqliteConnection,
+    tenant: &str,
+    user: &str,
+) -> Result<bool, StoreError> {
+    Ok(is_usable_admin_tx(&mut *conn, tenant, user).await?
+        && usable_admin_count_tx(&mut *conn, tenant).await? <= 1)
+}
+
+/// Ends every live credential of the user, for a disable: sessions are deleted, unused authorization
+/// codes are spent, live refresh tokens are revoked, unspent enrollment and reset links are revoked, and
+/// user-bound ceremonies are deleted. Passkeys, group memberships and external identities are kept.
+async fn end_live_state_tx(
+    conn: &mut SqliteConnection,
+    tenant: &str,
+    user: &str,
+    at: &str,
+) -> Result<(), StoreError> {
+    sqlx::query("DELETE FROM sessions WHERE tenant_id = ?1 AND user_id = ?2")
+        .bind(tenant)
+        .bind(user)
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query(
+        "UPDATE auth_codes SET used_at = ?3 WHERE tenant_id = ?1 AND user_id = ?2 AND used_at IS NULL",
+    )
+    .bind(tenant)
+    .bind(user)
+    .bind(at)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "UPDATE refresh_tokens SET revoked_at = ?3 WHERE tenant_id = ?1 AND user_id = ?2 \
+         AND revoked_at IS NULL",
+    )
+    .bind(tenant)
+    .bind(user)
+    .bind(at)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "UPDATE enrollment_tokens SET revoked_at = ?3 WHERE tenant_id = ?1 AND user_id = ?2 \
+         AND used_at IS NULL AND revoked_at IS NULL",
+    )
+    .bind(tenant)
+    .bind(user)
+    .bind(at)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query("DELETE FROM webauthn_ceremonies WHERE tenant_id = ?1 AND user_id = ?2")
+        .bind(tenant)
+        .bind(user)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+/// Deletes every row that depends on the user, then the user row, for a delete. The principal row is
+/// kept as a tombstone, so audit events that name the user keep their actor.
+async fn delete_user_rows_tx(
+    conn: &mut SqliteConnection,
+    tenant: &str,
+    user: &str,
+) -> Result<(), StoreError> {
+    for statement in [
+        "DELETE FROM group_members WHERE tenant_id = ?1 AND principal_id = ?2",
+        "DELETE FROM passkeys WHERE tenant_id = ?1 AND user_id = ?2",
+        "DELETE FROM sessions WHERE tenant_id = ?1 AND user_id = ?2",
+        "DELETE FROM auth_codes WHERE tenant_id = ?1 AND user_id = ?2",
+        "DELETE FROM refresh_tokens WHERE tenant_id = ?1 AND user_id = ?2",
+        "DELETE FROM external_identities WHERE tenant_id = ?1 AND user_id = ?2",
+        "DELETE FROM enrollment_tokens WHERE tenant_id = ?1 AND user_id = ?2",
+        "DELETE FROM webauthn_ceremonies WHERE tenant_id = ?1 AND user_id = ?2",
+        "DELETE FROM users WHERE tenant_id = ?1 AND id = ?2",
+    ] {
+        sqlx::query(statement)
+            .bind(tenant)
+            .bind(user)
+            .execute(&mut *conn)
+            .await?;
+    }
+    Ok(())
+}
+
+/// Reads one group of the tenant inside the caller's write transaction.
+async fn group_row_tx(
+    conn: &mut SqliteConnection,
+    tenant: &str,
+    group: &str,
+) -> Result<Option<GroupRow>, StoreError> {
+    let row =
+        sqlx::query("SELECT id, tenant_id, name FROM groups WHERE tenant_id = ?1 AND id = ?2")
+            .bind(tenant)
+            .bind(group)
+            .fetch_optional(&mut *conn)
+            .await?;
+    Ok(row.as_ref().map(group_from_row).transpose()?)
+}
+
+/// Reads a group row.
+fn group_from_row(row: &SqliteRow) -> Result<GroupRow, sqlx::Error> {
+    Ok(GroupRow {
+        id: GroupId(col_uuid(row, "id")?),
+        tenant_id: TenantId(col_uuid(row, "tenant_id")?),
+        name: row.try_get("name")?,
+    })
+}
+
 #[async_trait]
 impl Store for SqliteStore {
     async fn default_tenant(&self) -> Result<Option<TenantRow>, StoreError> {
@@ -1080,7 +1271,7 @@ impl Store for SqliteStore {
              u.created_at, u.enabled, u.access_generation, e.expires_at FROM enrollment_tokens e \
              JOIN users u ON u.tenant_id = e.tenant_id AND u.id = e.user_id \
              WHERE e.tenant_id = ?1 AND e.token_hash = ?2 AND e.purpose = 'enroll' \
-             AND e.used_at IS NULL AND e.revoked_at IS NULL \
+             AND e.used_at IS NULL AND e.revoked_at IS NULL AND u.enabled = 1 \
              AND NOT EXISTS (SELECT 1 FROM passkeys p \
                  WHERE p.tenant_id = u.tenant_id AND p.user_id = u.id)",
         )
@@ -1145,7 +1336,7 @@ impl Store for SqliteStore {
              u.created_at, u.enabled, u.access_generation, e.expires_at FROM enrollment_tokens e \
              JOIN users u ON u.tenant_id = e.tenant_id AND u.id = e.user_id \
              WHERE e.tenant_id = ?1 AND e.token_hash = ?2 AND e.purpose = 'reset' \
-             AND e.used_at IS NULL AND e.revoked_at IS NULL \
+             AND e.used_at IS NULL AND e.revoked_at IS NULL AND u.enabled = 1 \
              AND EXISTS (SELECT 1 FROM passkeys p \
                  WHERE p.tenant_id = u.tenant_id AND p.user_id = u.id)",
         )
@@ -1228,6 +1419,10 @@ impl Store for SqliteStore {
         let user = session.user_id.0.to_string();
         let row = verified.id.to_string();
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        // A disabled account signs in with no passkey, whatever the passkey's state.
+        if enabled_tx(&mut tx, &tenant, &user).await? != Some(true) {
+            return Ok(false);
+        }
         // The row must still be this user's and must still hold the exact state the assertion was
         // verified against. A replaced row has a new ID; an overlapping sign-in changed the state.
         let current: Option<String> = sqlx::query_scalar(
@@ -1274,6 +1469,9 @@ impl Store for SqliteStore {
         let tenant = session.tenant_id.0.to_string();
         let user = session.user_id.0.to_string();
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if enabled_tx(&mut tx, &tenant, &user).await? != Some(true) {
+            return Ok(false);
+        }
         // Only the row identity is checked. The passkey's state and last use are never written here.
         let owned: Option<String> = sqlx::query_scalar(
             "SELECT id FROM passkeys WHERE tenant_id = ?1 AND id = ?2 AND user_id = ?3",
@@ -1324,6 +1522,377 @@ impl Store for SqliteStore {
         insert_auth_code_tx(&mut tx, &code).await?;
         tx.commit().await?;
         Ok(true)
+    }
+
+    async fn update_user_audited(
+        &self,
+        tenant: &TenantId,
+        user: &UserId,
+        patch: super::UserPatch,
+        audit: AuditEvent,
+    ) -> Result<super::UserWrite, StoreError> {
+        let tenant_text = tenant.0.to_string();
+        let user_text = user.0.to_string();
+        // BEGIN IMMEDIATE takes the write lock before the row is read; nothing is written unless the patch
+        // changes it and the transaction commits.
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let Some(current) = user_row_tx(&mut tx, &tenant_text, &user_text).await? else {
+            return Ok(super::UserWrite::NoSuchUser);
+        };
+        let super::UserPatch {
+            username,
+            display_name,
+            email,
+            email_verified,
+        } = patch;
+        let address_changed = email
+            .as_ref()
+            .is_some_and(|address| *address != current.email);
+        let mut next = current.clone();
+        if let Some(name) = username {
+            next.username = name;
+        }
+        if let Some(name) = display_name {
+            next.display_name = name;
+        }
+        if let Some(address) = email {
+            next.email = address;
+        }
+        // Verification needs an address. Clearing the address clears verification. A new address starts
+        // unverified unless the patch says otherwise.
+        if next.email.is_none() {
+            if email_verified == Some(true) {
+                return Ok(super::UserWrite::VerifiedWithoutEmail);
+            }
+            next.email_verified = false;
+        } else {
+            next.email_verified =
+                email_verified.unwrap_or(current.email_verified && !address_changed);
+        }
+        if next == current {
+            return Ok(super::UserWrite::Updated(current));
+        }
+        if next.username != current.username {
+            let taken: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM users WHERE tenant_id = ?1 AND username = ?2 AND id <> ?3)",
+            )
+            .bind(&tenant_text)
+            .bind(&next.username)
+            .bind(&user_text)
+            .fetch_one(&mut *tx)
+            .await?;
+            if taken {
+                return Ok(super::UserWrite::UsernameTaken);
+            }
+        }
+        sqlx::query(
+            "UPDATE users SET username = ?3, email = ?4, email_verified = ?5, display_name = ?6 \
+             WHERE tenant_id = ?1 AND id = ?2",
+        )
+        .bind(&tenant_text)
+        .bind(&user_text)
+        .bind(&next.username)
+        .bind(next.email.as_deref())
+        .bind(next.email_verified)
+        .bind(next.display_name.as_deref())
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| unique_violation(err, USERNAME_TAKEN))?;
+        audit_tx(&mut tx, &tenant_text, &audit, &encode_ts(now())).await?;
+        tx.commit().await?;
+        Ok(super::UserWrite::Updated(next))
+    }
+
+    async fn set_user_enabled_audited(
+        &self,
+        tenant: &TenantId,
+        user: &UserId,
+        enabled: bool,
+        audit: AuditEvent,
+    ) -> Result<super::UserState, StoreError> {
+        let tenant_text = tenant.0.to_string();
+        let user_text = user.0.to_string();
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let Some(current) = user_row_tx(&mut tx, &tenant_text, &user_text).await? else {
+            return Ok(super::UserState::NoSuchUser);
+        };
+        if current.enabled == enabled {
+            return Ok(super::UserState::Unchanged(current));
+        }
+        if !enabled && last_usable_admin_tx(&mut tx, &tenant_text, &user_text).await? {
+            return Ok(super::UserState::LastAdministrator);
+        }
+        // Read after the lock, so the stamps reflect any wait.
+        let at = encode_ts(now());
+        if enabled {
+            sqlx::query("UPDATE users SET enabled = 1 WHERE tenant_id = ?1 AND id = ?2")
+                .bind(&tenant_text)
+                .bind(&user_text)
+                .execute(&mut *tx)
+                .await?;
+        } else {
+            end_live_state_tx(&mut tx, &tenant_text, &user_text, &at).await?;
+            // The generation moves on, so an access token issued before this disable stays refused
+            // after a re-enable.
+            sqlx::query(
+                "UPDATE users SET enabled = 0, access_generation = access_generation + 1 \
+                 WHERE tenant_id = ?1 AND id = ?2",
+            )
+            .bind(&tenant_text)
+            .bind(&user_text)
+            .execute(&mut *tx)
+            .await?;
+        }
+        audit_tx(&mut tx, &tenant_text, &audit, &at).await?;
+        let row = user_row_tx(&mut tx, &tenant_text, &user_text)
+            .await?
+            .ok_or(StoreError::NotFound)?;
+        tx.commit().await?;
+        Ok(super::UserState::Changed(row))
+    }
+
+    async fn delete_user_audited(
+        &self,
+        tenant: &TenantId,
+        user: &UserId,
+        audit: AuditEvent,
+    ) -> Result<super::UserDelete, StoreError> {
+        let tenant_text = tenant.0.to_string();
+        let user_text = user.0.to_string();
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if enabled_tx(&mut tx, &tenant_text, &user_text)
+            .await?
+            .is_none()
+        {
+            return Ok(super::UserDelete::NoSuchUser);
+        }
+        if last_usable_admin_tx(&mut tx, &tenant_text, &user_text).await? {
+            return Ok(super::UserDelete::LastAdministrator);
+        }
+        delete_user_rows_tx(&mut tx, &tenant_text, &user_text).await?;
+        audit_tx(&mut tx, &tenant_text, &audit, &encode_ts(now())).await?;
+        tx.commit().await?;
+        Ok(super::UserDelete::Deleted)
+    }
+
+    async fn create_group_audited(
+        &self,
+        tenant: &TenantId,
+        id: GroupId,
+        name: &str,
+        audit: AuditEvent,
+    ) -> Result<super::GroupWrite, StoreError> {
+        if name == ADMINS_GROUP {
+            return Ok(super::GroupWrite::Reserved);
+        }
+        let tenant_text = tenant.0.to_string();
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let taken: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM groups WHERE tenant_id = ?1 AND name = ?2)",
+        )
+        .bind(&tenant_text)
+        .bind(name)
+        .fetch_one(&mut *tx)
+        .await?;
+        if taken {
+            return Ok(super::GroupWrite::NameTaken);
+        }
+        sqlx::query("INSERT INTO groups (id, tenant_id, name) VALUES (?1, ?2, ?3)")
+            .bind(id.0.to_string())
+            .bind(&tenant_text)
+            .bind(name)
+            .execute(&mut *tx)
+            .await?;
+        audit_tx(&mut tx, &tenant_text, &audit, &encode_ts(now())).await?;
+        tx.commit().await?;
+        Ok(super::GroupWrite::Done(GroupRow {
+            id,
+            tenant_id: tenant.clone(),
+            name: name.to_owned(),
+        }))
+    }
+
+    async fn rename_group_audited(
+        &self,
+        tenant: &TenantId,
+        group: &GroupId,
+        name: &str,
+        audit: AuditEvent,
+    ) -> Result<super::GroupWrite, StoreError> {
+        let tenant_text = tenant.0.to_string();
+        let group_text = group.0.to_string();
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let Some(current) = group_row_tx(&mut tx, &tenant_text, &group_text).await? else {
+            return Ok(super::GroupWrite::NoSuchGroup);
+        };
+        if current.name == ADMINS_GROUP || name == ADMINS_GROUP {
+            return Ok(super::GroupWrite::Reserved);
+        }
+        if current.name == name {
+            return Ok(super::GroupWrite::Done(current));
+        }
+        let taken: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM groups WHERE tenant_id = ?1 AND name = ?2 AND id <> ?3)",
+        )
+        .bind(&tenant_text)
+        .bind(name)
+        .bind(&group_text)
+        .fetch_one(&mut *tx)
+        .await?;
+        if taken {
+            return Ok(super::GroupWrite::NameTaken);
+        }
+        sqlx::query("UPDATE groups SET name = ?3 WHERE tenant_id = ?1 AND id = ?2")
+            .bind(&tenant_text)
+            .bind(&group_text)
+            .bind(name)
+            .execute(&mut *tx)
+            .await?;
+        audit_tx(&mut tx, &tenant_text, &audit, &encode_ts(now())).await?;
+        tx.commit().await?;
+        Ok(super::GroupWrite::Done(GroupRow {
+            name: name.to_owned(),
+            ..current
+        }))
+    }
+
+    async fn delete_group_audited(
+        &self,
+        tenant: &TenantId,
+        group: &GroupId,
+        audit: AuditEvent,
+    ) -> Result<super::GroupDelete, StoreError> {
+        let tenant_text = tenant.0.to_string();
+        let group_text = group.0.to_string();
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let Some(current) = group_row_tx(&mut tx, &tenant_text, &group_text).await? else {
+            return Ok(super::GroupDelete::NoSuchGroup);
+        };
+        if current.name == ADMINS_GROUP {
+            return Ok(super::GroupDelete::Reserved);
+        }
+        sqlx::query("DELETE FROM group_members WHERE tenant_id = ?1 AND group_id = ?2")
+            .bind(&tenant_text)
+            .bind(&group_text)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM groups WHERE tenant_id = ?1 AND id = ?2")
+            .bind(&tenant_text)
+            .bind(&group_text)
+            .execute(&mut *tx)
+            .await?;
+        audit_tx(&mut tx, &tenant_text, &audit, &encode_ts(now())).await?;
+        tx.commit().await?;
+        Ok(super::GroupDelete::Deleted)
+    }
+
+    async fn get_group(
+        &self,
+        tenant: &TenantId,
+        group: &GroupId,
+    ) -> Result<Option<GroupRow>, StoreError> {
+        let row =
+            sqlx::query("SELECT id, tenant_id, name FROM groups WHERE tenant_id = ?1 AND id = ?2")
+                .bind(tenant.0.to_string())
+                .bind(group.0.to_string())
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(row.as_ref().map(group_from_row).transpose()?)
+    }
+
+    async fn list_groups(&self, tenant: &TenantId) -> Result<Vec<GroupRow>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT id, tenant_id, name FROM groups WHERE tenant_id = ?1 ORDER BY name",
+        )
+        .bind(tenant.0.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.iter().map(group_from_row).collect::<Result<_, _>>()?)
+    }
+
+    async fn group_members(
+        &self,
+        tenant: &TenantId,
+        group: &GroupId,
+    ) -> Result<Vec<UserRow>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT u.id, u.tenant_id, u.username, u.email, u.email_verified, u.display_name, \
+             u.created_at, u.enabled, u.access_generation FROM group_members gm \
+             JOIN groups g ON g.id = gm.group_id \
+             JOIN users u ON u.tenant_id = gm.tenant_id AND u.id = gm.principal_id \
+             WHERE g.tenant_id = ?1 AND g.id = ?2 ORDER BY u.username",
+        )
+        .bind(tenant.0.to_string())
+        .bind(group.0.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.iter().map(user_from_row).collect::<Result<_, _>>()?)
+    }
+
+    async fn set_membership_audited(
+        &self,
+        tenant: &TenantId,
+        group: &GroupId,
+        user: &UserId,
+        present: bool,
+        audit: AuditEvent,
+    ) -> Result<super::Membership, StoreError> {
+        let tenant_text = tenant.0.to_string();
+        let group_text = group.0.to_string();
+        let user_text = user.0.to_string();
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let name: Option<String> =
+            sqlx::query_scalar("SELECT name FROM groups WHERE tenant_id = ?1 AND id = ?2")
+                .bind(&tenant_text)
+                .bind(&group_text)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let Some(name) = name else {
+            return Ok(super::Membership::NoSuchGroup);
+        };
+        if enabled_tx(&mut tx, &tenant_text, &user_text)
+            .await?
+            .is_none()
+        {
+            return Ok(super::Membership::NoSuchUser);
+        }
+        let member: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM group_members WHERE group_id = ?1 AND principal_id = ?2)",
+        )
+        .bind(&group_text)
+        .bind(&user_text)
+        .fetch_one(&mut *tx)
+        .await?;
+        if present {
+            if member {
+                return Ok(super::Membership::Unchanged);
+            }
+            sqlx::query(
+                "INSERT INTO group_members (group_id, principal_id, tenant_id) VALUES (?1, ?2, ?3)",
+            )
+            .bind(&group_text)
+            .bind(&user_text)
+            .bind(&tenant_text)
+            .execute(&mut *tx)
+            .await?;
+        } else {
+            if !member {
+                return Ok(super::Membership::Unchanged);
+            }
+            if name == ADMINS_GROUP
+                && last_usable_admin_tx(&mut tx, &tenant_text, &user_text).await?
+            {
+                return Ok(super::Membership::LastAdministrator);
+            }
+            sqlx::query("DELETE FROM group_members WHERE group_id = ?1 AND principal_id = ?2")
+                .bind(&group_text)
+                .bind(&user_text)
+                .execute(&mut *tx)
+                .await?;
+        }
+        audit_tx(&mut tx, &tenant_text, &audit, &encode_ts(now())).await?;
+        tx.commit().await?;
+        Ok(super::Membership::Changed)
     }
 
     async fn list_audit(&self, tenant: &TenantId) -> Result<Vec<AuditRow>, StoreError> {
@@ -1851,7 +2420,8 @@ impl Store for SqliteStore {
     ) -> Result<Option<SessionRow>, StoreError> {
         let row = sqlx::query(
             "SELECT id_hash, tenant_id, user_id, created_at, expires_at FROM sessions \
-             WHERE tenant_id = ?1 AND id_hash = ?2 AND expires_at > ?3",
+             WHERE tenant_id = ?1 AND id_hash = ?2 AND expires_at > ?3 \
+             AND user_id IN (SELECT id FROM users WHERE tenant_id = ?1 AND enabled = 1)",
         )
         .bind(tenant.0.to_string())
         .bind(id_hash.as_str())
@@ -1946,6 +2516,7 @@ impl Store for SqliteStore {
         let row = sqlx::query(
             "UPDATE auth_codes SET used_at = ?1 WHERE tenant_id = ?2 AND code_hash = ?3 \
              AND used_at IS NULL AND expires_at > ?1 \
+             AND user_id IN (SELECT id FROM users WHERE tenant_id = ?2 AND enabled = 1) \
              RETURNING code_hash, tenant_id, client_id, user_id, redirect_uri, scope, nonce, \
              code_challenge, auth_time, expires_at, used_at",
         )
@@ -1984,6 +2555,7 @@ impl Store for SqliteStore {
         let row = sqlx::query(
             "UPDATE refresh_tokens SET revoked_at = ?1 WHERE tenant_id = ?2 AND token_hash = ?3 \
              AND revoked_at IS NULL AND expires_at > ?1 \
+             AND user_id IN (SELECT id FROM users WHERE tenant_id = ?2 AND enabled = 1) \
              RETURNING token_hash, tenant_id, client_id, user_id, family_id, scope, auth_time, \
              expires_at, \
              revoked_at",
@@ -2004,7 +2576,8 @@ impl Store for SqliteStore {
         let row = sqlx::query(
             "SELECT code_hash, tenant_id, client_id, user_id, redirect_uri, scope, nonce, \
              code_challenge, auth_time, expires_at, used_at FROM auth_codes \
-             WHERE tenant_id = ?1 AND code_hash = ?2 AND used_at IS NULL AND expires_at > ?3",
+             WHERE tenant_id = ?1 AND code_hash = ?2 AND used_at IS NULL AND expires_at > ?3 \
+             AND user_id IN (SELECT id FROM users WHERE tenant_id = ?1 AND enabled = 1)",
         )
         .bind(tenant.0.to_string())
         .bind(code_hash.as_str())
@@ -2049,6 +2622,7 @@ impl Store for SqliteStore {
             "UPDATE auth_codes SET used_at = ?1 WHERE tenant_id = ?2 AND code_hash = ?3 \
              AND used_at IS NULL AND expires_at > ?1 AND client_id = ?4 AND redirect_uri = ?5 \
              AND code_challenge IS ?6 \
+             AND user_id IN (SELECT id FROM users WHERE tenant_id = ?2 AND enabled = 1) \
              RETURNING code_hash, tenant_id, client_id, user_id, redirect_uri, scope, nonce, \
              code_challenge, auth_time, expires_at, used_at",
         )
@@ -2091,7 +2665,8 @@ impl Store for SqliteStore {
             "SELECT token_hash, tenant_id, client_id, user_id, family_id, scope, auth_time, \
              expires_at, \
              revoked_at FROM refresh_tokens \
-             WHERE tenant_id = ?1 AND token_hash = ?2 AND revoked_at IS NULL AND expires_at > ?3",
+             WHERE tenant_id = ?1 AND token_hash = ?2 AND revoked_at IS NULL AND expires_at > ?3 \
+             AND user_id IN (SELECT id FROM users WHERE tenant_id = ?1 AND enabled = 1)",
         )
         .bind(tenant.0.to_string())
         .bind(token_hash.as_str())
@@ -2129,6 +2704,7 @@ impl Store for SqliteStore {
         let row = sqlx::query(
             "UPDATE refresh_tokens SET revoked_at = ?1, rotated_at = ?1 WHERE tenant_id = ?2 \
              AND token_hash = ?3 AND revoked_at IS NULL AND expires_at > ?1 AND client_id = ?4 \
+             AND user_id IN (SELECT id FROM users WHERE tenant_id = ?2 AND enabled = 1) \
              RETURNING token_hash, tenant_id, client_id, user_id, family_id, scope, auth_time, \
              expires_at, revoked_at",
         )
