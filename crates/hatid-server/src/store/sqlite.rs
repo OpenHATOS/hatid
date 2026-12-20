@@ -1002,6 +1002,38 @@ async fn require_enabled_tx(
     }
 }
 
+/// Refuses a lifecycle or group write unless the acting administrator is authorized now: an enabled member of
+/// the administrators group, at the access generation the request was authorized under. The audit event must
+/// name that same administrator. Called under the write transaction, before any other read, so a refused
+/// write changes nothing.
+async fn require_administrator_tx(
+    conn: &mut SqliteConnection,
+    tenant: &str,
+    admin: &super::AdminAuthority,
+    audit: &AuditEvent,
+) -> Result<(), StoreError> {
+    if audit.actor.as_ref() != Some(&admin.admin) {
+        return Err(StoreError::Forbidden);
+    }
+    let authorized: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM group_members gm JOIN groups g ON g.id = gm.group_id \
+         JOIN users u ON u.tenant_id = gm.tenant_id AND u.id = gm.principal_id \
+         WHERE g.tenant_id = ?1 AND g.name = ?2 AND u.id = ?3 AND u.enabled = 1 \
+         AND u.access_generation = ?4)",
+    )
+    .bind(tenant)
+    .bind(ADMINS_GROUP)
+    .bind(admin.admin.0.to_string())
+    .bind(admin.access_generation)
+    .fetch_one(&mut *conn)
+    .await?;
+    if authorized {
+        Ok(())
+    } else {
+        Err(StoreError::Forbidden)
+    }
+}
+
 /// Whether the user is a usable administrator: a member of the built-in group, enabled, and holding at
 /// least one passkey. An enabled administrator with no passkey cannot sign in, so it does not count.
 async fn is_usable_admin_tx(
@@ -1545,6 +1577,7 @@ impl Store for SqliteStore {
         tenant: &TenantId,
         user: &UserId,
         patch: super::UserPatch,
+        admin: &super::AdminAuthority,
         audit: AuditEvent,
     ) -> Result<super::UserWrite, StoreError> {
         let tenant_text = tenant.0.to_string();
@@ -1552,6 +1585,7 @@ impl Store for SqliteStore {
         // BEGIN IMMEDIATE takes the write lock before the row is read; nothing is written unless the patch
         // changes it and the transaction commits.
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        require_administrator_tx(&mut tx, &tenant_text, admin, &audit).await?;
         let Some(current) = user_row_tx(&mut tx, &tenant_text, &user_text).await? else {
             return Ok(super::UserWrite::NoSuchUser);
         };
@@ -1575,7 +1609,7 @@ impl Store for SqliteStore {
                 return Ok(super::UserWrite::UsernameTaken);
             }
         }
-        sqlx::query(
+        let written = sqlx::query(
             "UPDATE users SET username = ?3, email = ?4, email_verified = ?5, display_name = ?6 \
              WHERE tenant_id = ?1 AND id = ?2",
         )
@@ -1586,8 +1620,15 @@ impl Store for SqliteStore {
         .bind(next.email_verified)
         .bind(next.display_name.as_deref())
         .execute(&mut *tx)
-        .await
-        .map_err(|err| unique_violation(err, USERNAME_TAKEN))?;
+        .await;
+        if let Err(err) = written {
+            // A name another transaction took after the check above is the same outcome as the check.
+            return if super::is_unique_violation(&err) {
+                Ok(super::UserWrite::UsernameTaken)
+            } else {
+                Err(err.into())
+            };
+        }
         audit_tx(&mut tx, &tenant_text, &audit, &encode_ts(now())).await?;
         tx.commit().await?;
         Ok(super::UserWrite::Updated(next))
@@ -1598,11 +1639,13 @@ impl Store for SqliteStore {
         tenant: &TenantId,
         user: &UserId,
         enabled: bool,
+        admin: &super::AdminAuthority,
         audit: AuditEvent,
     ) -> Result<super::UserState, StoreError> {
         let tenant_text = tenant.0.to_string();
         let user_text = user.0.to_string();
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        require_administrator_tx(&mut tx, &tenant_text, admin, &audit).await?;
         let Some(current) = user_row_tx(&mut tx, &tenant_text, &user_text).await? else {
             return Ok(super::UserState::NoSuchUser);
         };
@@ -1648,11 +1691,13 @@ impl Store for SqliteStore {
         &self,
         tenant: &TenantId,
         user: &UserId,
+        admin: &super::AdminAuthority,
         audit: AuditEvent,
     ) -> Result<super::UserDelete, StoreError> {
         let tenant_text = tenant.0.to_string();
         let user_text = user.0.to_string();
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        require_administrator_tx(&mut tx, &tenant_text, admin, &audit).await?;
         if enabled_tx(&mut tx, &tenant_text, &user_text)
             .await?
             .is_none()
@@ -1673,13 +1718,15 @@ impl Store for SqliteStore {
         tenant: &TenantId,
         id: GroupId,
         name: &str,
+        admin: &super::AdminAuthority,
         audit: AuditEvent,
     ) -> Result<super::GroupWrite, StoreError> {
+        let tenant_text = tenant.0.to_string();
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        require_administrator_tx(&mut tx, &tenant_text, admin, &audit).await?;
         if name == ADMINS_GROUP {
             return Ok(super::GroupWrite::Reserved);
         }
-        let tenant_text = tenant.0.to_string();
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let taken: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM groups WHERE tenant_id = ?1 AND name = ?2)",
         )
@@ -1710,11 +1757,13 @@ impl Store for SqliteStore {
         tenant: &TenantId,
         group: &GroupId,
         name: &str,
+        admin: &super::AdminAuthority,
         audit: AuditEvent,
     ) -> Result<super::GroupWrite, StoreError> {
         let tenant_text = tenant.0.to_string();
         let group_text = group.0.to_string();
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        require_administrator_tx(&mut tx, &tenant_text, admin, &audit).await?;
         let Some(current) = group_row_tx(&mut tx, &tenant_text, &group_text).await? else {
             return Ok(super::GroupWrite::NoSuchGroup);
         };
@@ -1753,11 +1802,13 @@ impl Store for SqliteStore {
         &self,
         tenant: &TenantId,
         group: &GroupId,
+        admin: &super::AdminAuthority,
         audit: AuditEvent,
     ) -> Result<super::GroupDelete, StoreError> {
         let tenant_text = tenant.0.to_string();
         let group_text = group.0.to_string();
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        require_administrator_tx(&mut tx, &tenant_text, admin, &audit).await?;
         let Some(current) = group_row_tx(&mut tx, &tenant_text, &group_text).await? else {
             return Ok(super::GroupDelete::NoSuchGroup);
         };
@@ -1828,12 +1879,14 @@ impl Store for SqliteStore {
         group: &GroupId,
         user: &UserId,
         present: bool,
+        admin: &super::AdminAuthority,
         audit: AuditEvent,
     ) -> Result<super::Membership, StoreError> {
         let tenant_text = tenant.0.to_string();
         let group_text = group.0.to_string();
         let user_text = user.0.to_string();
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        require_administrator_tx(&mut tx, &tenant_text, admin, &audit).await?;
         let name: Option<String> =
             sqlx::query_scalar("SELECT name FROM groups WHERE tenant_id = ?1 AND id = ?2")
                 .bind(&tenant_text)
@@ -3650,6 +3703,7 @@ mod lifecycle_fixture_tests {
     use uuid::Uuid;
 
     use super::*;
+    use crate::store::AdminAuthority;
     use crate::store::{
         AuditEvent, ClientRow, NewUser, StoreError, UserDelete, UserState, hash_secret, now,
     };
@@ -3666,11 +3720,33 @@ mod lifecycle_fixture_tests {
         }
     }
 
-    fn self_audit(user: &UserId, action: &str) -> AuditEvent {
+    fn audit_as(admin: &UserId, action: &str) -> AuditEvent {
         AuditEvent {
-            actor: Some(user.clone()),
+            actor: Some(admin.clone()),
             action: action.to_owned(),
             detail: json!({}),
+        }
+    }
+
+    /// Makes a new enabled administrator of `tenant` and returns the authority it acts under.
+    async fn administrator(store: &SqliteStore, tenant: &TenantId) -> AdminAuthority {
+        let name = format!("admin-{}", Uuid::new_v4().simple());
+        let admin = store
+            .create_user(tenant, new_user(&name))
+            .await
+            .expect("administrator")
+            .id;
+        let admins = store
+            .ensure_group(tenant, ADMINS_GROUP)
+            .await
+            .expect("administrators group");
+        store
+            .add_member(&admins, &admin)
+            .await
+            .expect("make an administrator");
+        AdminAuthority {
+            admin,
+            access_generation: 0,
         }
     }
 
@@ -3712,8 +3788,15 @@ mod lifecycle_fixture_tests {
             .await
             .expect("alice")
             .id;
+        let by = administrator(store, &tenant).await;
         let outcome = store
-            .set_user_enabled_audited(&tenant, &alice, false, self_audit(&alice, "user.disable"))
+            .set_user_enabled_audited(
+                &tenant,
+                &alice,
+                false,
+                &by,
+                audit_as(&by.admin, "user.disable"),
+            )
             .await
             .expect("disable");
         assert!(matches!(outcome, UserState::Changed(_)), "{outcome:?}");
@@ -3810,8 +3893,15 @@ mod lifecycle_fixture_tests {
                 .is_none(),
             "a disabled user's raw session is not read"
         );
+        let by = administrator(&store, &tenant).await;
         let outcome = store
-            .set_user_enabled_audited(&tenant, &alice, true, self_audit(&alice, "user.enable"))
+            .set_user_enabled_audited(
+                &tenant,
+                &alice,
+                true,
+                &by,
+                audit_as(&by.admin, "user.enable"),
+            )
             .await
             .expect("enable");
         assert!(matches!(outcome, UserState::Changed(_)), "{outcome:?}");
@@ -3958,8 +4048,9 @@ mod lifecycle_fixture_tests {
             ],
         )
         .await;
+        let by = administrator(&store, &tenant).await;
         let outcome = store
-            .delete_user_audited(&tenant, &alice, self_audit(&alice, "user.delete"))
+            .delete_user_audited(&tenant, &alice, &by, audit_as(&by.admin, "user.delete"))
             .await
             .expect("delete");
         assert_eq!(outcome, UserDelete::Deleted);

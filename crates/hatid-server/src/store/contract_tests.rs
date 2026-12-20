@@ -14,11 +14,12 @@ use serde_json::json;
 
 use super::ClientPatch;
 use super::{
-    AccountChange, AuditEvent, AuditRow, AuthCodeRow, BootstrapCompletion, CREDENTIAL_REGISTERED,
-    CeremonyRow, ClientCheck, ClientRow, CodeBinding, DynStore, EnrollmentCompletion,
-    EnrollmentIssue, NewEnrollment, NewUser, PasskeyRemoval, PasskeyRow, RecentSession,
-    RefreshTokenRow, ResetCompletion, ResetIssue, SecretHash, SessionRow, SigningKeyRow,
-    StoreError, TenantRow, USERNAME_TAKEN, UserRow, VerifiedPasskey, hash_secret, now,
+    AccountChange, AdminAuthority, AuditEvent, AuditRow, AuthCodeRow, BootstrapCompletion,
+    CREDENTIAL_REGISTERED, CeremonyRow, ClientCheck, ClientRow, CodeBinding, DynStore,
+    EnrollmentCompletion, EnrollmentIssue, NewEnrollment, NewUser, PasskeyRemoval, PasskeyRow,
+    RecentSession, RefreshTokenRow, ResetCompletion, ResetIssue, SecretHash, SessionRow,
+    SigningKeyRow, StoreError, TenantRow, USERNAME_TAKEN, UserRow, VerifiedPasskey, hash_secret,
+    now,
 };
 use super::{GroupDelete, GroupWrite, Membership, UserDelete, UserPatch, UserState, UserWrite};
 
@@ -6458,6 +6459,7 @@ fn outcome_kind<T>(outcome: &Result<T, StoreError>) -> &'static str {
         Err(StoreError::InvalidHash) => "InvalidHash",
         Err(StoreError::Migrate(_)) => "Migrate",
         Err(StoreError::InsecureConnection(_)) => "InsecureConnection",
+        Err(StoreError::Forbidden) => "Forbidden",
     }
 }
 
@@ -6725,8 +6727,8 @@ macro_rules! contract_cases {
             membership_changes_are_audited_once_and_reflected,
             group_names_are_unique_and_the_built_in_group_is_protected,
             lifecycle_is_tenant_scoped,
-            lifecycle_writes_roll_back_when_audit_fails,
             delete_user_removes_dependents_and_keeps_audit,
+            lifecycle_refuses_every_actor_that_is_not_a_current_enabled_administrator,
             user_update_verifies_a_new_address_unless_the_patch_says_otherwise,
             user_update_keeps_verification_while_the_address_is_unchanged,
             user_update_never_verifies_a_blank_address,
@@ -7455,6 +7457,14 @@ fn enrollment_for(raw: &str) -> NewEnrollment {
     }
 }
 
+/// The authority of an administrator who has never been disabled, so holds the first access generation.
+fn authority(admin: &UserId) -> AdminAuthority {
+    AdminAuthority {
+        admin: admin.clone(),
+        access_generation: 0,
+    }
+}
+
 fn lifecycle_audit(actor: &UserId, action: &str, detail: serde_json::Value) -> AuditEvent {
     AuditEvent {
         actor: Some(actor.clone()),
@@ -7509,7 +7519,7 @@ async fn user_update_changes_details_and_audits_changed_fields_only(store: DynSt
         json!({ "user_id": alice.id.to_string(), "fields": ["display_name", "email", "email_verified"] }),
     );
     let UserWrite::Updated(row) = store
-        .update_user_audited(&tenant.id, &alice.id, patch, audit)
+        .update_user_audited(&tenant.id, &alice.id, patch, &authority(&root.id), audit)
         .await
         .expect("update")
     else {
@@ -7555,6 +7565,7 @@ async fn user_update_refuses_verifying_without_an_address(store: DynStore) {
                 email_verified: Some(true),
                 ..UserPatch::default()
             },
+            &authority(&root.id),
             lifecycle_audit(
                 &root.id,
                 "user.update",
@@ -7580,6 +7591,7 @@ async fn user_update_refuses_verifying_without_an_address(store: DynStore) {
                 email_verified: Some(true),
                 ..UserPatch::default()
             },
+            &authority(&root.id),
             lifecycle_audit(
                 &root.id,
                 "user.update",
@@ -7596,6 +7608,7 @@ async fn user_update_refuses_verifying_without_an_address(store: DynStore) {
                 email: Some(None),
                 ..UserPatch::default()
             },
+            &authority(&root.id),
             lifecycle_audit(
                 &root.id,
                 "user.update",
@@ -7629,6 +7642,7 @@ async fn user_update_username_is_unique_and_writes_nothing_on_clash(store: DynSt
                 username: Some("alice".to_owned()),
                 ..UserPatch::default()
             },
+            &authority(&root.id),
             lifecycle_audit(
                 &root.id,
                 "user.update",
@@ -7658,6 +7672,7 @@ async fn user_update_username_is_unique_and_writes_nothing_on_clash(store: DynSt
                 username: Some("robert".to_owned()),
                 ..UserPatch::default()
             },
+            &authority(&root.id),
             lifecycle_audit(
                 &root.id,
                 "user.update",
@@ -7719,6 +7734,7 @@ async fn disable_ends_live_state_and_keeps_passkeys(store: DynStore) {
             &tenant.id,
             &alice.id,
             false,
+            &authority(&root.id),
             lifecycle_audit(
                 &root.id,
                 "user.disable",
@@ -7809,6 +7825,7 @@ async fn disabled_user_cannot_sign_in_enroll_reset_or_redeem(store: DynStore) {
             &tenant.id,
             &alice.id,
             false,
+            &authority(&root.id),
             lifecycle_audit(
                 &root.id,
                 "user.disable",
@@ -7950,6 +7967,7 @@ async fn reenable_restores_sign_in_but_no_ended_credential(store: DynStore) {
             &tenant.id,
             &alice.id,
             false,
+            &authority(&root.id),
             lifecycle_audit(&root.id, "user.disable", json!({})),
         )
         .await
@@ -7959,6 +7977,7 @@ async fn reenable_restores_sign_in_but_no_ended_credential(store: DynStore) {
             &tenant.id,
             &alice.id,
             true,
+            &authority(&root.id),
             lifecycle_audit(&root.id, "user.enable", json!({})),
         )
         .await
@@ -8026,6 +8045,7 @@ async fn disabling_the_last_usable_administrator_is_refused(store: DynStore) {
             &admins,
             &root.id,
             false,
+            &authority(&root.id),
             lifecycle_audit(&root.id, "group.member.remove", json!({})),
         )
         .await
@@ -8036,6 +8056,7 @@ async fn disabling_the_last_usable_administrator_is_refused(store: DynStore) {
             &tenant.id,
             &root.id,
             false,
+            &authority(&root.id),
             lifecycle_audit(&root.id, "user.disable", json!({})),
         )
         .await
@@ -8045,6 +8066,7 @@ async fn disabling_the_last_usable_administrator_is_refused(store: DynStore) {
         .delete_user_audited(
             &tenant.id,
             &root.id,
+            &authority(&root.id),
             lifecycle_audit(&root.id, "user.delete", json!({})),
         )
         .await
@@ -8071,6 +8093,7 @@ async fn disabling_the_last_usable_administrator_is_refused(store: DynStore) {
                 &admins,
                 &root.id,
                 false,
+                &authority(&root.id),
                 lifecycle_audit(&root.id, "group.member.remove", json!({}))
             )
             .await
@@ -8083,6 +8106,7 @@ async fn disabling_the_last_usable_administrator_is_refused(store: DynStore) {
             &tenant.id,
             &bob.id,
             false,
+            &authority(&root.id),
             lifecycle_audit(&root.id, "user.disable", json!({})),
         )
         .await
@@ -8100,6 +8124,8 @@ async fn concurrent_last_administrator_removals_keep_one_usable_admin(store: Dyn
     make_enrolled_admin(&store, &tenant.id, &first.id, "cred-first").await;
     make_enrolled_admin(&store, &tenant.id, &second.id, "cred-second").await;
     let admins = admins_group(&store, &tenant.id).await;
+    let first_by = authority(&first.id);
+    let second_by = authority(&second.id);
 
     let (a, b) = tokio::join!(
         store.set_membership_audited(
@@ -8107,6 +8133,7 @@ async fn concurrent_last_administrator_removals_keep_one_usable_admin(store: Dyn
             &admins,
             &first.id,
             false,
+            &first_by,
             lifecycle_audit(&first.id, "group.member.remove", json!({}))
         ),
         store.set_membership_audited(
@@ -8114,6 +8141,7 @@ async fn concurrent_last_administrator_removals_keep_one_usable_admin(store: Dyn
             &admins,
             &second.id,
             false,
+            &second_by,
             lifecycle_audit(&second.id, "group.member.remove", json!({}))
         ),
     );
@@ -8155,34 +8183,47 @@ async fn concurrent_last_administrator_removals_keep_one_usable_admin(store: Dyn
     // Disable the survivor and delete a second administrator at once. Exactly one may succeed.
     let other = new_user_in(&store, &tenant.id, "third").await;
     make_enrolled_admin(&store, &tenant.id, &other.id, "cred-third").await;
+    let survivor_by = authority(&survivor.id);
     let (d, e) = tokio::join!(
         store.set_user_enabled_audited(
             &tenant.id,
             &survivor.id,
             false,
+            &survivor_by,
             lifecycle_audit(&survivor.id, "user.disable", json!({}))
         ),
         store.delete_user_audited(
             &tenant.id,
             &other.id,
+            &survivor_by,
             lifecycle_audit(&survivor.id, "user.delete", json!({}))
         ),
     );
     let d = d.expect("disable");
-    let e = e.expect("delete");
     let disabled = matches!(d, UserState::Changed(_));
-    let deleted = e == UserDelete::Deleted;
+    let deleted = matches!(e, Ok(UserDelete::Deleted));
     assert!(
         disabled ^ deleted,
         "exactly one of disable and delete succeeds: {d:?} {e:?}"
     );
+    // Both calls act for the survivor. Whichever commits second finds its authority gone: a delete that
+    // waited behind the disable is forbidden, and a disable that waited behind the delete is the last
+    // administrator.
     if disabled {
-        assert_eq!(e, UserDelete::LastAdministrator);
+        assert_eq!(
+            outcome_kind(&e),
+            "Forbidden",
+            "a delete queued behind the survivor's disable is forbidden: {e:?}"
+        );
     } else {
         assert_eq!(d, UserState::LastAdministrator);
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "a lifecycle case states each step of one race or sequence in order"
+)]
 async fn membership_changes_are_audited_once_and_reflected(store: DynStore) {
     let tenant = new_tenant(&store, "default").await;
     let root = new_user_in(&store, &tenant.id, "root").await;
@@ -8193,6 +8234,7 @@ async fn membership_changes_are_audited_once_and_reflected(store: DynStore) {
             &tenant.id,
             GroupId(Uuid::new_v4()),
             "engineering",
+            &authority(&root.id),
             lifecycle_audit(&root.id, "group.create", json!({})),
         )
         .await
@@ -8203,14 +8245,28 @@ async fn membership_changes_are_audited_once_and_reflected(store: DynStore) {
     let add = lifecycle_audit(&root.id, "group.member.add", json!({}));
     assert_eq!(
         store
-            .set_membership_audited(&tenant.id, &group.id, &alice.id, true, add.clone())
+            .set_membership_audited(
+                &tenant.id,
+                &group.id,
+                &alice.id,
+                true,
+                &authority(&root.id),
+                add.clone()
+            )
             .await
             .expect("add"),
         Membership::Changed
     );
     assert_eq!(
         store
-            .set_membership_audited(&tenant.id, &group.id, &alice.id, true, add)
+            .set_membership_audited(
+                &tenant.id,
+                &group.id,
+                &alice.id,
+                true,
+                &authority(&root.id),
+                add
+            )
             .await
             .expect("add again"),
         Membership::Unchanged,
@@ -8244,14 +8300,28 @@ async fn membership_changes_are_audited_once_and_reflected(store: DynStore) {
     let remove = lifecycle_audit(&root.id, "group.member.remove", json!({}));
     assert_eq!(
         store
-            .set_membership_audited(&tenant.id, &group.id, &alice.id, false, remove.clone())
+            .set_membership_audited(
+                &tenant.id,
+                &group.id,
+                &alice.id,
+                false,
+                &authority(&root.id),
+                remove.clone()
+            )
             .await
             .expect("remove"),
         Membership::Changed
     );
     assert_eq!(
         store
-            .set_membership_audited(&tenant.id, &group.id, &alice.id, false, remove)
+            .set_membership_audited(
+                &tenant.id,
+                &group.id,
+                &alice.id,
+                false,
+                &authority(&root.id),
+                remove
+            )
             .await
             .expect("remove again"),
         Membership::Unchanged
@@ -8283,7 +8353,13 @@ async fn group_names_are_unique_and_the_built_in_group_is_protected(store: DynSt
     let audit = || lifecycle_audit(&root.id, "group.create", json!({}));
 
     let GroupWrite::Done(eng) = store
-        .create_group_audited(&tenant.id, GroupId(Uuid::new_v4()), "eng", audit())
+        .create_group_audited(
+            &tenant.id,
+            GroupId(Uuid::new_v4()),
+            "eng",
+            &authority(&root.id),
+            audit(),
+        )
         .await
         .expect("create")
     else {
@@ -8291,14 +8367,26 @@ async fn group_names_are_unique_and_the_built_in_group_is_protected(store: DynSt
     };
     assert_eq!(
         store
-            .create_group_audited(&tenant.id, GroupId(Uuid::new_v4()), "eng", audit())
+            .create_group_audited(
+                &tenant.id,
+                GroupId(Uuid::new_v4()),
+                "eng",
+                &authority(&root.id),
+                audit()
+            )
             .await
             .expect("duplicate"),
         GroupWrite::NameTaken
     );
     assert_eq!(
         store
-            .create_group_audited(&tenant.id, GroupId(Uuid::new_v4()), ADMINS_GROUP, audit())
+            .create_group_audited(
+                &tenant.id,
+                GroupId(Uuid::new_v4()),
+                ADMINS_GROUP,
+                &authority(&root.id),
+                audit()
+            )
             .await
             .expect("reserved"),
         GroupWrite::Reserved
@@ -8309,6 +8397,7 @@ async fn group_names_are_unique_and_the_built_in_group_is_protected(store: DynSt
                 &tenant.id,
                 &admins,
                 "admins-renamed",
+                &authority(&root.id),
                 lifecycle_audit(&root.id, "group.update", json!({}))
             )
             .await
@@ -8321,6 +8410,7 @@ async fn group_names_are_unique_and_the_built_in_group_is_protected(store: DynSt
                 &tenant.id,
                 &eng.id,
                 ADMINS_GROUP,
+                &authority(&root.id),
                 lifecycle_audit(&root.id, "group.update", json!({}))
             )
             .await
@@ -8332,6 +8422,7 @@ async fn group_names_are_unique_and_the_built_in_group_is_protected(store: DynSt
             &tenant.id,
             &eng.id,
             "ops",
+            &authority(&root.id),
             lifecycle_audit(&root.id, "group.update", json!({})),
         )
         .await
@@ -8346,6 +8437,7 @@ async fn group_names_are_unique_and_the_built_in_group_is_protected(store: DynSt
             .delete_group_audited(
                 &tenant.id,
                 &admins,
+                &authority(&root.id),
                 lifecycle_audit(&root.id, "group.delete", json!({}))
             )
             .await
@@ -8364,6 +8456,7 @@ async fn group_names_are_unique_and_the_built_in_group_is_protected(store: DynSt
             .delete_group_audited(
                 &tenant.id,
                 &eng.id,
+                &authority(&root.id),
                 lifecycle_audit(&root.id, "group.delete", json!({}))
             )
             .await
@@ -8382,6 +8475,7 @@ async fn group_names_are_unique_and_the_built_in_group_is_protected(store: DynSt
             .delete_group_audited(
                 &tenant.id,
                 &eng.id,
+                &authority(&root.id),
                 lifecycle_audit(&root.id, "group.delete", json!({}))
             )
             .await
@@ -8408,11 +8502,13 @@ async fn lifecycle_is_tenant_scoped(store: DynStore) {
     let root = new_user_in(&store, &home.id, "root").await;
     make_enrolled_admin(&store, &home.id, &root.id, "cred-root").await;
     let stranger = new_user_in(&store, &other.id, "stranger").await;
+    make_enrolled_admin(&store, &other.id, &stranger.id, "cred-stranger").await;
     let GroupWrite::Done(group) = store
         .create_group_audited(
             &home.id,
             GroupId(Uuid::new_v4()),
             "eng",
+            &authority(&root.id),
             lifecycle_audit(&root.id, "group.create", json!({})),
         )
         .await
@@ -8427,6 +8523,7 @@ async fn lifecycle_is_tenant_scoped(store: DynStore) {
                 &other.id,
                 &group.id,
                 "hijacked",
+                &authority(&stranger.id),
                 lifecycle_audit(&stranger.id, "group.update", json!({}))
             )
             .await
@@ -8438,6 +8535,7 @@ async fn lifecycle_is_tenant_scoped(store: DynStore) {
             .delete_group_audited(
                 &other.id,
                 &group.id,
+                &authority(&stranger.id),
                 lifecycle_audit(&stranger.id, "group.delete", json!({}))
             )
             .await
@@ -8451,6 +8549,7 @@ async fn lifecycle_is_tenant_scoped(store: DynStore) {
                 &group.id,
                 &stranger.id,
                 true,
+                &authority(&stranger.id),
                 lifecycle_audit(&stranger.id, "group.member.add", json!({}))
             )
             .await
@@ -8464,6 +8563,7 @@ async fn lifecycle_is_tenant_scoped(store: DynStore) {
                 &group.id,
                 &stranger.id,
                 true,
+                &authority(&root.id),
                 lifecycle_audit(&root.id, "group.member.add", json!({}))
             )
             .await
@@ -8476,6 +8576,7 @@ async fn lifecycle_is_tenant_scoped(store: DynStore) {
                 &other.id,
                 &root.id,
                 false,
+                &authority(&stranger.id),
                 lifecycle_audit(&stranger.id, "user.disable", json!({}))
             )
             .await
@@ -8487,6 +8588,7 @@ async fn lifecycle_is_tenant_scoped(store: DynStore) {
             .delete_user_audited(
                 &other.id,
                 &root.id,
+                &authority(&stranger.id),
                 lifecycle_audit(&stranger.id, "user.delete", json!({}))
             )
             .await
@@ -8507,17 +8609,36 @@ async fn lifecycle_is_tenant_scoped(store: DynStore) {
     );
 }
 
+/// The action of the audit event that each backend's injected failure makes the database refuse.
+const INJECTED_FAILURE: &str = "audit.inject_failure";
+
+/// Each backend installs a trigger that refuses an audit event whose action is [`INJECTED_FAILURE`].
+const SQLITE_AUDIT_FAILURE: &str = "CREATE TRIGGER fail_injected_audit BEFORE INSERT ON audit_events \
+     WHEN NEW.action = 'audit.inject_failure' BEGIN SELECT RAISE(ABORT, 'injected audit failure'); END";
+const POSTGRES_AUDIT_FAILURE_FUNCTION: &str = "CREATE OR REPLACE FUNCTION fail_injected_audit() \
+     RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected audit failure'; END $$";
+const POSTGRES_AUDIT_FAILURE: &str = "CREATE TRIGGER fail_injected_audit BEFORE INSERT ON audit_events \
+     FOR EACH ROW WHEN (NEW.action = 'audit.inject_failure') EXECUTE FUNCTION fail_injected_audit()";
+
+/// Every audited lifecycle and group write rolls back all of its changes when its audit event cannot be
+/// stored. The administrator is valid, so the refusal comes from the database after the change, not from
+/// the authorization check. Each backend's test installs the failure first.
+#[expect(
+    clippy::too_many_lines,
+    reason = "a lifecycle case states each step of one race or sequence in order"
+)]
 async fn lifecycle_writes_roll_back_when_audit_fails(store: DynStore) {
     let tenant = new_tenant(&store, "default").await;
     let root = new_user_in(&store, &tenant.id, "root").await;
     make_enrolled_admin(&store, &tenant.id, &root.id, "cred-root").await;
     let alice = new_user_in(&store, &tenant.id, "alice").await;
-    let bad = unknown_actor_audit();
+    let by = authority(&root.id);
     let GroupWrite::Done(group) = store
         .create_group_audited(
             &tenant.id,
             GroupId(Uuid::new_v4()),
             "eng",
+            &by,
             lifecycle_audit(&root.id, "group.create", json!({})),
         )
         .await
@@ -8529,7 +8650,21 @@ async fn lifecycle_writes_roll_back_when_audit_fails(store: DynStore) {
         .create_session(session_row(&tenant.id, &alice.id, "session-kept"))
         .await
         .expect("session");
+    let audits_before = store.list_audit(&tenant.id).await.expect("audit").len();
+    let injected = || lifecycle_audit(&root.id, INJECTED_FAILURE, json!({}));
 
+    assert!(
+        store
+            .create_group_audited(
+                &tenant.id,
+                GroupId(Uuid::new_v4()),
+                "injected",
+                &by,
+                injected()
+            )
+            .await
+            .is_err()
+    );
     assert!(
         store
             .update_user_audited(
@@ -8539,38 +8674,39 @@ async fn lifecycle_writes_roll_back_when_audit_fails(store: DynStore) {
                     display_name: Some(Some("X".to_owned())),
                     ..UserPatch::default()
                 },
-                bad.clone()
+                &by,
+                injected()
             )
             .await
             .is_err()
     );
     assert!(
         store
-            .set_user_enabled_audited(&tenant.id, &alice.id, false, bad.clone())
+            .set_user_enabled_audited(&tenant.id, &alice.id, false, &by, injected())
             .await
             .is_err()
     );
     assert!(
         store
-            .set_membership_audited(&tenant.id, &group.id, &alice.id, true, bad.clone())
+            .set_membership_audited(&tenant.id, &group.id, &alice.id, true, &by, injected())
             .await
             .is_err()
     );
     assert!(
         store
-            .rename_group_audited(&tenant.id, &group.id, "renamed", bad.clone())
+            .rename_group_audited(&tenant.id, &group.id, "renamed", &by, injected())
             .await
             .is_err()
     );
     assert!(
         store
-            .delete_group_audited(&tenant.id, &group.id, bad.clone())
+            .delete_group_audited(&tenant.id, &group.id, &by, injected())
             .await
             .is_err()
     );
     assert!(
         store
-            .delete_user_audited(&tenant.id, &alice.id, bad)
+            .delete_user_audited(&tenant.id, &alice.id, &by, injected())
             .await
             .is_err()
     );
@@ -8583,7 +8719,8 @@ async fn lifecycle_writes_roll_back_when_audit_fails(store: DynStore) {
             .get_session(&tenant.id, &hash_secret("session-kept"))
             .await
             .expect("session")
-            .is_some()
+            .is_some(),
+        "a failed delete keeps the session"
     );
     assert_eq!(
         store
@@ -8591,19 +8728,61 @@ async fn lifecycle_writes_roll_back_when_audit_fails(store: DynStore) {
             .await
             .expect("groups")
             .len(),
-        0
+        0,
+        "a failed membership change leaves no membership"
+    );
+    let kept_group = store
+        .get_group(&tenant.id, &group.id)
+        .await
+        .expect("group")
+        .expect("the group exists");
+    assert_eq!(kept_group.name, "eng", "a failed rename changes nothing");
+    assert!(
+        !store
+            .list_groups(&tenant.id)
+            .await
+            .expect("groups")
+            .iter()
+            .any(|g| g.name == "injected"),
+        "a failed create leaves no group"
     );
     assert_eq!(
-        store
-            .get_group(&tenant.id, &group.id)
-            .await
-            .expect("group")
-            .expect("exists")
-            .name,
-        "eng"
+        store.list_audit(&tenant.id).await.expect("audit").len(),
+        audits_before,
+        "no audit event was stored by any refused write"
     );
-    assert_eq!(audit_count(&store, &tenant.id, "user.disable").await, 0);
-    assert_eq!(audit_count(&store, &tenant.id, "user.delete").await, 0);
+}
+
+/// SQLite: the failure is a trigger on the same in-memory database the store uses.
+#[tokio::test]
+async fn sqlite_lifecycle_writes_roll_back_when_audit_fails() {
+    let store = super::sqlite::SqliteStore::in_memory()
+        .await
+        .expect("open in-memory SQLite");
+    sqlx::query(SQLITE_AUDIT_FAILURE)
+        .execute(store.pool_for_tests())
+        .await
+        .expect("install the audit failure");
+    lifecycle_writes_roll_back_when_audit_fails(Arc::new(store)).await;
+}
+
+/// PostgreSQL: the failure is a trigger in the test's own schema.
+#[tokio::test]
+async fn postgres_lifecycle_writes_roll_back_when_audit_fails() {
+    let app = format!("hatid-audit-failure-{}", Uuid::new_v4().simple());
+    let Some((store, options)) = pg_lock_fixture(&app).await else {
+        return;
+    };
+    let mut conn = PgConnection::connect_with(&options)
+        .await
+        .expect("connection for the audit failure");
+    for statement in [POSTGRES_AUDIT_FAILURE_FUNCTION, POSTGRES_AUDIT_FAILURE] {
+        sqlx::query(statement)
+            .execute(&mut conn)
+            .await
+            .expect("install the audit failure");
+    }
+    lifecycle_writes_roll_back_when_audit_fails(store).await;
 }
 
 #[expect(
@@ -8625,6 +8804,7 @@ async fn delete_user_removes_dependents_and_keeps_audit(store: DynStore) {
             &tenant.id,
             GroupId(Uuid::new_v4()),
             "eng",
+            &authority(&root.id),
             lifecycle_audit(&root.id, "group.create", json!({})),
         )
         .await
@@ -8638,6 +8818,7 @@ async fn delete_user_removes_dependents_and_keeps_audit(store: DynStore) {
             &group.id,
             &alice.id,
             true,
+            &authority(&root.id),
             lifecycle_audit(&root.id, "group.member.add", json!({})),
         )
         .await
@@ -8677,6 +8858,7 @@ async fn delete_user_removes_dependents_and_keeps_audit(store: DynStore) {
         .delete_user_audited(
             &tenant.id,
             &alice.id,
+            &authority(&root.id),
             lifecycle_audit(
                 &root.id,
                 "user.delete",
@@ -8773,7 +8955,7 @@ async fn patch_user(
         json!({ "user_id": user.0.to_string() }),
     );
     store
-        .update_user_audited(tenant, user, patch, audit)
+        .update_user_audited(tenant, user, patch, &authority(actor), audit)
         .await
         .expect("update")
 }
@@ -8817,6 +8999,7 @@ async fn disable_user(store: &DynStore, tenant: &TenantId, actor: &UserId, user:
             tenant,
             user,
             false,
+            &authority(actor),
             lifecycle_audit(actor, "user.disable", json!({})),
         )
         .await
@@ -8834,6 +9017,7 @@ async fn enable_user(store: &DynStore, tenant: &TenantId, actor: &UserId, user: 
             tenant,
             user,
             true,
+            &authority(actor),
             lifecycle_audit(actor, "user.enable", json!({})),
         )
         .await
@@ -9327,6 +9511,14 @@ async fn disabled_user_passkey_changes_need_a_live_session(store: DynStore) {
 
 async fn delete_user_removes_links_and_ceremonies_and_keeps_the_audit_actor(store: DynStore) {
     let (tenant, root, alice) = admin_and_enrolled_user(&store, "alice").await;
+    let admins = store
+        .ensure_group(&tenant, ADMINS_GROUP)
+        .await
+        .expect("administrators group");
+    store
+        .add_member(&admins, &alice)
+        .await
+        .expect("alice is an administrator");
     // The user is the actor of an event of their own. The event must outlive the user.
     let own_change = UserPatch {
         display_name: Some(Some("Alice".to_owned())),
@@ -9356,6 +9548,7 @@ async fn delete_user_removes_links_and_ceremonies_and_keeps_the_audit_actor(stor
         .delete_user_audited(
             &tenant,
             &alice,
+            &authority(&root),
             lifecycle_audit(&root, "user.delete", json!({})),
         )
         .await
@@ -9472,6 +9665,602 @@ async fn reenable_does_not_revive_a_refresh_token_or_enrollment_link(store: DynS
             .len(),
         0
     );
+}
+
+/// Asks each audited lifecycle and group method to act for `by`, with an audit event naming `audit_actor`,
+/// and asserts that every call is refused as not authorized. `victim` is the user the writes would change,
+/// and `eng` the group they would change.
+async fn refused_everywhere(
+    store: &DynStore,
+    tenant: &TenantId,
+    eng: &GroupId,
+    victim: &UserId,
+    by: &AdminAuthority,
+    audit_actor: &UserId,
+    case: &str,
+) {
+    let audit = || lifecycle_audit(audit_actor, "refused.write", json!({}));
+    let patch = UserPatch {
+        display_name: Some(Some("Refused".to_owned())),
+        ..UserPatch::default()
+    };
+    let outcomes = [
+        (
+            "update the user",
+            store
+                .update_user_audited(tenant, victim, patch, by, audit())
+                .await
+                .map(|_| ()),
+        ),
+        (
+            "disable the user",
+            store
+                .set_user_enabled_audited(tenant, victim, false, by, audit())
+                .await
+                .map(|_| ()),
+        ),
+        (
+            "delete the user",
+            store
+                .delete_user_audited(tenant, victim, by, audit())
+                .await
+                .map(|_| ()),
+        ),
+        (
+            "create a group",
+            store
+                .create_group_audited(tenant, GroupId(Uuid::new_v4()), "refused", by, audit())
+                .await
+                .map(|_| ()),
+        ),
+        (
+            "create the reserved group",
+            store
+                .create_group_audited(tenant, GroupId(Uuid::new_v4()), ADMINS_GROUP, by, audit())
+                .await
+                .map(|_| ()),
+        ),
+        (
+            "rename a group",
+            store
+                .rename_group_audited(tenant, eng, "refused", by, audit())
+                .await
+                .map(|_| ()),
+        ),
+        (
+            "delete a group",
+            store
+                .delete_group_audited(tenant, eng, by, audit())
+                .await
+                .map(|_| ()),
+        ),
+        (
+            "add a member",
+            store
+                .set_membership_audited(tenant, eng, victim, true, by, audit())
+                .await
+                .map(|_| ()),
+        ),
+    ];
+    for (method, outcome) in outcomes {
+        assert_eq!(
+            outcome_kind(&outcome),
+            "Forbidden",
+            "{case}: a request to {method} is refused as not authorized"
+        );
+    }
+}
+
+/// Every audited lifecycle and group write refuses an acting administrator who is not authorized at that
+/// moment, and writes nothing. The cases are a user who is not an administrator, an unknown principal, a
+/// removed administrator, a disabled administrator, an administrator whose authority predates a re-enable,
+/// and an audit event that names someone other than the authorized administrator.
+#[expect(
+    clippy::too_many_lines,
+    reason = "a lifecycle case states each step of one race or sequence in order"
+)]
+async fn lifecycle_refuses_every_actor_that_is_not_a_current_enabled_administrator(
+    store: DynStore,
+) {
+    let tenant = new_tenant(&store, "default").await;
+    let root = new_user_in(&store, &tenant.id, "root").await;
+    make_enrolled_admin(&store, &tenant.id, &root.id, "cred-root").await;
+    let admins = admins_group(&store, &tenant.id).await;
+    let root_by = authority(&root.id);
+    let GroupWrite::Done(eng) = store
+        .create_group_audited(
+            &tenant.id,
+            GroupId(Uuid::new_v4()),
+            "eng",
+            &root_by,
+            lifecycle_audit(&root.id, "group.create", json!({})),
+        )
+        .await
+        .expect("create the group")
+    else {
+        panic!("a new name is accepted");
+    };
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    let dave = new_user_in(&store, &tenant.id, "dave").await;
+    make_enrolled_admin(&store, &tenant.id, &dave.id, "cred-dave").await;
+    let erin = new_user_in(&store, &tenant.id, "erin").await;
+    make_enrolled_admin(&store, &tenant.id, &erin.id, "cred-erin").await;
+    let frank = new_user_in(&store, &tenant.id, "frank").await;
+    make_enrolled_admin(&store, &tenant.id, &frank.id, "cred-frank").await;
+
+    let removed = store
+        .set_membership_audited(
+            &tenant.id,
+            &admins,
+            &dave.id,
+            false,
+            &root_by,
+            lifecycle_audit(&root.id, "group.member.remove", json!({})),
+        )
+        .await
+        .expect("remove dave");
+    assert_eq!(removed, Membership::Changed);
+    for (user, action) in [(&erin, "erin"), (&frank, "frank")] {
+        let disabled = store
+            .set_user_enabled_audited(
+                &tenant.id,
+                &user.id,
+                false,
+                &root_by,
+                lifecycle_audit(&root.id, "user.disable", json!({})),
+            )
+            .await
+            .expect("disable");
+        assert!(
+            matches!(disabled, UserState::Changed(_)),
+            "{action} is disabled: {disabled:?}"
+        );
+    }
+    // Frank is enabled again, so his generation has moved on from the one his old authority names.
+    let reenabled = store
+        .set_user_enabled_audited(
+            &tenant.id,
+            &frank.id,
+            true,
+            &root_by,
+            lifecycle_audit(&root.id, "user.enable", json!({})),
+        )
+        .await
+        .expect("re-enable frank");
+    assert!(matches!(reenabled, UserState::Changed(_)), "{reenabled:?}");
+    let frank_now = user_row(&store, &tenant.id, &frank.id).await;
+    assert!(frank_now.enabled, "frank is enabled again");
+    let stale = AdminAuthority {
+        admin: frank.id.clone(),
+        access_generation: 0,
+    };
+    let current = AdminAuthority {
+        admin: frank.id.clone(),
+        access_generation: frank_now.access_generation,
+    };
+    assert!(
+        frank_now.access_generation > 0,
+        "a disable moved frank's generation on"
+    );
+
+    let audits_before = store.list_audit(&tenant.id).await.expect("audit").len();
+    let unknown = UserId(Uuid::new_v4());
+    let unknown_by = AdminAuthority {
+        admin: unknown.clone(),
+        access_generation: 0,
+    };
+    let cases = [
+        (
+            "a user who is not an administrator",
+            authority(&alice.id),
+            alice.id.clone(),
+        ),
+        ("an unknown principal", unknown_by, unknown.clone()),
+        (
+            "a removed administrator",
+            authority(&dave.id),
+            dave.id.clone(),
+        ),
+        (
+            "a disabled administrator",
+            authority(&erin.id),
+            erin.id.clone(),
+        ),
+        (
+            "a stale authority after a re-enable",
+            stale,
+            frank.id.clone(),
+        ),
+        (
+            "an audit event naming another administrator",
+            root_by.clone(),
+            frank.id.clone(),
+        ),
+    ];
+    for (case, by, audit_actor) in &cases {
+        refused_everywhere(
+            &store,
+            &tenant.id,
+            &eng.id,
+            &alice.id,
+            by,
+            audit_actor,
+            case,
+        )
+        .await;
+    }
+
+    // Nothing the refused calls asked for was written.
+    let alice_now = user_row(&store, &tenant.id, &alice.id).await;
+    assert!(alice_now.enabled, "a refused disable changes nothing");
+    assert_eq!(
+        alice_now.display_name, None,
+        "a refused update changes nothing"
+    );
+    assert!(
+        store
+            .user_groups(&tenant.id, &alice.id)
+            .await
+            .expect("groups")
+            .is_empty(),
+        "a refused membership change adds nothing"
+    );
+    assert_eq!(
+        store
+            .get_group(&tenant.id, &eng.id)
+            .await
+            .expect("group")
+            .expect("the group exists")
+            .name,
+        "eng",
+        "a refused rename changes nothing"
+    );
+    assert_eq!(
+        store.list_audit(&tenant.id).await.expect("audit").len(),
+        audits_before,
+        "a refused write stores no audit event"
+    );
+
+    // The same write goes through once its authority is current: the generation, not the name, decides.
+    let accepted = store
+        .set_membership_audited(
+            &tenant.id,
+            &eng.id,
+            &alice.id,
+            true,
+            &current,
+            lifecycle_audit(&frank.id, "group.member.add", json!({})),
+        )
+        .await
+        .expect("current authority");
+    assert_eq!(accepted, Membership::Changed);
+}
+
+/// PostgreSQL: an administrator's authority is read under the tenant's lifecycle lock, when the write gets
+/// the lock, not when the request starts. An administrator removed while its own disable waits behind that
+/// lock must not disable anyone.
+#[tokio::test]
+async fn postgres_administrator_removed_while_queued_behind_the_lock_is_refused() {
+    let app = format!("hatid-queued-removal-{}", Uuid::new_v4().simple());
+    let Some((store, options)) = pg_lock_fixture(&app).await else {
+        return;
+    };
+    let tenant = new_tenant(&store, "default").await;
+    let root = new_user_in(&store, &tenant.id, "root").await;
+    make_enrolled_admin(&store, &tenant.id, &root.id, "cred-root").await;
+    let carol = new_user_in(&store, &tenant.id, "carol").await;
+    make_enrolled_admin(&store, &tenant.id, &carol.id, "cred-carol").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    let admins = admins_group(&store, &tenant.id).await;
+
+    let mut rival = PgConnection::connect_with(&options)
+        .await
+        .expect("rival connection");
+    let mut observer = PgConnection::connect_with(&options)
+        .await
+        .expect("observer connection");
+    let mut rival_tx = rival.begin().await.expect("begin rival transaction");
+    rival_holds_tenant_lock(&mut rival_tx, &tenant.id).await;
+
+    let removal = {
+        let store = store.clone();
+        let tenant_id = tenant.id.clone();
+        let admins = admins.clone();
+        let carol_id = carol.id.clone();
+        let root_id = root.id.clone();
+        tokio::spawn(async move {
+            store
+                .set_membership_audited(
+                    &tenant_id,
+                    &admins,
+                    &carol_id,
+                    false,
+                    &authority(&root_id),
+                    lifecycle_audit(&root_id, "group.member.remove", json!({})),
+                )
+                .await
+        })
+    };
+    wait_for_lock_waiters(&mut observer, &app, 1).await;
+    let disable = {
+        let store = store.clone();
+        let tenant_id = tenant.id.clone();
+        let alice_id = alice.id.clone();
+        let carol_id = carol.id.clone();
+        tokio::spawn(async move {
+            store
+                .set_user_enabled_audited(
+                    &tenant_id,
+                    &alice_id,
+                    false,
+                    &authority(&carol_id),
+                    lifecycle_audit(&carol_id, "user.disable", json!({})),
+                )
+                .await
+        })
+    };
+    wait_for_lock_waiters(&mut observer, &app, 2).await;
+    rival_tx.commit().await.expect("release the lifecycle lock");
+
+    assert_eq!(
+        removal
+            .await
+            .expect("join the removal")
+            .expect("the removal commits"),
+        Membership::Changed
+    );
+    let outcome = disable.await.expect("join the disable");
+    assert_eq!(
+        outcome_kind(&outcome),
+        "Forbidden",
+        "a disable queued by an administrator who was removed while waiting is refused"
+    );
+    assert!(
+        user_is_enabled(&store, &tenant.id, &alice.id).await,
+        "alice stays enabled"
+    );
+    assert_eq!(audit_count(&store, &tenant.id, "user.disable").await, 0);
+}
+
+/// PostgreSQL: an administrator disabled while its own membership change waits behind the lifecycle lock
+/// must not add anyone to a group.
+#[tokio::test]
+async fn postgres_administrator_disabled_while_queued_behind_the_lock_is_refused() {
+    let app = format!("hatid-queued-disable-{}", Uuid::new_v4().simple());
+    let Some((store, options)) = pg_lock_fixture(&app).await else {
+        return;
+    };
+    let tenant = new_tenant(&store, "default").await;
+    let root = new_user_in(&store, &tenant.id, "root").await;
+    make_enrolled_admin(&store, &tenant.id, &root.id, "cred-root").await;
+    let carol = new_user_in(&store, &tenant.id, "carol").await;
+    make_enrolled_admin(&store, &tenant.id, &carol.id, "cred-carol").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    let GroupWrite::Done(eng) = store
+        .create_group_audited(
+            &tenant.id,
+            GroupId(Uuid::new_v4()),
+            "eng",
+            &authority(&root.id),
+            lifecycle_audit(&root.id, "group.create", json!({})),
+        )
+        .await
+        .expect("create the group")
+    else {
+        panic!("a new name is accepted");
+    };
+
+    let mut rival = PgConnection::connect_with(&options)
+        .await
+        .expect("rival connection");
+    let mut observer = PgConnection::connect_with(&options)
+        .await
+        .expect("observer connection");
+    let mut rival_tx = rival.begin().await.expect("begin rival transaction");
+    rival_holds_tenant_lock(&mut rival_tx, &tenant.id).await;
+
+    let disable = {
+        let store = store.clone();
+        let tenant_id = tenant.id.clone();
+        let carol_id = carol.id.clone();
+        let root_id = root.id.clone();
+        tokio::spawn(async move {
+            store
+                .set_user_enabled_audited(
+                    &tenant_id,
+                    &carol_id,
+                    false,
+                    &authority(&root_id),
+                    lifecycle_audit(&root_id, "user.disable", json!({})),
+                )
+                .await
+        })
+    };
+    wait_for_lock_waiters(&mut observer, &app, 1).await;
+    let add = {
+        let store = store.clone();
+        let tenant_id = tenant.id.clone();
+        let eng_id = eng.id.clone();
+        let alice_id = alice.id.clone();
+        let carol_id = carol.id.clone();
+        tokio::spawn(async move {
+            store
+                .set_membership_audited(
+                    &tenant_id,
+                    &eng_id,
+                    &alice_id,
+                    true,
+                    &authority(&carol_id),
+                    lifecycle_audit(&carol_id, "group.member.add", json!({})),
+                )
+                .await
+        })
+    };
+    wait_for_lock_waiters(&mut observer, &app, 2).await;
+    rival_tx.commit().await.expect("release the lifecycle lock");
+
+    let disabled = disable.await.expect("join the disable");
+    assert!(
+        matches!(disabled, Ok(UserState::Changed(_))),
+        "the disable commits first: {:?}",
+        outcome_kind(&disabled)
+    );
+    let outcome = add.await.expect("join the membership change");
+    assert_eq!(
+        outcome_kind(&outcome),
+        "Forbidden",
+        "a membership change queued by an administrator disabled while waiting is refused"
+    );
+    assert!(
+        store
+            .user_groups(&tenant.id, &alice.id)
+            .await
+            .expect("groups")
+            .is_empty(),
+        "alice is in no group"
+    );
+}
+
+/// PostgreSQL: a username that another transaction takes while an update waits on it is the typed
+/// `UsernameTaken` outcome, and the update writes nothing, as the SQLite store reports.
+#[tokio::test]
+async fn postgres_username_taken_while_an_update_waits_is_a_typed_outcome() {
+    let app = format!("hatid-username-update-{}", Uuid::new_v4().simple());
+    let Some((store, options)) = pg_lock_fixture(&app).await else {
+        return;
+    };
+    let tenant = new_tenant(&store, "default").await;
+    let root = new_user_in(&store, &tenant.id, "root").await;
+    make_enrolled_admin(&store, &tenant.id, &root.id, "cred-root").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    let bob = new_user_in(&store, &tenant.id, "bob").await;
+
+    let mut rival = PgConnection::connect_with(&options)
+        .await
+        .expect("rival connection");
+    let mut observer = PgConnection::connect_with(&options)
+        .await
+        .expect("observer connection");
+    let mut rival_tx = rival.begin().await.expect("begin rival transaction");
+    // The rival gives bob the name alice wants, and holds it until it commits.
+    sqlx::query("UPDATE users SET username = 'taken' WHERE tenant_id = $1 AND id = $2")
+        .bind(tenant.id.0)
+        .bind(bob.id.0)
+        .execute(&mut *rival_tx)
+        .await
+        .expect("the rival takes the name");
+
+    let update = {
+        let store = store.clone();
+        let tenant_id = tenant.id.clone();
+        let alice_id = alice.id.clone();
+        let root_id = root.id.clone();
+        tokio::spawn(async move {
+            store
+                .update_user_audited(
+                    &tenant_id,
+                    &alice_id,
+                    UserPatch {
+                        username: Some("taken".to_owned()),
+                        ..UserPatch::default()
+                    },
+                    &authority(&root_id),
+                    lifecycle_audit(&root_id, "user.update", json!({})),
+                )
+                .await
+        })
+    };
+    wait_for_lock_waiters(&mut observer, &app, 1).await;
+    rival_tx.commit().await.expect("release the name");
+
+    let outcome = update.await.expect("join the update");
+    assert!(
+        matches!(outcome, Ok(UserWrite::UsernameTaken)),
+        "a name taken while the update waited is UsernameTaken, not a database conflict: {:?}",
+        outcome_kind(&outcome)
+    );
+    assert_eq!(
+        user_row(&store, &tenant.id, &alice.id).await.username,
+        "alice",
+        "the refused rename writes nothing"
+    );
+    assert_eq!(audit_count(&store, &tenant.id, "user.update").await, 0);
+}
+
+/// PostgreSQL: a username taken while a create waits on it is the same `Conflict(USERNAME_TAKEN)` the
+/// SQLite store reports for a duplicate, and the create stores no user and no audit event.
+#[tokio::test]
+async fn postgres_username_taken_while_a_create_waits_is_a_conflict_with_no_partial_write() {
+    let app = format!("hatid-username-create-{}", Uuid::new_v4().simple());
+    let Some((store, options)) = pg_lock_fixture(&app).await else {
+        return;
+    };
+    let tenant = new_tenant(&store, "default").await;
+    let root = new_user_in(&store, &tenant.id, "root").await;
+    make_enrolled_admin(&store, &tenant.id, &root.id, "cred-root").await;
+    let bob = new_user_in(&store, &tenant.id, "bob").await;
+
+    let mut rival = PgConnection::connect_with(&options)
+        .await
+        .expect("rival connection");
+    let mut observer = PgConnection::connect_with(&options)
+        .await
+        .expect("observer connection");
+    let mut rival_tx = rival.begin().await.expect("begin rival transaction");
+    sqlx::query("UPDATE users SET username = 'taken' WHERE tenant_id = $1 AND id = $2")
+        .bind(tenant.id.0)
+        .bind(bob.id.0)
+        .execute(&mut *rival_tx)
+        .await
+        .expect("the rival takes the name");
+
+    let carol = UserId(Uuid::new_v4());
+    let create = {
+        let store = store.clone();
+        let tenant_id = tenant.id.clone();
+        let carol = carol.clone();
+        let root_id = root.id.clone();
+        tokio::spawn(async move {
+            store
+                .create_user_audited(
+                    &tenant_id,
+                    carol,
+                    new_user("taken"),
+                    lifecycle_audit(&root_id, "user.create", json!({})),
+                )
+                .await
+        })
+    };
+    wait_for_lock_waiters(&mut observer, &app, 1).await;
+    rival_tx.commit().await.expect("release the name");
+
+    let outcome = create.await.expect("join the create");
+    assert!(
+        matches!(&outcome, Err(StoreError::Conflict(message)) if message == USERNAME_TAKEN),
+        "a name taken while the create waited is the username conflict: {:?}",
+        outcome_kind(&outcome)
+    );
+    assert!(
+        store
+            .get_user(&tenant.id, &carol)
+            .await
+            .expect("get user")
+            .is_none(),
+        "the refused create stores no user"
+    );
+    assert_eq!(audit_count(&store, &tenant.id, "user.create").await, 0);
+}
+
+/// Takes the tenant's lifecycle lock in a rival transaction, as another administrator's write would.
+async fn rival_holds_tenant_lock(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tenant: &TenantId,
+) {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("tenant-admin:{}", tenant.0))
+        .execute(&mut **tx)
+        .await
+        .expect("the rival takes the lifecycle lock");
 }
 
 mod sqlite {

@@ -779,6 +779,39 @@ fn group_from_row(row: &PgRow) -> Result<super::GroupRow, sqlx::Error> {
     })
 }
 
+/// Refuses a lifecycle or group write unless the acting administrator is authorized now: an enabled member of
+/// the administrators group, at the access generation the request was authorized under. The audit event must
+/// name that same administrator. Called under the tenant's lifecycle lock, after it is taken, so the state it
+/// reads is the state the write changes. A refused write changes nothing.
+async fn require_administrator_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tenant: Uuid,
+    admin: &super::AdminAuthority,
+    audit: &AuditEvent,
+) -> Result<(), StoreError> {
+    if audit.actor.as_ref() != Some(&admin.admin) {
+        return Err(StoreError::Forbidden);
+    }
+    let authorized: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM group_members gm \
+         JOIN groups g ON g.tenant_id = gm.tenant_id AND g.id = gm.group_id \
+         JOIN users u ON u.tenant_id = gm.tenant_id AND u.id = gm.principal_id \
+         WHERE g.tenant_id = $1 AND g.name = $2 AND u.id = $3 AND u.enabled \
+         AND u.access_generation = $4)",
+    )
+    .bind(tenant)
+    .bind(ADMINS_GROUP)
+    .bind(admin.admin.0)
+    .bind(admin.access_generation)
+    .fetch_one(&mut **tx)
+    .await?;
+    if authorized {
+        Ok(())
+    } else {
+        Err(StoreError::Forbidden)
+    }
+}
+
 /// Whether the user is a usable administrator: a member of the built-in group, enabled, and holding at
 /// least one passkey. Read under the lifecycle lock.
 async fn is_usable_admin_tx(
@@ -1480,6 +1513,7 @@ impl Store for PgStore {
         tenant: &TenantId,
         user: &UserId,
         patch: super::UserPatch,
+        admin: &super::AdminAuthority,
         audit: AuditEvent,
     ) -> Result<super::UserWrite, StoreError> {
         let mut tx = self.pool.begin().await?;
@@ -1488,6 +1522,7 @@ impl Store for PgStore {
             .execute(&mut *tx)
             .await?;
         lock_lifecycle_tx(&mut tx, tenant.0).await?;
+        require_administrator_tx(&mut tx, tenant.0, admin, &audit).await?;
         let Some(current) = user_locked_tx(&mut tx, tenant.0, user.0).await? else {
             return Ok(super::UserWrite::NoSuchUser);
         };
@@ -1511,7 +1546,7 @@ impl Store for PgStore {
                 return Ok(super::UserWrite::UsernameTaken);
             }
         }
-        sqlx::query(
+        let written = sqlx::query(
             "UPDATE users SET username = $3, email = $4, email_verified = $5, display_name = $6 \
              WHERE tenant_id = $1 AND id = $2",
         )
@@ -1522,8 +1557,15 @@ impl Store for PgStore {
         .bind(next.email_verified)
         .bind(next.display_name.as_deref())
         .execute(&mut *tx)
-        .await
-        .map_err(|err| unique_violation(err, USERNAME_TAKEN))?;
+        .await;
+        if let Err(err) = written {
+            // A name another transaction took after the check above is the same outcome as the check.
+            return if super::is_unique_violation(&err) {
+                Ok(super::UserWrite::UsernameTaken)
+            } else {
+                Err(err.into())
+            };
+        }
         audit_tx(&mut tx, tenant.0, &audit, now()).await?;
         tx.commit().await?;
         Ok(super::UserWrite::Updated(next))
@@ -1534,6 +1576,7 @@ impl Store for PgStore {
         tenant: &TenantId,
         user: &UserId,
         enabled: bool,
+        admin: &super::AdminAuthority,
         audit: AuditEvent,
     ) -> Result<super::UserState, StoreError> {
         let mut tx = self.pool.begin().await?;
@@ -1541,6 +1584,7 @@ impl Store for PgStore {
             .execute(&mut *tx)
             .await?;
         lock_lifecycle_tx(&mut tx, tenant.0).await?;
+        require_administrator_tx(&mut tx, tenant.0, admin, &audit).await?;
         let Some(current) = user_locked_tx(&mut tx, tenant.0, user.0).await? else {
             return Ok(super::UserState::NoSuchUser);
         };
@@ -1585,6 +1629,7 @@ impl Store for PgStore {
         &self,
         tenant: &TenantId,
         user: &UserId,
+        admin: &super::AdminAuthority,
         audit: AuditEvent,
     ) -> Result<super::UserDelete, StoreError> {
         let mut tx = self.pool.begin().await?;
@@ -1592,6 +1637,7 @@ impl Store for PgStore {
             .execute(&mut *tx)
             .await?;
         lock_lifecycle_tx(&mut tx, tenant.0).await?;
+        require_administrator_tx(&mut tx, tenant.0, admin, &audit).await?;
         if user_locked_tx(&mut tx, tenant.0, user.0).await?.is_none() {
             return Ok(super::UserDelete::NoSuchUser);
         }
@@ -1609,16 +1655,18 @@ impl Store for PgStore {
         tenant: &TenantId,
         id: GroupId,
         name: &str,
+        admin: &super::AdminAuthority,
         audit: AuditEvent,
     ) -> Result<super::GroupWrite, StoreError> {
-        if name == ADMINS_GROUP {
-            return Ok(super::GroupWrite::Reserved);
-        }
         let mut tx = self.pool.begin().await?;
         sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             .execute(&mut *tx)
             .await?;
         lock_lifecycle_tx(&mut tx, tenant.0).await?;
+        require_administrator_tx(&mut tx, tenant.0, admin, &audit).await?;
+        if name == ADMINS_GROUP {
+            return Ok(super::GroupWrite::Reserved);
+        }
         let taken: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM groups WHERE tenant_id = $1 AND name = $2)",
         )
@@ -1650,6 +1698,7 @@ impl Store for PgStore {
         tenant: &TenantId,
         group: &GroupId,
         name: &str,
+        admin: &super::AdminAuthority,
         audit: AuditEvent,
     ) -> Result<super::GroupWrite, StoreError> {
         let mut tx = self.pool.begin().await?;
@@ -1657,6 +1706,7 @@ impl Store for PgStore {
             .execute(&mut *tx)
             .await?;
         lock_lifecycle_tx(&mut tx, tenant.0).await?;
+        require_administrator_tx(&mut tx, tenant.0, admin, &audit).await?;
         let Some(current) = group_locked_tx(&mut tx, tenant.0, group.0).await? else {
             return Ok(super::GroupWrite::NoSuchGroup);
         };
@@ -1695,6 +1745,7 @@ impl Store for PgStore {
         &self,
         tenant: &TenantId,
         group: &GroupId,
+        admin: &super::AdminAuthority,
         audit: AuditEvent,
     ) -> Result<super::GroupDelete, StoreError> {
         let mut tx = self.pool.begin().await?;
@@ -1702,6 +1753,7 @@ impl Store for PgStore {
             .execute(&mut *tx)
             .await?;
         lock_lifecycle_tx(&mut tx, tenant.0).await?;
+        require_administrator_tx(&mut tx, tenant.0, admin, &audit).await?;
         let Some(current) = group_locked_tx(&mut tx, tenant.0, group.0).await? else {
             return Ok(super::GroupDelete::NoSuchGroup);
         };
@@ -1772,6 +1824,7 @@ impl Store for PgStore {
         group: &GroupId,
         user: &UserId,
         present: bool,
+        admin: &super::AdminAuthority,
         audit: AuditEvent,
     ) -> Result<super::Membership, StoreError> {
         let mut tx = self.pool.begin().await?;
@@ -1779,6 +1832,7 @@ impl Store for PgStore {
             .execute(&mut *tx)
             .await?;
         lock_lifecycle_tx(&mut tx, tenant.0).await?;
+        require_administrator_tx(&mut tx, tenant.0, admin, &audit).await?;
         // The user's row is locked before the group's, the order every lifecycle write uses. Both are read
         // under their locks, and the group is checked first so NoSuchGroup takes precedence.
         let user_row = user_locked_tx(&mut tx, tenant.0, user.0).await?;

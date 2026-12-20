@@ -123,6 +123,11 @@ pub enum StoreError {
     /// The row to change does not exist in this tenant.
     #[error("not found")]
     NotFound,
+    /// The acting administrator is not an enabled member of the administrators group at the access
+    /// generation the request was authorized under, or the audit event names someone else. Nothing was
+    /// written.
+    #[error("forbidden: the acting administrator may not make this change")]
+    Forbidden,
     /// A digest is not 64 lowercase hex characters.
     #[error("invalid secret hash: expected 64 lowercase hex characters")]
     InvalidHash,
@@ -668,6 +673,7 @@ pub trait Store: Send + Sync {
         tenant: &TenantId,
         user: &UserId,
         patch: UserPatch,
+        admin: &AdminAuthority,
         audit: AuditEvent,
     ) -> Result<UserWrite, StoreError>;
     /// Enables or disables a user, with `audit`, in one transaction. Disabling ends every live credential
@@ -681,6 +687,7 @@ pub trait Store: Send + Sync {
         tenant: &TenantId,
         user: &UserId,
         enabled: bool,
+        admin: &AdminAuthority,
         audit: AuditEvent,
     ) -> Result<UserState, StoreError>;
     /// Deletes a user and every row that depends on it, with `audit`, in one transaction: passkeys, sessions,
@@ -691,6 +698,7 @@ pub trait Store: Send + Sync {
         &self,
         tenant: &TenantId,
         user: &UserId,
+        admin: &AdminAuthority,
         audit: AuditEvent,
     ) -> Result<UserDelete, StoreError>;
 
@@ -701,6 +709,7 @@ pub trait Store: Send + Sync {
         tenant: &TenantId,
         id: GroupId,
         name: &str,
+        admin: &AdminAuthority,
         audit: AuditEvent,
     ) -> Result<GroupWrite, StoreError>;
     /// Renames a group, with `audit`, in one transaction. The built-in administrators group can be neither
@@ -710,6 +719,7 @@ pub trait Store: Send + Sync {
         tenant: &TenantId,
         group: &GroupId,
         name: &str,
+        admin: &AdminAuthority,
         audit: AuditEvent,
     ) -> Result<GroupWrite, StoreError>;
     /// Deletes a group and its memberships, with `audit`, in one transaction. The users are kept.
@@ -717,6 +727,7 @@ pub trait Store: Send + Sync {
         &self,
         tenant: &TenantId,
         group: &GroupId,
+        admin: &AdminAuthority,
         audit: AuditEvent,
     ) -> Result<GroupDelete, StoreError>;
     /// Returns the group with this ID in this tenant.
@@ -742,6 +753,7 @@ pub trait Store: Send + Sync {
         group: &GroupId,
         user: &UserId,
         present: bool,
+        admin: &AdminAuthority,
         audit: AuditEvent,
     ) -> Result<Membership, StoreError>;
 
@@ -1324,6 +1336,19 @@ pub enum PasskeyRemoval {
     LastPasskey,
 }
 
+/// The administrator a lifecycle or group mutation acts for. The store checks it under its own lock
+/// before it writes anything: the administrator must still be an enabled member of the administrators
+/// group, and must still hold `access_generation`. A disable bumps the generation, so authority granted
+/// before a disable is refused after a re-enable. The audit event of the mutation must name the same
+/// administrator.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdminAuthority {
+    /// The acting administrator's user ID.
+    pub admin: UserId,
+    /// The administrator's access generation when the request was authorized.
+    pub access_generation: i64,
+}
+
 /// An audit event written in the same transaction as the change it records.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AuditEvent {
@@ -1435,6 +1460,12 @@ pub(super) fn now() -> OffsetDateTime {
 }
 
 /// Maps a unique-constraint violation to [`StoreError::Conflict`] and passes other errors on.
+/// Whether a database error is a unique-constraint violation.
+pub(super) fn is_unique_violation(err: &sqlx::Error) -> bool {
+    err.as_database_error()
+        .is_some_and(sqlx::error::DatabaseError::is_unique_violation)
+}
+
 pub(super) fn unique_violation(err: sqlx::Error, message: &str) -> StoreError {
     if err
         .as_database_error()
