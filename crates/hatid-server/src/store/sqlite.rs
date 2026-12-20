@@ -193,7 +193,7 @@ impl SqliteStore {
         // A plain INSERT: a clash with an existing ID is refused, never written over.
         sqlx::query(
             "INSERT INTO clients (id, tenant_id, name, client_type, secret_hash, redirect_uris_json, \
-             grant_types_json, scopes_json, skip_consent) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+             grant_types_json, scopes_json, skip_consent, post_logout_redirect_uris_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         )
         .bind(client.id)
         .bind(&tenant_text)
@@ -204,6 +204,7 @@ impl SqliteStore {
         .bind(client.grant_types_json)
         .bind(client.scopes_json)
         .bind(client.skip_consent)
+        .bind(client.post_logout_redirect_uris_json)
         .execute(&mut *tx)
         .await
         .map_err(|err| unique_violation(err, CLIENT_TAKEN))?;
@@ -244,11 +245,14 @@ impl SqliteStore {
             grant_types_json: patch.grant_types_json.unwrap_or(current.grant_types_json),
             scopes_json: patch.scopes_json.unwrap_or(current.scopes_json),
             skip_consent: patch.skip_consent.unwrap_or(current.skip_consent),
+            post_logout_redirect_uris_json: patch
+                .post_logout_redirect_uris_json
+                .unwrap_or(current.post_logout_redirect_uris_json),
             ..current
         };
         sqlx::query(
             "UPDATE clients SET name = ?1, redirect_uris_json = ?2, grant_types_json = ?3, \
-             scopes_json = ?4, skip_consent = ?5 WHERE tenant_id = ?6 AND id = ?7",
+             scopes_json = ?4, skip_consent = ?5, post_logout_redirect_uris_json = ?8 WHERE tenant_id = ?6 AND id = ?7",
         )
         .bind(&updated.name)
         .bind(&updated.redirect_uris_json)
@@ -257,6 +261,7 @@ impl SqliteStore {
         .bind(updated.skip_consent)
         .bind(&tenant_text)
         .bind(client_id)
+        .bind(&updated.post_logout_redirect_uris_json)
         .execute(&mut *tx)
         .await?;
         audit_tx(&mut tx, &tenant_text, &audit, &encode_ts(now())).await?;
@@ -457,6 +462,7 @@ fn client_from_row(row: &SqliteRow) -> Result<ClientRow, sqlx::Error> {
         grant_types_json: row.try_get("grant_types_json")?,
         scopes_json: row.try_get("scopes_json")?,
         skip_consent: row.try_get("skip_consent")?,
+        post_logout_redirect_uris_json: row.try_get("post_logout_redirect_uris_json")?,
     })
 }
 
@@ -909,7 +915,7 @@ async fn client_in_tx(
 ) -> Result<Option<ClientRow>, StoreError> {
     let row = sqlx::query(
         "SELECT id, name, client_type, secret_hash, redirect_uris_json, grant_types_json, \
-         scopes_json, skip_consent FROM clients WHERE tenant_id = ?1 AND id = ?2",
+         scopes_json, skip_consent, post_logout_redirect_uris_json FROM clients WHERE tenant_id = ?1 AND id = ?2",
     )
     .bind(tenant)
     .bind(client_id)
@@ -2680,12 +2686,13 @@ impl Store for SqliteStore {
     async fn upsert_client(&self, tenant: &TenantId, client: ClientRow) -> Result<(), StoreError> {
         sqlx::query(
             "INSERT INTO clients (id, tenant_id, name, client_type, secret_hash, redirect_uris_json, \
-             grant_types_json, scopes_json, skip_consent) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
+             grant_types_json, scopes_json, skip_consent, post_logout_redirect_uris_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) \
              ON CONFLICT (tenant_id, id) DO UPDATE SET name = excluded.name, \
              client_type = excluded.client_type, secret_hash = excluded.secret_hash, \
              redirect_uris_json = excluded.redirect_uris_json, \
              grant_types_json = excluded.grant_types_json, scopes_json = excluded.scopes_json, \
-             skip_consent = excluded.skip_consent",
+             skip_consent = excluded.skip_consent, \
+             post_logout_redirect_uris_json = excluded.post_logout_redirect_uris_json",
         )
         .bind(client.id)
         .bind(tenant.0.to_string())
@@ -2696,6 +2703,7 @@ impl Store for SqliteStore {
         .bind(client.grant_types_json)
         .bind(client.scopes_json)
         .bind(client.skip_consent)
+        .bind(client.post_logout_redirect_uris_json)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -2704,7 +2712,7 @@ impl Store for SqliteStore {
     async fn list_clients(&self, tenant: &TenantId) -> Result<Vec<ClientRow>, StoreError> {
         let rows = sqlx::query(
             "SELECT id, name, client_type, secret_hash, redirect_uris_json, grant_types_json, \
-             scopes_json, skip_consent FROM clients WHERE tenant_id = ?1 ORDER BY name, id",
+             scopes_json, skip_consent, post_logout_redirect_uris_json FROM clients WHERE tenant_id = ?1 ORDER BY name, id",
         )
         .bind(tenant.0.to_string())
         .fetch_all(&self.pool)
@@ -2853,7 +2861,7 @@ impl Store for SqliteStore {
     ) -> Result<Option<ClientRow>, StoreError> {
         let row = sqlx::query(
             "SELECT id, name, client_type, secret_hash, redirect_uris_json, grant_types_json, \
-             scopes_json, skip_consent FROM clients WHERE tenant_id = ?1 AND id = ?2",
+             scopes_json, skip_consent, post_logout_redirect_uris_json FROM clients WHERE tenant_id = ?1 AND id = ?2",
         )
         .bind(tenant.0.to_string())
         .bind(client_id)
@@ -4207,6 +4215,7 @@ mod refresh_family_tests {
             redirect_uris_json: "[]".to_owned(),
             grant_types_json: "[]".to_owned(),
             scopes_json: "[]".to_owned(),
+            post_logout_redirect_uris_json: "[]".to_owned(),
             skip_consent: false,
         }
     }
@@ -4513,6 +4522,7 @@ mod refresh_family_tests {
                     redirect_uris_json: "[\"http://127.0.0.1/callback\"]".to_owned(),
                     grant_types_json: "[\"authorization_code\",\"refresh_token\"]".to_owned(),
                     scopes_json: "[\"openid\",\"offline_access\"]".to_owned(),
+                    post_logout_redirect_uris_json: "[]".to_owned(),
                     skip_consent: true,
                 },
             )
@@ -4674,6 +4684,7 @@ mod lifecycle_fixture_tests {
                     redirect_uris_json: "[\"http://127.0.0.1/callback\"]".to_owned(),
                     grant_types_json: "[\"authorization_code\",\"refresh_token\"]".to_owned(),
                     scopes_json: "[\"openid\",\"offline_access\"]".to_owned(),
+                    post_logout_redirect_uris_json: "[]".to_owned(),
                     skip_consent: true,
                 },
             )
@@ -5544,6 +5555,82 @@ mod lifecycle_fixture_tests {
             .await
             .expect("count principals");
         assert_eq!(principals, 1, "the principal stays as the tombstone");
+    }
+
+    /// A file written before 0010 gives every existing client an empty post-logout list. A writer from before 0010
+    /// that omits the column still inserts, and its row reads as an empty list too.
+    #[tokio::test]
+    async fn sqlite_0010_upgrade_gives_existing_clients_an_empty_post_logout_list() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let url = format!(
+            "sqlite://{}?mode=rwc",
+            dir.path().join("hatid.db").display()
+        );
+        migrate_to(&url, 9).await;
+        let tenant = Uuid::new_v4().to_string();
+        let pool = SqlitePoolOptions::new()
+            .connect(&url)
+            .await
+            .expect("connect");
+        sqlx::query(
+            "INSERT INTO tenants (id, slug, issuer, created_at) VALUES (?1, 'default', ?2, ?3)",
+        )
+        .bind(&tenant)
+        .bind(ISSUER)
+        .bind(encode_ts(now()))
+        .execute(&pool)
+        .await
+        .expect("tenant");
+        sqlx::query(
+            "INSERT INTO clients (id, tenant_id, name, client_type, secret_hash, redirect_uris_json, \
+             grant_types_json, scopes_json, skip_consent) VALUES ('legacy-app', ?1, 'Legacy', 'public', NULL, \
+             '[\"https://app.example/cb\"]', '[\"authorization_code\"]', '[\"openid\"]', 1)",
+        )
+        .bind(&tenant)
+        .execute(&pool)
+        .await
+        .expect("a 0009 writer inserts a client");
+        pool.close().await;
+
+        let store = SqliteStore::open(&url)
+            .await
+            .expect("open upgrades to 0010");
+        let pool = store.pool_for_tests();
+        let stored: String = sqlx::query_scalar(
+            "SELECT post_logout_redirect_uris_json FROM clients WHERE id = 'legacy-app'",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("read the upgraded client");
+        assert_eq!(
+            stored, "[]",
+            "an existing client keeps no post-logout redirects"
+        );
+
+        sqlx::query(
+            "INSERT INTO clients (id, tenant_id, name, client_type, secret_hash, redirect_uris_json, \
+             grant_types_json, scopes_json, skip_consent) VALUES ('old-writer', ?1, 'Old', 'public', NULL, \
+             '[\"https://app.example/cb\"]', '[\"authorization_code\"]', '[\"openid\"]', 1)",
+        )
+        .bind(&tenant)
+        .execute(pool)
+        .await
+        .expect("a writer from before 0010 omits the column and still inserts");
+        let defaulted: String = sqlx::query_scalar(
+            "SELECT post_logout_redirect_uris_json FROM clients WHERE id = 'old-writer'",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("read the defaulted client");
+        assert_eq!(defaulted, "[]");
+
+        let recorded: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM _sqlx_migrations WHERE version = 10 AND success",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("count migration 0010");
+        assert_eq!(recorded, 1, "migration 0010 is recorded once");
     }
 
     /// The populated tables of a release before 0009, each row as JSON text, in key order.

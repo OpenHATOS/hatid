@@ -309,6 +309,7 @@ fn public_client(id: &str, grants_json: &str, scopes_json: &str) -> ClientRow {
         grant_types_json: grants_json.to_owned(),
         scopes_json: scopes_json.to_owned(),
         skip_consent: true,
+        post_logout_redirect_uris_json: "[]".to_owned(),
     }
 }
 
@@ -635,6 +636,7 @@ async fn register_grafana(server: &TestServer) {
                 grant_types_json: json!(["authorization_code"]).to_string(),
                 scopes_json: json!(["openid", "profile"]).to_string(),
                 skip_consent: true,
+                post_logout_redirect_uris_json: "[]".to_owned(),
             },
         )
         .await

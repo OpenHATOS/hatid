@@ -82,6 +82,7 @@ async fn new_app_client(store: &DynStore, tenant: &TenantId) {
                 redirect_uris_json: json!(["https://app.example/cb"]).to_string(),
                 grant_types_json: json!(["authorization_code", "refresh_token"]).to_string(),
                 scopes_json: json!(["openid", "offline_access"]).to_string(),
+                post_logout_redirect_uris_json: "[]".to_owned(),
                 skip_consent: true,
             },
         )
@@ -101,6 +102,7 @@ async fn new_client(store: &DynStore, tenant: &TenantId, client_id: &str) {
                 redirect_uris_json: "[\"http://127.0.0.1/callback\"]".to_owned(),
                 grant_types_json: "[\"authorization_code\",\"refresh_token\"]".to_owned(),
                 scopes_json: "[\"openid\",\"offline_access\"]".to_owned(),
+                post_logout_redirect_uris_json: "[]".to_owned(),
                 skip_consent: true,
             },
         )
@@ -5006,6 +5008,7 @@ fn public_client(id: &str, name: &str) -> ClientRow {
         redirect_uris_json: json!([APP_REDIRECT]).to_string(),
         grant_types_json: json!(["authorization_code", "refresh_token"]).to_string(),
         scopes_json: json!(["openid", "profile", "offline_access"]).to_string(),
+        post_logout_redirect_uris_json: "[]".to_owned(),
         skip_consent: true,
     }
 }
@@ -6438,6 +6441,207 @@ async fn client_list_is_ordered_and_tenant_scoped(store: DynStore) {
     assert_eq!(client_of(&store, &one.id, "a-app").await.name, "Alpha");
 }
 
+/// The registered post-logout redirect list is stored exactly, read back through every read path, and changed
+/// only by the fields a patch names. An omitted list is kept, an explicit empty list clears it, and a new list
+/// replaces it. Consent and the redirect list are not touched by a post-logout change.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one case states the stored list, each patch kind and the upsert in order"
+)]
+async fn client_post_logout_redirects_are_stored_and_patched_independently(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let admin = new_user_in(&store, &tenant.id, "admin").await;
+    let registered = json!(["https://app.example/bye", "http://127.0.0.1:53817/bye"]).to_string();
+    store
+        .create_client_audited(
+            &tenant.id,
+            ClientRow {
+                post_logout_redirect_uris_json: registered.clone(),
+                ..public_client("pl-app", "Grafana")
+            },
+            client_audit(&admin.id, "client.create", "pl-app"),
+        )
+        .await
+        .expect("register with post-logout redirects");
+    assert_eq!(
+        client_of(&store, &tenant.id, "pl-app")
+            .await
+            .post_logout_redirect_uris_json,
+        registered,
+        "the list is read back exactly as it was written"
+    );
+    let listed = store
+        .list_clients(&tenant.id)
+        .await
+        .expect("list")
+        .into_iter()
+        .find(|client| client.id == "pl-app")
+        .expect("the client is listed");
+    assert_eq!(
+        listed.post_logout_redirect_uris_json, registered,
+        "listing reads it too"
+    );
+
+    let renamed = store
+        .update_client_audited(
+            &tenant.id,
+            "pl-app",
+            ClientPatch {
+                name: Some("Renamed".to_owned()),
+                ..ClientPatch::default()
+            },
+            client_audit(&admin.id, "client.update", "pl-app"),
+        )
+        .await
+        .expect("rename only");
+    assert_eq!(
+        renamed.post_logout_redirect_uris_json, registered,
+        "an omitted list is kept"
+    );
+
+    let replaced = json!(["https://app.example/gone"]).to_string();
+    update_client(
+        &store,
+        &tenant.id,
+        &admin.id,
+        "pl-app",
+        ClientPatch {
+            post_logout_redirect_uris_json: Some(replaced.clone()),
+            ..ClientPatch::default()
+        },
+    )
+    .await;
+    let after = client_of(&store, &tenant.id, "pl-app").await;
+    assert_eq!(
+        after.post_logout_redirect_uris_json, replaced,
+        "a new list replaces the old"
+    );
+    assert_eq!(after.name, "Renamed", "the earlier rename is kept");
+
+    update_client(
+        &store,
+        &tenant.id,
+        &admin.id,
+        "pl-app",
+        ClientPatch {
+            post_logout_redirect_uris_json: Some("[]".to_owned()),
+            ..ClientPatch::default()
+        },
+    )
+    .await;
+    let cleared = client_of(&store, &tenant.id, "pl-app").await;
+    assert_eq!(
+        cleared.post_logout_redirect_uris_json, "[]",
+        "an explicit empty list clears the stored list"
+    );
+    assert_eq!(
+        cleared.redirect_uris_json,
+        json!([APP_REDIRECT]).to_string(),
+        "authorization redirects untouched"
+    );
+    assert!(cleared.skip_consent, "consent untouched");
+
+    store
+        .upsert_client(
+            &tenant.id,
+            ClientRow {
+                post_logout_redirect_uris_json: replaced.clone(),
+                ..public_client("pl-app", "Renamed")
+            },
+        )
+        .await
+        .expect("upsert writes the post-logout list it is given");
+    assert_eq!(
+        client_of(&store, &tenant.id, "pl-app")
+            .await
+            .post_logout_redirect_uris_json,
+        replaced,
+        "the unguarded upsert writes the list too"
+    );
+}
+
+/// A PostgreSQL database written before 0010 gains the post-logout list as `[]` for every existing client. A
+/// writer from before 0010 that omits the column still inserts, and its row reads as `[]`.
+#[tokio::test]
+async fn postgres_0010_upgrade_gives_existing_clients_an_empty_post_logout_list() {
+    let Ok(url) = std::env::var("HATID_TEST_POSTGRES_URL") else {
+        eprintln!("skipping PostgreSQL upgrade test: HATID_TEST_POSTGRES_URL is not set");
+        return;
+    };
+    let schema = create_postgres_schema(&url).await;
+    let options = PgConnectOptions::from_str(&url)
+        .expect("valid test PostgreSQL URL")
+        .options([("search_path", schema.as_str())]);
+    let tenant = Uuid::new_v4();
+    let legacy = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(options.clone())
+        .await
+        .expect("connect");
+    sqlx::migrate!("migrations/postgres")
+        .run_to(9, &legacy)
+        .await
+        .expect("migrate to 0009");
+    sqlx::query("INSERT INTO tenants (id, slug, issuer, created_at) VALUES ($1, 'default', 'https://issuer.example.test', now())")
+        .bind(tenant)
+        .execute(&legacy)
+        .await
+        .expect("tenant");
+    sqlx::query(
+        "INSERT INTO clients (id, tenant_id, name, client_type, secret_hash, redirect_uris_json, \
+         grant_types_json, scopes_json, skip_consent) VALUES ('legacy-app', $1, 'Legacy', 'public', NULL, \
+         '[\"https://app.example/cb\"]', '[\"authorization_code\"]', '[\"openid\"]', true)",
+    )
+    .bind(tenant)
+    .execute(&legacy)
+    .await
+    .expect("a 0009 writer inserts a client");
+    legacy.close().await;
+
+    let upgraded = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .expect("connect");
+    sqlx::migrate!("migrations/postgres")
+        .run(&upgraded)
+        .await
+        .expect("upgrade to 0010");
+    let stored: String = sqlx::query_scalar(
+        "SELECT post_logout_redirect_uris_json FROM clients WHERE id = 'legacy-app'",
+    )
+    .fetch_one(&upgraded)
+    .await
+    .expect("read the upgraded client");
+    assert_eq!(
+        stored, "[]",
+        "an existing client keeps no post-logout redirects"
+    );
+
+    sqlx::query(
+        "INSERT INTO clients (id, tenant_id, name, client_type, secret_hash, redirect_uris_json, \
+         grant_types_json, scopes_json, skip_consent) VALUES ('old-writer', $1, 'Old', 'public', NULL, \
+         '[\"https://app.example/cb\"]', '[\"authorization_code\"]', '[\"openid\"]', true)",
+    )
+    .bind(tenant)
+    .execute(&upgraded)
+    .await
+    .expect("a writer from before 0010 omits the column and still inserts");
+    let defaulted: String = sqlx::query_scalar(
+        "SELECT post_logout_redirect_uris_json FROM clients WHERE id = 'old-writer'",
+    )
+    .fetch_one(&upgraded)
+    .await
+    .expect("read the defaulted client");
+    assert_eq!(defaulted, "[]");
+    let recorded: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations WHERE version = 10 AND success")
+            .fetch_one(&upgraded)
+            .await
+            .expect("count migration 0010");
+    assert_eq!(recorded, 1, "migration 0010 is recorded once");
+}
+
 /// Debug output shows a client's secret hash only as present or absent, never its value.
 #[test]
 fn client_debug_output_never_shows_a_secret_hash() {
@@ -6526,6 +6730,7 @@ async fn code_issue_refuses_a_client_changed_since_the_request(store: DynStore) 
     let (carol, admin) = reset_fixture(&store, &tenant.id).await;
     let live = hash_secret("session-carol");
     let original = ClientPatch {
+        post_logout_redirect_uris_json: None,
         grant_types_json: Some(json!(["authorization_code", "refresh_token"]).to_string()),
         redirect_uris_json: Some(json!(["https://app.example/cb"]).to_string()),
         scopes_json: Some(json!(["openid", "offline_access"]).to_string()),
@@ -9809,6 +10014,7 @@ async fn grant_removed_client_still_revokes_and_a_deleted_client_has_no_family(s
             &tenant.id,
             "second-cli",
             ClientPatch {
+                post_logout_redirect_uris_json: None,
                 name: None,
                 redirect_uris_json: None,
                 grant_types_json: Some(json!(["authorization_code"]).to_string()),
@@ -10497,6 +10703,7 @@ macro_rules! contract_cases {
             client_lifecycle_is_tenant_scoped,
             client_mutations_roll_back_on_audit_failure,
             client_list_is_ordered_and_tenant_scoped,
+            client_post_logout_redirects_are_stored_and_patched_independently,
             code_issue_refuses_a_client_changed_since_the_request,
             code_issue_refuses_a_deleted_client,
             redeem_refuses_a_removed_redirect_or_scope_and_keeps_the_code,

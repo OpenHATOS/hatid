@@ -21,6 +21,10 @@ use uuid::Uuid;
 
 /// A registered HTTPS redirect for the applications this file registers.
 const APP_REDIRECT: &str = "https://app.example.test/callback";
+/// A post-logout redirect the applications this file registers return to.
+const BYE: &str = "https://app.example.test/bye";
+/// A loopback post-logout redirect, which keeps its explicit port.
+const LOOPBACK_BYE: &str = "http://127.0.0.1:53817/bye";
 /// The loopback redirect the built-in CLI client registers. Any port matches.
 const CLI_REDIRECT: &str = "http://127.0.0.1:53817/callback";
 /// The RFC 7636 appendix B verifier and its S256 challenge.
@@ -763,6 +767,172 @@ async fn update_changes_only_the_named_fields_and_is_audited(backend: Backend) {
     assert_eq!(audited[1].detail["fields"], json!(["skip_consent"]));
 }
 
+/// The post-logout redirect list is registered exactly as written, defaults to an empty list, is reported by
+/// create, show and list, is kept by an update that does not name it, and is replaced or cleared only when an
+/// update names it. A refused value names its field and changes nothing.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one lifecycle case states the registration, reads, refusal, replacement, clearing and audit in order"
+)]
+async fn post_logout_redirects_are_registered_shown_and_cleared_through_the_api(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (admin, _passkey) = register_admin_with_passkey(&server, "alice").await;
+    let auth = bearer_for(&server, &admin, ADMIN_REQUEST).await;
+
+    let plain = create(&server, &auth, public_body("Plain")).await;
+    let plain_id = id_of_created(&plain);
+    assert_eq!(
+        plain.body["client"]["post_logout_redirect_uris"],
+        json!([]),
+        "an omitted list is an empty list"
+    );
+    assert_eq!(
+        stored(&server, &plain_id)
+            .await
+            .expect("stored")
+            .post_logout_redirect_uris_json,
+        "[]"
+    );
+
+    let mut body = public_body("Logout app");
+    body["post_logout_redirect_uris"] = json!([BYE, LOOPBACK_BYE]);
+    let created = create(&server, &auth, body).await;
+    let id = id_of_created(&created);
+    assert_eq!(
+        created.body["client"]["post_logout_redirect_uris"],
+        json!([BYE, LOOPBACK_BYE]),
+        "create reports the list as written"
+    );
+    assert_eq!(
+        created.body["client"]["redirect_uris"],
+        json!([APP_REDIRECT]),
+        "the authorization redirects are separate"
+    );
+    let path = format!("/api/v1/clients/{id}");
+
+    let shown = api(&server, Method::GET, &path, Some(&auth), None).await;
+    assert_eq!(
+        shown.body["post_logout_redirect_uris"],
+        json!([BYE, LOOPBACK_BYE])
+    );
+    let listed = api(&server, Method::GET, "/api/v1/clients", Some(&auth), None).await;
+    let row = listed
+        .body
+        .as_array()
+        .and_then(|rows| rows.iter().find(|row| row["id"] == id.as_str()))
+        .expect("the client is listed");
+    assert_eq!(row["post_logout_redirect_uris"], json!([BYE, LOOPBACK_BYE]));
+
+    let renamed = api(
+        &server,
+        Method::PATCH,
+        &path,
+        Some(&auth),
+        Some(json!({"name": "Renamed"})),
+    )
+    .await;
+    assert_eq!(renamed.status, StatusCode::OK);
+    assert_eq!(
+        renamed.body["post_logout_redirect_uris"],
+        json!([BYE, LOOPBACK_BYE]),
+        "an update that does not name the list keeps it"
+    );
+
+    let refused = api(
+        &server,
+        Method::PATCH,
+        &path,
+        Some(&auth),
+        Some(json!({"post_logout_redirect_uris": ["http://example.test/bye"]})),
+    )
+    .await;
+    assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        refused
+            .body
+            .to_string()
+            .contains("post_logout_redirect_uris"),
+        "the refusal names the field: {}",
+        refused.body
+    );
+    assert_eq!(
+        stored(&server, &id)
+            .await
+            .expect("stored")
+            .post_logout_redirect_uris_json,
+        json!([BYE, LOOPBACK_BYE]).to_string(),
+        "a refused update changes nothing"
+    );
+
+    let replaced = api(
+        &server,
+        Method::PATCH,
+        &path,
+        Some(&auth),
+        Some(json!({"post_logout_redirect_uris": ["https://app.example.test/gone"]})),
+    )
+    .await;
+    assert_eq!(replaced.status, StatusCode::OK);
+    assert_eq!(
+        replaced.body["post_logout_redirect_uris"],
+        json!(["https://app.example.test/gone"]),
+        "a named list replaces the whole list"
+    );
+
+    let cleared = api(
+        &server,
+        Method::PATCH,
+        &path,
+        Some(&auth),
+        Some(json!({"post_logout_redirect_uris": []})),
+    )
+    .await;
+    assert_eq!(cleared.status, StatusCode::OK);
+    assert_eq!(cleared.body["post_logout_redirect_uris"], json!([]));
+    assert_eq!(
+        stored(&server, &id)
+            .await
+            .expect("stored")
+            .post_logout_redirect_uris_json,
+        "[]",
+        "an explicit empty list clears the stored list"
+    );
+    assert_eq!(
+        cleared.body["redirect_uris"],
+        json!([APP_REDIRECT]),
+        "authorization redirects kept"
+    );
+
+    let audited = events(&server, "client.update").await;
+    let last = audited.last().expect("the clearing update is audited");
+    assert_eq!(
+        last.detail["fields"],
+        json!(["post_logout_redirect_uris"]),
+        "the audit names the field, never the URIs"
+    );
+    assert!(
+        !last.detail.to_string().contains("gone"),
+        "the audit detail carries no URI text"
+    );
+
+    let built_in = api(
+        &server,
+        Method::GET,
+        &format!("/api/v1/clients/{CLI_CLIENT_ID}"),
+        Some(&auth),
+        None,
+    )
+    .await;
+    assert_eq!(built_in.status, StatusCode::OK);
+    assert_eq!(
+        built_in.body["post_logout_redirect_uris"],
+        json!([]),
+        "the built-in client has no post-logout redirects"
+    );
+}
+
 async fn rotation_replaces_the_secret_and_refuses_public_clients(backend: Backend) {
     let Some(server) = start_or_skip(backend).await else {
         return;
@@ -1102,6 +1272,7 @@ async fn rotation_refuses_a_malformed_stored_row_before_writing(backend: Backend
         grant_types_json: r#"["authorization_code"]"#.to_owned(),
         scopes_json: r#"["openid"]"#.to_owned(),
         skip_consent: true,
+        post_logout_redirect_uris_json: "[]".to_owned(),
     };
     server
         .app_state
@@ -1213,6 +1384,7 @@ on_both_backends!(
     built_in_client_is_refused_on_every_mutation,
     update_changes_only_the_named_fields_and_is_audited,
     rotation_replaces_the_secret_and_refuses_public_clients,
+    post_logout_redirects_are_registered_shown_and_cleared_through_the_api,
     delete_removes_the_client_and_refuses_a_second_delete,
     api_public_client_completes_code_pkce_and_refresh,
     api_confidential_client_rotation_refuses_the_old_secret,

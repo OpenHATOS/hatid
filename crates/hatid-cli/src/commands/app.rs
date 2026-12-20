@@ -51,6 +51,7 @@ pub fn new_request(
         grant_types: (!grant_types.is_empty()).then_some(grant_types),
         scopes: (!scopes.is_empty()).then_some(scopes),
         skip_consent: !require_consent,
+        post_logout_redirect_uris: None,
     }
 }
 
@@ -72,6 +73,7 @@ pub fn update_request(
         grant_types: (!grant_types.is_empty()).then_some(grant_types),
         scopes: (!scopes.is_empty()).then_some(scopes),
         skip_consent: consent_flag(skip_consent, require_consent),
+        post_logout_redirect_uris: None,
     }
 }
 
@@ -270,6 +272,7 @@ mod tests {
             grant_types: vec!["authorization_code".to_owned(), "refresh_token".to_owned()],
             scopes: vec!["openid".to_owned()],
             skip_consent,
+            post_logout_redirect_uris: Vec::new(),
         }
     }
 

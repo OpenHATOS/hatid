@@ -361,6 +361,8 @@ pub struct ClientRow {
     pub scopes_json: String,
     /// Whether the consent screen is skipped for this client.
     pub skip_consent: bool,
+    /// JSON array of exact post-logout redirect URIs. Empty when none are registered.
+    pub post_logout_redirect_uris_json: String,
 }
 
 // Manual `Debug`: the stored secret hash is shown only as present or absent.
@@ -375,6 +377,10 @@ impl fmt::Debug for ClientRow {
             .field("grant_types_json", &self.grant_types_json)
             .field("scopes_json", &self.scopes_json)
             .field("skip_consent", &self.skip_consent)
+            .field(
+                "post_logout_redirect_uris_json",
+                &self.post_logout_redirect_uris_json,
+            )
             .finish()
     }
 }
@@ -1457,6 +1463,8 @@ pub struct ClientPatch {
     pub scopes_json: Option<String>,
     /// A new consent setting.
     pub skip_consent: Option<bool>,
+    /// A new JSON array of post-logout redirect URIs. `None` keeps the stored list.
+    pub post_logout_redirect_uris_json: Option<String>,
 }
 
 /// What an authorization code redemption must match. A redemption that differs in any field spends

@@ -243,6 +243,7 @@ async fn admin_client_manages_registered_clients(backend: Backend) {
 
     let created = admin
         .create_client(&CreateClientRequest {
+            post_logout_redirect_uris: None,
             name: "Vault".to_owned(),
             client_type: "confidential".to_owned(),
             redirect_uris: vec![redirect.clone()],
@@ -265,6 +266,7 @@ async fn admin_client_manages_registered_clients(backend: Backend) {
 
     let public = admin
         .create_client(&CreateClientRequest {
+            post_logout_redirect_uris: None,
             name: "Notes".to_owned(),
             client_type: "public".to_owned(),
             redirect_uris: vec![redirect.clone()],
@@ -331,6 +333,7 @@ async fn admin_client_maps_client_refusals(backend: Backend) {
     let admin = AdminClient::new(server.base.clone(), tokens.access_token.clone());
     let public = admin
         .create_client(&CreateClientRequest {
+            post_logout_redirect_uris: None,
             name: "Notes".to_owned(),
             client_type: "public".to_owned(),
             redirect_uris: vec!["https://app.example.test/callback".to_owned()],
@@ -368,6 +371,7 @@ async fn admin_client_maps_client_refusals(backend: Backend) {
     }
     match admin
         .create_client(&CreateClientRequest {
+            post_logout_redirect_uris: None,
             name: "Bad".to_owned(),
             client_type: "public".to_owned(),
             redirect_uris: vec!["https://app.example.test/cb#fragment".to_owned()],

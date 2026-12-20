@@ -71,6 +71,7 @@ pub(crate) async fn create(
         grant_types: request.grant_types.as_deref(),
         scopes: request.scopes.as_deref(),
         skip_consent: request.skip_consent,
+        post_logout_redirect_uris: request.post_logout_redirect_uris.as_deref(),
     })
     .map_err(|errors| validation_failure(&errors))?;
 
@@ -91,6 +92,7 @@ pub(crate) async fn create(
         grant_types_json: valid.grant_types_json,
         scopes_json: valid.scopes_json,
         skip_consent: valid.skip_consent,
+        post_logout_redirect_uris_json: valid.post_logout_redirect_uris_json,
     };
     let client = client_view(&row)?;
     let audit = AuditEvent {
@@ -160,6 +162,7 @@ pub(crate) async fn update(
         grant_types: request.grant_types.as_deref(),
         scopes: request.scopes.as_deref(),
         skip_consent: request.skip_consent,
+        post_logout_redirect_uris: request.post_logout_redirect_uris.as_deref(),
     };
     let valid_patch = client_validation::validate_update(&current.client_type, &update)
         .map_err(|errors| validation_failure(&errors))?;
@@ -287,6 +290,10 @@ fn changed_fields(request: &UpdateClientRequest) -> Vec<&'static str> {
         ("grant_types", request.grant_types.is_some()),
         ("scopes", request.scopes.is_some()),
         ("skip_consent", request.skip_consent.is_some()),
+        (
+            "post_logout_redirect_uris",
+            request.post_logout_redirect_uris.is_some(),
+        ),
     ]
     .into_iter()
     .filter_map(|(field, present)| present.then_some(field))
@@ -303,6 +310,7 @@ fn client_view(row: &ClientRow) -> Result<Client, Failure> {
         grant_types: json_list(&row.grant_types_json)?,
         scopes: json_list(&row.scopes_json)?,
         skip_consent: row.skip_consent,
+        post_logout_redirect_uris: json_list(&row.post_logout_redirect_uris_json)?,
     })
 }
 
