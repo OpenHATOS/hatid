@@ -32,7 +32,9 @@ use super::{
 };
 use crate::AppState;
 use crate::session::random_value;
-use crate::store::{AuditEvent, ClientRow, CodeBinding, RefreshTokenRow, SecretHash, UserRow, now};
+use crate::store::{
+    AuditEvent, ClientCheck, ClientRow, CodeBinding, RefreshTokenRow, SecretHash, UserRow, now,
+};
 
 /// The form fields the token endpoint reads. Unknown fields are ignored. The struct has no `Debug`,
 /// so a secret cannot reach a log through it.
@@ -333,6 +335,7 @@ async fn authorization_code(
     .await?;
     let binding = CodeBinding {
         client_id: &client.id,
+        secret_hash: client.secret_hash.as_deref(),
         redirect_uri,
         challenge: challenge.as_deref(),
     };
@@ -407,7 +410,11 @@ async fn refresh_token(
         .rotate_refresh_token(
             &state.tenant.id,
             &hash,
-            &client.id,
+            ClientCheck {
+                client_id: &client.id,
+                grant: "refresh_token",
+                secret_hash: client.secret_hash.as_deref(),
+            },
             issued.successor,
             issued_event(&user, client),
         )

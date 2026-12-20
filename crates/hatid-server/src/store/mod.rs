@@ -486,6 +486,45 @@ pub trait Store: Send + Sync {
 
     /// Inserts a client, or replaces the client with the same ID in this tenant.
     async fn upsert_client(&self, tenant: &TenantId, client: ClientRow) -> Result<(), StoreError>;
+    /// Lists the clients of a tenant, ordered by name and then ID.
+    async fn list_clients(&self, tenant: &TenantId) -> Result<Vec<ClientRow>, StoreError>;
+    /// Inserts a new client and appends `audit`, in one transaction. A client with the same ID is a
+    /// [`StoreError::Conflict`]: nothing is overwritten and no event is written.
+    async fn create_client_audited(
+        &self,
+        tenant: &TenantId,
+        client: ClientRow,
+        audit: AuditEvent,
+    ) -> Result<(), StoreError>;
+    /// Applies the fields `patch` sets to a client and appends `audit`, in one transaction. The
+    /// client's row is locked while it is read and written, so concurrent patches each keep the other
+    /// fields. An unknown client is [`StoreError::NotFound`].
+    async fn update_client_audited(
+        &self,
+        tenant: &TenantId,
+        client_id: &str,
+        patch: ClientPatch,
+        audit: AuditEvent,
+    ) -> Result<ClientRow, StoreError>;
+    /// Replaces a confidential client's secret hash and appends `audit`, in one transaction. The old
+    /// hash stops matching when the transaction commits. A public client is a
+    /// [`StoreError::Conflict`], and an unknown client is [`StoreError::NotFound`].
+    async fn rotate_client_secret_audited(
+        &self,
+        tenant: &TenantId,
+        client_id: &str,
+        secret_hash: &SecretHash,
+        audit: AuditEvent,
+    ) -> Result<ClientRow, StoreError>;
+    /// Deletes a client, its authorization codes and its refresh tokens, and appends `audit`, in one
+    /// transaction. Other clients and users are untouched. An unknown client is
+    /// [`StoreError::NotFound`].
+    async fn delete_client_audited(
+        &self,
+        tenant: &TenantId,
+        client_id: &str,
+        audit: AuditEvent,
+    ) -> Result<(), StoreError>;
     /// Returns the client with this ID in this tenant.
     async fn get_client(
         &self,
@@ -665,7 +704,7 @@ pub trait Store: Send + Sync {
         &self,
         tenant: &TenantId,
         token_hash: &SecretHash,
-        client_id: &str,
+        client: ClientCheck<'_>,
         successor: Option<RefreshTokenRow>,
         audit: AuditEvent,
     ) -> Result<Option<RefreshTokenRow>, StoreError>;
@@ -707,6 +746,40 @@ pub trait Store: Send + Sync {
 pub const USERNAME_TAKEN: &str = "username already exists";
 /// Conflict message for a WebAuthn credential ID that is already registered.
 pub const CREDENTIAL_REGISTERED: &str = "credential is already registered";
+/// Conflict message for a client ID that is already registered in the tenant.
+pub const CLIENT_TAKEN: &str = "client ID already exists";
+/// Conflict message for a secret rotation aimed at a public client, which has no secret.
+pub const PUBLIC_CLIENT_HAS_NO_SECRET: &str = "a public client has no secret to rotate";
+
+/// The client a refresh token request acts for, as the request authenticated it. The store reads the
+/// client under its row lock before spending anything. It refuses unless the client still exists,
+/// still allows `grant`, and still has `secret_hash` (`None` for a public client). A refreshed
+/// token's scope is narrowed to the scopes the client allows at that moment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClientCheck<'a> {
+    /// The client that presents the token.
+    pub client_id: &'a str,
+    /// The grant the request uses, such as `refresh_token`.
+    pub grant: &'a str,
+    /// The secret hash the client authenticated with: `None` for a public client.
+    pub secret_hash: Option<&'a str>,
+}
+
+/// The fields an update changes. A `None` field is kept as it is. The client's type and ID never change,
+/// and its secret changes only through a rotation.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClientPatch {
+    /// A new display name.
+    pub name: Option<String>,
+    /// A new JSON array of redirect URIs.
+    pub redirect_uris_json: Option<String>,
+    /// A new JSON array of grant types.
+    pub grant_types_json: Option<String>,
+    /// A new JSON array of scopes.
+    pub scopes_json: Option<String>,
+    /// A new consent setting.
+    pub skip_consent: Option<bool>,
+}
 
 /// What an authorization code redemption must match. A redemption that differs in any field spends
 /// nothing.
@@ -714,6 +787,9 @@ pub const CREDENTIAL_REGISTERED: &str = "credential is already registered";
 pub struct CodeBinding<'a> {
     /// The client that presents the code.
     pub client_id: &'a str,
+    /// The secret hash the client authenticated with: `None` for a public client. The redemption
+    /// spends nothing if the client's current secret differs, such as after a rotation.
+    pub secret_hash: Option<&'a str>,
     /// The redirect URI the request carries.
     pub redirect_uri: &'a str,
     /// The S256 challenge the request's verifier produces. It must equal the code's stored

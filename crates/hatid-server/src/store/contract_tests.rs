@@ -12,12 +12,13 @@ use uuid::Uuid;
 
 use serde_json::json;
 
+use super::ClientPatch;
 use super::{
     AccountChange, AuditEvent, AuditRow, AuthCodeRow, BootstrapCompletion, CREDENTIAL_REGISTERED,
-    CeremonyRow, ClientRow, CodeBinding, DynStore, EnrollmentCompletion, EnrollmentIssue,
-    NewEnrollment, NewUser, PasskeyRemoval, PasskeyRow, RecentSession, RefreshTokenRow,
-    ResetCompletion, ResetIssue, SecretHash, SessionRow, SigningKeyRow, StoreError, TenantRow,
-    USERNAME_TAKEN, UserRow, VerifiedPasskey, hash_secret, now,
+    CeremonyRow, ClientCheck, ClientRow, CodeBinding, DynStore, EnrollmentCompletion,
+    EnrollmentIssue, NewEnrollment, NewUser, PasskeyRemoval, PasskeyRow, RecentSession,
+    RefreshTokenRow, ResetCompletion, ResetIssue, SecretHash, SessionRow, SigningKeyRow,
+    StoreError, TenantRow, USERNAME_TAKEN, UserRow, VerifiedPasskey, hash_secret, now,
 };
 
 fn past() -> OffsetDateTime {
@@ -54,6 +55,15 @@ async fn new_user_in(store: &DynStore, tenant: &TenantId, username: &str) -> Use
 }
 
 /// Registers a public client in `tenant`. Codes and refresh tokens must reference one.
+/// The check a refresh request makes for a public client that allows the refresh grant.
+fn refresh_check(client_id: &str) -> ClientCheck<'_> {
+    ClientCheck {
+        client_id,
+        grant: "refresh_token",
+        secret_hash: None,
+    }
+}
+
 async fn new_client(store: &DynStore, tenant: &TenantId, client_id: &str) {
     store
         .upsert_client(
@@ -1093,6 +1103,7 @@ async fn redeem_binds_client_redirect_and_challenge(store: DynStore) {
     let hash = hash_secret("code-bound");
     let good = CodeBinding {
         client_id: "hatid-cli",
+        secret_hash: None,
         redirect_uri: REDIRECT,
         challenge: Some("challenge-1"),
     };
@@ -1101,6 +1112,7 @@ async fn redeem_binds_client_redirect_and_challenge(store: DynStore) {
     let mismatches = [
         CodeBinding {
             client_id: "other",
+            secret_hash: None,
             ..good
         },
         CodeBinding {
@@ -1179,6 +1191,7 @@ async fn unchallenged_code_refuses_a_verifier(store: DynStore) {
                     &hash_secret("code-none"),
                     CodeBinding {
                         client_id: "hatid-cli",
+                        secret_hash: None,
                         redirect_uri: REDIRECT,
                         challenge,
                     },
@@ -1215,6 +1228,7 @@ async fn redeem_failure_keeps_the_code(store: DynStore) {
         .expect("the code is redeemable");
     let binding = CodeBinding {
         client_id: "hatid-cli",
+        secret_hash: None,
         redirect_uri: REDIRECT,
         challenge: Some("challenge-1"),
     };
@@ -1389,6 +1403,7 @@ async fn redeem_successor_must_continue_the_code(store: DynStore) {
         .expect("the code is redeemable");
     let binding = CodeBinding {
         client_id: "hatid-cli",
+        secret_hash: None,
         redirect_uri: REDIRECT,
         challenge: Some("challenge-1"),
     };
@@ -1487,7 +1502,7 @@ async fn retry_after_rollback_then_replay(
         .rotate_refresh_token(
             tenant,
             old,
-            "hatid-cli",
+            refresh_check("hatid-cli"),
             Some(continuation(origin, "refresh-retry")),
             issued_audit(user),
         )
@@ -1507,7 +1522,7 @@ async fn retry_after_rollback_then_replay(
         .rotate_refresh_token(
             tenant,
             old,
-            "hatid-cli",
+            refresh_check("hatid-cli"),
             Some(continuation(origin, "refresh-replay")),
             issued_audit(user),
         )
@@ -1539,7 +1554,7 @@ async fn rotation_checks_client_and_keeps_old_token_on_failure(store: DynStore) 
         .rotate_refresh_token(
             &tenant.id,
             &old,
-            "other-client",
+            refresh_check("other-client"),
             Some(continuation(&origin, "refresh-wrong")),
             issued_audit(&user.id),
         )
@@ -1566,7 +1581,7 @@ async fn rotation_checks_client_and_keeps_old_token_on_failure(store: DynStore) 
         .rotate_refresh_token(
             &tenant.id,
             &old,
-            "hatid-cli",
+            refresh_check("hatid-cli"),
             Some(continuation(&origin, "refresh-taken")),
             issued_audit(&user.id),
         )
@@ -1588,7 +1603,7 @@ async fn rotation_checks_client_and_keeps_old_token_on_failure(store: DynStore) 
         .rotate_refresh_token(
             &tenant.id,
             &old,
-            "hatid-cli",
+            refresh_check("hatid-cli"),
             Some(continuation(&origin, "refresh-unwritten")),
             unknown_actor_audit(),
         )
@@ -1700,7 +1715,7 @@ async fn rotation_successor_must_continue_the_token(store: DynStore) {
             .rotate_refresh_token(
                 &tenant.id,
                 &old,
-                "hatid-cli",
+                refresh_check("hatid-cli"),
                 Some(successor),
                 issued_audit(&user.id),
             )
@@ -1732,7 +1747,7 @@ async fn rotation_successor_must_continue_the_token(store: DynStore) {
         .rotate_refresh_token(
             &tenant.id,
             &old,
-            "hatid-cli",
+            refresh_check("hatid-cli"),
             Some(continuation(&origin, "s-valid")),
             issued_audit(&user.id),
         )
@@ -1782,7 +1797,7 @@ async fn rotation_replay_has_one_winner(store: DynStore) {
         .rotate_refresh_token(
             &tenant.id,
             &old,
-            "hatid-cli",
+            refresh_check("hatid-cli"),
             Some(continuation(&origin, "refresh-next")),
             issued_audit(&user.id),
         )
@@ -1794,7 +1809,7 @@ async fn rotation_replay_has_one_winner(store: DynStore) {
         .rotate_refresh_token(
             &tenant.id,
             &old,
-            "hatid-cli",
+            refresh_check("hatid-cli"),
             Some(continuation(&origin, "refresh-loser")),
             issued_audit(&user.id),
         )
@@ -1843,7 +1858,7 @@ async fn rotate_to(
         .rotate_refresh_token(
             tenant,
             &hash_secret(origin_raw),
-            "hatid-cli",
+            refresh_check("hatid-cli"),
             Some(continuation(&origin, next_raw)),
             issued_audit(user),
         )
@@ -1885,7 +1900,7 @@ async fn rotated_replay_revokes_the_family(store: DynStore) {
         .rotate_refresh_token(
             &tenant.id,
             &hash_secret("chain-3"),
-            "hatid-cli",
+            refresh_check("hatid-cli"),
             Some(continuation(&successor, "chain-4")),
             issued_audit(&user.id),
         )
@@ -4731,6 +4746,874 @@ async fn auth_code_needs_a_live_session_of_its_user(store: DynStore) {
     );
 }
 
+// Client lifecycle (issue #14): registration, updates, secret rotation and deletion, and how token
+// spends re-check the client under its row lock. Each case runs on both backends.
+
+/// The redirect URI an admin-registered application uses in these cases.
+const APP_REDIRECT: &str = "https://app.example/callback";
+
+/// An admin-registered public client that allows the authorization code and refresh grants.
+fn public_client(id: &str, name: &str) -> ClientRow {
+    ClientRow {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        client_type: "public".to_owned(),
+        secret_hash: None,
+        redirect_uris_json: json!([APP_REDIRECT]).to_string(),
+        grant_types_json: json!(["authorization_code", "refresh_token"]).to_string(),
+        scopes_json: json!(["openid", "profile", "offline_access"]).to_string(),
+        skip_consent: true,
+    }
+}
+
+/// A confidential client with the same grants and scopes, whose secret is `secret`.
+fn confidential_client(id: &str, secret: &str) -> ClientRow {
+    ClientRow {
+        client_type: "confidential".to_owned(),
+        secret_hash: Some(hash_secret(secret).as_str().to_owned()),
+        ..public_client(id, "Confidential")
+    }
+}
+
+/// The audit event a client mutation writes, naming the client and the admin who made it.
+fn client_audit(actor: &UserId, action: &str, client_id: &str) -> AuditEvent {
+    AuditEvent {
+        actor: Some(actor.clone()),
+        action: action.to_owned(),
+        detail: json!({ "client_id": client_id }),
+    }
+}
+
+/// How many events of one action the tenant holds.
+async fn audit_count(store: &DynStore, tenant: &TenantId, action: &str) -> usize {
+    store
+        .list_audit(tenant)
+        .await
+        .expect("list audit")
+        .iter()
+        .filter(|row| row.action == action)
+        .count()
+}
+
+/// A stored client, which must exist.
+async fn client_of(store: &DynStore, tenant: &TenantId, id: &str) -> ClientRow {
+    store
+        .get_client(tenant, id)
+        .await
+        .expect("get client")
+        .expect("the client exists")
+}
+
+/// An authorization code for `client_id`, redeemable at `APP_REDIRECT` without a challenge.
+fn client_code(tenant: &TenantId, user: &UserId, client_id: &str, raw: &str) -> AuthCodeRow {
+    AuthCodeRow {
+        client_id: client_id.to_owned(),
+        redirect_uri: APP_REDIRECT.to_owned(),
+        code_challenge: None,
+        ..auth_code_row(tenant, user, raw)
+    }
+}
+
+/// A refresh token for `client_id` with `scope`.
+fn client_refresh(
+    tenant: &TenantId,
+    user: &UserId,
+    client_id: &str,
+    raw: &str,
+    scope: &str,
+) -> RefreshTokenRow {
+    RefreshTokenRow {
+        client_id: client_id.to_owned(),
+        scope: scope.to_owned(),
+        ..refresh_token(tenant, user, raw)
+    }
+}
+
+/// The binding of a redemption by a public client at `APP_REDIRECT` with no challenge.
+fn public_binding(client_id: &str) -> CodeBinding<'_> {
+    CodeBinding {
+        client_id,
+        secret_hash: None,
+        redirect_uri: APP_REDIRECT,
+        challenge: None,
+    }
+}
+
+async fn create_client_inserts_once_and_never_overwrites(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let admin = new_user_in(&store, &tenant.id, "admin").await;
+    store
+        .create_client_audited(
+            &tenant.id,
+            public_client("app-1", "Grafana"),
+            client_audit(&admin.id, "client.create", "app-1"),
+        )
+        .await
+        .expect("first registration");
+    let clash = store
+        .create_client_audited(
+            &tenant.id,
+            public_client("app-1", "Impostor"),
+            client_audit(&admin.id, "client.create", "app-1"),
+        )
+        .await;
+    assert!(
+        matches!(clash, Err(StoreError::Conflict(_))),
+        "a clashing ID is a conflict, not an overwrite: {clash:?}"
+    );
+    assert_eq!(
+        client_of(&store, &tenant.id, "app-1").await.name,
+        "Grafana",
+        "the first registration is kept"
+    );
+    assert_eq!(
+        audit_count(&store, &tenant.id, "client.create").await,
+        1,
+        "a refused create writes no event"
+    );
+}
+
+async fn update_changes_only_the_patched_fields(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let admin = new_user_in(&store, &tenant.id, "admin").await;
+    store
+        .create_client_audited(
+            &tenant.id,
+            confidential_client("app-2", "secret-2"),
+            client_audit(&admin.id, "client.create", "app-2"),
+        )
+        .await
+        .expect("register");
+    let before = client_of(&store, &tenant.id, "app-2").await;
+
+    let patch = ClientPatch {
+        name: Some("Renamed".to_owned()),
+        ..ClientPatch::default()
+    };
+    let updated = store
+        .update_client_audited(
+            &tenant.id,
+            "app-2",
+            patch,
+            client_audit(&admin.id, "client.update", "app-2"),
+        )
+        .await
+        .expect("update");
+    assert_eq!(updated.name, "Renamed", "the returned row has the new name");
+    assert_eq!(
+        client_of(&store, &tenant.id, "app-2").await,
+        ClientRow {
+            name: "Renamed".to_owned(),
+            ..before
+        },
+        "every other field, including the secret hash, is unchanged"
+    );
+    assert_eq!(audit_count(&store, &tenant.id, "client.update").await, 1);
+
+    let unknown = store
+        .update_client_audited(
+            &tenant.id,
+            "nobody",
+            ClientPatch::default(),
+            client_audit(&admin.id, "client.update", "nobody"),
+        )
+        .await;
+    assert!(matches!(unknown, Err(StoreError::NotFound)));
+    assert_eq!(
+        audit_count(&store, &tenant.id, "client.update").await,
+        1,
+        "a refused update writes no event"
+    );
+}
+
+async fn concurrent_updates_and_rotation_keep_each_others_fields(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let admin = new_user_in(&store, &tenant.id, "admin").await;
+    store
+        .create_client_audited(
+            &tenant.id,
+            confidential_client("app-3", "secret-3"),
+            client_audit(&admin.id, "client.create", "app-3"),
+        )
+        .await
+        .expect("register");
+    let before = client_of(&store, &tenant.id, "app-3").await;
+    let fresh = hash_secret("secret-3-new");
+
+    let narrow = ClientPatch {
+        scopes_json: Some(json!(["openid"]).to_string()),
+        ..ClientPatch::default()
+    };
+    let consent = ClientPatch {
+        skip_consent: Some(false),
+        ..ClientPatch::default()
+    };
+    let (scopes, consent, rotated) = tokio::join!(
+        store.update_client_audited(
+            &tenant.id,
+            "app-3",
+            narrow,
+            client_audit(&admin.id, "client.update", "app-3")
+        ),
+        store.update_client_audited(
+            &tenant.id,
+            "app-3",
+            consent,
+            client_audit(&admin.id, "client.update", "app-3")
+        ),
+        store.rotate_client_secret_audited(
+            &tenant.id,
+            "app-3",
+            &fresh,
+            client_audit(&admin.id, "client.secret.rotate", "app-3")
+        ),
+    );
+    scopes.expect("scope update");
+    consent.expect("consent update");
+    rotated.expect("rotation");
+
+    let stored = client_of(&store, &tenant.id, "app-3").await;
+    assert_eq!(
+        stored.scopes_json,
+        json!(["openid"]).to_string(),
+        "scope patch kept"
+    );
+    assert!(!stored.skip_consent, "consent patch kept");
+    assert_eq!(
+        stored.secret_hash.as_deref(),
+        Some(fresh.as_str()),
+        "rotation kept"
+    );
+    assert_eq!(stored.name, before.name);
+    assert_eq!(stored.redirect_uris_json, before.redirect_uris_json);
+    assert_eq!(stored.grant_types_json, before.grant_types_json);
+}
+
+async fn secret_rotation_replaces_the_hash_for_confidential_clients_only(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let admin = new_user_in(&store, &tenant.id, "admin").await;
+    store
+        .create_client_audited(
+            &tenant.id,
+            confidential_client("app-4", "old-4"),
+            client_audit(&admin.id, "client.create", "app-4"),
+        )
+        .await
+        .expect("register confidential");
+    store
+        .create_client_audited(
+            &tenant.id,
+            public_client("app-5", "Public"),
+            client_audit(&admin.id, "client.create", "app-5"),
+        )
+        .await
+        .expect("register public");
+
+    let fresh = hash_secret("new-4");
+    let rotated = store
+        .rotate_client_secret_audited(
+            &tenant.id,
+            "app-4",
+            &fresh,
+            client_audit(&admin.id, "client.secret.rotate", "app-4"),
+        )
+        .await
+        .expect("rotate");
+    assert_eq!(rotated.secret_hash.as_deref(), Some(fresh.as_str()));
+    let stored = client_of(&store, &tenant.id, "app-4").await;
+    assert_eq!(stored.secret_hash.as_deref(), Some(fresh.as_str()));
+    assert_ne!(
+        stored.secret_hash.as_deref(),
+        Some(hash_secret("old-4").as_str()),
+        "the old secret hash is gone"
+    );
+
+    let public = store
+        .rotate_client_secret_audited(
+            &tenant.id,
+            "app-5",
+            &hash_secret("unwanted"),
+            client_audit(&admin.id, "client.secret.rotate", "app-5"),
+        )
+        .await;
+    assert!(
+        matches!(public, Err(StoreError::Conflict(_))),
+        "a public client has no secret to rotate: {public:?}"
+    );
+    assert_eq!(
+        client_of(&store, &tenant.id, "app-5").await.secret_hash,
+        None
+    );
+
+    let unknown = store
+        .rotate_client_secret_audited(
+            &tenant.id,
+            "nobody",
+            &fresh,
+            client_audit(&admin.id, "client.secret.rotate", "nobody"),
+        )
+        .await;
+    assert!(matches!(unknown, Err(StoreError::NotFound)));
+    assert_eq!(
+        audit_count(&store, &tenant.id, "client.secret.rotate").await,
+        1,
+        "only the successful rotation writes an event"
+    );
+}
+
+async fn delete_removes_only_its_own_codes_and_refresh_tokens(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let admin = new_user_in(&store, &tenant.id, "admin").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    for id in ["app-a", "app-b"] {
+        store
+            .create_client_audited(
+                &tenant.id,
+                public_client(id, id),
+                client_audit(&admin.id, "client.create", id),
+            )
+            .await
+            .expect("register");
+        store
+            .create_auth_code(client_code(
+                &tenant.id,
+                &alice.id,
+                id,
+                &format!("code-{id}"),
+            ))
+            .await
+            .expect("code");
+        store
+            .create_refresh_token(client_refresh(
+                &tenant.id,
+                &alice.id,
+                id,
+                &format!("refresh-{id}"),
+                "openid offline_access",
+            ))
+            .await
+            .expect("refresh token");
+    }
+
+    store
+        .delete_client_audited(
+            &tenant.id,
+            "app-a",
+            client_audit(&admin.id, "client.delete", "app-a"),
+        )
+        .await
+        .expect("delete");
+
+    assert!(
+        store
+            .get_client(&tenant.id, "app-a")
+            .await
+            .expect("get")
+            .is_none(),
+        "the client is gone"
+    );
+    assert!(
+        store
+            .peek_auth_code(&tenant.id, &hash_secret("code-app-a"))
+            .await
+            .expect("peek")
+            .is_none(),
+        "its authorization codes go with it"
+    );
+    assert!(
+        store
+            .peek_refresh_token(&tenant.id, &hash_secret("refresh-app-a"))
+            .await
+            .expect("peek")
+            .is_none(),
+        "its refresh tokens go with it"
+    );
+    assert!(
+        store
+            .peek_auth_code(&tenant.id, &hash_secret("code-app-b"))
+            .await
+            .expect("peek")
+            .is_some(),
+        "another client's code is untouched"
+    );
+    assert!(
+        store
+            .peek_refresh_token(&tenant.id, &hash_secret("refresh-app-b"))
+            .await
+            .expect("peek")
+            .is_some(),
+        "another client's refresh token is untouched"
+    );
+    assert_eq!(
+        store.list_clients(&tenant.id).await.expect("list").len(),
+        1,
+        "only the other client remains"
+    );
+
+    let again = store
+        .delete_client_audited(
+            &tenant.id,
+            "app-a",
+            client_audit(&admin.id, "client.delete", "app-a"),
+        )
+        .await;
+    assert!(matches!(again, Err(StoreError::NotFound)));
+    assert_eq!(audit_count(&store, &tenant.id, "client.delete").await, 1);
+}
+
+async fn redeem_refuses_a_client_that_lost_its_grant(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let admin = new_user_in(&store, &tenant.id, "admin").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    store
+        .create_client_audited(
+            &tenant.id,
+            public_client("app-g", "Grants"),
+            client_audit(&admin.id, "client.create", "app-g"),
+        )
+        .await
+        .expect("register");
+    store
+        .create_auth_code(client_code(&tenant.id, &alice.id, "app-g", "code-g"))
+        .await
+        .expect("code");
+
+    let without_code_grant = ClientPatch {
+        grant_types_json: Some(json!(["refresh_token"]).to_string()),
+        ..ClientPatch::default()
+    };
+    store
+        .update_client_audited(
+            &tenant.id,
+            "app-g",
+            without_code_grant,
+            client_audit(&admin.id, "client.update", "app-g"),
+        )
+        .await
+        .expect("drop the code grant");
+
+    let refused = store
+        .redeem_auth_code(
+            &tenant.id,
+            &hash_secret("code-g"),
+            public_binding("app-g"),
+            None,
+            issued_audit(&alice.id),
+        )
+        .await
+        .expect("a stripped grant is not a database error");
+    assert!(
+        refused.is_none(),
+        "a client that lost the authorization_code grant cannot redeem"
+    );
+    assert!(
+        store
+            .peek_auth_code(&tenant.id, &hash_secret("code-g"))
+            .await
+            .expect("peek")
+            .is_some_and(|row| row.used_at.is_none()),
+        "the refused code stays unspent"
+    );
+}
+
+async fn redeem_requires_the_secret_the_client_authenticated_with(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let admin = new_user_in(&store, &tenant.id, "admin").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    store
+        .create_client_audited(
+            &tenant.id,
+            confidential_client("app-s", "old-s"),
+            client_audit(&admin.id, "client.create", "app-s"),
+        )
+        .await
+        .expect("register");
+    store
+        .create_auth_code(client_code(&tenant.id, &alice.id, "app-s", "code-s"))
+        .await
+        .expect("code");
+    let old = hash_secret("old-s");
+    let fresh = hash_secret("new-s");
+    store
+        .rotate_client_secret_audited(
+            &tenant.id,
+            "app-s",
+            &fresh,
+            client_audit(&admin.id, "client.secret.rotate", "app-s"),
+        )
+        .await
+        .expect("rotate");
+
+    let with_old = CodeBinding {
+        client_id: "app-s",
+        secret_hash: Some(old.as_str()),
+        redirect_uri: APP_REDIRECT,
+        challenge: None,
+    };
+    let stale = store
+        .redeem_auth_code(
+            &tenant.id,
+            &hash_secret("code-s"),
+            with_old,
+            None,
+            issued_audit(&alice.id),
+        )
+        .await
+        .expect("a stale secret is not a database error");
+    assert!(stale.is_none(), "a rotated-away secret cannot redeem");
+    assert!(
+        store
+            .peek_auth_code(&tenant.id, &hash_secret("code-s"))
+            .await
+            .expect("peek")
+            .is_some_and(|row| row.used_at.is_none()),
+        "the code stays unspent"
+    );
+
+    let with_fresh = CodeBinding {
+        client_id: "app-s",
+        secret_hash: Some(fresh.as_str()),
+        redirect_uri: APP_REDIRECT,
+        challenge: None,
+    };
+    let current = store
+        .redeem_auth_code(
+            &tenant.id,
+            &hash_secret("code-s"),
+            with_fresh,
+            None,
+            issued_audit(&alice.id),
+        )
+        .await
+        .expect("redeem");
+    assert!(current.is_some(), "the current secret redeems the code");
+}
+
+async fn rotation_refuses_a_rotated_secret_or_a_lost_refresh_grant(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let admin = new_user_in(&store, &tenant.id, "admin").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    store
+        .create_client_audited(
+            &tenant.id,
+            confidential_client("app-t", "old-t"),
+            client_audit(&admin.id, "client.create", "app-t"),
+        )
+        .await
+        .expect("register");
+    store
+        .create_refresh_token(client_refresh(
+            &tenant.id,
+            &alice.id,
+            "app-t",
+            "refresh-t",
+            "openid offline_access",
+        ))
+        .await
+        .expect("refresh token");
+    let origin = stored_refresh(&store, &tenant.id, "refresh-t").await;
+    let old = hash_secret("old-t");
+    let fresh = hash_secret("new-t");
+    store
+        .rotate_client_secret_audited(
+            &tenant.id,
+            "app-t",
+            &fresh,
+            client_audit(&admin.id, "client.secret.rotate", "app-t"),
+        )
+        .await
+        .expect("rotate");
+
+    let stale = store
+        .rotate_refresh_token(
+            &tenant.id,
+            &hash_secret("refresh-t"),
+            ClientCheck {
+                client_id: "app-t",
+                grant: "refresh_token",
+                secret_hash: Some(old.as_str()),
+            },
+            Some(continuation(&origin, "refresh-t2")),
+            issued_audit(&alice.id),
+        )
+        .await
+        .expect("a stale secret is not a database error");
+    assert!(
+        stale.is_none(),
+        "a rotated-away secret cannot rotate a token"
+    );
+    assert!(
+        store
+            .peek_refresh_token(&tenant.id, &hash_secret("refresh-t"))
+            .await
+            .expect("peek")
+            .is_some(),
+        "the token stays current"
+    );
+
+    store
+        .update_client_audited(
+            &tenant.id,
+            "app-t",
+            ClientPatch {
+                grant_types_json: Some(json!(["authorization_code"]).to_string()),
+                ..ClientPatch::default()
+            },
+            client_audit(&admin.id, "client.update", "app-t"),
+        )
+        .await
+        .expect("drop the refresh grant");
+    let no_grant = store
+        .rotate_refresh_token(
+            &tenant.id,
+            &hash_secret("refresh-t"),
+            ClientCheck {
+                client_id: "app-t",
+                grant: "refresh_token",
+                secret_hash: Some(fresh.as_str()),
+            },
+            Some(continuation(&origin, "refresh-t3")),
+            issued_audit(&alice.id),
+        )
+        .await
+        .expect("a stripped grant is not a database error");
+    assert!(
+        no_grant.is_none(),
+        "a client without the refresh grant cannot rotate"
+    );
+    assert!(
+        store
+            .peek_refresh_token(&tenant.id, &hash_secret("refresh-t3"))
+            .await
+            .expect("peek")
+            .is_none(),
+        "no successor is stored for a refused rotation"
+    );
+}
+
+async fn rotation_refuses_a_scope_the_client_no_longer_allows(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let admin = new_user_in(&store, &tenant.id, "admin").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    store
+        .create_client_audited(
+            &tenant.id,
+            public_client("app-n", "Narrow"),
+            client_audit(&admin.id, "client.create", "app-n"),
+        )
+        .await
+        .expect("register");
+    store
+        .create_refresh_token(client_refresh(
+            &tenant.id,
+            &alice.id,
+            "app-n",
+            "refresh-n",
+            "openid profile offline_access",
+        ))
+        .await
+        .expect("refresh token");
+    let origin = stored_refresh(&store, &tenant.id, "refresh-n").await;
+    let policy = |scopes: &[&str]| ClientPatch {
+        scopes_json: Some(json!(scopes).to_string()),
+        ..ClientPatch::default()
+    };
+    store
+        .update_client_audited(
+            &tenant.id,
+            "app-n",
+            policy(&["openid", "offline_access"]),
+            client_audit(&admin.id, "client.update", "app-n"),
+        )
+        .await
+        .expect("drop profile");
+
+    // The token's scope is never narrowed: a token whose scope the client no longer allows is refused,
+    // so the tokens signed for it always match the stored row. The user must sign in again.
+    let refused = store
+        .rotate_refresh_token(
+            &tenant.id,
+            &hash_secret("refresh-n"),
+            refresh_check("app-n"),
+            Some(continuation(&origin, "refresh-n2")),
+            issued_audit(&alice.id),
+        )
+        .await
+        .expect("a reduced scope is not a database error");
+    assert!(
+        refused.is_none(),
+        "a scope the client dropped is not refreshed"
+    );
+    assert!(
+        store
+            .peek_refresh_token(&tenant.id, &hash_secret("refresh-n"))
+            .await
+            .expect("peek")
+            .is_some(),
+        "the refused token stays current"
+    );
+    assert!(
+        store
+            .peek_refresh_token(&tenant.id, &hash_secret("refresh-n2"))
+            .await
+            .expect("peek")
+            .is_none(),
+        "no successor is stored for a refused refresh"
+    );
+
+    store
+        .update_client_audited(
+            &tenant.id,
+            "app-n",
+            policy(&["openid", "profile", "offline_access"]),
+            client_audit(&admin.id, "client.update", "app-n"),
+        )
+        .await
+        .expect("allow profile again");
+    let rotated = store
+        .rotate_refresh_token(
+            &tenant.id,
+            &hash_secret("refresh-n"),
+            refresh_check("app-n"),
+            Some(continuation(&origin, "refresh-n3")),
+            issued_audit(&alice.id),
+        )
+        .await
+        .expect("rotate");
+    assert!(rotated.is_some(), "a fully allowed scope refreshes");
+    let successor = store
+        .peek_refresh_token(&tenant.id, &hash_secret("refresh-n3"))
+        .await
+        .expect("peek")
+        .expect("the successor is stored");
+    assert_eq!(
+        successor.scope, "openid profile offline_access",
+        "the successor keeps the granted scope unchanged"
+    );
+}
+
+async fn delete_racing_redeem_leaves_no_grant_behind(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let admin = new_user_in(&store, &tenant.id, "admin").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    store
+        .create_client_audited(
+            &tenant.id,
+            public_client("app-x", "Racing"),
+            client_audit(&admin.id, "client.create", "app-x"),
+        )
+        .await
+        .expect("register");
+    store
+        .create_auth_code(client_code(&tenant.id, &alice.id, "app-x", "code-x"))
+        .await
+        .expect("code");
+    let successor = client_refresh(
+        &tenant.id,
+        &alice.id,
+        "app-x",
+        "refresh-x2",
+        "openid offline_access",
+    );
+
+    let code_x = hash_secret("code-x");
+    let (redeemed, deleted) = tokio::join!(
+        store.redeem_auth_code(
+            &tenant.id,
+            &code_x,
+            public_binding("app-x"),
+            Some(successor),
+            issued_audit(&alice.id),
+        ),
+        store.delete_client_audited(
+            &tenant.id,
+            "app-x",
+            client_audit(&admin.id, "client.delete", "app-x"),
+        ),
+    );
+    redeemed.expect("the redemption is not a database error");
+    deleted.expect("the deletion commits");
+
+    assert!(
+        store
+            .get_client(&tenant.id, "app-x")
+            .await
+            .expect("get")
+            .is_none(),
+        "the client is gone"
+    );
+    assert!(
+        store
+            .peek_refresh_token(&tenant.id, &hash_secret("refresh-x2"))
+            .await
+            .expect("peek")
+            .is_none(),
+        "no successor survives the deletion, whichever commit came first"
+    );
+    assert!(
+        store
+            .peek_auth_code(&tenant.id, &hash_secret("code-x"))
+            .await
+            .expect("peek")
+            .is_none(),
+        "no code of the deleted client remains"
+    );
+}
+
+async fn client_lifecycle_is_tenant_scoped(store: DynStore) {
+    let one = new_tenant(&store, "default").await;
+    let two = new_tenant(&store, "other").await;
+    let admin = new_user_in(&store, &one.id, "admin").await;
+    store
+        .create_client_audited(
+            &one.id,
+            public_client("app-z", "Mine"),
+            client_audit(&admin.id, "client.create", "app-z"),
+        )
+        .await
+        .expect("register in the first tenant");
+
+    let renamed = store
+        .update_client_audited(
+            &two.id,
+            "app-z",
+            ClientPatch {
+                name: Some("Theirs".to_owned()),
+                ..ClientPatch::default()
+            },
+            client_audit(&admin.id, "client.update", "app-z"),
+        )
+        .await;
+    assert!(matches!(renamed, Err(StoreError::NotFound)));
+    let rotated = store
+        .rotate_client_secret_audited(
+            &two.id,
+            "app-z",
+            &hash_secret("x"),
+            client_audit(&admin.id, "client.secret.rotate", "app-z"),
+        )
+        .await;
+    assert!(matches!(rotated, Err(StoreError::NotFound)));
+    let deleted = store
+        .delete_client_audited(
+            &two.id,
+            "app-z",
+            client_audit(&admin.id, "client.delete", "app-z"),
+        )
+        .await;
+    assert!(matches!(deleted, Err(StoreError::NotFound)));
+
+    assert!(
+        store
+            .get_client(&two.id, "app-z")
+            .await
+            .expect("get")
+            .is_none()
+    );
+    assert_eq!(store.list_clients(&two.id).await.expect("list").len(), 0);
+    assert_eq!(client_of(&store, &one.id, "app-z").await.name, "Mine");
+}
+
 macro_rules! contract_cases {
     ($fresh:ident) => {
         contract_cases!(@each $fresh;
@@ -4758,6 +5641,17 @@ macro_rules! contract_cases {
             token_rejects_client_from_other_tenant,
             auth_code_single_use,
             auth_code_expired_is_none,
+            create_client_inserts_once_and_never_overwrites,
+            update_changes_only_the_patched_fields,
+            concurrent_updates_and_rotation_keep_each_others_fields,
+            secret_rotation_replaces_the_hash_for_confidential_clients_only,
+            delete_removes_only_its_own_codes_and_refresh_tokens,
+            redeem_refuses_a_client_that_lost_its_grant,
+            redeem_requires_the_secret_the_client_authenticated_with,
+            rotation_refuses_a_rotated_secret_or_a_lost_refresh_grant,
+            rotation_refuses_a_scope_the_client_no_longer_allows,
+            delete_racing_redeem_leaves_no_grant_behind,
+            client_lifecycle_is_tenant_scoped,
             setup_token_single_use,
             setup_token_expired,
             session_expired_is_none,
@@ -4984,7 +5878,7 @@ async fn postgres_replay_and_rotation_serialize_on_the_family() {
         .rotate_refresh_token(
             &tenant.id,
             &hash_secret("race-a"),
-            "hatid-cli",
+            refresh_check("hatid-cli"),
             Some(continuation(&a, "race-b")),
             issued_audit(&user.id),
         )
@@ -5017,7 +5911,7 @@ async fn postgres_replay_and_rotation_serialize_on_the_family() {
                 .rotate_refresh_token(
                     &tenant_id,
                     &hash_secret("race-b"),
-                    "hatid-cli",
+                    refresh_check("hatid-cli"),
                     Some(successor),
                     issued_audit(&user_id),
                 )
@@ -5117,6 +6011,7 @@ async fn postgres_code_expiry_is_rechecked_after_waiting_for_the_row_lock() {
                     &hash,
                     CodeBinding {
                         client_id: "hatid-cli",
+                        secret_hash: None,
                         redirect_uri: REDIRECT,
                         challenge: None,
                     },
@@ -5426,6 +6321,7 @@ async fn postgres_reset_revokes_a_successor_redeemed_during_the_reset() {
                     &hash_secret("race-code"),
                     CodeBinding {
                         client_id: "app",
+                        secret_hash: None,
                         redirect_uri: "https://app.example/cb",
                         challenge: None,
                     },
@@ -5507,7 +6403,7 @@ async fn postgres_reset_revokes_a_successor_rotated_during_the_reset() {
                 .rotate_refresh_token(
                     &tenant_id,
                     &hash_secret("refresh-carol"),
-                    "app",
+                    refresh_check("app"),
                     Some(successor),
                     issued_audit(&user_id),
                 )
