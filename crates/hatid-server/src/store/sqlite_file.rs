@@ -1,0 +1,558 @@
+//! Creates a new SQLite database file with owner-only access, before `SQLx` opens it. Unix only:
+//! on other platforms the file is created as before, and its access comes from the parent
+//! directory's ACL.
+//!
+//! `SQLx` and SQLite create a missing file with the process umask. Under a restrictive umask the new
+//! file can be unreadable, so a second pool connection, or the next start, cannot open it. Under an
+//! ordinary umask a file outside the data directory can be readable by other local users. So the
+//! server creates the file itself, and its mode does not depend on the umask:
+//!
+//! - The file is first made as a temporary file in the same directory, named `hatid-new-` and 12
+//!   random characters, whatever the database is called. It is created exclusively, so a name that
+//!   already exists is never touched, with mode `0600`. Its open handle is set to `0600` too,
+//!   because the umask has already filtered the mode given to `open`. The handle is synced.
+//! - It is then published under its real name with a hard link, which fails if that name exists.
+//!   Only the temporary name this call created is removed afterwards, and only that name. A crash
+//!   leaves at most a temporary file, never a database with the wrong mode. A racing creator that
+//!   loses the link finds the file that won, and uses it as it is.
+//! - A name that already exists, as a file or as another entry, is left alone: its mode and contents
+//!   are never changed. A symbolic link that points at an existing file is followed as before. A
+//!   dangling symbolic link is refused: SQLite would create its target under the umask.
+//! - Every open that may create a file also syncs the directory of the file, and returns an error
+//!   if that fails. So a retry, or a racing creator, reports success only once the name is durable.
+//!
+//! Which names are handled follows SQLite's own rules for the name it is given:
+//!
+//! - A plain path, and a `file:` URI whose path, after SQLite's percent-decoding, is a file. A raw
+//!   `#` ends the URI, and `%23` does not: SQLite opens the part before a raw `#`, as it does.
+//! - Not handled, and created by nothing here: `:memory:` (also written `%3Amemory%3A` or
+//!   `file::memory:`), the empty name (a temporary database), read-only and `mode=ro`, `mode=rw`,
+//!   and `immutable`, which SQLite opens read-only. In each case `SQLx` and SQLite behave as before.
+//! - Refused with an explicit error when SQLite would create the file: a `file:` URI with query
+//!   options (`?`), a `vfs` option, or a `file:` URI that names another host. The file is not
+//!   created in these cases, and an existing file is opened as before. A plain path, or a file
+//!   with a supported `file:` form, is never refused.
+//!
+//! The journal and WAL files SQLite makes next to the database take the database file's mode when
+//! they are created, so they are owner-only too. The directory of the file must already exist, as
+//! before. A file system without hard links cannot publish a new file, and the open fails with that
+//! file system's error, rather than falling back to an unprotected create.
+
+use std::fs::{self, File, OpenOptions};
+use std::io;
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+use std::path::{Path, PathBuf};
+
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use sqlx::ConnectOptions as _;
+use sqlx::sqlite::SqliteConnectOptions;
+
+/// The owner-only mode of a database file this module creates.
+const FILE_MODE: u32 = 0o600;
+/// The fixed start of a temporary name. The name is short whatever the database is called.
+const TEMP_PREFIX: &str = "hatid-new-";
+/// How many random temporary names are tried before the create is given up.
+const TEMP_ATTEMPTS: u32 = 16;
+/// The name given to the options whose URL is read. Only the flags matter there, and the URL writer
+/// cannot take every path: it panics on a name whose first segment has a colon.
+const FLAGS_ONLY_NAME: &str = "hatid.db";
+
+const DANGLING: &str =
+    "database path is a dangling symbolic link; create its target first, or remove the link";
+const QUERY_REFUSED: &str = "a file: URI with query options cannot create a new database privately; use a plain path, or create the file first";
+const VFS_REFUSED: &str = "a vfs option cannot create a new database privately; use the default VFS, or create the file first";
+const URI_REFUSED: &str = "this file: URI cannot be checked for a private create; use a plain path";
+
+/// What the open does about the file, before `SQLx` opens it.
+enum Plan {
+    /// SQLite creates no file for this name, so `SQLx` opens it as before.
+    Leave,
+    /// SQLite would create this file, so it is made owner-only here.
+    Create(PathBuf),
+    /// SQLite would create a file this module cannot place. An existing file at `path` is opened as
+    /// before; a missing one is refused with `reason`.
+    Refuse {
+        path: Option<PathBuf>,
+        reason: &'static str,
+    },
+}
+
+/// Makes sure that the database `options` names is created owner-only, if SQLite would create it,
+/// and returns the options to open it with.
+///
+/// Once this module has decided what happens to the name, the returned options no longer create a
+/// file: `create_if_missing` is turned off. So `SQLx` cannot create a replacement at the path after
+/// the check, for example if the file is removed or a link dangles in the meantime. A missing file
+/// then fails to open rather than being created under the umask. The options are unchanged only
+/// when SQLite creates nothing for the name anyway (see [`Plan::Leave`]).
+///
+/// # Errors
+///
+/// Returns [`sqlx::Error::Io`] if the file cannot be created, synced or published, or if its
+/// directory cannot be synced, and [`sqlx::Error::Configuration`] for a refused form. No error
+/// names the path or the URL.
+pub(super) fn create_private(
+    options: SqliteConnectOptions,
+) -> Result<SqliteConnectOptions, sqlx::Error> {
+    match plan(&options) {
+        Plan::Leave => Ok(options),
+        Plan::Refuse { path, reason } => {
+            if path.is_some_and(|path| entry_resolves(&path).unwrap_or(false)) {
+                // Opened as before, but without creation: a file that vanishes is not made again.
+                Ok(options.create_if_missing(false))
+            } else {
+                Err(sqlx::Error::Configuration(reason.into()))
+            }
+        }
+        Plan::Create(path) => {
+            ensure(&path).map_err(sqlx::Error::Io)?;
+            Ok(options.create_if_missing(false))
+        }
+    }
+}
+
+/// Decides what SQLite will do with the name in `options`, from `SQLx`'s own reading of its flags and
+/// from SQLite's reading of the name.
+fn plan(options: &SqliteConnectOptions) -> Plan {
+    let Some(text) = options.get_filename().to_str() else {
+        // `SQLx` refuses a name that is not UTF-8 before SQLite sees it.
+        return Plan::Leave;
+    };
+    if text.is_empty() {
+        return Plan::Leave;
+    }
+    // `SQLx` writes its flags back out as a URL. The `mode` it writes is `rwc` for a read-only URL
+    // that also asks for creation, so read-only is asked again without creation.
+    let flags = options.clone().filename(FLAGS_ONLY_NAME);
+    let url = flags.to_url_lossy();
+    if query(&url, "mode").as_deref() != Some("rwc") || query(&url, "immutable").is_some() {
+        return Plan::Leave;
+    }
+    let without_creation = flags.create_if_missing(false).to_url_lossy();
+    if query(&without_creation, "mode").as_deref() == Some("ro") {
+        return Plan::Leave;
+    }
+    match sqlite_target(text) {
+        Target::Leave => Plan::Leave,
+        Target::Refuse(reason) => Plan::Refuse { path: None, reason },
+        Target::Path { path, query } => {
+            if query {
+                Plan::Refuse {
+                    path: Some(path),
+                    reason: QUERY_REFUSED,
+                }
+            } else if query_has_key(&url, "vfs") {
+                Plan::Refuse {
+                    path: Some(path),
+                    reason: VFS_REFUSED,
+                }
+            } else {
+                Plan::Create(path)
+            }
+        }
+    }
+}
+
+/// Where SQLite opens a name.
+enum Target {
+    /// Memory, or SQLite's temporary database, or a host SQLite will refuse: nothing is created here.
+    Leave,
+    /// A file path. `query` is set when the URI has options after a `?`.
+    Path { path: PathBuf, query: bool },
+    /// A name this module cannot read the same way SQLite does.
+    Refuse(&'static str),
+}
+
+/// The file SQLite opens for `text`, read by SQLite's rules. A plain name is used as it is, except
+/// `:memory:`. A `file:` name is a URI: a raw `#` ends it, a raw `?` starts its options, `//` starts
+/// an authority that must be empty or `localhost`, and `%HH` is decoded in the path.
+fn sqlite_target(text: &str) -> Target {
+    let Some(uri) = text.strip_prefix("file:") else {
+        return if text == ":memory:" {
+            Target::Leave
+        } else {
+            Target::Path {
+                path: PathBuf::from(text),
+                query: false,
+            }
+        };
+    };
+    let uri = uri.split('#').next().unwrap_or_default();
+    let (raw_path, query) = match uri.split_once('?') {
+        Some((path, _)) => (path, true),
+        None => (uri, false),
+    };
+    let raw_path = match raw_path.strip_prefix("//") {
+        // `///` is an empty authority, and the path starts at the third slash.
+        Some(after) if after.starts_with('/') => after,
+        Some(after) => {
+            let (authority, path) = after.split_at(after.find('/').unwrap_or(after.len()));
+            if !authority.is_empty() && authority != "localhost" {
+                // SQLite refuses another host before it opens anything.
+                return Target::Leave;
+            }
+            path
+        }
+        None => raw_path,
+    };
+    let Some(path) = percent_decode(raw_path) else {
+        return Target::Refuse(URI_REFUSED);
+    };
+    match path.as_str() {
+        // SQLite's temporary database, and its memory database, which is also named `:memory:`.
+        "" | ":memory:" => Target::Leave,
+        _ => Target::Path {
+            path: PathBuf::from(path),
+            query,
+        },
+    }
+}
+
+/// SQLite's percent-decoding of a URI path: `%HH` with two hex digits is that byte, and any other
+/// `%` is kept. A `%00` ends the path. Returns `None` if the bytes are not UTF-8.
+fn percent_decode(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        match escape_at(bytes, index) {
+            Some(0) => break,
+            Some(octet) => {
+                out.push(octet);
+                index += 3;
+            }
+            None => {
+                out.push(bytes[index]);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// The byte that a `%HH` escape at `index` stands for, if there is one.
+fn escape_at(bytes: &[u8], index: usize) -> Option<u8> {
+    fn hex(byte: u8) -> Option<u8> {
+        char::from(byte)
+            .to_digit(16)
+            .and_then(|digit| u8::try_from(digit).ok())
+    }
+    if bytes.get(index) != Some(&b'%') {
+        return None;
+    }
+    let high = hex(*bytes.get(index + 1)?)?;
+    let low = hex(*bytes.get(index + 2)?)?;
+    Some((high << 4) | low)
+}
+
+/// The value of the first query parameter named `key`, if there is one.
+fn query(url: &url::Url, key: &str) -> Option<String> {
+    url.query_pairs()
+        .find(|(name, _)| name == key)
+        .map(|(_, value)| value.into_owned())
+}
+
+fn query_has_key(url: &url::Url, key: &str) -> bool {
+    url.query_pairs().any(|(name, _)| name == key)
+}
+
+/// Makes `path` exist as a file this module can vouch for, then syncs its directory. An existing
+/// entry is not changed, and a dangling symbolic link is refused.
+fn ensure(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => publish_new(path)?,
+        Err(err) => return Err(err),
+    }
+    // Whether the entry was here already or a racing creator made it, the open must reach a real
+    // file. A dangling link would make SQLite create its target under the umask.
+    if !entry_resolves(path)? {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, DANGLING));
+    }
+    sync_dir(parent_of(path))
+}
+
+/// Whether `path` names an existing file, following symbolic links. A dangling link does not.
+fn entry_resolves(path: &Path) -> io::Result<bool> {
+    match fs::metadata(path) {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+/// Publishes a new owner-only file at `path`, through a temporary name this call creates. A racing
+/// creator that publishes first is not an error here: the caller checks the entry afterwards.
+fn publish_new(path: &Path) -> io::Result<()> {
+    for _ in 0..TEMP_ATTEMPTS {
+        let mut suffix = [0u8; 9];
+        rand::fill(&mut suffix[..]);
+        let temp = path.with_file_name(format!("{TEMP_PREFIX}{}", URL_SAFE_NO_PAD.encode(suffix)));
+        match create_empty_private(&temp) {
+            Ok(()) => return publish_owned(path, &temp),
+            // A name that exists belongs to someone else, so it is not touched; another name is tried.
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "no free temporary name for a new database file",
+    ))
+}
+
+/// Links the temporary file this call created to `path`, then removes the temporary name. The name
+/// is removed whether the link worked or not, because this call created it.
+fn publish_owned(path: &Path, temp: &Path) -> io::Result<()> {
+    let linked = fs::hard_link(temp, path);
+    let removed = fs::remove_file(temp);
+    match linked {
+        Ok(()) => removed,
+        // A racing creator published first, and its file is the one to use.
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => removed,
+        Err(err) => Err(err),
+    }
+}
+
+/// Creates `path` exclusively, owner-only, and syncs it. If this call created it and a later step
+/// fails, the file it created is removed. A name that already exists is an error, and is left as
+/// it is. The mode is also set on the open file, because the umask filters the mode given to `open`.
+fn create_empty_private(path: &Path) -> io::Result<()> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true).mode(FILE_MODE);
+    let file = options.open(path)?;
+    let result = restrict_handle(&file).and_then(|()| file.sync_all());
+    if let Err(err) = result {
+        let _ = fs::remove_file(path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn restrict_handle(file: &File) -> io::Result<()> {
+    file.set_permissions(fs::Permissions::from_mode(FILE_MODE))
+}
+
+/// The directory a file is in. A bare file name is in the current directory.
+fn parent_of(path: &Path) -> &Path {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    }
+}
+
+/// Syncs a directory, so that a newly published name survives a crash.
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    File::open(dir)?.sync_all()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::str::FromStr as _;
+
+    use sqlx::ConnectOptions as _;
+    use sqlx::sqlite::SqliteConnectOptions;
+
+    use super::{Plan, create_empty_private, create_private, ensure, plan, publish_new};
+
+    const CHILD_TEST: &str = "HATID_SQLITE_FILE_UNIT_CHILD";
+    const CHILD_DIR: &str = "HATID_SQLITE_FILE_UNIT_DIR";
+
+    fn child_dir(test: &str) -> Option<PathBuf> {
+        let requested = std::env::var_os(CHILD_TEST)?;
+        if requested != test {
+            return None;
+        }
+        std::env::var_os(CHILD_DIR).map(PathBuf::from)
+    }
+
+    /// Runs `test` in a child test process with umask `0777`, in `dir`. The umask is set only there.
+    fn under_umask_0777(test: &str, dir: &Path) {
+        let status = Command::new("sh")
+            .arg("-c")
+            .arg("umask \"$1\" && shift && exec \"$0\" \"$@\"")
+            .arg(std::env::current_exe().expect("the test binary"))
+            .arg("0777")
+            .args(["--exact", test, "--test-threads=1", "--nocapture"])
+            .env(CHILD_TEST, test)
+            .env(CHILD_DIR, dir)
+            .status()
+            .expect("start the child test process");
+        assert!(status.success(), "{test} under umask 0777 failed: {status}");
+    }
+
+    fn options(url: &str) -> SqliteConnectOptions {
+        SqliteConnectOptions::from_str(url).expect("a URL that sqlx accepts")
+    }
+
+    fn creates(url: &str) -> bool {
+        matches!(plan(&options(url)), Plan::Create(_))
+    }
+
+    /// The table of URL forms, read by `SQLx`'s flags and by SQLite's rules. Each row is pinned to the
+    /// behaviour the locked `SQLx` and SQLite give.
+    #[test]
+    fn plain_and_uri_names_are_planned_the_way_sqlite_opens_them() {
+        // A plain path that SQLite would create.
+        assert!(creates("sqlite:///srv/hatid.db?mode=rwc"));
+        assert!(creates("sqlite://rel.db?mode=rwc&cache=private"));
+        assert!(creates("sqlite:///a%20b%3Fc%23d%25.db?mode=rwc"));
+        // `mode=rwc` then `mode=rw` keeps the creation flag, and `immutable=false` is not immutable.
+        assert!(creates("sqlite:///srv/hatid.db?mode=rwc&mode=rw"));
+        assert!(creates("sqlite:///srv/hatid.db?mode=rwc&immutable=false"));
+        // A `file:` URI with a supported path.
+        assert!(creates("sqlite://file:/srv/hatid.db?mode=rwc"));
+        assert!(creates("sqlite:///file:/srv/hatid.db?mode=rwc"));
+        assert!(creates("sqlite://file:///srv/hatid.db?mode=rwc"));
+        assert!(creates("sqlite://file%3A%2Fsrv%2Fhatid.db?mode=rwc"));
+        assert!(creates("sqlite://file:/srv/a%2520b.db?mode=rwc"));
+
+        // Without `rwc`, `SQLx` does not ask SQLite to create the file.
+        assert!(!creates("sqlite:///srv/hatid.db"));
+        assert!(!creates("sqlite:///srv/hatid.db?mode=rw"));
+        assert!(!creates("sqlite:///srv/hatid.db?mode=ro"));
+        // Read-only wins over creation, in either order, and `mode=ro&mode=rw` is read-only.
+        assert!(!creates("sqlite:///srv/hatid.db?mode=rwc&mode=ro"));
+        assert!(!creates("sqlite:///srv/hatid.db?mode=ro&mode=rwc"));
+        assert!(!creates("sqlite:///srv/hatid.db?mode=ro&mode=rw"));
+        // `immutable=true` makes SQLite read-only, so nothing is created.
+        assert!(!creates("sqlite:///srv/hatid.db?mode=rwc&immutable=true"));
+
+        // Memory databases, under every spelling, and the empty name: nothing is created here.
+        assert!(!creates("sqlite::memory:"));
+        assert!(!creates("sqlite://?mode=memory"));
+        assert!(!creates("sqlite:///srv/hatid.db?mode=rwc&mode=memory"));
+        assert!(!creates("sqlite://?mode=rwc"));
+        assert!(!creates("sqlite://%3Amemory%3A?mode=rwc"));
+        assert!(!creates("sqlite://file::memory:?mode=rwc"));
+        assert!(!creates("sqlite://file:%3Amemory%3A?mode=rwc"));
+    }
+
+    #[test]
+    fn a_raw_hash_ends_a_file_uri_and_an_encoded_hash_does_not() {
+        // SQLite ends the URI at a raw `#`, so `/srv/a#b.db` is opened as `/srv/a`.
+        let Plan::Create(path) = plan(&options("sqlite://file:/srv/a%23b.db?mode=rwc")) else {
+            panic!("a supported file: URI is planned");
+        };
+        assert_eq!(path, PathBuf::from("/srv/a"));
+        // `%23` is not a raw `#`, so it is only what the name is called once it is decoded.
+        let Plan::Create(path) = plan(&options("sqlite:///srv/a%23b.db?mode=rwc")) else {
+            panic!("a plain path is planned");
+        };
+        assert_eq!(path, PathBuf::from("/srv/a#b.db"));
+    }
+
+    #[test]
+    fn options_and_foreign_hosts_are_refused_or_left_to_sqlite() {
+        // A file: URI with options is refused, so SQLite cannot create it under the umask.
+        assert!(matches!(
+            plan(&options("sqlite://file:/srv/x.db%3Fcache=shared?mode=rwc")),
+            Plan::Refuse { path: Some(_), .. }
+        ));
+        // A custom or named VFS is refused for the same reason.
+        assert!(matches!(
+            plan(&options("sqlite:///srv/x.db?mode=rwc&vfs=unix")),
+            Plan::Refuse { path: Some(_), .. }
+        ));
+        // Another host: SQLite refuses to open it, so nothing is created and nothing is planned.
+        assert!(matches!(
+            plan(&options(
+                "sqlite://file://example.invalid/srv/x.db?mode=rwc"
+            )),
+            Plan::Leave
+        ));
+    }
+
+    /// After the check, the options returned by `create_private` do not create a file. A file that
+    /// is removed afterwards is not made again at its path: the open fails and nothing appears.
+    #[test]
+    fn the_checked_options_never_create_a_replacement() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db = dir.path().join("hatid.db");
+        let url = format!("sqlite://{}?mode=rwc", db.display());
+        let checked = create_private(options(&url)).expect("the file is created and checked");
+        assert!(db.exists(), "the file is created");
+        fs::remove_file(&db).expect("the file goes away after the check");
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let opened = runtime.block_on(checked.connect());
+        assert!(opened.is_err(), "a missing file is not opened");
+        assert!(!db.exists(), "nothing is created at the path");
+    }
+
+    /// A temporary name that already exists is not touched, and a fresh name is used instead.
+    #[test]
+    fn a_colliding_temporary_name_is_left_alone() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let other = dir.path().join("someone-else");
+        fs::write(&other, b"not ours").expect("another process's file");
+        let err = create_empty_private(&other).expect_err("an existing name is not created");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&other).expect("still there"), b"not ours");
+    }
+
+    /// Publishing into a dangling link is refused: the link is kept, and its target is not created.
+    /// This is also the path a racing creator takes when the link appears after the first check.
+    #[test]
+    fn a_dangling_link_is_refused_and_its_target_is_not_created() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let target = dir.path().join("target.db");
+        let link = dir.path().join("link.db");
+        symlink(&target, &link).expect("symlink");
+        publish_new(&link).expect("the race loser publishes nothing new");
+        let err = ensure(&link).expect_err("a dangling link is refused");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(!target.exists(), "the target is not created");
+        assert_eq!(fs::read_link(&link).expect("link kept"), target);
+        let leftovers: Vec<_> = fs::read_dir(dir.path())
+            .expect("read dir")
+            .map(|e| e.expect("entry").file_name())
+            .collect();
+        assert_eq!(
+            leftovers.len(),
+            1,
+            "no temporary name is left: {leftovers:?}"
+        );
+    }
+
+    /// Racing creators in one directory, under umask `0777`: every one succeeds, one owner-only file
+    /// results, and no temporary name is left. This tests file creation without migrations, which
+    /// race on their own.
+    #[test]
+    fn racing_creators_publish_one_owner_only_file_under_umask_0777() {
+        const CASE: &str = "racing_creators_publish_one_owner_only_file_under_umask_0777";
+        if let Some(dir) = child_dir(CASE) {
+            let path = dir.join("hatid.db");
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..16).map(|_| scope.spawn(|| ensure(&path))).collect();
+                for handle in handles {
+                    handle
+                        .join()
+                        .expect("a creating thread")
+                        .expect("every racing creator succeeds");
+                }
+            });
+            let mode = fs::metadata(&path)
+                .expect("the database file")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o7777, 0o600);
+            let names: Vec<_> = fs::read_dir(&dir)
+                .expect("read dir")
+                .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(names, ["hatid.db"], "no temporary name is left");
+            return;
+        }
+        let dir = tempfile::tempdir().expect("temp dir");
+        under_umask_0777(CASE, dir.path());
+    }
+}
