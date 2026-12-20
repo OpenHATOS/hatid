@@ -37,7 +37,10 @@ created=()
 
 cleanup() {
     for name in ${created[@]+"${created[@]}"}; do
-        # -v removes this run's anonymous volumes. Only containers named above are touched.
+        # Stop first, so the server removes its own lock and socket files. `rm -f` alone sends
+        # SIGKILL on Docker, and those files would then stay behind. -v removes this run's
+        # anonymous volumes. Only containers named above are touched.
+        "$engine" stop -t 30 "$name" >/dev/null 2>&1 || true
         "$engine" rm -f -v "$name" >/dev/null 2>&1 || true
     done
     rm -rf "$work"
@@ -84,7 +87,8 @@ plain_port="$(free_port)"
 remote_port="$(free_port)"
 mkdir "$sock_dir"
 # The postgres user inside the container has to write the socket here. The parent is 0700, so
-# only this user can reach the directory.
+# only this user can reach the directory. The mode is 0777 without the sticky bit, so this user
+# can remove files the server creates.
 chmod 777 "$sock_dir"
 
 tls_name="hatid-pg-tls-$run_id"
@@ -92,12 +96,16 @@ plain_name="hatid-pg-plain-$run_id"
 
 # The container's root copies the key and the certificate to root-owned paths, then starts the
 # server as postgres. `hostssl` rules out cleartext over TCP; the socket stays trusted for this user.
+# The image's entrypoint chmods and chowns /var/run/postgresql, so the host socket directory is
+# mounted at /test-sock instead. It stays host-owned and not sticky, so this user can delete what
+# the server writes there. The default socket directory is kept as well.
 tls_start='printf "local all all trust\nhostssl all all all scram-sha-256\n" > /tmp/pg_hba.conf
 chown postgres:postgres /tmp/pg_hba.conf
 install -o postgres -g postgres -m 600 /certs/server.key /tmp/server.key
 install -o postgres -g postgres -m 644 /certs/server.crt /tmp/server.crt
 exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/tmp/server.crt \
-    -c ssl_key_file=/tmp/server.key -c hba_file=/tmp/pg_hba.conf'
+    -c ssl_key_file=/tmp/server.key -c hba_file=/tmp/pg_hba.conf \
+    -c unix_socket_directories=/var/run/postgresql,/test-sock'
 
 tls_publish=(-p "127.0.0.1:$tls_port:5432")
 if [ -n "$lan_ip" ]; then
@@ -105,7 +113,7 @@ if [ -n "$lan_ip" ]; then
 fi
 # `:Z` relabels the mounts on SELinux hosts. Other hosts ignore it.
 "$engine" run -d --name "$tls_name" -e POSTGRES_PASSWORD="$pw" "${tls_publish[@]}" \
-    -v "$work:/certs:ro,Z" -v "$sock_dir:/var/run/postgresql:Z" \
+    -v "$work:/certs:ro,Z" -v "$sock_dir:/test-sock:Z" \
     postgres:17 sh -c "$tls_start" >/dev/null
 created+=("$tls_name")
 
