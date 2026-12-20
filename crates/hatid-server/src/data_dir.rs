@@ -1,0 +1,264 @@
+//! The data directory: where the master key and the default database live.
+//!
+//! Startup and `setup-link` both prepare the data directory through [`prepare`] or [`create`],
+//! before they touch anything in it.
+//!
+//! # What is created, and what is never changed
+//!
+//! A missing data directory and its missing ancestors are made `0700`, whatever the umask. Only
+//! the directories this module creates get a mode. A directory or file that already exists keeps
+//! its mode. A directory that cannot be entered, or a key file that cannot be read, is an error,
+//! not something the server repairs. Symbolic links that already exist in the path are followed,
+//! and their targets are not changed.
+//!
+//! On Unix, a new directory is made with `mkdirat` relative to a handle on its parent. The umask
+//! can only remove bits from that mode, so a restrictive umask can leave the new directory
+//! without owner access. The directory is then set to `0700`, after its identity is checked: it
+//! must be a real directory, owned by the effective user, and the same entry as before the change.
+//! Only a directory this module made is ever set. A directory another process is still making can
+//! be closed for a moment, so a probe, a wait for its owner to be able to write it, or an open is
+//! retried for a short, bounded time (about one second), never more.
+//!
+//! The mode change is made by name, because the Linux `chmod` interface cannot refuse a symbolic
+//! link on its own. If another user can write to the parent, a swap of the new entry between its
+//! check and its change can point that one change at a directory the effective user owns. The
+//! change can only narrow or set that directory to `0700`.
+//!
+//! # Durability requirement
+//!
+//! On Unix, [`sync_chain`] syncs the data directory and every ancestor up to the root, each
+//! once, from the bottom up. Every sync error is returned, on every start and on every retry. This
+//! needs every ancestor to be readable and syncable by the server. A deployment that confines the
+//! server below a directory it cannot read cannot be verified: a retry cannot tell a directory
+//! whose sync failed from one that was never made, so startup fails rather than reporting a
+//! durable key that might not survive a crash. Other platforms have no directory sync, so there
+//! `sync_chain` does nothing.
+
+use std::io;
+use std::path::Path;
+
+/// Makes the data directory (see [`create`]) and syncs the whole directory chain (see
+/// [`sync_chain`]). `setup-link` uses this, since it writes to the database in the same directory.
+///
+/// # Errors
+///
+/// Returns an error if a directory cannot be made or synced.
+pub fn prepare(dir: &Path) -> io::Result<()> {
+    create(dir)?;
+    sync_chain(dir)
+}
+
+/// Makes `dir` and its missing ancestors, each `0700` on Unix. An existing directory is not
+/// changed. Nothing is synced.
+///
+/// # Errors
+///
+/// Returns an error if a directory cannot be made, or if an existing ancestor cannot be searched,
+/// or if an entry on the way is not a real directory owned by the current user.
+pub fn create(dir: &Path) -> io::Result<()> {
+    platform::create(dir)
+}
+
+/// Syncs `dir` and each of its ancestors, from the bottom up, and returns the first error. On
+/// platforms without directory sync this does nothing.
+///
+/// # Errors
+///
+/// Returns an error if any directory on the chain cannot be opened or synced.
+pub fn sync_chain(dir: &Path) -> io::Result<()> {
+    let dir = std::path::absolute(dir)?;
+    for ancestor in dir.ancestors() {
+        platform::sync_dir(ancestor)?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+mod platform {
+    use std::ffi::OsStr;
+    use std::fs::File;
+    use std::io;
+    use std::os::fd::OwnedFd;
+    use std::path::Path;
+    use std::time::Duration;
+
+    use rustix::fs::{
+        AtFlags, FileType, Mode, OFlags, Stat, chmodat, fstat, mkdirat, openat, statat,
+    };
+    use rustix::io::Errno;
+
+    /// How often, and how long, a directory another process is still making is retried.
+    const RACE_ATTEMPTS: u32 = 200;
+    const RACE_PAUSE: Duration = Duration::from_millis(5);
+    /// The mode of every directory this module creates.
+    const DIR_MODE: u32 = 0o700;
+
+    pub(super) fn create(dir: &Path) -> io::Result<()> {
+        let dir = std::path::absolute(dir)?;
+        // Find the deepest ancestor that exists. The names missing below it are made in order.
+        let mut missing = Vec::new();
+        let mut existing = dir.as_path();
+        while !exists(existing)? {
+            let (Some(parent), Some(name)) = (existing.parent(), existing.file_name()) else {
+                return Err(io::Error::from(io::ErrorKind::NotFound));
+            };
+            missing.push(name.to_owned());
+            existing = parent;
+        }
+        if missing.is_empty() {
+            settle(&dir);
+            return Ok(());
+        }
+        settle(existing);
+        // A handle needs search permission on the existing ancestor, not read permission.
+        let mut parent = rustix::fs::open(
+            existing,
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(io::Error::from)?;
+        for name in missing.iter().rev() {
+            parent = make_child(&parent, name, &dir)?;
+        }
+        Ok(())
+    }
+
+    /// Whether `path` exists. Another process may be making one of its parents at this moment, and
+    /// then the parent can be closed for a moment, so an access failure is retried for a bounded
+    /// time before it is an error.
+    fn exists(path: &Path) -> io::Result<bool> {
+        let mut attempt = 1;
+        loop {
+            match std::fs::metadata(path) {
+                Ok(_) => return Ok(true),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+                Err(err)
+                    if err.kind() == io::ErrorKind::PermissionDenied && attempt < RACE_ATTEMPTS =>
+                {
+                    attempt += 1;
+                    std::thread::sleep(RACE_PAUSE);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    /// Waits, for a bounded time, for the owner to be able to search and write `dir`, which another
+    /// process may still be setting up. A directory that stays closed is not changed, and is not an
+    /// error here: the operation that needs it reports the error.
+    fn settle(dir: &Path) {
+        for _ in 0..RACE_ATTEMPTS {
+            if std::fs::metadata(dir).is_ok_and(|meta| {
+                use std::os::unix::fs::PermissionsExt as _;
+                meta.permissions().mode() & 0o700 == 0o700
+            }) {
+                return;
+            }
+            std::thread::sleep(RACE_PAUSE);
+        }
+    }
+
+    /// Makes `name` inside `parent` and returns a handle to it. Its mode is then `0700`.
+    fn make_child(parent: &OwnedFd, name: &OsStr, shown: &Path) -> io::Result<OwnedFd> {
+        let owner_only = Mode::from_raw_mode(DIR_MODE);
+        match mkdirat(parent, name, owner_only) {
+            Ok(()) => {
+                // This call made the entry, so its identity is recorded before its mode is set.
+                let made =
+                    statat(parent, name, AtFlags::SYMLINK_NOFOLLOW).map_err(io::Error::from)?;
+                check_owned_dir(&made, shown)?;
+                if made.st_mode & 0o7777 != DIR_MODE {
+                    // A restrictive umask removed owner bits. Setting the mode by name is the only
+                    // option here: the Linux backend cannot change a mode without following a
+                    // symbolic link. The identity is checked again once the mode is set.
+                    chmodat(parent, name, owner_only, AtFlags::empty()).map_err(io::Error::from)?;
+                }
+                let fd = open_child(parent, name)?;
+                let opened = fstat(&fd).map_err(io::Error::from)?;
+                check_owned_dir(&opened, shown)?;
+                if (opened.st_dev, opened.st_ino) != (made.st_dev, made.st_ino)
+                    || opened.st_mode & 0o7777 != DIR_MODE
+                {
+                    return Err(io::Error::other(format!(
+                        "{} was replaced while its mode was set",
+                        shown.display()
+                    )));
+                }
+                Ok(fd)
+            }
+            // Another process made it first. Its mode may still be being set, so opening is
+            // retried for a short, bounded time. Its mode is never changed here.
+            Err(Errno::EXIST) => open_existing(parent, name, shown),
+            Err(err) => Err(io::Error::from(err)),
+        }
+    }
+
+    /// Opens a directory another process made, once its owner can search and write it. The creator
+    /// sets `0700` right after making it, so a partial mode is waited out briefly and never changed
+    /// here. A directory that stays unusable is an error.
+    fn open_existing(parent: &OwnedFd, name: &OsStr, shown: &Path) -> io::Result<OwnedFd> {
+        let mut attempt = 1;
+        loop {
+            let err = match open_child(parent, name) {
+                Ok(fd) => {
+                    let stat = fstat(&fd).map_err(io::Error::from)?;
+                    check_owned_dir(&stat, shown)?;
+                    if stat.st_mode & DIR_MODE == DIR_MODE {
+                        return Ok(fd);
+                    }
+                    io::Error::other(format!("{} is not owner-writable yet", shown.display()))
+                }
+                // Only an access failure can be a creator that has not finished. Anything else,
+                // such as a symbolic link, is reported at once.
+                Err(err) if err.kind() == io::ErrorKind::PermissionDenied => err,
+                Err(err) => return Err(err),
+            };
+            if attempt >= RACE_ATTEMPTS {
+                return Err(err);
+            }
+            attempt += 1;
+            std::thread::sleep(RACE_PAUSE);
+        }
+    }
+
+    /// Opens `name` in `parent` as a directory, without following a symbolic link.
+    fn open_child(parent: &OwnedFd, name: &OsStr) -> io::Result<OwnedFd> {
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        openat(parent, name, flags, Mode::empty()).map_err(io::Error::from)
+    }
+
+    /// Refuses an entry that is not a real directory owned by the effective user.
+    fn check_owned_dir(stat: &Stat, shown: &Path) -> io::Result<()> {
+        if !FileType::from_raw_mode(stat.st_mode).is_dir() {
+            return Err(io::Error::other(format!(
+                "{} is not a directory",
+                shown.display()
+            )));
+        }
+        if stat.st_uid != rustix::process::geteuid().as_raw() {
+            return Err(io::Error::other(format!(
+                "{} is not owned by the current user",
+                shown.display()
+            )));
+        }
+        Ok(())
+    }
+
+    pub(super) fn sync_dir(dir: &Path) -> io::Result<()> {
+        File::open(dir)?.sync_all()
+    }
+}
+
+#[cfg(not(unix))]
+mod platform {
+    use std::io;
+    use std::path::Path;
+
+    pub(super) fn create(dir: &Path) -> io::Result<()> {
+        std::fs::create_dir_all(dir)
+    }
+
+    pub(super) fn sync_dir(_dir: &Path) -> io::Result<()> {
+        Ok(())
+    }
+}
