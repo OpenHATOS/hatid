@@ -540,6 +540,7 @@ mod tests {
             subject_types_supported: Vec::new(),
             revocation_endpoint: format!("{issuer}/revoke"),
             revocation_endpoint_auth_methods_supported: Vec::new(),
+            end_session_endpoint: None,
         }
     }
 

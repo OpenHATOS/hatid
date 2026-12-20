@@ -5,6 +5,7 @@
 
 pub mod authorize;
 pub mod discovery;
+pub mod logout;
 pub mod redirect;
 pub mod revoke;
 pub mod token;
@@ -58,6 +59,14 @@ pub fn router() -> Router<AppState> {
             post(revoke::revoke).fallback(revoke::method_not_allowed),
         )
         .route("/userinfo", get(userinfo::userinfo))
+        .route(
+            "/end_session",
+            get(logout::get_end_session).post(logout::post_end_session),
+        )
+        .route(
+            "/end_session/confirm/{id}",
+            get(logout::confirm_page).post(logout::confirm_submit),
+        )
 }
 
 /// The claims of an access token. The ID token has none of `client_id`, `scope` or `jti`, so a

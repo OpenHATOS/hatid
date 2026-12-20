@@ -25,6 +25,10 @@ pub struct Discovery {
     /// The client authentication methods the revocation endpoint accepts. Absent from an older document.
     #[serde(default)]
     pub revocation_endpoint_auth_methods_supported: Vec<String>,
+    /// The RP-initiated logout endpoint (`OpenID` Connect RP-Initiated Logout 1.0). Absent from a document a
+    /// server published before it existed, and then the relying party cannot start a logout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_session_endpoint: Option<String>,
 }
 
 /// Successful response from the token endpoint.

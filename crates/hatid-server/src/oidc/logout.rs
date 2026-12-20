@@ -1,0 +1,571 @@
+//! `GET` and `POST` `/end_session`: `OpenID` Connect RP-Initiated Logout 1.0, and the local confirmation page it may
+//! send the user to.
+//!
+//! A relying party's request ends the browser's session only when a signed ID token of this server names that
+//! very session: its subject, its `sid`, and its `auth_time` all match the live session the cookie holds, and its
+//! `aud` is the client the request names. An expired ID token counts only under that same binding. A token with no
+//! `sid` never binds, so a legacy token never ends a session silently.
+//!
+//! Every other well-formed request asks the user first, through a `303` to `/end_session/confirm/{id}`. A hint that
+//! does not bind lends nothing to that confirmation: no client, no redirect, no `state`. A `GET` with no live session
+//! gets the local signed-out page, never a redirect. A post-logout redirect is built once, after the session change,
+//! from a fresh read of the client's registration. It goes to the exact registered URI, with `state` added once, and
+//! only when the registration still names that URI.
+//!
+//! The raw `id_token_hint` never leaves the request. It is not stored, echoed, placed in a redirect, a form, a log
+//! or an audit row. The pending confirmation holds only validated values, and it is taken exactly once. Every answer
+//! is `no-store`. Pages and redirects keep the default `no-referrer`, except the confirmation page, which sends
+//! `same-origin` so its form POST keeps the origin the confirmation check needs.
+//!
+//! A `POST` is accepted from any origin, because a relying party's `POST` comes from its own site. A `POST` never
+//! ends a session on its own: a cross-site `POST` cannot see the `SameSite=Lax` cookie, so it asks the user first.
+//! The confirmation `POST` requires this server's own origin.
+
+use askama::Template;
+use axum::body::{Body, to_bytes};
+use axum::extract::{Path, RawQuery, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use serde::{Deserialize, Serialize};
+use url::Url;
+use uuid::Uuid;
+
+use super::{found, no_store};
+use crate::AppState;
+use crate::session::{SessionUser, clear_cookie, current_user};
+use crate::store::{AuditEvent, ClientRow, SessionActor, SessionRevocation, now};
+use crate::web::account::{current_session_id, signed_out};
+use crate::web::{CEREMONY_EXPIRED, message_page, put_ceremony, render, same_origin};
+
+/// The ceremony kind that marks a pending logout confirmation.
+const CEREMONY_KIND: &str = "end_session";
+/// The largest request the endpoint reads, in its query or its form body.
+const MAX_REQUEST: usize = 8 * 1024;
+const MAX_HINT: usize = 4 * 1024;
+const MAX_URI: usize = 2048;
+const MAX_STATE: usize = 512;
+const MAX_CLIENT: usize = 255;
+
+/// The claims a logout hint must not carry. An ID token has none of them.
+const ACCESS_ONLY_CLAIMS: [&str; 5] = ["client_id", "scope", "jti", "access_generation", "grant"];
+
+const INVALID: &str = "This sign-out request is not valid. Nothing was signed out.";
+const CHANGED: &str =
+    "This browser's session changed, so nothing was signed out. Start the sign-out again.";
+const CROSS_ORIGIN: &str =
+    "This request did not come from this server's own pages, so it was refused.";
+
+/// The confirmation page. It names only the path its form posts to, a single-use reference with no secret in it.
+#[derive(Template)]
+#[template(path = "end_session_confirm.html")]
+struct ConfirmPage {
+    action: String,
+}
+
+/// What a confirmation carries between its two steps. It holds only validated values, never the hint. `session` is
+/// the hash of the session the user confirms for. It is absent until the confirmation page binds it to the cookie.
+#[derive(Serialize, Deserialize)]
+struct Pending {
+    client_id: Option<String>,
+    redirect: Option<String>,
+    state: Option<String>,
+    session: Option<String>,
+}
+
+/// The fields of one request, each present at most once. Unknown fields, including `logout_hint` and `ui_locales`,
+/// are ignored. The struct has no `Debug`, so a hint or a state cannot reach a log through it.
+#[derive(Default)]
+struct Params {
+    hint: Option<String>,
+    client_id: Option<String>,
+    redirect: Option<String>,
+    state: Option<String>,
+}
+
+/// An ID token hint after its signature, issuer and claim shape check out. `expired` is whether `exp` has passed.
+struct Hint {
+    subject: Uuid,
+    client: String,
+    sid: Option<Uuid>,
+    auth_time: i64,
+    expired: bool,
+}
+
+impl Hint {
+    /// Whether the hint names `user`'s session `current`: same subject, same `sid`, same sign-in time. A hint with
+    /// no `sid` names no session, so it never binds.
+    fn binds(&self, user: &SessionUser, current: Uuid) -> bool {
+        self.subject == user.user_id.0
+            && self.sid == Some(current)
+            && self.auth_time == user.auth_time.unix_timestamp()
+    }
+}
+
+/// A requested return: the client, the URI the request named, and the RP's `state`. Built only from a redirect that
+/// checked out against the registration. Its URI is re-checked before any redirect is sent.
+struct Target {
+    client: String,
+    uri: String,
+    state: Option<String>,
+}
+
+type Reply = Result<Response, Response>;
+
+/// Handles `GET /end_session`.
+pub async fn get_end_session(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    RawQuery(query): RawQuery,
+) -> Response {
+    let bytes = query.unwrap_or_default();
+    let reply = request(&state, &headers, bytes.as_bytes(), false).await;
+    no_store(reply.unwrap_or_else(|response| response))
+}
+
+/// Handles `POST /end_session`, the form serialization of the same request.
+pub async fn post_end_session(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let reply = match read_form(&headers, body).await {
+        Ok(bytes) => request(&state, &headers, &bytes, true).await,
+        Err(response) => Err(response),
+    };
+    no_store(reply.unwrap_or_else(|response| response))
+}
+
+/// Handles `GET /end_session/confirm/{id}`: the page that asks the user, bound to the browser's session.
+pub async fn confirm_page(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let reply = confirm_form(&state, &headers, &id).await;
+    no_store(reply.unwrap_or_else(|response| response))
+}
+
+/// Handles `POST /end_session/confirm/{id}`: ends the session the page was bound to, once.
+pub async fn confirm_submit(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let reply = finish(&state, &headers, &id).await;
+    no_store(reply.unwrap_or_else(|response| response))
+}
+
+async fn request(state: &AppState, headers: &HeaderMap, bytes: &[u8], from_post: bool) -> Reply {
+    let params = parse(bytes)?;
+    let hint = match &params.hint {
+        None => None,
+        Some(token) => Some(read_hint(state, token)?),
+    };
+
+    // The client the request names, or the one the hint was issued to. The two must agree.
+    let client_id = match (&params.client_id, &hint) {
+        (Some(named), Some(hint)) if *named != hint.client => return Err(invalid()),
+        (Some(named), _) => Some(named.clone()),
+        (None, Some(hint)) => Some(hint.client.clone()),
+        (None, None) => None,
+    };
+    let client = match &client_id {
+        Some(id) => Some(registered_client(state, id).await?),
+        None => None,
+    };
+    // A post-logout redirect needs a client, and its exact URI must be one the client registered.
+    let redirect = match (&params.redirect, &client) {
+        (None, _) => None,
+        (Some(uri), Some(client)) if is_registered(client, uri)? => Some(uri.clone()),
+        _ => return Err(invalid()),
+    };
+    let target = match (client_id, redirect) {
+        (Some(client), Some(uri)) => Some(Target {
+            client,
+            uri,
+            state: params.state.clone(),
+        }),
+        _ => None,
+    };
+
+    let user = current_user(headers, state)
+        .await
+        .map_err(crate::web::internal_error)?;
+    let bound = match (&hint, &user) {
+        (Some(hint), Some(user)) => current_session(state, user)
+            .await?
+            .is_some_and(|sid| hint.binds(user, sid)),
+        _ => false,
+    };
+    if let Some(hint) = &hint
+        && !bound
+        && hint.expired
+    {
+        // An expired hint counts only when it names the live session, so an old hint never ends one.
+        return Err(invalid());
+    }
+
+    if bound {
+        let user = user.expect("a bound hint has a session");
+        return end_now(state, &user, target).await;
+    }
+    if user.is_none() && !from_post {
+        // A top-level GET with no live session: the browser is already signed out. Nothing is redirected.
+        return Ok(leave(state, None));
+    }
+
+    // Asking. A hint that did not bind lends nothing: the confirmation carries no client, URI or state. Without a
+    // hint, the validated request may carry its return target.
+    let carried = if hint.is_some() { None } else { target };
+    let pending = Pending {
+        client_id: carried.as_ref().map(|t| t.client.clone()),
+        redirect: carried.as_ref().map(|t| t.uri.clone()),
+        state: carried.and_then(|t| t.state),
+        session: user
+            .as_ref()
+            .map(|user| user.session_hash.as_str().to_owned()),
+    };
+    let id = put_ceremony(state, CEREMONY_KIND, &pending)
+        .await
+        .map_err(|_| internal())?;
+    Ok(see_other(&format!("/end_session/confirm/{id}")))
+}
+
+async fn confirm_form(state: &AppState, headers: &HeaderMap, id: &str) -> Reply {
+    let Some(pending) = take_pending(state, id).await? else {
+        return Err(gone());
+    };
+    let user = current_user(headers, state)
+        .await
+        .map_err(crate::web::internal_error)?;
+    match user {
+        // No live session: nothing to end. The page does not redirect the browser.
+        None => Ok(leave(state, None)),
+        Some(user)
+            if pending
+                .session
+                .as_deref()
+                .is_some_and(|bound| bound != user.session_hash.as_str()) =>
+        {
+            Err(changed())
+        }
+        Some(user) => {
+            // Bind the page to this session with a fresh one-use record, so its POST can refuse any other session.
+            let bound = Pending {
+                session: Some(user.session_hash.as_str().to_owned()),
+                ..pending
+            };
+            let next = put_ceremony(state, CEREMONY_KIND, &bound)
+                .await
+                .map_err(|_| internal())?;
+            let action = format!("/end_session/confirm/{next}");
+            Ok(confirm_response(render(
+                StatusCode::OK,
+                &ConfirmPage { action },
+            )))
+        }
+    }
+}
+
+async fn finish(state: &AppState, headers: &HeaderMap, id: &str) -> Reply {
+    if !same_origin(state, headers) {
+        return Err(message_page(
+            StatusCode::FORBIDDEN,
+            "Request refused",
+            CROSS_ORIGIN,
+        ));
+    }
+    let Some(pending) = take_pending(state, id).await? else {
+        return Err(gone());
+    };
+    let Some(bound) = pending.session.clone() else {
+        return Err(gone());
+    };
+    let target = pending_target(&pending);
+    let user = current_user(headers, state)
+        .await
+        .map_err(crate::web::internal_error)?;
+    match user {
+        Some(user) if user.session_hash.as_str() == bound => end_now(state, &user, target).await,
+        Some(_) => Err(changed()),
+        // The user confirmed, and the session is already gone. The redirect is still checked now.
+        None => {
+            let location = final_location(state, target.as_ref()).await?;
+            Ok(leave(state, location.as_deref()))
+        }
+    }
+}
+
+/// Ends the session `user` holds, then answers. The redirect is built only after the session change, from a fresh
+/// read of the registration. If the URI was removed meanwhile, the browser gets the signed-out page.
+async fn end_now(state: &AppState, user: &SessionUser, target: Option<Target>) -> Reply {
+    if let Some(public_id) = current_session(state, user).await? {
+        let audit = AuditEvent {
+            actor: Some(user.user_id.clone()),
+            action: "user.session.revoke".to_owned(),
+            detail: serde_json::json!({
+                "user_id": user.user_id.0.to_string(),
+                "session_id": public_id.to_string(),
+            }),
+        };
+        let ended = state
+            .store
+            .revoke_session_audited(
+                &state.tenant.id,
+                &user.user_id,
+                public_id,
+                SessionActor::SelfSession {
+                    current: &user.session_hash,
+                },
+                audit,
+            )
+            .await
+            .map_err(crate::web::internal_error)?;
+        match ended {
+            SessionRevocation::Revoked(_)
+            | SessionRevocation::AlreadyEnded
+            | SessionRevocation::NotFound => {}
+            SessionRevocation::Refused => return Err(changed()),
+        }
+    }
+    let location = final_location(state, target.as_ref()).await?;
+    Ok(leave(state, location.as_deref()))
+}
+
+/// The return a pending confirmation carries, when it has one.
+fn pending_target(pending: &Pending) -> Option<Target> {
+    match (&pending.client_id, &pending.redirect) {
+        (Some(client), Some(uri)) => Some(Target {
+            client: client.clone(),
+            uri: uri.clone(),
+            state: pending.state.clone(),
+        }),
+        _ => None,
+    }
+}
+
+/// The URL to send the browser to: the target's URI with `state` added once, if the client still registers that URI
+/// now. `None` when there is no target, or when the registration has changed.
+async fn final_location(
+    state: &AppState,
+    target: Option<&Target>,
+) -> Result<Option<String>, Response> {
+    let Some(target) = target else {
+        return Ok(None);
+    };
+    let client = state
+        .store
+        .get_client(&state.tenant.id, &target.client)
+        .await
+        .map_err(crate::web::internal_error)?;
+    match client {
+        Some(client) if is_registered(&client, &target.uri)? => {
+            Ok(Some(with_state(&target.uri, target.state.as_deref())?))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// The current session's public ID, when the cookie's session is listed.
+async fn current_session(state: &AppState, user: &SessionUser) -> Result<Option<Uuid>, Response> {
+    current_session_id(state, user)
+        .await
+        .map_err(crate::web::internal_error)
+}
+
+/// The end of a logout: a 302 to `location` when there is one, or the signed-out page. Either way the cookie is
+/// cleared with the attributes it was set with.
+fn leave(state: &AppState, location: Option<&str>) -> Response {
+    match location {
+        Some(location) => {
+            let mut response = found(location);
+            response
+                .headers_mut()
+                .append(header::SET_COOKIE, clear_cookie(&state.config));
+            response
+        }
+        None => signed_out(state),
+    }
+}
+
+/// `uri` with `state` added once to its query, which is kept. Registered URIs have no fragment.
+fn with_state(uri: &str, state_value: Option<&str>) -> Result<String, Response> {
+    let mut url = Url::parse(uri).map_err(|_| internal())?;
+    if let Some(value) = state_value {
+        url.query_pairs_mut().append_pair("state", value);
+    }
+    Ok(url.into())
+}
+
+/// The client with `id`, read now. An unknown client is refused.
+async fn registered_client(state: &AppState, id: &str) -> Result<ClientRow, Response> {
+    state
+        .store
+        .get_client(&state.tenant.id, id)
+        .await
+        .map_err(crate::web::internal_error)?
+        .ok_or_else(invalid)
+}
+
+/// Whether `uri` is one of the client's post-logout URIs, compared exactly.
+fn is_registered(client: &ClientRow, uri: &str) -> Result<bool, Response> {
+    let registered: Vec<String> =
+        serde_json::from_str(&client.post_logout_redirect_uris_json).map_err(|_| internal())?;
+    Ok(registered.iter().any(|candidate| candidate == uri))
+}
+
+/// Takes a pending confirmation exactly once. A malformed, missing or foreign one is `None`.
+async fn take_pending(state: &AppState, id: &str) -> Result<Option<Pending>, Response> {
+    let Ok(id) = Uuid::parse_str(id) else {
+        return Ok(None);
+    };
+    let row = state
+        .store
+        .take_ceremony(&state.tenant.id, id)
+        .await
+        .map_err(crate::web::internal_error)?;
+    match row {
+        Some(row) if row.kind == CEREMONY_KIND => serde_json::from_str(&row.state_json)
+            .map(Some)
+            .map_err(|_| internal()),
+        _ => Ok(None),
+    }
+}
+
+/// Reads the signed ID token hint. A token that fails any check is refused with the fixed invalid answer, and its
+/// contents are not used.
+fn read_hint(state: &AppState, token: &str) -> Result<Hint, Response> {
+    let claims = state
+        .keyring
+        .verify_id_hint(token, state.config.issuer_str())
+        .map_err(|_| invalid())?;
+    let object = claims.as_object().ok_or_else(invalid)?;
+    if ACCESS_ONLY_CLAIMS
+        .iter()
+        .any(|name| object.contains_key(*name))
+    {
+        return Err(invalid());
+    }
+    let subject = object
+        .get("sub")
+        .and_then(|value| value.as_str())
+        .and_then(|value| Uuid::parse_str(value).ok())
+        .ok_or_else(invalid)?;
+    let client = object
+        .get("aud")
+        .and_then(|value| value.as_str())
+        .filter(|value| !value.is_empty() && value.len() <= MAX_CLIENT)
+        .ok_or_else(invalid)?
+        .to_owned();
+    let auth_time = object
+        .get("auth_time")
+        .and_then(serde_json::Value::as_i64)
+        .ok_or_else(invalid)?;
+    let issued = object
+        .get("iat")
+        .and_then(serde_json::Value::as_i64)
+        .ok_or_else(invalid)?;
+    let expires = object
+        .get("exp")
+        .and_then(serde_json::Value::as_i64)
+        .ok_or_else(invalid)?;
+    if issued > expires {
+        return Err(invalid());
+    }
+    let sid = match object.get("sid") {
+        None => None,
+        Some(value) => Some(
+            value
+                .as_str()
+                .and_then(|text| Uuid::parse_str(text).ok())
+                .ok_or_else(invalid)?,
+        ),
+    };
+    Ok(Hint {
+        subject,
+        client,
+        sid,
+        auth_time,
+        expired: expires <= now().unix_timestamp(),
+    })
+}
+
+/// Parses a query or a form body. Each named field may appear once, and every field has a length limit. An empty
+/// `client_id`, hint or redirect is refused. An empty `state` is kept as sent.
+fn parse(bytes: &[u8]) -> Result<Params, Response> {
+    if bytes.len() > MAX_REQUEST {
+        return Err(invalid());
+    }
+    let mut params = Params::default();
+    for (name, value) in url::form_urlencoded::parse(bytes) {
+        let (slot, limit) = match name.as_ref() {
+            "id_token_hint" => (&mut params.hint, MAX_HINT),
+            "client_id" => (&mut params.client_id, MAX_CLIENT),
+            "post_logout_redirect_uri" => (&mut params.redirect, MAX_URI),
+            "state" => (&mut params.state, MAX_STATE),
+            _ => continue,
+        };
+        if value.is_empty() && name != "state" {
+            return Err(invalid());
+        }
+        if value.len() > limit || slot.replace(value.into_owned()).is_some() {
+            return Err(invalid());
+        }
+    }
+    Ok(params)
+}
+
+/// Reads a form body. Its content type must be form-encoded, and it is read up to the limit.
+async fn read_form(headers: &HeaderMap, body: Body) -> Result<Vec<u8>, Response> {
+    let is_form = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|media| {
+            media
+                .trim()
+                .eq_ignore_ascii_case("application/x-www-form-urlencoded")
+        });
+    if !is_form {
+        return Err(invalid());
+    }
+    let bytes = to_bytes(body, MAX_REQUEST).await.map_err(|_| invalid())?;
+    Ok(bytes.to_vec())
+}
+
+/// The page that answers a request refused for its content. It never repeats what was sent.
+fn invalid() -> Response {
+    message_page(
+        StatusCode::BAD_REQUEST,
+        "Sign-out request not valid",
+        INVALID,
+    )
+}
+
+fn changed() -> Response {
+    message_page(StatusCode::CONFLICT, "Session changed", CHANGED)
+}
+
+fn gone() -> Response {
+    message_page(StatusCode::GONE, "Start again", CEREMONY_EXPIRED)
+}
+
+fn internal() -> Response {
+    crate::web::internal_error("the logout request could not be completed")
+}
+
+/// A 303 to `location`, so the next request is a plain GET of a clean path.
+fn see_other(location: &str) -> Response {
+    let value = HeaderValue::from_str(location).expect("a path is ASCII");
+    no_store((StatusCode::SEE_OTHER, [(header::LOCATION, value)]).into_response())
+}
+
+/// The confirmation page, with the same-origin referrer policy. Its form POST keeps the issuer origin, which the
+/// origin check needs.
+fn confirm_response(mut response: Response) -> Response {
+    response.headers_mut().insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("same-origin"),
+    );
+    response
+}

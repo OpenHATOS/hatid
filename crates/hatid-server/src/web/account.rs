@@ -482,7 +482,7 @@ async fn revoke_all_now(
 
 /// Ends one session of the user, acting through the browser's own session. The store checks the acting
 /// session under the user's lock, and audits the end only when it happens.
-async fn end_session(
+pub(crate) async fn end_session(
     state: &AppState,
     user: &SessionUser,
     target: Uuid,
@@ -507,7 +507,7 @@ async fn end_session(
 }
 
 /// The public ID of the session this browser is using, if it is still active.
-async fn current_session_id(
+pub(crate) async fn current_session_id(
     state: &AppState,
     user: &SessionUser,
 ) -> Result<Option<Uuid>, StoreError> {
@@ -523,7 +523,7 @@ async fn current_session_id(
 
 /// The page that follows an end of this browser's session: a fixed message, and the cookie cleared with the
 /// attributes the cookie was set with.
-fn signed_out(state: &AppState) -> Response {
+pub(crate) fn signed_out(state: &AppState) -> Response {
     let mut response = message_page(
         StatusCode::OK,
         "Signed out",
