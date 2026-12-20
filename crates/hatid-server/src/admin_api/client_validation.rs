@@ -26,6 +26,8 @@
 //! Every check returns the field it failed on, and all failures are collected, so a request is reported in one
 //! pass.
 
+use std::collections::HashSet;
+
 use serde_json::json;
 use url::Url;
 
@@ -314,15 +316,18 @@ fn check_redirects(uris: &[String], errors: &mut Vec<FieldError>) -> Option<Stri
         problems.push("at least one redirect URI is required".to_owned());
     }
     if uris.len() > MAX_REDIRECT_URIS {
+        // The count is the problem: an oversized list is refused without checking each entry.
         problems.push(format!(
             "at most {MAX_REDIRECT_URIS} redirect URIs are allowed"
         ));
+        return list_or_problems("redirect_uris", json!(uris).to_string(), &problems, errors);
     }
+    let mut seen = HashSet::new();
     for (index, uri) in uris.iter().enumerate() {
         if let Err(why) = validate_redirect_uri(uri) {
             problems.push(format!("redirect URI {} {why}", index + 1));
         }
-        if uris[..index].contains(uri) {
+        if !seen.insert(uri.as_str()) {
             problems.push(format!(
                 "redirect URI {} is listed more than once",
                 index + 1
@@ -338,7 +343,8 @@ fn check_grants(grants: &[String], errors: &mut Vec<FieldError>) -> Option<Strin
     if grants.is_empty() {
         problems.push("at least one grant type is required".to_owned());
     }
-    for (index, grant) in grants.iter().enumerate() {
+    let mut seen = HashSet::new();
+    for grant in grants {
         if grant.is_empty() {
             problems.push("a grant type is empty".to_owned());
         } else if !SUPPORTED_GRANTS.contains(&grant.as_str()) {
@@ -347,7 +353,7 @@ fn check_grants(grants: &[String], errors: &mut Vec<FieldError>) -> Option<Strin
                 SUPPORTED_GRANTS.join(" and ")
             ));
         }
-        if grants[..index].contains(grant) {
+        if !seen.insert(grant.as_str()) {
             problems.push(format!("{grant} is listed more than once"));
         }
     }
@@ -361,13 +367,14 @@ fn check_scopes(scopes: &[String], errors: &mut Vec<FieldError>) -> Option<Strin
     if scopes.is_empty() {
         problems.push("at least one scope is required".to_owned());
     }
-    for (index, scope) in scopes.iter().enumerate() {
+    let mut seen = HashSet::new();
+    for scope in scopes {
         if scope.is_empty() || scope.chars().any(char::is_whitespace) {
             problems.push("a scope is a single non-empty word".to_owned());
         } else if !crate::oidc::SCOPES_SUPPORTED.contains(&scope.as_str()) {
             problems.push(format!("{scope} is not a scope this server offers"));
         }
-        if scopes[..index].contains(scope) {
+        if !seen.insert(scope.as_str()) {
             problems.push(format!("{scope} is listed more than once"));
         }
     }
@@ -677,6 +684,30 @@ mod tests {
         assert_eq!(
             fields(&validate_new(&input).expect_err("refused")),
             ["name", "client_type", "redirect_uris"]
+        );
+    }
+
+    #[test]
+    fn an_oversized_redirect_list_is_refused_once_without_scanning_it() {
+        // 40,000 well-formed, distinct entries: the count alone is the reported problem.
+        let many: Vec<String> = (0..40_000)
+            .map(|i| format!("https://a.test/{i:08}"))
+            .collect();
+        let errors = validate_new(&new_app(&many)).expect_err("refused");
+        assert_eq!(fields(&errors), ["redirect_uris"]);
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].message.contains("at most 10"));
+    }
+
+    #[test]
+    fn duplicate_redirects_are_still_reported_by_position() {
+        let dup = uris(&["https://a.test/x", "https://a.test/y", "https://a.test/x"]);
+        let errors = validate_new(&new_app(&dup)).expect_err("refused");
+        assert_eq!(fields(&errors), ["redirect_uris"]);
+        assert!(
+            errors[0]
+                .message
+                .contains("redirect URI 3 is listed more than once")
         );
     }
 
