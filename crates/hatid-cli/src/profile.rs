@@ -45,7 +45,15 @@ impl StoreKind {
     }
 }
 
+/// The `layout` of an entry whose sign-in lives in a slot named by [`Entry::slot`]. Entries without
+/// a layout are legacy: their sign-in, if any, is the plain key `profile` in the file store.
+pub const SLOT_LAYOUT: u8 = 2;
+
 /// One profile's settings.
+///
+/// For a [`SLOT_LAYOUT`] entry, the sign-in is the credential `profile@slot` in `store`, and no
+/// slot means signed out (the server and store are kept). Each sign-in change writes a new slot, so
+/// the previous one stays intact until the configuration names the new one. See `transaction.rs`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Entry {
@@ -53,6 +61,12 @@ pub struct Entry {
     /// The store the profile's tokens live in. A profile written before this was recorded has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store: Option<StoreKind>,
+    /// The entry's layout: [`SLOT_LAYOUT`] for slot-addressed sign-ins, absent for legacy entries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<u8>,
+    /// The current sign-in's slot: 32 lower-case hex digits. Absent when signed out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<String>,
 }
 
 /// Why the configuration could not be read or written.
@@ -115,26 +129,43 @@ fn parse_error(path: &Path, text: &str, err: &toml::de::Error) -> ConfigError {
     }
 }
 
-/// Saves `server` and the token store `store` for `profile`, keeping every other profile in the
-/// file. The caller holds the state lock.
+/// Saves `profile` as an entry with `server` and `store`, signed out, keeping every other profile.
+/// Test helper: production code publishes entries through [`write_entry`].
 ///
 /// # Errors
-/// Returns the read error when the existing file is unreadable or malformed (so it is not
-/// overwritten), and [`ConfigError::Write`] when the new file cannot be written in place.
+/// As [`write_entry`].
+#[cfg(test)]
 pub fn save_profile(
     path: &Path,
     profile: &str,
     server: &Url,
     store: StoreKind,
 ) -> Result<(), ConfigError> {
-    let mut config = load(path)?;
-    config.profiles.insert(
-        profile.to_owned(),
-        Entry {
+    write_entry(
+        path,
+        profile,
+        &Entry {
             server: server.clone(),
             store: Some(store),
+            layout: Some(SLOT_LAYOUT),
+            slot: None,
         },
-    );
+    )
+}
+
+/// Replaces the entry of `profile` with `entry`, keeping every other profile in the file. The caller
+/// holds the state lock.
+///
+/// The new file is made durable before the rename, and the directory is synced after it. So when
+/// this returns an error, the file may already name the new entry: the caller must re-read the
+/// configuration to learn which one is in force (see `transaction::apply`).
+///
+/// # Errors
+/// Returns the read error when the existing file is unreadable or malformed (so it is not
+/// overwritten), and [`ConfigError::Write`] when the new file cannot be written or synced.
+pub fn write_entry(path: &Path, profile: &str, entry: &Entry) -> Result<(), ConfigError> {
+    let mut config = load(path)?;
+    config.profiles.insert(profile.to_owned(), entry.clone());
     let text = toml::to_string(&config)?;
     let write_error = |source| ConfigError::Write {
         path: path.to_owned(),
@@ -146,11 +177,17 @@ pub fn save_profile(
     write_atomically(path, text.as_bytes())
 }
 
-/// Writes `bytes` to a new temporary file beside `path`, then renames it over `path`. The
-/// temporary file is removed if anything fails.
-fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), ConfigError> {
+/// Writes `bytes` to a new temporary file beside `path`, syncs it, renames it over `path`, and syncs
+/// the directory so the rename itself is durable. The temporary file is removed if the write or
+/// the rename fails. A failure of the directory sync comes after the rename, so the new contents
+/// may already be in place.
+pub fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), ConfigError> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
-    let temp = dir.join(format!(".config-{}.tmp", Uuid::new_v4()));
+    let name = path.file_name().map_or_else(
+        || "file".to_owned(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    let temp = dir.join(format!(".{name}.{}.tmp", Uuid::new_v4().simple()));
     let result = write_then_rename(&temp, path, bytes);
     if result.is_err() {
         let _ = fs::remove_file(&temp);
@@ -166,7 +203,23 @@ fn write_then_rename(temp: &Path, path: &Path, bytes: &[u8]) -> io::Result<()> {
     file.write_all(bytes)?;
     file.sync_all()?;
     drop(file);
-    fs::rename(temp, path)
+    fs::rename(temp, path)?;
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    sync_dir(dir)
+}
+
+/// Makes the directory's entries durable (a rename or a removal in it). Unix only: other platforms
+/// cannot open a directory to sync it, so this does nothing there.
+pub fn sync_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        File::open(dir)?.sync_all()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        Ok(())
+    }
 }
 
 /// Creates a file that must not exist yet, readable and writable only by the owner on Unix.
@@ -187,7 +240,9 @@ pub fn store_for(config: &Config, profile: &str) -> Option<StoreKind> {
     config.profiles.get(profile).and_then(|entry| entry.store)
 }
 
-/// The server a profile signs in to, if the configuration names one.
+/// The server a profile signs in to, if the configuration names one. Test helper: production code reads
+/// the entry itself.
+#[cfg(test)]
 #[must_use]
 pub fn server_for<'a>(config: &'a Config, profile: &str) -> Option<&'a Url> {
     config.profiles.get(profile).map(|entry| &entry.server)
@@ -390,7 +445,11 @@ mod tests {
             .expect("list the directory")
             .filter_map(Result::ok)
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .filter(|name| name.starts_with(".config-"))
+            .filter(|name| {
+                std::path::Path::new(name)
+                    .extension()
+                    .is_some_and(|ext| ext == "tmp")
+            })
             .collect();
         assert!(leftovers.is_empty(), "temporary files left: {leftovers:?}");
     }

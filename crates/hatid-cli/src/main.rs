@@ -7,12 +7,15 @@ mod commands;
 mod display;
 mod lock;
 mod profile;
+mod transaction;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use hatid::client::{ClientError, FileStore, KeyringStore, TokenStore, keyring_available};
+use hatid::client::{
+    ClientError, FileStore, ScopedKeyringStore, TokenStore, keyring_available, validate_profile,
+};
 
 use crate::profile::StoreKind;
 
@@ -87,37 +90,35 @@ impl From<profile::ConfigError> for Failure {
 }
 
 /// What every command shares: the profile, the output mode, the `hatid` directory with its
-/// configuration and lock, and the store that holds the sign-in.
+/// configuration and lock, and the opener for the token stores. No store is chosen here: every
+/// stateful command reads the configuration under the lock and opens the store it names.
 pub struct Context {
     pub profile: String,
     pub json: bool,
     pub hatid_dir: PathBuf,
     pub config_file: PathBuf,
-    /// The store the profile's tokens are read from. For a login this is only a stand-in that
-    /// checks the profile name: a login chooses its destination under the lock, in
-    /// [`commands::login::commit_sign_in`].
-    pub store: Box<dyn TokenStore>,
     /// Whether `HATID_TOKEN_STORE=file` is set.
     pub env_file: bool,
-    /// Opens a store of a given kind. Logout and login use it to reach stores other than `store`.
-    /// A function pointer, so tests can supply fakes.
+    /// Opens a store of a given kind under `hatid_dir`. A failure to scope the keyring is returned
+    /// here, and never falls back to the unscoped keyring. A function pointer, so tests can supply
+    /// fakes.
     pub open: StoreOpener,
     /// Whether the OS credential store works right now. Only a login that has to choose a store
     /// calls it, and only under the lock.
     pub probe: fn() -> bool,
 }
 
-/// Opens the token store of a kind, with `hatid_dir` as the `hatid` directory.
-pub type StoreOpener = fn(StoreKind, &std::path::Path) -> Box<dyn TokenStore>;
+/// Opens the token store of a kind for the `hatid` directory.
+pub type StoreOpener = fn(StoreKind, &Path) -> Result<Box<dyn TokenStore>, Failure>;
 
-/// Which token store a run uses.
+/// Which token store a run uses for a new sign-in.
 ///
 /// - `HATID_TOKEN_STORE=file` forces the file store.
 /// - Otherwise the store the profile recorded is used, and nothing else. It never probes and never
 ///   falls back, so a keyring that is unavailable is an error instead of a view of another store's
 ///   tokens.
 /// - A profile with no recorded store (a new or legacy profile) uses the OS credential store if
-///   it works right now, otherwise the file store. A login records that choice.
+///   it works right now, otherwise the file store.
 ///
 /// A login calls this under the profile lock, at commit time, so the answer matches the
 /// configuration and the keyring as they are then.
@@ -136,37 +137,56 @@ pub(crate) fn choose_store_kind(
     }
 }
 
-fn open_store(kind: StoreKind, hatid_dir: &std::path::Path) -> Box<dyn TokenStore> {
+/// The store of `kind` for `hatid_dir`. The keyring is scoped to the directory's identity, so it
+/// never shares accounts with another configuration directory.
+///
+/// # Errors
+/// Returns a failure when the directory's identity cannot be resolved, or the keyring scope is refused.
+pub fn open_store(kind: StoreKind, hatid_dir: &Path) -> Result<Box<dyn TokenStore>, Failure> {
     match kind {
-        StoreKind::Keyring => Box::new(KeyringStore),
-        StoreKind::File => Box::new(FileStore::new(hatid_dir.join("tokens"))),
+        StoreKind::Keyring => {
+            let scope = transaction::dir_identity(hatid_dir)?;
+            let store = ScopedKeyringStore::new(scope).map_err(Failure::from)?;
+            Ok(Box::new(store))
+        }
+        StoreKind::File => Ok(Box::new(FileStore::new(hatid_dir.join("tokens")))),
+    }
+}
+
+/// A profile name given on the command line must be valid. An upper-case name gets a message that
+/// says how to recover: a sign-in saved under it is not used.
+fn validate_cli_profile(profile: &str) -> Result<(), Failure> {
+    match validate_profile(profile) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            let lower = profile.to_ascii_lowercase();
+            if profile != lower && validate_profile(&lower).is_ok() {
+                Err(Failure::Error(format!(
+                    "invalid profile name {profile:?}: profile names are lower case, and a sign-in saved under {profile:?} is not used; sign in again with: hatid --profile {lower} login --server <url>"
+                )))
+            } else {
+                Err(err.into())
+            }
+        }
     }
 }
 
 impl Context {
-    /// The context for this run, with the token store chosen by [`choose_store_kind`]. The
-    /// configuration is read first, so a malformed file stops the command before any token is
-    /// touched.
+    /// The context for this run. The profile name is validated first, then the configuration is
+    /// read, so a malformed file stops the command before any token is touched.
     fn new(cli: &Cli) -> Result<Self, Failure> {
+        validate_cli_profile(&cli.profile)?;
         let config_dir = dirs::config_dir().ok_or_else(|| {
             Failure::Error("cannot determine the configuration directory".to_owned())
         })?;
         let hatid_dir = config_dir.join("hatid");
         let config_file = profile::config_file(&hatid_dir);
-        let config = profile::load(&config_file)?;
+        profile::load(&config_file)?;
         let env_file = std::env::var("HATID_TOKEN_STORE").is_ok_and(|v| v == "file");
-        let recorded = profile::store_for(&config, &cli.profile);
-        // A login resolves its store later, under the lock. Nothing is probed here for it.
-        let kind = if matches!(cli.command, Command::Login { .. }) {
-            StoreKind::File
-        } else {
-            choose_store_kind(env_file, recorded, keyring_available)
-        };
         Ok(Self {
             profile: cli.profile.clone(),
             json: cli.json,
             config_file,
-            store: open_store(kind, &hatid_dir),
             env_file,
             open: open_store,
             probe: keyring_available,

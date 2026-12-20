@@ -16,6 +16,15 @@ use hatid_server::test_support::{Backend, TestServer, register_admin_with_passke
 use serde_json::Value;
 use time::{Duration as TimeDuration, OffsetDateTime};
 
+/// Creates `dir` owner-only. A plain `create_dir_all` takes the process umask, and the CLI refuses a
+/// configuration directory that group or others can write, so the mode is set explicitly.
+fn private_dir(dir: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(dir).expect("create the configuration directory");
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+        .expect("chmod the configuration directory");
+}
+
 /// One test's home directory. The CLI finds its configuration and tokens through the environment,
 /// so every file it touches lives here and nothing touches the real user's files.
 struct Sandbox {
@@ -53,7 +62,7 @@ impl Sandbox {
 
     /// Writes the configuration with one `default` profile that names `server`.
     fn write_config(&self, server: &str) {
-        std::fs::create_dir_all(self.hatid_dir()).expect("create the configuration directory");
+        private_dir(&self.hatid_dir());
         std::fs::write(
             self.config_file(),
             format!("[profiles.default]\nserver = \"{server}\"\nstore = \"file\"\n"),
@@ -83,7 +92,7 @@ fn command_without_store_override(sandbox: &Sandbox, args: &[&str]) -> Command {
 
 /// Writes a configuration whose `profile` names `server` and records `store`.
 fn write_config_with_store(sandbox: &Sandbox, profile: &str, server: &str, store: &str) {
-    std::fs::create_dir_all(sandbox.hatid_dir()).expect("create the configuration directory");
+    private_dir(&sandbox.hatid_dir());
     std::fs::write(
         sandbox.config_file(),
         format!("[profiles.{profile}]\nserver = \"{server}\"\nstore = \"{store}\"\n"),
@@ -216,7 +225,7 @@ fn a_keyring_profile_with_the_file_override_only_signs_out_when_the_keyring_is_c
 fn a_legacy_profile_logout_requires_the_keyring_as_well() {
     let sandbox = Sandbox::new();
     let profile = format!("legacy-both-{}", std::process::id());
-    std::fs::create_dir_all(sandbox.hatid_dir()).expect("create the configuration directory");
+    private_dir(&sandbox.hatid_dir());
     std::fs::write(
         sandbox.config_file(),
         format!("[profiles.{profile}]\nserver = \"http://localhost:8080\"\n"),
@@ -248,6 +257,190 @@ fn a_legacy_profile_logout_requires_the_keyring_as_well() {
         assert_eq!(output.status.code(), Some(1), "{}", stderr_text(&output));
         assert_eq!(stdout_text(&output), "", "no Signed out. on failure");
     }
+}
+
+/// Under `HATID_TOKEN_STORE=file`, a keyring-recorded sign-in is refused with the login-switch guidance.
+/// A file token at its slot key is neither used nor printed, and the file is left as it was.
+#[test]
+fn the_file_override_refuses_a_keyring_sign_in_and_never_uses_a_file_token_at_its_slot() {
+    let sandbox = Sandbox::new();
+    let slot = "0123456789abcdef0123456789abcdef";
+    private_dir(&sandbox.hatid_dir());
+    std::fs::write(
+        sandbox.config_file(),
+        format!(
+            "[profiles.default]\nserver = \"http://localhost:8080\"\nstore = \"keyring\"\nlayout = 2\nslot = \"{slot}\"\n"
+        ),
+    )
+    .expect("write the configuration");
+    let decoy = synthetic_tokens(OffsetDateTime::now_utc() + TimeDuration::hours(1));
+    sandbox
+        .token_store()
+        .save(&format!("default@{slot}"), &decoy)
+        .expect("store a file decoy at the slot");
+
+    let output = sandbox.command(&["whoami"]).output().expect("run hatid");
+
+    assert_eq!(output.status.code(), Some(1), "{}", stderr_text(&output));
+    assert_eq!(stdout_text(&output), "");
+    assert!(
+        stderr_text(&output).contains("hatid --profile default login"),
+        "{}",
+        stderr_text(&output)
+    );
+    assert_no_secrets(&output, &decoy);
+    assert_eq!(
+        sandbox
+            .token_store()
+            .load(&format!("default@{slot}"))
+            .expect("read the decoy"),
+        Some(decoy),
+        "the file decoy is untouched"
+    );
+}
+
+/// A profile name with upper-case letters is refused, and the message names the lower-case name to use.
+#[test]
+fn an_upper_case_profile_is_refused_with_the_lower_case_recovery() {
+    let sandbox = Sandbox::new();
+
+    let output = sandbox
+        .command(&["--profile", "Work", "whoami"])
+        .output()
+        .expect("run hatid");
+
+    assert_eq!(output.status.code(), Some(1), "{}", stderr_text(&output));
+    assert!(
+        stderr_text(&output).contains("hatid --profile work login"),
+        "{}",
+        stderr_text(&output)
+    );
+}
+
+/// Two legacy profiles that differ only by case fail closed through a normal command, and the
+/// configuration is left exactly as it was.
+#[test]
+fn case_twin_profiles_fail_closed_through_a_normal_command() {
+    let sandbox = Sandbox::new();
+    let text = "[profiles.Work]\nserver = \"http://localhost:8080\"\n[profiles.work]\nserver = \"http://localhost:8080\"\n";
+    private_dir(&sandbox.hatid_dir());
+    std::fs::write(sandbox.config_file(), text).expect("write the configuration");
+
+    let output = sandbox
+        .command(&["--profile", "work", "whoami"])
+        .output()
+        .expect("run hatid");
+
+    assert_eq!(output.status.code(), Some(1), "{}", stderr_text(&output));
+    assert!(
+        stderr_text(&output).contains("differ only by case"),
+        "{}",
+        stderr_text(&output)
+    );
+    assert_eq!(
+        std::fs::read_to_string(sandbox.config_file()).expect("read"),
+        text
+    );
+}
+
+/// A legacy keyring entry (no layout) is never adopted: without the override the profile is signed out,
+/// and no keyring is opened for it.
+#[test]
+fn a_legacy_keyring_entry_is_not_adopted_by_the_binary() {
+    let sandbox = Sandbox::new();
+    private_dir(&sandbox.hatid_dir());
+    std::fs::write(
+        sandbox.config_file(),
+        "[profiles.default]\nserver = \"http://localhost:8080\"\nstore = \"keyring\"\n",
+    )
+    .expect("write a legacy configuration");
+
+    let output = command_without_store_override(&sandbox, &["whoami"])
+        .output()
+        .expect("run hatid");
+
+    assert_eq!(output.status.code(), Some(2), "{}", stderr_text(&output));
+    assert_eq!(stdout_text(&output), "");
+}
+
+/// Logout with `--json` prints the profile and that it is signed out.
+#[test]
+fn logout_json_reports_the_profile_that_was_signed_out() {
+    let sandbox = Sandbox::new();
+    write_config_with_store(&sandbox, "default", "http://localhost:8080", "file");
+    sandbox
+        .token_store()
+        .save(
+            "default",
+            &synthetic_tokens(OffsetDateTime::now_utc() + TimeDuration::hours(1)),
+        )
+        .expect("store a sign-in");
+
+    let output = sandbox
+        .command(&["--json", "logout"])
+        .output()
+        .expect("run hatid");
+
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_text(&output));
+    assert_eq!(
+        stdout_json(&output),
+        serde_json::json!({"profile": "default", "signed_out": true})
+    );
+}
+
+/// A configuration directory that others can write is not trusted: logout refuses it and removes
+/// nothing from it.
+#[test]
+fn a_configuration_directory_others_can_write_is_not_trusted() {
+    use std::os::unix::fs::PermissionsExt;
+    let sandbox = Sandbox::new();
+    write_config_with_store(&sandbox, "default", "http://localhost:8080", "file");
+    sandbox
+        .token_store()
+        .save(
+            "default",
+            &synthetic_tokens(OffsetDateTime::now_utc() + TimeDuration::hours(1)),
+        )
+        .expect("store a sign-in");
+    std::fs::set_permissions(sandbox.hatid_dir(), std::fs::Permissions::from_mode(0o777))
+        .expect("make the directory writable by others");
+
+    let output = sandbox.command(&["logout"]).output().expect("run hatid");
+
+    assert_eq!(output.status.code(), Some(1), "{}", stderr_text(&output));
+    assert!(
+        stderr_text(&output).contains("is not trusted"),
+        "{}",
+        stderr_text(&output)
+    );
+    assert!(
+        sandbox
+            .token_store()
+            .load("default")
+            .expect("read")
+            .is_some(),
+        "the sign-in is kept"
+    );
+}
+
+/// Two configuration directories with the same profile name do not share a sign-in: the sign-in of one
+/// is not visible from the other.
+#[test]
+fn two_configuration_directories_with_one_profile_name_do_not_share_a_sign_in() {
+    let signed_in = Sandbox::new();
+    let other = Sandbox::new();
+    write_config_with_store(&signed_in, "default", "http://localhost:8080", "file");
+    let tokens = synthetic_tokens(OffsetDateTime::now_utc() + TimeDuration::hours(1));
+    signed_in
+        .token_store()
+        .save("default", &tokens)
+        .expect("store the sign-in");
+    write_config_with_store(&other, "default", "http://localhost:8080", "file");
+
+    let output = other.command(&["whoami"]).output().expect("run hatid");
+
+    assert_eq!(output.status.code(), Some(2), "{}", stderr_text(&output));
+    assert_no_secrets(&output, &tokens);
 }
 
 /// Runs a command on a blocking thread, so the server in this process keeps serving meanwhile.
@@ -345,6 +538,7 @@ fn not_logged_in_exits_2() {
 #[test]
 fn tokens_without_a_server_are_not_signed_in() {
     let sandbox = Sandbox::new();
+    private_dir(&sandbox.hatid_dir());
     sandbox
         .token_store()
         .save(
@@ -363,7 +557,7 @@ fn tokens_without_a_server_are_not_signed_in() {
 #[test]
 fn malformed_configuration_exits_1() {
     let sandbox = Sandbox::new();
-    std::fs::create_dir_all(sandbox.hatid_dir()).expect("create the configuration directory");
+    private_dir(&sandbox.hatid_dir());
     std::fs::write(sandbox.config_file(), "[profiles.default\n")
         .expect("write a broken configuration");
 
@@ -639,6 +833,9 @@ async fn logout_beats_a_refresh_on(backend: Backend) {
     let store = sandbox.token_store();
 
     for round in 0..5 {
+        // Each round plants the expired sign-in where a legacy profile keeps it (the plain file
+        // key). A logout in an earlier round moved the profile to the slot layout, so reset it.
+        sandbox.write_config(server.base.as_str());
         let tokens = cli_login(&server, &browser).await;
         store
             .save("default", &expired(&tokens))

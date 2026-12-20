@@ -22,11 +22,17 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 base64.workspace = true
+sha2.workspace = true
 time.workspace = true
 tokio.workspace = true
 toml.workspace = true
 url.workspace = true
 uuid.workspace = true
+
+# The effective user and no-follow opens, to trust only the user's own state directory and journal.
+# Already in the lock file through `hatid`, so this adds no new crate.
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs", "process"] }
 
 [dev-dependencies]
 assert_cmd.workspace = true
