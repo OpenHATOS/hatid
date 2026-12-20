@@ -465,3 +465,78 @@ fn rollback_journal_and_wal_files_are_owner_only_while_open_under_umask_0777() {
         });
     });
 }
+
+/// An encoded inner `mode=memory` names a memory database, so no file is made, even with an outer
+/// `rwc`.
+#[test]
+fn encoded_inner_mode_memory_opens_without_a_file() {
+    const CASE: &str = "encoded_inner_mode_memory_opens_without_a_file";
+    for_each_umask(CASE, &["0777"], |dir| {
+        let url = format!(
+            "sqlite://file:{}/memo.db%3Fmode=memory?mode=rwc",
+            dir.display()
+        );
+        block_on(store::connect(&url)).expect("the inner memory database opens");
+        assert!(
+            names_in(dir).is_empty(),
+            "no file is created for inner memory"
+        );
+    });
+}
+
+/// An encoded inner `mode=rwc` creates a missing file owner-only, and the name it is reopened under
+/// is `mode=rw`, so a restart opens the same file.
+#[test]
+fn encoded_inner_mode_rwc_creates_owner_only_and_reopens() {
+    const CASE: &str = "encoded_inner_mode_rwc_creates_owner_only_and_reopens";
+    for_each_umask(CASE, &["0777"], |dir| {
+        let db = dir.join("new.db");
+        let url = format!("sqlite://file:{}/new.db%3Fmode=rwc?mode=rwc", dir.display());
+        block_on(store::connect(&url)).expect("the inner rwc creates the file");
+        assert_eq!(mode_of(&db), 0o600, "the new database is owner-only");
+        block_on(store::connect(&url)).expect("a restart reopens it");
+        for name in names_in(dir) {
+            assert!(!name.starts_with("hatid-new-"), "no temporary file: {name}");
+        }
+    });
+}
+
+/// An encoded inner `mode=rwc` over an existing file opens it, and keeps its mode.
+#[test]
+fn encoded_inner_mode_rwc_on_an_existing_file_keeps_its_mode() {
+    const CASE: &str = "encoded_inner_mode_rwc_on_an_existing_file_keeps_its_mode";
+    for_each_umask(CASE, &["0777", "0022"], |dir| {
+        let db = dir.join("existing.db");
+        fs::File::create(&db).expect("the existing file");
+        fs::set_permissions(&db, fs::Permissions::from_mode(0o644)).expect("chmod");
+        let url = format!(
+            "sqlite://file:{}/existing.db%3Fmode=rwc?mode=rwc",
+            dir.display()
+        );
+        block_on(store::connect(&url)).expect("the existing file opens");
+        assert_eq!(mode_of(&db), 0o644, "an existing file is not re-moded");
+    });
+}
+
+/// Inner read-only, read-write, immutable, and no-outer-create forms create nothing, and a missing
+/// file is an error.
+#[test]
+fn encoded_inner_non_creating_forms_create_nothing() {
+    const CASE: &str = "encoded_inner_non_creating_forms_create_nothing";
+    for_each_umask(CASE, &["0777"], |dir| {
+        for name in [
+            "ro.db%3Fmode=ro?mode=rwc",
+            "rw.db%3Fmode=rw?mode=rwc",
+            "im.db%3Fimmutable=1?mode=rwc",
+            // Without the outer `rwc`, SQLite refuses the inner `rwc`.
+            "nc.db%3Fmode=rwc",
+        ] {
+            let url = format!("sqlite://file:{}/{name}", dir.display());
+            assert!(
+                block_on(store::connect(&url)).is_err(),
+                "{url} must not open a missing file"
+            );
+        }
+        assert!(names_in(dir).is_empty(), "nothing is created");
+    });
+}

@@ -28,10 +28,14 @@
 //! - Not handled, and created by nothing here: `:memory:` (also written `%3Amemory%3A` or
 //!   `file::memory:`), the empty name (a temporary database), read-only and `mode=ro`, `mode=rw`,
 //!   and `immutable`, which SQLite opens read-only. In each case `SQLx` and SQLite behave as before.
-//! - Refused with an explicit error when SQLite would create the file: a `file:` URI with query
-//!   options (`?`), a `vfs` option, or a `file:` URI that names another host. The file is not
-//!   created in these cases, and an existing file is opened as before. A plain path, or a file
-//!   with a supported `file:` form, is never refused.
+//! - The inner options of a `file:` URI are read as SQLite reads them (percent-decoded, each `mode`
+//!   in turn). An inner `mode=memory`, `ro`, `rw` or a true `immutable` creates nothing. An inner
+//!   `mode=rwc` that would create the file is written as `mode=rw` in the name `SQLx` opens, after
+//!   the file is made, so SQLite cannot create a replacement.
+//! - Refused with an explicit error when SQLite would create a missing file and cannot place it: a
+//!   `vfs` option, or a `file:` URI option other than `mode`. An existing file is opened as before,
+//!   with the same rewrite. A plain path, or a `file:` URI whose only option is `mode`, is never
+//!   refused.
 //!
 //! The journal and WAL files SQLite makes next to the database take the database file's mode when
 //! they are created, so they are owner-only too. The directory of the file must already exist, as
@@ -68,13 +72,18 @@ const URI_REFUSED: &str = "this file: URI cannot be checked for a private create
 enum Plan {
     /// SQLite creates no file for this name, so `SQLx` opens it as before.
     Leave,
-    /// SQLite would create this file, so it is made owner-only here.
-    Create(PathBuf),
+    /// SQLite would create this file, so it is made owner-only here. `filename`, when set, is the
+    /// name to open instead: its inner `mode=rwc` is written as `mode=rw`, because the file now exists.
+    Create {
+        path: PathBuf,
+        filename: Option<String>,
+    },
     /// SQLite would create a file this module cannot place. An existing file at `path` is opened as
-    /// before; a missing one is refused with `reason`.
+    /// before, under `filename`; a missing one is refused with `reason`.
     Refuse {
         path: Option<PathBuf>,
         reason: &'static str,
+        filename: Option<String>,
     },
 }
 
@@ -97,19 +106,36 @@ pub(super) fn create_private(
 ) -> Result<SqliteConnectOptions, sqlx::Error> {
     match plan(&options) {
         Plan::Leave => Ok(options),
-        Plan::Refuse { path, reason } => {
-            if path.is_some_and(|path| entry_resolves(&path).unwrap_or(false)) {
+        Plan::Refuse {
+            path,
+            reason,
+            filename,
+        } => {
+            let exists = match &path {
+                Some(path) => entry_resolves(path).map_err(sqlx::Error::Io)?,
+                None => false,
+            };
+            if exists {
                 // Opened as before, but without creation: a file that vanishes is not made again.
-                Ok(options.create_if_missing(false))
+                Ok(reopen(options, filename))
             } else {
                 Err(sqlx::Error::Configuration(reason.into()))
             }
         }
-        Plan::Create(path) => {
+        Plan::Create { path, filename } => {
             ensure(&path).map_err(sqlx::Error::Io)?;
-            Ok(options.create_if_missing(false))
+            Ok(reopen(options, filename))
         }
     }
+}
+
+/// The options that open `filename` (or the name already in `options`), without creating a file.
+fn reopen(options: SqliteConnectOptions, filename: Option<String>) -> SqliteConnectOptions {
+    let options = match filename {
+        Some(filename) => options.filename(filename),
+        None => options,
+    };
+    options.create_if_missing(false)
 }
 
 /// Decides what SQLite will do with the name in `options`, from `SQLx`'s own reading of its flags and
@@ -135,23 +161,161 @@ fn plan(options: &SqliteConnectOptions) -> Plan {
     }
     match sqlite_target(text) {
         Target::Leave => Plan::Leave,
-        Target::Refuse(reason) => Plan::Refuse { path: None, reason },
+        Target::Refuse(reason) => Plan::Refuse {
+            path: None,
+            reason,
+            filename: None,
+        },
         Target::Path { path, query } => {
-            if query {
-                Plan::Refuse {
-                    path: Some(path),
-                    reason: QUERY_REFUSED,
-                }
-            } else if query_has_key(&url, "vfs") {
+            // The URI options SQLite reads after `?`. None when the name has no query.
+            let options = if query { uri_options(text) } else { Vec::new() };
+            // SQLite's own flags for this name: an inner `mode` can take the create flag away (or
+            // add it, when the outer URL had no `rwc`). Only the create flag decides what is made.
+            let Some(flags) = sqlite_flags(&options) else {
+                // SQLite refuses the mode before it opens a file.
+                return Plan::Leave;
+            };
+            if flags & OPEN_CREATE == 0 || flags & OPEN_MEMORY != 0 || immutable_is_set(&options) {
+                // Nothing is created: a read-only, memory, or immutable name, as before.
+                return Plan::Leave;
+            }
+            let filename = query.then(|| rewrite_rwc(text));
+            if query_has_key(&url, "vfs")
+                || options.iter().any(|opt| opt.name.as_deref() == Some("vfs"))
+            {
                 Plan::Refuse {
                     path: Some(path),
                     reason: VFS_REFUSED,
+                    filename,
+                }
+            } else if options
+                .iter()
+                .any(|opt| opt.name.as_deref() != Some("mode"))
+            {
+                // Another option could change the file SQLite opens, so only the mode is trusted.
+                Plan::Refuse {
+                    path: Some(path),
+                    reason: QUERY_REFUSED,
+                    filename,
                 }
             } else {
-                Plan::Create(path)
+                Plan::Create { path, filename }
             }
         }
     }
+}
+
+/// An option of a `file:` URI as SQLite reads it, after percent-decoding. `None` is a name or value
+/// that is not UTF-8; it matches none of the options that matter here.
+struct Opt {
+    name: Option<String>,
+    value: Option<String>,
+}
+
+const OPEN_READONLY: u32 = 0x01;
+const OPEN_READWRITE: u32 = 0x02;
+const OPEN_CREATE: u32 = 0x04;
+const OPEN_MEMORY: u32 = 0x80;
+/// The flags that a `mode` option sets.
+const OPEN_ACCESS: u32 = OPEN_READONLY | OPEN_READWRITE | OPEN_CREATE | OPEN_MEMORY;
+
+/// The options after the `?` of the URI text, in order. An option with an empty name is ignored, as
+/// SQLite ignores it. The text is split at a raw `#`, which ends a URI.
+fn uri_options(text: &str) -> Vec<Opt> {
+    let head = text.split('#').next().unwrap_or_default();
+    let Some((_, query)) = head.split_once('?') else {
+        return Vec::new();
+    };
+    query
+        .split('&')
+        .filter_map(|segment| {
+            let (raw_name, raw_value) = segment.split_once('=').unwrap_or((segment, ""));
+            let name = percent_decode(raw_name);
+            if name.as_deref() == Some("") {
+                return None;
+            }
+            Some(Opt {
+                name,
+                value: percent_decode(raw_value),
+            })
+        })
+        .collect()
+}
+
+/// SQLite's open flags after the `mode` and `cache` options, starting from the read-write create
+/// that `SQLx` passes. Each `mode` takes effect in turn, and is checked against the flags so far by
+/// number, as SQLite checks it. `None` when SQLite refuses a mode or cache value before any open.
+fn sqlite_flags(options: &[Opt]) -> Option<u32> {
+    let mut flags = OPEN_READWRITE | OPEN_CREATE;
+    for opt in options {
+        match opt.name.as_deref() {
+            Some("mode") => {
+                let mode = match opt.value.as_deref() {
+                    Some("ro") => OPEN_READONLY,
+                    Some("rw") => OPEN_READWRITE,
+                    Some("rwc") => OPEN_READWRITE | OPEN_CREATE,
+                    Some("memory") => OPEN_MEMORY,
+                    _ => return None,
+                };
+                if (mode & !OPEN_MEMORY) > (OPEN_ACCESS & flags) {
+                    return None;
+                }
+                flags = (flags & !OPEN_ACCESS) | mode;
+            }
+            // An unknown cache value is an error for SQLite, so nothing is opened.
+            Some("cache") if !matches!(opt.value.as_deref(), Some("shared" | "private")) => {
+                return None;
+            }
+            _ => {}
+        }
+    }
+    Some(flags)
+}
+
+/// Whether SQLite reads the first `immutable` option as true: a leading digit is a number, and a
+/// word is one of `on`, `yes` or `true`, without regard to case.
+fn immutable_is_set(options: &[Opt]) -> bool {
+    let Some(value) = options
+        .iter()
+        .find(|opt| opt.name.as_deref() == Some("immutable"))
+        .and_then(|opt| opt.value.as_deref())
+    else {
+        return false;
+    };
+    if value.starts_with(|c: char| c.is_ascii_digit()) {
+        return value
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .any(|c| c != '0');
+    }
+    ["on", "yes", "true"]
+        .iter()
+        .any(|word| value.eq_ignore_ascii_case(word))
+}
+
+/// The URI text with each inner `mode=rwc` written as `mode=rw`. Every other option, and the rest of
+/// the text after a raw `#`, is kept as it is, so the name opens the same file without creating it.
+fn rewrite_rwc(text: &str) -> String {
+    let (head, tail) = match text.find('#') {
+        Some(index) => text.split_at(index),
+        None => (text, ""),
+    };
+    let Some((path, query)) = head.split_once('?') else {
+        return text.to_owned();
+    };
+    let segments: Vec<String> = query
+        .split('&')
+        .map(|segment| match segment.split_once('=') {
+            Some((name, value))
+                if percent_decode(name).as_deref() == Some("mode")
+                    && percent_decode(value).as_deref() == Some("rwc") =>
+            {
+                "mode=rw".to_owned()
+            }
+            _ => segment.to_owned(),
+        })
+        .collect();
+    format!("{path}?{}{tail}", segments.join("&"))
 }
 
 /// Where SQLite opens a name.
@@ -391,7 +555,7 @@ mod tests {
     }
 
     fn creates(url: &str) -> bool {
-        matches!(plan(&options(url)), Plan::Create(_))
+        matches!(plan(&options(url)), Plan::Create { .. })
     }
 
     /// The table of URL forms, read by `SQLx`'s flags and by SQLite's rules. Each row is pinned to the
@@ -436,15 +600,60 @@ mod tests {
     #[test]
     fn a_raw_hash_ends_a_file_uri_and_an_encoded_hash_does_not() {
         // SQLite ends the URI at a raw `#`, so `/srv/a#b.db` is opened as `/srv/a`.
-        let Plan::Create(path) = plan(&options("sqlite://file:/srv/a%23b.db?mode=rwc")) else {
+        let Plan::Create { path, .. } = plan(&options("sqlite://file:/srv/a%23b.db?mode=rwc"))
+        else {
             panic!("a supported file: URI is planned");
         };
         assert_eq!(path, PathBuf::from("/srv/a"));
         // `%23` is not a raw `#`, so it is only what the name is called once it is decoded.
-        let Plan::Create(path) = plan(&options("sqlite:///srv/a%23b.db?mode=rwc")) else {
+        let Plan::Create { path, .. } = plan(&options("sqlite:///srv/a%23b.db?mode=rwc")) else {
             panic!("a plain path is planned");
         };
         assert_eq!(path, PathBuf::from("/srv/a#b.db"));
+    }
+
+    /// Inner options are read the way SQLite reads them: an encoded memory mode creates nothing, an
+    /// encoded `rwc` creates, and every non-creating inner mode is left to SQLite.
+    #[test]
+    fn inner_mode_options_decide_whether_sqlite_creates() {
+        // An inner `mode=rwc` creates the file, and the name is opened with `mode=rw` afterwards.
+        let Plan::Create { filename, .. } =
+            plan(&options("sqlite://file:/srv/x.db%3Fmode=rwc?mode=rwc"))
+        else {
+            panic!("an inner rwc is planned for creation");
+        };
+        assert_eq!(filename.as_deref(), Some("file:/srv/x.db?mode=rw"));
+        // An inner memory, read-only, read-write or immutable name creates nothing.
+        assert!(!creates("sqlite://file:/srv/x.db%3Fmode=memory?mode=rwc"));
+        assert!(!creates("sqlite://file:/srv/x.db%3F%6Dode=memory?mode=rwc"));
+        assert!(!creates("sqlite://file:/srv/x.db%3Fmode=ro?mode=rwc"));
+        assert!(!creates("sqlite://file:/srv/x.db%3Fmode=rw?mode=rwc"));
+        assert!(!creates("sqlite://file:/srv/x.db%3Fimmutable=1?mode=rwc"));
+        // A later inner mode takes effect: `rwc` then `ro` opens read-only.
+        assert!(!creates(
+            "sqlite://file:/srv/x.db%3Fmode=rwc%26mode=ro?mode=rwc"
+        ));
+        // A mode the flags so far do not allow is an error, so nothing is created.
+        assert!(!creates(
+            "sqlite://file:/srv/x.db%3Fmode=ro%26mode=rwc?mode=rwc"
+        ));
+        // Without the outer `rwc`, SQLite refuses an inner `rwc`.
+        assert!(!creates("sqlite://file:/srv/x.db%3Fmode=rwc"));
+    }
+
+    /// An inner `rwc` on a name with another option keeps that option, in order, and opens the
+    /// existing file with `mode=rw`.
+    #[test]
+    fn a_refused_inner_name_keeps_its_other_options() {
+        let Plan::Refuse { filename, .. } = plan(&options(
+            "sqlite://file:/srv/x.db%3Fcache=shared%26mode=rwc?mode=rwc",
+        )) else {
+            panic!("a name with another option is refused for a missing file");
+        };
+        assert_eq!(
+            filename.as_deref(),
+            Some("file:/srv/x.db?cache=shared&mode=rw")
+        );
     }
 
     #[test]
