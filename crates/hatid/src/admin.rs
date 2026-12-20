@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
-use crate::ids::{ClientId, GroupId, UserId};
+use crate::ids::{ClientId, GroupId, SessionId, UserId};
 
 /// Request body for creating a user.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -153,6 +153,56 @@ pub struct ResetLink {
     pub reset_url: String,
     #[serde(with = "time::serde::rfc3339")]
     pub expires_at: OffsetDateTime,
+}
+
+/// A browser session of a user, as an administrator lists it. `id` is the session's public ID, the only
+/// handle the API uses. The cookie value and its stored hash are never reported.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminSession {
+    pub id: SessionId,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    /// When the browser session stops being valid by expiry. Separate from explicit revocation.
+    #[serde(with = "time::serde::rfc3339")]
+    pub expires_at: OffsetDateTime,
+    /// Whether the session is unexpired. An expired session with a live linked code or refresh token is
+    /// still listed, as `false`, so it can be ended.
+    pub active: bool,
+    /// Always `false` in an administrator's listing: no session is marked as the caller's own.
+    pub current: bool,
+}
+
+/// The outcome of ending one session. `revoked` means this call ended it, with its linked grants.
+/// `already_ended` means it was already explicitly revoked, so nothing was written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionRevokeOutcome {
+    Revoked,
+    AlreadyEnded,
+}
+
+/// Response body of ending one session. The counts are the linked grants this call ended: unused codes spent and
+/// current refresh tokens revoked. They are zero for `already_ended`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevokeSessionResponse {
+    pub id: SessionId,
+    pub outcome: SessionRevokeOutcome,
+    pub auth_codes: u64,
+    pub refresh_tokens: u64,
+}
+
+/// Response body of ending all of a user's sessions. Every successful call bumps the user's access generation
+/// and is audited, even when nothing was live, so `access_generation_bumped` is `true` on every success. Each
+/// access token the user holds is then refused, and a fresh sign-in works.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevokeAllSessionsResponse {
+    /// Sessions explicitly ended by this call.
+    pub sessions: u64,
+    /// Unused codes spent, whether or not linked to a session.
+    pub auth_codes: u64,
+    /// Current refresh tokens revoked, whether or not linked to a session.
+    pub refresh_tokens: u64,
+    pub access_generation_bumped: bool,
 }
 
 /// Identity of the caller, with the issuer that minted the token.
