@@ -17,8 +17,8 @@
 //! each of its ancestors, bottom up, before it returns. This runs on every acquire, not only after
 //! a creation, because a first attempt that crashed after creating the directories leaves nothing a
 //! retry can recognise as unsynced. A failed sync fails the acquire, so no caller writes any sign-in
-//! state. On platforms without a directory sync (Windows here) the sync does nothing, and a power
-//! loss can still lose a newly created directory entry.
+//! state. On Windows there is no directory sync, so the sync does nothing and a power loss can
+//! still lose a newly created directory entry; this is a known limitation of that platform.
 //!
 //! The directory is checked as trusted (see [`transaction::ensure_trusted_dir`]) before the lock
 //! file is opened, so the lock file is never created or opened through a directory another user can
@@ -143,7 +143,10 @@ mod tests {
     use super::*;
 
     /// Runs `acquire_with` with a sync that records each directory it syncs, in order.
-    fn acquire_recording(hatid: &Path, fail_on: Option<&Path>) -> (Result<StateLock, Failure>, Vec<PathBuf>) {
+    fn acquire_recording(
+        hatid: &Path,
+        fail_on: Option<&Path>,
+    ) -> (Result<StateLock, Failure>, Vec<PathBuf>) {
         let synced = RefCell::new(Vec::new());
         let result = StateLock::acquire_with(hatid, |dir| {
             synced.borrow_mut().push(dir.to_owned());
@@ -175,7 +178,11 @@ mod tests {
         let (result, synced) = acquire_recording(&hatid, None);
 
         result.expect("acquire");
-        assert_eq!(synced, chain(&hatid), "each directory on the way is synced, bottom up");
+        assert_eq!(
+            synced,
+            chain(&hatid),
+            "each directory on the way is synced, bottom up"
+        );
     }
 
     /// A first attempt that fails its sync leaves the directories it created. The retry cannot tell
@@ -191,11 +198,18 @@ mod tests {
             format!("{err:?}").contains("power cut"),
             "the failure names the sync: {err:?}"
         );
-        assert!(hatid.is_dir(), "the first attempt left the directory behind");
+        assert!(
+            hatid.is_dir(),
+            "the first attempt left the directory behind"
+        );
 
         let (retry, synced) = acquire_recording(&hatid, None);
         retry.expect("the retry acquires");
-        assert_eq!(synced, chain(&hatid), "the retry syncs the whole chain again");
+        assert_eq!(
+            synced,
+            chain(&hatid),
+            "the retry syncs the whole chain again"
+        );
     }
 
     #[cfg(unix)]
@@ -213,7 +227,10 @@ mod tests {
             format!("{err:?}").contains("not trusted"),
             "the refusal names the trust rule: {err:?}"
         );
-        assert!(!hatid.join("lock").exists(), "no lock file is created in it");
+        assert!(
+            !hatid.join("lock").exists(),
+            "no lock file is created in it"
+        );
     }
 
     /// An existing link in the path is followed, and the directory it names is the one synced.

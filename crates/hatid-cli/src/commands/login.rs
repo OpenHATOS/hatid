@@ -351,7 +351,10 @@ mod tests {
 
     /// An opener that must never be reached: a login whose state directory cannot be synced stops
     /// before any store is opened.
-    fn open_must_not_be_called(_kind: StoreKind, _dir: &Path) -> Result<Box<dyn TokenStore>, Failure> {
+    fn open_must_not_be_called(
+        _kind: StoreKind,
+        _dir: &Path,
+    ) -> Result<Box<dyn TokenStore>, Failure> {
         panic!("a store was opened before the state directory was synced")
     }
 
@@ -390,8 +393,14 @@ mod tests {
             panic!("the login fails before it stores anything")
         };
         assert!(text.contains("cannot sync"), "{text}");
-        assert!(!profile::config_file(&hatid_dir).exists(), "no configuration is written");
-        assert!(!crate::transaction::journal_path(&hatid_dir).exists(), "no journal is written");
+        assert!(
+            !profile::config_file(&hatid_dir).exists(),
+            "no configuration is written"
+        );
+        assert!(
+            !crate::transaction::journal_path(&hatid_dir).exists(),
+            "no journal is written"
+        );
     }
 
     /// A failed change before the commit point keeps the previous sign-in in force and says so.

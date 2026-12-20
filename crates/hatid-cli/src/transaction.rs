@@ -1284,23 +1284,55 @@ mod tests {
         }
     }
 
-    /// Distinct directories never alias: not by case on a case-sensitive volume, and not by two
-    /// byte strings that are the same after lossy UTF-8 conversion.
+    /// Whether `a` and `b` name one directory: the same canonical path, or the same device and inode.
+    /// On a case-insensitive volume `Hatid` and `hatid` are one directory, and only this check tells
+    /// that apart from two directories.
+    #[cfg(unix)]
+    fn names_one_directory(a: &Path, b: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(ca), Ok(cb)) = (fs::canonicalize(a), fs::canonicalize(b))
+            && ca == cb
+        {
+            return true;
+        }
+        match (fs::metadata(a), fs::metadata(b)) {
+            (Ok(x), Ok(y)) => x.dev() == y.dev() && x.ino() == y.ino(),
+            _ => false,
+        }
+    }
+
+    /// Case variants of a name are distinct directories on a case-sensitive volume, and those never
+    /// share an identity. On a case-insensitive volume they are one directory, which the identity
+    /// contract allows to get different identities (a new sign-in, never a shared one), so nothing
+    /// is compared for that case.
     #[cfg(unix)]
     #[test]
-    fn distinct_directories_never_share_an_identity() {
-        use std::os::unix::ffi::OsStrExt;
+    fn case_variants_that_are_distinct_directories_never_share_an_identity() {
         let root = tempfile::tempdir().expect("a temporary directory");
         let base = root.path();
         let upper = base.join("Hatid");
         let lower = base.join("hatid");
         fs::create_dir_all(&upper).expect("create");
         fs::create_dir_all(&lower).expect("create");
+        if names_one_directory(&upper, &lower) {
+            dir_identity(&upper).expect("identity");
+            dir_identity(&lower).expect("identity");
+            return;
+        }
         assert_ne!(
             dir_identity(&upper).expect("identity"),
             dir_identity(&lower).expect("identity")
         );
+    }
 
+    /// Names that differ only in non-UTF-8 bytes are distinct directories, and never share an
+    /// identity, even though they are the same after a lossy UTF-8 conversion.
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_names_that_differ_only_in_bytes_never_share_an_identity() {
+        use std::os::unix::ffi::OsStrExt;
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let base = root.path();
         let a = base.join(OsStr::from_bytes(b"d\xff"));
         let b = base.join(OsStr::from_bytes(b"d\xfe"));
         fs::create_dir_all(&a).expect("create");
