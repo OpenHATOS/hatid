@@ -226,6 +226,9 @@ pub struct RefreshTokenRow {
     pub client_id: String,
     /// User the token represents.
     pub user_id: UserId,
+    /// Family the token belongs to. Every token rotated from one grant shares it, so a replay can
+    /// revoke all of them together. A rotation keeps the family of the token it replaces.
+    pub family_id: String,
     /// Space-separated granted scopes.
     pub scope: String,
     /// When the user authenticated, carried forward to refreshed ID tokens.
@@ -492,7 +495,7 @@ pub trait Store: Send + Sync {
     /// Stores a new refresh token.
     async fn create_refresh_token(&self, token: RefreshTokenRow) -> Result<(), StoreError>;
     /// Revokes the refresh token (rotation) and returns it. Returns `None` if it is missing,
-    /// revoked or expired.
+    /// revoked or expired. It is not a rotation with a successor, so it leaves the family alone.
     async fn consume_refresh_token(
         &self,
         tenant: &TenantId,
@@ -525,8 +528,11 @@ pub trait Store: Send + Sync {
         token_hash: &SecretHash,
     ) -> Result<Option<RefreshTokenRow>, StoreError>;
     /// Revokes the refresh token and, in the same transaction, stores `successor` (when given) and
-    /// appends `audit`. The token is revoked only if it is current and was issued to `client_id`.
-    /// Otherwise this returns `None` and writes nothing. Any failure rolls the whole transaction
+    /// appends `audit`. The token is revoked only if it is current and was issued to `client_id`,
+    /// and the successor must continue it in the same family. Otherwise this returns `None` and
+    /// spends nothing, with one exception: a token that was already rotated away and is presented
+    /// again by its own client is a replay, so the family's current tokens are revoked in the same
+    /// transaction, as [`Store::replay_refresh_token`] does. Any failure rolls the whole transaction
     /// back, so the old token stays usable.
     async fn rotate_refresh_token(
         &self,
@@ -536,6 +542,17 @@ pub trait Store: Send + Sync {
         successor: Option<RefreshTokenRow>,
         audit: AuditEvent,
     ) -> Result<Option<RefreshTokenRow>, StoreError>;
+    /// Handles a presented refresh token that is not current. If it was rotated away, was issued to
+    /// `client_id`, and has not expired, it is a replay: every current token in its family is revoked
+    /// and a `token.reuse_detected` audit event is appended, in one transaction. Returns `true` when a
+    /// family was revoked. Any other token (unknown, expired, another client's, or revoked some other
+    /// way) changes nothing and returns `false`.
+    async fn replay_refresh_token(
+        &self,
+        tenant: &TenantId,
+        token_hash: &SecretHash,
+        client_id: &str,
+    ) -> Result<bool, StoreError>;
 
     /// Stores a signing key.
     async fn add_signing_key(&self, key: SigningKeyRow) -> Result<(), StoreError>;
@@ -630,7 +647,7 @@ pub struct BootstrapCompletion {
 /// The current UTC time at microsecond precision, the finest either backend stores. Rows the
 /// store creates therefore read back exactly as they were written.
 /// Whether `successor` continues the refresh token `origin` that it replaces: the same tenant,
-/// client, user, scope and auth time, not revoked, and unexpired at `at`. A rotation whose successor
+/// client, user, family, scope and auth time, not revoked, and unexpired at `at`. A rotation whose successor
 /// does not continue the token is refused, so the successor can never grant anything the old token
 /// did not.
 pub(super) fn continues(
@@ -641,6 +658,7 @@ pub(super) fn continues(
     successor.tenant_id == origin.tenant_id
         && successor.client_id == origin.client_id
         && successor.user_id == origin.user_id
+        && successor.family_id == origin.family_id
         && successor.scope == origin.scope
         && successor.auth_time == origin.auth_time
         && successor.revoked_at.is_none()

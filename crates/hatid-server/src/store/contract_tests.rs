@@ -370,6 +370,7 @@ async fn token_rejects_client_from_other_tenant(store: DynStore) {
             tenant_id: a.id.clone(),
             client_id: "b-only".to_owned(),
             user_id: user.id.clone(),
+            family_id: "family-test".to_owned(),
             scope: "openid offline_access".to_owned(),
             auth_time: now(),
             expires_at: future(),
@@ -712,6 +713,7 @@ async fn refresh_token_rotates(store: DynStore) {
             tenant_id: tenant.id.clone(),
             client_id: "hatid-cli".to_owned(),
             user_id: user.id.clone(),
+            family_id: "family-test".to_owned(),
             scope: "openid offline_access".to_owned(),
             auth_time: now(),
             expires_at: future(),
@@ -1076,6 +1078,7 @@ fn refresh_token(tenant: &TenantId, user: &UserId, raw: &str) -> RefreshTokenRow
         tenant_id: tenant.clone(),
         client_id: "hatid-cli".to_owned(),
         user_id: user.clone(),
+        family_id: format!("family-{raw}"),
         scope: "openid offline_access".to_owned(),
         auth_time: now(),
         expires_at: future(),
@@ -1327,6 +1330,7 @@ fn code_continuation(origin: &AuthCodeRow, raw: &str) -> RefreshTokenRow {
         tenant_id: origin.tenant_id.clone(),
         client_id: origin.client_id.clone(),
         user_id: origin.user_id.clone(),
+        family_id: Uuid::new_v4().to_string(),
         scope: origin.scope.clone(),
         auth_time: origin.auth_time,
         expires_at: future(),
@@ -1476,6 +1480,7 @@ fn continuation(origin: &RefreshTokenRow, raw: &str) -> RefreshTokenRow {
         tenant_id: origin.tenant_id.clone(),
         client_id: origin.client_id.clone(),
         user_id: origin.user_id.clone(),
+        family_id: origin.family_id.clone(),
         scope: origin.scope.clone(),
         auth_time: origin.auth_time,
         expires_at: future(),
@@ -1492,8 +1497,8 @@ async fn stored_refresh(store: &DynStore, tenant: &TenantId, raw: &str) -> Refre
         .expect("the token is current")
 }
 
-/// After the rolled-back attempts, a retry succeeds. The old token is then spent, a replay of it
-/// fails, and the retry's successor is the current token.
+/// After the rolled-back attempts, a retry succeeds. The old token is then spent, and a replay of it
+/// fails and revokes the retry's successor with the rest of the family.
 async fn retry_after_rollback_then_replay(
     store: &DynStore,
     tenant: &TenantId,
@@ -1537,8 +1542,8 @@ async fn retry_after_rollback_then_replay(
             .peek_refresh_token(tenant, &hash_secret("refresh-retry"))
             .await
             .expect("peek")
-            .is_some(),
-        "the retry's successor is the current token"
+            .is_none(),
+        "the replay revokes the retry's successor with the rest of the family"
     );
 }
 
@@ -1660,6 +1665,13 @@ fn mismatched_successors(origin: &RefreshTokenRow) -> Vec<(&'static str, Refresh
             },
         ),
         (
+            "family",
+            RefreshTokenRow {
+                family_id: "another-family".to_owned(),
+                ..continuation(origin, "s-family")
+            },
+        ),
+        (
             "scope",
             RefreshTokenRow {
                 scope: "openid".to_owned(),
@@ -1762,7 +1774,8 @@ async fn rotation_successor_must_continue_the_token(store: DynStore) {
 }
 
 /// Two requests peek the same token before either rotates. The rotations run one after the other,
-/// so the second finds the token already revoked, and only the first may succeed.
+/// so the second finds the token already rotated away. That is a replay, so only the first may
+/// rotate, and the replay revokes the winner's successor with the rest of the family.
 async fn rotation_replay_has_one_winner(store: DynStore) {
     let tenant = new_tenant(&store, "default").await;
     let user = new_user_in(&store, &tenant.id, "alice").await;
@@ -1827,9 +1840,259 @@ async fn rotation_replay_has_one_winner(store: DynStore) {
             .peek_refresh_token(&tenant.id, &hash_secret("refresh-next"))
             .await
             .expect("peek")
-            .is_some(),
-        "the winning successor is current"
+            .is_none(),
+        "the second use of the rotated token is a replay, so the winner's successor is revoked too"
     );
+    assert!(
+        audit_actions(&store, &tenant.id)
+            .await
+            .iter()
+            .any(|action| action == "token.reuse_detected"),
+        "the replay is audited"
+    );
+}
+
+/// Rotates `origin_raw` to `next_raw` for `hatid-cli`, asserts that the rotation succeeds, and returns
+/// the stored successor.
+async fn rotate_to(
+    store: &DynStore,
+    tenant: &TenantId,
+    user: &UserId,
+    origin_raw: &str,
+    next_raw: &str,
+) -> RefreshTokenRow {
+    let origin = stored_refresh(store, tenant, origin_raw).await;
+    store
+        .rotate_refresh_token(
+            tenant,
+            &hash_secret(origin_raw),
+            "hatid-cli",
+            Some(continuation(&origin, next_raw)),
+            issued_audit(user),
+        )
+        .await
+        .expect("rotate")
+        .expect("the current token rotates");
+    stored_refresh(store, tenant, next_raw).await
+}
+
+/// Replaying a rotated token revokes every current token of its family, and nothing else. A token of
+/// the family that is already rotated stays rotated, and the replay is audited.
+async fn rotated_replay_revokes_the_family(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let user = new_user_in(&store, &tenant.id, "alice").await;
+    new_client(&store, &tenant.id, "hatid-cli").await;
+    store
+        .create_refresh_token(refresh_token(&tenant.id, &user.id, "chain-1"))
+        .await
+        .expect("create refresh token");
+    rotate_to(&store, &tenant.id, &user.id, "chain-1", "chain-2").await;
+    let successor = rotate_to(&store, &tenant.id, &user.id, "chain-2", "chain-3").await;
+
+    let revoked = store
+        .replay_refresh_token(&tenant.id, &hash_secret("chain-1"), "hatid-cli")
+        .await
+        .expect("replay the first token");
+    assert!(revoked, "replaying a rotated token revokes its family");
+    for raw in ["chain-1", "chain-2", "chain-3"] {
+        assert!(
+            store
+                .peek_refresh_token(&tenant.id, &hash_secret(raw))
+                .await
+                .expect("peek")
+                .is_none(),
+            "{raw} is not current after the family was revoked"
+        );
+    }
+    let rejected = store
+        .rotate_refresh_token(
+            &tenant.id,
+            &hash_secret("chain-3"),
+            "hatid-cli",
+            Some(continuation(&successor, "chain-4")),
+            issued_audit(&user.id),
+        )
+        .await
+        .expect("rotate the revoked successor");
+    assert!(rejected.is_none(), "a revoked successor cannot rotate");
+    assert!(
+        audit_actions(&store, &tenant.id)
+            .await
+            .iter()
+            .any(|action| action == "token.reuse_detected"),
+        "the replay is audited"
+    );
+}
+
+/// A replay revokes only the family it belongs to. The same family name under another client, another
+/// user or another tenant is not touched, and a wrong client's replay changes nothing.
+async fn replay_is_scoped_to_the_token_family(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    let bob = new_user_in(&store, &tenant.id, "bob").await;
+    new_client(&store, &tenant.id, "hatid-cli").await;
+    new_client(&store, &tenant.id, "other-client").await;
+    let other_tenant = new_tenant(&store, "second").await;
+    let twin_user = new_user_in(&store, &other_tenant.id, "twin").await;
+    new_client(&store, &other_tenant.id, "hatid-cli").await;
+
+    store
+        .create_refresh_token(refresh_token(&tenant.id, &alice.id, "a1"))
+        .await
+        .expect("create a1");
+    rotate_to(&store, &tenant.id, &alice.id, "a1", "a2").await;
+    store
+        .create_refresh_token(refresh_token(&tenant.id, &alice.id, "sibling"))
+        .await
+        .expect("a second sign-in of alice");
+    store
+        .create_refresh_token(refresh_token(&tenant.id, &bob.id, "b1"))
+        .await
+        .expect("bob's sign-in");
+    // Rows that carry the same family name as a1 but belong elsewhere. A replay must not reach them.
+    store
+        .create_refresh_token(RefreshTokenRow {
+            client_id: "other-client".to_owned(),
+            family_id: "family-a1".to_owned(),
+            ..refresh_token(&tenant.id, &alice.id, "same-family-other-client")
+        })
+        .await
+        .expect("same family, other client");
+    store
+        .create_refresh_token(RefreshTokenRow {
+            family_id: "family-a1".to_owned(),
+            ..refresh_token(&tenant.id, &bob.id, "same-family-other-user")
+        })
+        .await
+        .expect("same family, other user");
+    store
+        .create_refresh_token(RefreshTokenRow {
+            family_id: "family-a1".to_owned(),
+            ..refresh_token(&other_tenant.id, &twin_user.id, "same-family-other-tenant")
+        })
+        .await
+        .expect("same family, other tenant");
+
+    let by_other_client = store
+        .replay_refresh_token(&tenant.id, &hash_secret("a1"), "other-client")
+        .await
+        .expect("a wrong client's replay");
+    assert!(!by_other_client, "another client's replay revokes nothing");
+    assert!(
+        store
+            .peek_refresh_token(&tenant.id, &hash_secret("a2"))
+            .await
+            .expect("peek")
+            .is_some(),
+        "a wrong client's replay leaves the family current"
+    );
+
+    let revoked = store
+        .replay_refresh_token(&tenant.id, &hash_secret("a1"), "hatid-cli")
+        .await
+        .expect("replay");
+    assert!(revoked, "the owning client's replay revokes the family");
+    for raw in ["a1", "a2"] {
+        assert!(
+            store
+                .peek_refresh_token(&tenant.id, &hash_secret(raw))
+                .await
+                .expect("peek")
+                .is_none(),
+            "{raw} belongs to the replayed family"
+        );
+    }
+    for (tenant_id, raw) in [
+        (&tenant.id, "sibling"),
+        (&tenant.id, "b1"),
+        (&tenant.id, "same-family-other-client"),
+        (&tenant.id, "same-family-other-user"),
+        (&other_tenant.id, "same-family-other-tenant"),
+    ] {
+        assert!(
+            store
+                .peek_refresh_token(tenant_id, &hash_secret(raw))
+                .await
+                .expect("peek")
+                .is_some(),
+            "{raw} is outside the replayed family and stays current"
+        );
+    }
+}
+
+/// A presented token that was not rotated, or whose rotation is not a replay, changes nothing: a
+/// manually revoked token, an expired rotated token, and an unknown token. The successor of the
+/// manually revoked token stays current.
+async fn replay_of_unrotated_or_expired_token_changes_nothing(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let user = new_user_in(&store, &tenant.id, "alice").await;
+    new_client(&store, &tenant.id, "hatid-cli").await;
+
+    store
+        .create_refresh_token(refresh_token(&tenant.id, &user.id, "m1"))
+        .await
+        .expect("create m1");
+    let m1 = stored_refresh(&store, &tenant.id, "m1").await;
+    store
+        .create_refresh_token(continuation(&m1, "m2"))
+        .await
+        .expect("create m2 in the same family");
+    store
+        .consume_refresh_token(&tenant.id, &hash_secret("m1"))
+        .await
+        .expect("revoke m1 by hand")
+        .expect("m1 was current");
+    let manual = store
+        .replay_refresh_token(&tenant.id, &hash_secret("m1"), "hatid-cli")
+        .await
+        .expect("replay a manually revoked token");
+    assert!(!manual, "a manually revoked token is not a replay");
+    assert!(
+        store
+            .peek_refresh_token(&tenant.id, &hash_secret("m2"))
+            .await
+            .expect("peek")
+            .is_some(),
+        "the successor of a manual revocation stays current"
+    );
+
+    store
+        .create_refresh_token(RefreshTokenRow {
+            expires_at: now() + Duration::seconds(1),
+            ..refresh_token(&tenant.id, &user.id, "e1")
+        })
+        .await
+        .expect("create e1 with a short life");
+    let e1 = stored_refresh(&store, &tenant.id, "e1").await;
+    store
+        .create_refresh_token(continuation(&e1, "e2"))
+        .await
+        .expect("create e2 in the same family");
+    store
+        .consume_refresh_token(&tenant.id, &hash_secret("e1"))
+        .await
+        .expect("rotate e1 away by hand")
+        .expect("e1 was current");
+    tokio::time::sleep(std::time::Duration::from_millis(1_200)).await;
+    let expired = store
+        .replay_refresh_token(&tenant.id, &hash_secret("e1"), "hatid-cli")
+        .await
+        .expect("replay an expired token");
+    assert!(!expired, "an expired token is not a replay");
+    assert!(
+        store
+            .peek_refresh_token(&tenant.id, &hash_secret("e2"))
+            .await
+            .expect("peek")
+            .is_some(),
+        "an expired replay leaves the family current"
+    );
+
+    let unknown = store
+        .replay_refresh_token(&tenant.id, &hash_secret("never-issued"), "hatid-cli")
+        .await
+        .expect("replay an unknown token");
+    assert!(!unknown, "an unknown token revokes nothing");
 }
 
 /// The audit action names recorded for the tenant, oldest first.
@@ -2174,6 +2437,9 @@ macro_rules! contract_cases {
             rotation_checks_client_and_keeps_old_token_on_failure,
             rotation_replay_has_one_winner,
             rotation_successor_must_continue_the_token,
+            rotated_replay_revokes_the_family,
+            replay_is_scoped_to_the_token_family,
+            replay_of_unrotated_or_expired_token_changes_nothing,
         );
     };
     (@each $fresh:ident; $($case:ident),+ $(,)?) => {
@@ -2281,6 +2547,365 @@ async fn postgres_first_key_insert_ignores_a_repeatable_read_default() {
         .expect("list keys");
     let kids: Vec<&str> = keys.iter().map(|key| key.kid.as_str()).collect();
     assert_eq!(kids, ["kid-rival"]);
+}
+
+/// Polls until at least `count` of the racing connections in `app` wait on a lock, so the test can
+/// release the rival only once every racer is queued behind it.
+async fn wait_for_lock_waiters(observer: &mut PgConnection, app: &str, count: i64) {
+    for _ in 0..5_000 {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pg_stat_activity \
+             WHERE application_name = $1 AND wait_event_type = 'Lock'",
+        )
+        .bind(app)
+        .fetch_one(&mut *observer)
+        .await
+        .expect("read activity");
+        if waiting >= count {
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
+    let activity: Vec<(String, String, Option<String>)> = sqlx::query_as(
+        "SELECT application_name, state, wait_event_type FROM pg_stat_activity WHERE datname = current_database()",
+    )
+    .fetch_all(&mut *observer)
+    .await
+    .expect("activity");
+    panic!("the racing requests never queued behind the rival: {activity:?}");
+}
+
+/// A rotation and a replay of the same family run at once, and the replay queues behind the rotation's
+/// family lock. Under READ COMMITTED each statement sees what committed before it started, so the
+/// replay must start its family scan only after the rotation's successor has committed. Otherwise the
+/// successor survives the revocation.
+#[tokio::test]
+async fn postgres_replay_and_rotation_serialize_on_the_family() {
+    let Ok(url) = std::env::var("HATID_TEST_POSTGRES_URL") else {
+        eprintln!("skipping PostgreSQL family race test: HATID_TEST_POSTGRES_URL is not set");
+        return;
+    };
+    let schema = create_postgres_schema(&url).await;
+    let options = PgConnectOptions::from_str(&url)
+        .expect("valid test PostgreSQL URL")
+        .options([("search_path", schema.as_str())]);
+    let app = format!("hatid-family-{}", Uuid::new_v4().simple());
+    let store: DynStore = Arc::new(
+        super::postgres::PgStore::connect_with(options.clone().application_name(&app))
+            .await
+            .expect("open PostgreSQL store"),
+    );
+    let tenant = new_tenant(&store, "default").await;
+    let user = new_user_in(&store, &tenant.id, "alice").await;
+    new_client(&store, &tenant.id, "hatid-cli").await;
+    store
+        .create_refresh_token(refresh_token(&tenant.id, &user.id, "race-a"))
+        .await
+        .expect("create token A");
+    let a = stored_refresh(&store, &tenant.id, "race-a").await;
+    store
+        .rotate_refresh_token(
+            &tenant.id,
+            &hash_secret("race-a"),
+            "hatid-cli",
+            Some(continuation(&a, "race-b")),
+            issued_audit(&user.id),
+        )
+        .await
+        .expect("rotate A to B")
+        .expect("A rotates");
+    let b = stored_refresh(&store, &tenant.id, "race-b").await;
+
+    // The rival holds B's row, so the rotation of B queues behind it.
+    let mut rival = PgConnection::connect_with(&options)
+        .await
+        .expect("rival connection");
+    let mut observer = PgConnection::connect_with(&options)
+        .await
+        .expect("observer connection");
+    let mut rival_tx = rival.begin().await.expect("begin rival transaction");
+    sqlx::query("SELECT token_hash FROM refresh_tokens WHERE token_hash = $1 FOR UPDATE")
+        .bind(b.token_hash.as_str())
+        .fetch_one(&mut *rival_tx)
+        .await
+        .expect("rival locks B");
+
+    let rotation = {
+        let store = store.clone();
+        let tenant_id = tenant.id.clone();
+        let user_id = user.id.clone();
+        let successor = continuation(&b, "race-c");
+        tokio::spawn(async move {
+            store
+                .rotate_refresh_token(
+                    &tenant_id,
+                    &hash_secret("race-b"),
+                    "hatid-cli",
+                    Some(successor),
+                    issued_audit(&user_id),
+                )
+                .await
+        })
+    };
+    wait_for_lock_waiters(&mut observer, &app, 1).await;
+    let replay = {
+        let store = store.clone();
+        let tenant_id = tenant.id.clone();
+        tokio::spawn(async move {
+            store
+                .replay_refresh_token(&tenant_id, &hash_secret("race-a"), "hatid-cli")
+                .await
+        })
+    };
+    wait_for_lock_waiters(&mut observer, &app, 2).await;
+    rival_tx.commit().await.expect("release B");
+
+    let rotated = rotation.await.expect("join rotation").expect("rotate B");
+    assert!(rotated.is_some(), "the rotation of B wins the race");
+    let revoked = replay.await.expect("join replay").expect("replay A");
+    assert!(revoked, "the replay of A revokes the family, including C");
+    for raw in ["race-b", "race-c"] {
+        assert!(
+            store
+                .peek_refresh_token(&tenant.id, &hash_secret(raw))
+                .await
+                .expect("peek")
+                .is_none(),
+            "{raw} is not current once the family is revoked"
+        );
+    }
+}
+
+/// The code expires while its redemption waits for the row lock. The redemption's clock was read before
+/// the wait, so the expiry must be checked again under the lock, and the code must not be spent.
+#[tokio::test]
+async fn postgres_code_expiry_is_rechecked_after_waiting_for_the_row_lock() {
+    let Ok(url) = std::env::var("HATID_TEST_POSTGRES_URL") else {
+        eprintln!("skipping PostgreSQL code expiry test: HATID_TEST_POSTGRES_URL is not set");
+        return;
+    };
+    let schema = create_postgres_schema(&url).await;
+    let options = PgConnectOptions::from_str(&url)
+        .expect("valid test PostgreSQL URL")
+        .options([("search_path", schema.as_str())]);
+    let app = format!("hatid-code-{}", Uuid::new_v4().simple());
+    let store: DynStore = Arc::new(
+        super::postgres::PgStore::connect_with(options.clone().application_name(&app))
+            .await
+            .expect("open PostgreSQL store"),
+    );
+    let tenant = new_tenant(&store, "default").await;
+    let user = new_user_in(&store, &tenant.id, "alice").await;
+    new_client(&store, &tenant.id, "hatid-cli").await;
+    let hash = hash_secret("code-expiring-pg");
+    store
+        .create_auth_code(AuthCodeRow {
+            code_hash: hash.clone(),
+            tenant_id: tenant.id.clone(),
+            client_id: "hatid-cli".to_owned(),
+            user_id: user.id.clone(),
+            redirect_uri: REDIRECT.to_owned(),
+            scope: "openid".to_owned(),
+            nonce: None,
+            code_challenge: None,
+            auth_time: now(),
+            expires_at: now() + Duration::seconds(1),
+            used_at: None,
+        })
+        .await
+        .expect("create code");
+
+    let mut rival = PgConnection::connect_with(&options)
+        .await
+        .expect("rival connection");
+    let mut observer = PgConnection::connect_with(&options)
+        .await
+        .expect("observer connection");
+    let mut rival_tx = rival.begin().await.expect("begin rival transaction");
+    sqlx::query("SELECT code_hash FROM auth_codes WHERE code_hash = $1 FOR UPDATE")
+        .bind(hash.as_str())
+        .fetch_one(&mut *rival_tx)
+        .await
+        .expect("rival locks the code");
+
+    let redeem_task = {
+        let store = store.clone();
+        let tenant_id = tenant.id.clone();
+        let user_id = user.id.clone();
+        let hash = hash.clone();
+        tokio::spawn(async move {
+            store
+                .redeem_auth_code(
+                    &tenant_id,
+                    &hash,
+                    CodeBinding {
+                        client_id: "hatid-cli",
+                        redirect_uri: REDIRECT,
+                        challenge: None,
+                    },
+                    None,
+                    issued_audit(&user_id),
+                )
+                .await
+        })
+    };
+    wait_for_lock_waiters(&mut observer, &app, 1).await;
+    // Hold the lock past the code's one-second life.
+    tokio::time::sleep(std::time::Duration::from_millis(1_300)).await;
+    rival_tx.commit().await.expect("release the code");
+
+    let outcome = redeem_task.await.expect("join").expect("redeem");
+    assert!(
+        outcome.is_none(),
+        "a code that expired while the redemption waited for its row lock is not spent"
+    );
+    let spent_at: Option<OffsetDateTime> =
+        sqlx::query_scalar("SELECT used_at FROM auth_codes WHERE code_hash = $1")
+            .bind(hash.as_str())
+            .fetch_one(&mut observer)
+            .await
+            .expect("read the code");
+    assert!(spent_at.is_none(), "the refused code is not marked used");
+}
+
+/// Seeds a version 3 PostgreSQL schema with the parents and legacy rows the family backfill groups.
+/// `tenant` and `user` are the IDs the rows reference.
+async fn seed_legacy_rows_pg(conn: &mut PgConnection, tenant: Uuid, user: Uuid) {
+    let auth_time = OffsetDateTime::from_unix_timestamp(1_767_225_600).expect("timestamp");
+    // Legacy rows keep their parents, so the seeded parents are real rows.
+    sqlx::query("INSERT INTO tenants (id, slug, issuer, issuer_locked, created_at) VALUES ($1, 'default', 'https://issuer.example', FALSE, $2)")
+        .bind(tenant)
+        .bind(auth_time)
+        .execute(&mut *conn)
+        .await
+        .expect("tenant");
+    sqlx::query(
+        "INSERT INTO principals (id, tenant_id, kind, created_at) VALUES ($1, $2, 'user', $3)",
+    )
+    .bind(user)
+    .bind(tenant)
+    .bind(auth_time)
+    .execute(&mut *conn)
+    .await
+    .expect("principal");
+    sqlx::query("INSERT INTO users (id, tenant_id, username, email_verified, created_at) VALUES ($1, $2, 'alice', FALSE, $3)")
+        .bind(user)
+        .bind(tenant)
+        .bind(auth_time)
+        .execute(&mut *conn)
+        .await
+        .expect("user");
+    for client_id in ["hatid-cli", "c", "c:x"] {
+        sqlx::query("INSERT INTO clients (id, tenant_id, name, client_type, secret_hash, redirect_uris_json, grant_types_json, scopes_json, skip_consent) VALUES ($1, $2, $1, 'public', NULL, '[]', '[]', '[]', FALSE)")
+            .bind(client_id)
+            .bind(tenant)
+            .execute(&mut *conn)
+            .await
+            .expect("client");
+    }
+    let rows = [
+        ("legacy-1", "hatid-cli", "openid offline_access", true),
+        ("legacy-2", "hatid-cli", "openid offline_access", false),
+        ("legacy-3", "hatid-cli", "openid", false),
+        ("legacy-5", "c", "x:y", false),
+        ("legacy-6", "c:x", "y", false),
+    ];
+    for (raw, client_id, scope, rotated) in rows {
+        sqlx::query(
+            "INSERT INTO refresh_tokens (token_hash, tenant_id, client_id, user_id, scope, \
+             auth_time, expires_at, revoked_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+        )
+        .bind(hash_secret(raw).as_str())
+        .bind(tenant)
+        .bind(client_id)
+        .bind(user)
+        .bind(scope)
+        .bind(auth_time)
+        .bind(auth_time + Duration::days(30))
+        .bind(rotated.then_some(auth_time + Duration::hours(1)))
+        .execute(&mut *conn)
+        .await
+        .expect("legacy refresh row");
+    }
+}
+
+/// Legacy rows are grouped by their exact tuple, so a PostgreSQL migration of rows that would collide
+/// when joined with a separator stays in separate families, and rotated rows are marked rotated.
+#[tokio::test]
+async fn postgres_legacy_refresh_rows_are_grouped_by_their_exact_tuple() {
+    let Ok(url) = std::env::var("HATID_TEST_POSTGRES_URL") else {
+        eprintln!("skipping PostgreSQL legacy migration test: HATID_TEST_POSTGRES_URL is not set");
+        return;
+    };
+    let schema = create_postgres_schema(&url).await;
+    let options = PgConnectOptions::from_str(&url)
+        .expect("valid test PostgreSQL URL")
+        .options([("search_path", schema.as_str())]);
+    {
+        let pool = sqlx::PgPool::connect_with(options.clone())
+            .await
+            .expect("connect");
+        sqlx::migrate!("migrations/postgres")
+            .run_to(3, &pool)
+            .await
+            .expect("migrate to version 3");
+        // Foreign keys are not checked for this session, so the rows need no parents. The migration
+        // reads only their columns.
+        let mut conn = pool.acquire().await.expect("acquire");
+        let tenant = Uuid::new_v4();
+        let user = Uuid::new_v4();
+        seed_legacy_rows_pg(&mut conn, tenant, user).await;
+        drop(conn);
+        pool.close().await;
+    }
+
+    let store = super::postgres::PgStore::connect_with(options.clone())
+        .await
+        .expect("migrate to version 4");
+    drop(store);
+    let mut reader = PgConnection::connect_with(&options)
+        .await
+        .expect("reader connection");
+    let family = |raw: &'static str| {
+        let hash = hash_secret(raw);
+        let options = options.clone();
+        async move {
+            let mut conn = PgConnection::connect_with(&options)
+                .await
+                .expect("reader connection");
+            sqlx::query_scalar::<_, String>(
+                "SELECT family_id FROM refresh_tokens WHERE token_hash = $1",
+            )
+            .bind(hash.as_str().to_owned())
+            .fetch_one(&mut conn)
+            .await
+            .expect("family")
+        }
+    };
+    let one = family("legacy-1").await;
+    assert_eq!(
+        one,
+        family("legacy-2").await,
+        "a tuple's rows share a family"
+    );
+    assert!(one.starts_with("legacy:"), "{one}");
+    assert_ne!(
+        one,
+        family("legacy-3").await,
+        "a different scope is another family"
+    );
+    assert_ne!(
+        family("legacy-5").await,
+        family("legacy-6").await,
+        "tuples that collide when joined with a separator stay apart"
+    );
+    let rotated: Option<OffsetDateTime> =
+        sqlx::query_scalar("SELECT rotated_at FROM refresh_tokens WHERE token_hash = $1")
+            .bind(hash_secret("legacy-1").as_str())
+            .fetch_one(&mut reader)
+            .await
+            .expect("rotated_at");
+    assert!(rotated.is_some(), "a legacy revoked row is marked rotated");
 }
 
 mod sqlite {

@@ -129,6 +129,7 @@ fn refresh_token_from_row(row: &PgRow) -> Result<RefreshTokenRow, sqlx::Error> {
         tenant_id: TenantId(row.try_get("tenant_id")?),
         client_id: row.try_get("client_id")?,
         user_id: UserId(row.try_get("user_id")?),
+        family_id: row.try_get("family_id")?,
         scope: row.try_get("scope")?,
         auth_time: row.try_get("auth_time")?,
         expires_at: row.try_get("expires_at")?,
@@ -164,13 +165,14 @@ async fn insert_refresh_tx(
     token: &RefreshTokenRow,
 ) -> Result<(), StoreError> {
     sqlx::query(
-        "INSERT INTO refresh_tokens (token_hash, tenant_id, client_id, user_id, scope, \
-         auth_time, expires_at, revoked_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+        "INSERT INTO refresh_tokens (token_hash, tenant_id, client_id, user_id, family_id, scope, \
+         auth_time, expires_at, revoked_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
     )
     .bind(token.token_hash.as_str())
     .bind(token.tenant_id.0)
     .bind(&token.client_id)
     .bind(token.user_id.0)
+    .bind(&token.family_id)
     .bind(&token.scope)
     .bind(token.auth_time)
     .bind(token.expires_at)
@@ -178,6 +180,91 @@ async fn insert_refresh_tx(
     .execute(&mut **tx)
     .await?;
     Ok(())
+}
+
+/// The family of the refresh token `token_hash` in `tenant`, or `None` when no such token exists.
+async fn family_of_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tenant: &TenantId,
+    token_hash: &SecretHash,
+) -> Result<Option<String>, StoreError> {
+    let family = sqlx::query_scalar(
+        "SELECT family_id FROM refresh_tokens WHERE tenant_id = $1 AND token_hash = $2",
+    )
+    .bind(tenant.0)
+    .bind(token_hash.as_str())
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(family)
+}
+
+/// Takes the transaction-scoped lock of one refresh-token family. Rotations and replays of a family
+/// hold it, so a replay's scan cannot start while a rotation of that family is in flight.
+async fn lock_family_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tenant: &TenantId,
+    family: &str,
+) -> Result<(), StoreError> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("refresh-family:{}:{family}", tenant.0))
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+/// Handles a replay inside the caller's transaction, which must hold the family lock. If the token
+/// `token_hash` was rotated away, was issued to `client_id`, and has not expired, every current token
+/// of its family that belongs to the same tenant, client and user is revoked, and a
+/// `token.reuse_detected` event is appended. Returns whether that happened. Any other token changes
+/// nothing.
+///
+/// The family's scope is part of the predicate, so a family name that appears under another client,
+/// user or tenant is never touched. An empty family name revokes nothing.
+async fn revoke_replayed_family_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tenant: Uuid,
+    token_hash: &SecretHash,
+    client_id: &str,
+    at: OffsetDateTime,
+) -> Result<bool, StoreError> {
+    let row = sqlx::query(
+        "SELECT family_id, user_id, client_id, rotated_at, expires_at FROM refresh_tokens \
+         WHERE tenant_id = $1 AND token_hash = $2",
+    )
+    .bind(tenant)
+    .bind(token_hash.as_str())
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some(row) = row else {
+        return Ok(false);
+    };
+    let family: String = row.try_get("family_id")?;
+    let user: Uuid = row.try_get("user_id")?;
+    let owner: String = row.try_get("client_id")?;
+    let rotated: Option<OffsetDateTime> = row.try_get("rotated_at")?;
+    let expires_at: OffsetDateTime = row.try_get("expires_at")?;
+    if owner != client_id || rotated.is_none() || family.is_empty() || expires_at <= at {
+        return Ok(false);
+    }
+    let revoked = sqlx::query(
+        "UPDATE refresh_tokens SET revoked_at = $1 WHERE tenant_id = $2 AND client_id = $3 \
+         AND user_id = $4 AND family_id = $5 AND revoked_at IS NULL",
+    )
+    .bind(at)
+    .bind(tenant)
+    .bind(client_id)
+    .bind(user)
+    .bind(&family)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+    let audit = AuditEvent {
+        actor: Some(UserId(user)),
+        action: "token.reuse_detected".to_owned(),
+        detail: serde_json::json!({ "client_id": client_id, "revoked": revoked }),
+    };
+    audit_tx(tx, tenant, &audit, at).await?;
+    Ok(true)
 }
 
 /// Appends an audit event inside a transaction.
@@ -919,13 +1006,14 @@ impl Store for PgStore {
 
     async fn create_refresh_token(&self, token: RefreshTokenRow) -> Result<(), StoreError> {
         sqlx::query(
-            "INSERT INTO refresh_tokens (token_hash, tenant_id, client_id, user_id, scope, \
-             auth_time, expires_at, revoked_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+            "INSERT INTO refresh_tokens (token_hash, tenant_id, client_id, user_id, family_id, scope, \
+             auth_time, expires_at, revoked_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
         )
         .bind(token.token_hash.as_str())
         .bind(token.tenant_id.0)
         .bind(token.client_id)
         .bind(token.user_id.0)
+        .bind(token.family_id)
         .bind(token.scope)
         .bind(token.auth_time)
         .bind(token.expires_at)
@@ -943,8 +1031,8 @@ impl Store for PgStore {
         let row = sqlx::query(
             "UPDATE refresh_tokens SET revoked_at = $1 WHERE tenant_id = $2 AND token_hash = $3 \
              AND revoked_at IS NULL AND expires_at > $1 \
-             RETURNING token_hash, tenant_id, client_id, user_id, scope, auth_time, expires_at, \
-             revoked_at",
+             RETURNING token_hash, tenant_id, client_id, user_id, family_id, scope, auth_time, \
+             expires_at, revoked_at",
         )
         .bind(now())
         .bind(tenant.0)
@@ -980,10 +1068,14 @@ impl Store for PgStore {
         successor: Option<RefreshTokenRow>,
         audit: AuditEvent,
     ) -> Result<Option<AuthCodeRow>, StoreError> {
-        let at = now();
-
         // Every write runs on this transaction. Returning early drops it, which rolls back.
         let mut tx = self.pool.begin().await?;
+        // A stricter session default, such as REPEATABLE READ, would fix the snapshot before the row
+        // lock wait. READ COMMITTED is set before any statement runs, so each statement sees the rows
+        // committed by the time it starts.
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .execute(&mut *tx)
+            .await?;
         let row = sqlx::query(
             "UPDATE auth_codes SET used_at = $1 WHERE tenant_id = $2 AND code_hash = $3 \
              AND used_at IS NULL AND expires_at > $1 AND client_id = $4 AND redirect_uri = $5 \
@@ -991,7 +1083,7 @@ impl Store for PgStore {
              RETURNING code_hash, tenant_id, client_id, user_id, redirect_uri, scope, nonce, \
              code_challenge, auth_time, expires_at, used_at",
         )
-        .bind(at)
+        .bind(now())
         .bind(tenant.0)
         .bind(code_hash.as_str())
         .bind(binding.client_id)
@@ -1003,6 +1095,13 @@ impl Store for PgStore {
             return Ok(None);
         };
         let code = auth_code_from_row(&row)?;
+        // The UPDATE may have waited for the row lock, and the clock read before it is then stale.
+        // The code is spent only if it is still unexpired now that the lock is held.
+        let at = now();
+        if code.expires_at <= at {
+            tx.rollback().await?;
+            return Ok(None);
+        }
         if let Some(successor) = &successor {
             if !continues_code(&code, successor, at) {
                 // Rolling back spends nothing: the code stays redeemable and no successor is stored.
@@ -1022,8 +1121,8 @@ impl Store for PgStore {
         token_hash: &SecretHash,
     ) -> Result<Option<RefreshTokenRow>, StoreError> {
         let row = sqlx::query(
-            "SELECT token_hash, tenant_id, client_id, user_id, scope, auth_time, expires_at, \
-             revoked_at FROM refresh_tokens \
+            "SELECT token_hash, tenant_id, client_id, user_id, family_id, scope, auth_time, \
+             expires_at, revoked_at FROM refresh_tokens \
              WHERE tenant_id = $1 AND token_hash = $2 AND revoked_at IS NULL AND expires_at > $3",
         )
         .bind(tenant.0)
@@ -1042,15 +1141,25 @@ impl Store for PgStore {
         successor: Option<RefreshTokenRow>,
         audit: AuditEvent,
     ) -> Result<Option<RefreshTokenRow>, StoreError> {
-        let at = now();
-
         // Every write runs on this transaction. Returning early drops it, which rolls back.
         let mut tx = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .execute(&mut *tx)
+            .await?;
+        // The family never changes, so reading it before the lock is safe. Everything after the lock
+        // is exclusive with every other rotation and replay of this family, including tokens rotated
+        // from the one presented here.
+        let Some(family) = family_of_tx(&mut tx, tenant, token_hash).await? else {
+            tx.rollback().await?;
+            return Ok(None);
+        };
+        lock_family_tx(&mut tx, tenant, &family).await?;
+        let at = now();
         let row = sqlx::query(
-            "UPDATE refresh_tokens SET revoked_at = $1 WHERE tenant_id = $2 AND token_hash = $3 \
-             AND revoked_at IS NULL AND expires_at > $1 AND client_id = $4 \
-             RETURNING token_hash, tenant_id, client_id, user_id, scope, auth_time, expires_at, \
-             revoked_at",
+            "UPDATE refresh_tokens SET revoked_at = $1, rotated_at = $1 WHERE tenant_id = $2 \
+             AND token_hash = $3 AND revoked_at IS NULL AND expires_at > $1 AND client_id = $4 \
+             RETURNING token_hash, tenant_id, client_id, user_id, family_id, scope, auth_time, \
+             expires_at, revoked_at",
         )
         .bind(at)
         .bind(tenant.0)
@@ -1059,20 +1168,59 @@ impl Store for PgStore {
         .fetch_optional(&mut *tx)
         .await?;
         let Some(row) = row else {
+            // Not current. A token already rotated away and presented again is a replay: its family's
+            // current tokens are revoked in this same transaction. Anything else spends nothing.
+            if revoke_replayed_family_tx(&mut tx, tenant.0, token_hash, client_id, at).await? {
+                tx.commit().await?;
+            } else {
+                tx.rollback().await?;
+            }
             return Ok(None);
         };
         let rotated = refresh_token_from_row(&row)?;
+        // The UPDATE may have waited for the row lock. A token that expired in that wait is refused.
+        let checked = now();
+        if rotated.expires_at <= checked {
+            tx.rollback().await?;
+            return Ok(None);
+        }
         if let Some(successor) = &successor {
-            if !continues(&rotated, successor, at) {
+            if !continues(&rotated, successor, checked) {
                 // Rolling back revokes nothing: the old token stays usable and no successor is stored.
                 tx.rollback().await?;
                 return Ok(None);
             }
             insert_refresh_tx(&mut tx, successor).await?;
         }
-        audit_tx(&mut tx, tenant.0, &audit, at).await?;
+        audit_tx(&mut tx, tenant.0, &audit, checked).await?;
         tx.commit().await?;
         Ok(Some(rotated))
+    }
+
+    async fn replay_refresh_token(
+        &self,
+        tenant: &TenantId,
+        token_hash: &SecretHash,
+        client_id: &str,
+    ) -> Result<bool, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .execute(&mut *tx)
+            .await?;
+        let Some(family) = family_of_tx(&mut tx, tenant, token_hash).await? else {
+            tx.rollback().await?;
+            return Ok(false);
+        };
+        lock_family_tx(&mut tx, tenant, &family).await?;
+        let at = now();
+        let revoked =
+            revoke_replayed_family_tx(&mut tx, tenant.0, token_hash, client_id, at).await?;
+        if revoked {
+            tx.commit().await?;
+        } else {
+            tx.rollback().await?;
+        }
+        Ok(revoked)
     }
 
     async fn add_signing_key(&self, key: SigningKeyRow) -> Result<(), StoreError> {
