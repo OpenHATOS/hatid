@@ -159,6 +159,21 @@ fn plan(options: &SqliteConnectOptions) -> Plan {
     if query(&without_creation, "mode").as_deref() == Some("ro") {
         return Plan::Leave;
     }
+    if query_has_key(&url, "vfs") {
+        // SQLx writes the whole name into the path of a URI with `?vfs=`, so SQLite opens it literally
+        // and reads no inner option: only SQLx's create flag decides, and the literal name is the file.
+        // The one literal name that is memory is `:memory:`, which SQLite never opens as a file.
+        if text == ":memory:" {
+            return Plan::Leave;
+        }
+        // A create-eligible custom VFS: a missing file is refused, and an existing file is opened
+        // under the literal name, with the create flag taken away.
+        return Plan::Refuse {
+            path: Some(PathBuf::from(text)),
+            reason: VFS_REFUSED,
+            filename: None,
+        };
+    }
     match sqlite_target(text) {
         Target::Leave => Plan::Leave,
         Target::Refuse(reason) => Plan::Refuse {
@@ -180,9 +195,7 @@ fn plan(options: &SqliteConnectOptions) -> Plan {
                 return Plan::Leave;
             }
             let filename = query.then(|| rewrite_rwc(text));
-            if query_has_key(&url, "vfs")
-                || options.iter().any(|opt| opt.name.as_deref() == Some("vfs"))
-            {
+            if options.iter().any(|opt| opt.name.as_deref() == Some("vfs")) {
                 Plan::Refuse {
                     path: Some(path),
                     reason: VFS_REFUSED,
@@ -272,8 +285,10 @@ fn sqlite_flags(options: &[Opt]) -> Option<u32> {
     Some(flags)
 }
 
-/// Whether SQLite reads the first `immutable` option as true: a leading digit is a number, and a
-/// word is one of `on`, `yes` or `true`, without regard to case.
+/// Whether the first `immutable` option is certainly true to SQLite: one of the words `on`, `yes` or
+/// `true` (without regard to case), or a decimal number of at most ten digits that fits in 32 bits and
+/// is not zero. Any other value is not treated as immutable, so `Plan::Leave` is never taken on an
+/// uncertain true: a value that SQLite reads as true is then refused or precreated, never created.
 fn immutable_is_set(options: &[Opt]) -> bool {
     let Some(value) = options
         .iter()
@@ -282,11 +297,8 @@ fn immutable_is_set(options: &[Opt]) -> bool {
     else {
         return false;
     };
-    if value.starts_with(|c: char| c.is_ascii_digit()) {
-        return value
-            .chars()
-            .take_while(char::is_ascii_digit)
-            .any(|c| c != '0');
+    if !value.is_empty() && value.len() <= 10 && value.bytes().all(|b| b.is_ascii_digit()) {
+        return value.parse::<i32>().is_ok_and(|number| number != 0);
     }
     ["on", "yes", "true"]
         .iter()
@@ -610,6 +622,51 @@ mod tests {
             panic!("a plain path is planned");
         };
         assert_eq!(path, PathBuf::from("/srv/a#b.db"));
+    }
+
+    /// Only a value that SQLite certainly reads as true leaves a creating open to SQLite. An overflowing
+    /// or otherwise unclear number is not immutable, so a missing file is refused, not created.
+    #[test]
+    fn only_certain_immutable_values_are_immutable() {
+        let immutable = |value: &str| {
+            super::immutable_is_set(&[super::Opt {
+                name: Some("immutable".into()),
+                value: Some(value.into()),
+            }])
+        };
+        for value in ["1", "true", "YES", "on", "2147483647"] {
+            assert!(immutable(value), "{value} is certainly true");
+        }
+        for value in [
+            "0",
+            "false",
+            "2147483648",
+            "99999999999999999999",
+            "0x1",
+            "1x",
+            "",
+        ] {
+            assert!(!immutable(value), "{value} is not certainly true");
+        }
+        // Through the planner: an overflowing value is refused, not left to SQLite.
+        assert!(matches!(
+            plan(&options(
+                "sqlite://file:/srv/x.db%3Fimmutable=2147483648?mode=rwc"
+            )),
+            Plan::Refuse { .. }
+        ));
+        // An outer vfs is refused for a create-eligible literal name, whatever the inner options say.
+        assert!(matches!(
+            plan(&options(
+                "sqlite://file:x.db%3Fmode=memory?mode=rwc&vfs=unix"
+            )),
+            Plan::Refuse { path: Some(_), .. }
+        ));
+        // A literal `:memory:` is memory under any VFS, so nothing is created.
+        assert!(matches!(
+            plan(&options("sqlite://%3Amemory%3A?mode=rwc&vfs=unix")),
+            Plan::Leave
+        ));
     }
 
     /// Inner options are read the way SQLite reads them: an encoded memory mode creates nothing, an

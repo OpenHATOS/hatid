@@ -540,3 +540,56 @@ fn encoded_inner_non_creating_forms_create_nothing() {
         assert!(names_in(dir).is_empty(), "nothing is created");
     });
 }
+
+/// An outer `vfs` makes `SQLx` write the whole name into a URI path, so SQLite opens it literally, reads
+/// no inner option, and keeps `SQLx`'s create. Every such name is refused when missing, and none creates
+/// a file: a relative `file:` name, with an inner memory, read-only or immutable option.
+#[test]
+fn outer_vfs_literal_names_never_create_a_file() {
+    const CASE: &str = "outer_vfs_literal_names_never_create_a_file";
+    for_each_umask(CASE, &["0022", "0777"], |dir| {
+        std::env::set_current_dir(dir).expect("change the working directory");
+        for url in [
+            "sqlite://file:x.db%3Fmode=memory?mode=rwc&vfs=unix",
+            "sqlite://file:x.db%3Fimmutable=1?mode=rwc&vfs=unix",
+            "sqlite://file:x.db%3Fmode=ro?mode=rwc&vfs=unix",
+            "sqlite://file:x.db%3Fmode=rwc?mode=rwc&vfs=unix",
+        ] {
+            assert!(
+                block_on(store::connect(url)).is_err(),
+                "{url} must not create its literal file"
+            );
+        }
+        assert!(names_in(dir).is_empty(), "no literal file is created");
+    });
+}
+
+/// An outer `vfs` over an existing literal file opens it, and keeps its mode.
+#[test]
+fn outer_vfs_existing_literal_file_keeps_its_mode() {
+    const CASE: &str = "outer_vfs_existing_literal_file_keeps_its_mode";
+    for_each_umask(CASE, &["0022", "0777"], |dir| {
+        std::env::set_current_dir(dir).expect("change the working directory");
+        let literal = dir.join("file:x.db?mode=memory");
+        fs::File::create(&literal).expect("the existing literal file");
+        fs::set_permissions(&literal, fs::Permissions::from_mode(0o644)).expect("chmod");
+        let url = "sqlite://file:x.db%3Fmode=memory?mode=rwc&vfs=unix";
+        block_on(store::connect(url)).expect("the existing literal file opens");
+        assert_eq!(mode_of(&literal), 0o644, "an existing file is not re-moded");
+    });
+}
+
+/// An overflowing decimal `immutable` is not read as true with certainty, so it cannot leave a
+/// missing file to SQLite's create under the umask. It is refused, and nothing is created.
+#[test]
+fn overflowing_immutable_value_does_not_create_a_file() {
+    const CASE: &str = "overflowing_immutable_value_does_not_create_a_file";
+    for_each_umask(CASE, &["0022", "0777"], |dir| {
+        let url = format!(
+            "sqlite://file:{}/new.db%3Fimmutable=2147483648?mode=rwc",
+            dir.display()
+        );
+        assert!(block_on(store::connect(&url)).is_err(), "{url} is refused");
+        assert!(names_in(dir).is_empty(), "no file is created");
+    });
+}
