@@ -42,6 +42,10 @@ test-pg:
     HATID_TEST_POSTGRES_URL="postgres://postgres:hatid@127.0.0.1:{{pg_port}}/postgres" \
         cargo test --workspace --all-features
 
+# Run PostgreSQL tests on disposable TLS, socket and LAN containers (scripts/test-pg-tls.sh)
+test-pg-tls *filter:
+    bash scripts/test-pg-tls.sh {{filter}}
+
 # Check licenses, advisories, bans and sources against deny.toml
 deny:
     cargo deny check
