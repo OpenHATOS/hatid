@@ -13,7 +13,9 @@ use common::*;
 use hatid::admin::{CreateGroupRequest, CreateUserRequest, RenameGroupRequest, UpdateUserRequest};
 use hatid::client::ClientError;
 use hatid::{ADMIN_SCOPE, ADMINS_GROUP, CLI_CLIENT_ID, GroupId, UserId};
-use hatid_server::store::{AdminAuthority, AuditEvent, AuditRow};
+use hatid_server::store::{
+    AdminAuthority, AuditEvent, AuditRow, ClientCredentialCheck, Revocation, SecretHash,
+};
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, LOCATION, WWW_AUTHENTICATE};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
@@ -2565,6 +2567,7 @@ macro_rules! on_both_backends {
 
 on_both_backends!(
     admin_creates_and_lists_users,
+    a_revoked_administrator_token_cannot_mutate,
     admin_routes_judge_the_session_a_token_names,
     duplicate_user_conflict,
     bad_username,
@@ -3695,4 +3698,85 @@ async fn admin_routes_judge_the_session_a_token_names(backend: Backend) {
         StatusCode::OK,
         "the other session survives"
     );
+}
+
+/// A verified administrator token whose JTI is revoked is refused at the admin API, mutations included. A token
+/// from the same family, ended by its family's revocation, is refused the same way.
+async fn a_revoked_administrator_token_cannot_mutate(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (admin, _passkey) = register_admin_with_passkey(&server, "alice").await;
+    let scope = format!("{ADMIN_REQUEST} offline_access");
+    let tokens = token_response(&server, &admin, &scope).await;
+    let auth = bearer_header(&tokens);
+    let whoami = api(&server, Method::GET, "/api/v1/whoami", Some(&auth), None).await;
+    assert_eq!(whoami.status, StatusCode::OK, "{}", whoami.body);
+
+    let claims = payload_of(tokens["access_token"].as_str().expect("an access token"));
+    let subject =
+        UserId(Uuid::parse_str(claims["sub"].as_str().expect("sub")).expect("sub is a UUID"));
+    let expires_at =
+        OffsetDateTime::from_unix_timestamp(claims["exp"].as_i64().expect("exp")).expect("exp");
+    let check = ClientCredentialCheck {
+        client_id: CLI_CLIENT_ID,
+        secret_hash: None,
+    };
+    let tenant = server.app_state.tenant.id.clone();
+    let revoked = server
+        .app_state
+        .store
+        .revoke_access_token(
+            &tenant,
+            &subject,
+            check,
+            claims["jti"].as_str().expect("jti"),
+            expires_at,
+        )
+        .await
+        .expect("revoke the administrator's access token");
+    assert_eq!(revoked, Revocation::Revoked);
+
+    let refused = api(&server, Method::GET, "/api/v1/whoami", Some(&auth), None).await;
+    assert_eq!(refused.status, StatusCode::UNAUTHORIZED, "{}", refused.body);
+    let carol = create_user(&server, &auth, json!({"username": "carol"})).await;
+    assert_eq!(carol.status, StatusCode::UNAUTHORIZED, "{}", carol.body);
+    assert!(!usernames(&server).await.contains(&"carol".to_owned()));
+
+    let rotated =
+        exchange_refresh(&server, tokens["refresh_token"].as_str().expect("refresh")).await;
+    assert_eq!(rotated.status, StatusCode::OK, "{}", rotated.body);
+    let next_auth = bearer_header(&rotated.body);
+    let live = api(
+        &server,
+        Method::GET,
+        "/api/v1/whoami",
+        Some(&next_auth),
+        None,
+    )
+    .await;
+    assert_eq!(live.status, StatusCode::OK, "{}", live.body);
+    let family_refresh = rotated.body["refresh_token"]
+        .as_str()
+        .expect("refresh")
+        .to_owned();
+    let ended = server
+        .app_state
+        .store
+        .revoke_refresh_family(&tenant, check, &SecretHash::of(&family_refresh))
+        .await
+        .expect("revoke the family");
+    assert_eq!(ended, Revocation::Revoked);
+    let after = api(
+        &server,
+        Method::GET,
+        "/api/v1/whoami",
+        Some(&next_auth),
+        None,
+    )
+    .await;
+    assert_eq!(after.status, StatusCode::UNAUTHORIZED, "{}", after.body);
+    let carol = create_user(&server, &next_auth, json!({"username": "carol"})).await;
+    assert_eq!(carol.status, StatusCode::UNAUTHORIZED, "{}", carol.body);
+    assert!(!usernames(&server).await.contains(&"carol".to_owned()));
 }

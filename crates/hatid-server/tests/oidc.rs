@@ -11,7 +11,8 @@ use hatid::CLI_CLIENT_ID;
 use hatid::UserId;
 use hatid::oidc::Discovery;
 use hatid_server::store::{
-    AdminAuthority, AuditEvent, ClientRow, NewUser, SecretHash, SessionActor, SessionRow,
+    AdminAuthority, AuditEvent, ClientCredentialCheck, ClientRow, NewUser, Revocation, SecretHash,
+    SessionActor, SessionRow, grant_ref,
 };
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 use reqwest::StatusCode;
@@ -2281,6 +2282,13 @@ on_both_backends!(
     deleted_client_refuses_its_codes_and_tokens_only,
     rotated_secret_refuses_the_old_secret_and_keeps_its_sources,
     loopback_registration_roundtrips_any_port,
+    family_revocation_from_a_rotated_token_ends_its_live_access,
+    family_revocation_from_the_live_token_ends_its_access,
+    unrelated_family_survives_a_family_revocation,
+    a_jti_revocation_ends_one_access_token_only,
+    a_legacy_access_token_is_revoked_by_its_jti_only,
+    the_grant_claim_names_the_family_without_exposing_it,
+    a_malformed_grant_claim_is_refused_at_userinfo,
 );
 
 // ---- issue #16 stage 2: `sid` on tokens and explicit session revocation at the bearer ----------------
@@ -2496,5 +2504,360 @@ async fn an_access_token_naming_no_live_session_is_refused(backend: Backend) {
         StatusCode::UNAUTHORIZED,
         "{}",
         as_access.body
+    );
+}
+
+// ---- issue #16 RFC 7009: access and family revocation checked at the bearer -------------------------
+
+/// The credential check of the public CLI client, which has no secret to refuse.
+fn public_cli_check() -> ClientCredentialCheck<'static> {
+    ClientCredentialCheck {
+        client_id: CLI_CLIENT_ID,
+        secret_hash: None,
+    }
+}
+
+/// Ends the refresh family of `refresh` in the store, as the revocation endpoint will for the CLI client.
+async fn revoke_family(server: &TestServer, refresh: &str) -> Revocation {
+    server
+        .app_state
+        .store
+        .revoke_refresh_family(
+            &server.app_state.tenant.id,
+            public_cli_check(),
+            &SecretHash::of(refresh),
+        )
+        .await
+        .expect("revoke the family")
+}
+
+/// Revokes the access token whose verified claims are `claims`, by its JTI alone.
+async fn revoke_access(server: &TestServer, claims: &Value) -> Revocation {
+    let expires_at =
+        OffsetDateTime::from_unix_timestamp(claims["exp"].as_i64().expect("exp is a number"))
+            .expect("exp is a time");
+    server
+        .app_state
+        .store
+        .revoke_access_token(
+            &server.app_state.tenant.id,
+            &subject_of(claims),
+            public_cli_check(),
+            claims["jti"].as_str().expect("jti is a string"),
+            expires_at,
+        )
+        .await
+        .expect("revoke the access token")
+}
+
+fn access_token_of(body: &Value) -> String {
+    body["access_token"]
+        .as_str()
+        .expect("an access token")
+        .to_owned()
+}
+
+fn refresh_token_of(body: &Value) -> String {
+    body["refresh_token"]
+        .as_str()
+        .expect("a refresh token")
+        .to_owned()
+}
+
+fn bearer_of(token: &str) -> String {
+    format!("Bearer {token}")
+}
+
+/// Asserts that userinfo refuses an access token as an invalid token. The body names no reason.
+fn assert_access_refused(reply: &Reply, what: &str) {
+    assert_eq!(
+        reply.status,
+        StatusCode::UNAUTHORIZED,
+        "{what}: {}",
+        reply.body
+    );
+    assert_eq!(reply.body["error"], "invalid_token", "{what}");
+}
+
+/// One sign-in of `session` with the CLI scope, redeemed for its token response.
+async fn sign_in_tokens(server: &TestServer, session: &reqwest::Client) -> Value {
+    let issued = redeem(
+        server,
+        &authorize_code(server, session, VERIFIER).await,
+        VERIFIER,
+    )
+    .await;
+    assert_eq!(issued.status, StatusCode::OK, "{}", issued.body);
+    issued.body
+}
+
+/// Rotating a refresh token ends its family's current access only through the family. Here the presented
+/// token is the rotated one, so the live successor and every access token of the family end together.
+async fn family_revocation_from_a_rotated_token_ends_its_live_access(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (admin, _passkey) = register_admin_with_passkey(&server, "alice").await;
+    let first = sign_in_tokens(&server, &admin).await;
+    let rotated = refresh_as(&server, CLI_CLIENT_ID, None, &refresh_token_of(&first)).await;
+    assert_eq!(rotated.status, StatusCode::OK, "{}", rotated.body);
+    let first_access = access_token_of(&first);
+    let live_access = access_token_of(&rotated.body);
+    let live_refresh = refresh_token_of(&rotated.body);
+    for token in [&first_access, &live_access] {
+        assert_eq!(
+            userinfo(&server, Some(&bearer_of(token))).await.status,
+            StatusCode::OK,
+            "before the revocation"
+        );
+    }
+
+    assert_eq!(
+        revoke_family(&server, &refresh_token_of(&first)).await,
+        Revocation::Revoked
+    );
+    assert_access_refused(
+        &userinfo(&server, Some(&bearer_of(&first_access))).await,
+        "the rotated token's access",
+    );
+    assert_access_refused(
+        &userinfo(&server, Some(&bearer_of(&live_access))).await,
+        "the live successor's access",
+    );
+    let reused = refresh_as(&server, CLI_CLIENT_ID, None, &live_refresh).await;
+    assert_eq!(reused.status, StatusCode::BAD_REQUEST, "{}", reused.body);
+    assert_eq!(reused.body["error"], "invalid_grant");
+}
+
+/// A family ended through its current token ends that token's access too.
+async fn family_revocation_from_the_live_token_ends_its_access(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (admin, _passkey) = register_admin_with_passkey(&server, "alice").await;
+    let first = sign_in_tokens(&server, &admin).await;
+    let rotated = refresh_as(&server, CLI_CLIENT_ID, None, &refresh_token_of(&first)).await;
+    assert_eq!(rotated.status, StatusCode::OK, "{}", rotated.body);
+    let live_access = access_token_of(&rotated.body);
+
+    assert_eq!(
+        revoke_family(&server, &refresh_token_of(&rotated.body)).await,
+        Revocation::Revoked
+    );
+    assert_access_refused(
+        &userinfo(&server, Some(&bearer_of(&live_access))).await,
+        "the live token's access",
+    );
+    assert_access_refused(
+        &userinfo(&server, Some(&bearer_of(&access_token_of(&first)))).await,
+        "the earlier token's access",
+    );
+}
+
+/// Ending one family leaves another sign-in of the same user working: its access and its refresh token.
+async fn unrelated_family_survives_a_family_revocation(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (first, mut passkey) = register_admin_with_passkey(&server, "alice").await;
+    let ended = sign_in_tokens(&server, &first).await;
+    let second = signin(&server, &mut passkey).await;
+    let kept = sign_in_tokens(&server, &second).await;
+
+    assert_eq!(
+        revoke_family(&server, &refresh_token_of(&ended)).await,
+        Revocation::Revoked
+    );
+    assert_access_refused(
+        &userinfo(&server, Some(&bearer_of(&access_token_of(&ended)))).await,
+        "the ended family",
+    );
+    let kept_access = userinfo(&server, Some(&bearer_of(&access_token_of(&kept)))).await;
+    assert_eq!(kept_access.status, StatusCode::OK, "{}", kept_access.body);
+    let rotated = refresh_as(&server, CLI_CLIENT_ID, None, &refresh_token_of(&kept)).await;
+    assert_eq!(rotated.status, StatusCode::OK, "{}", rotated.body);
+}
+
+/// A JTI revocation ends one access token. Its family, and the successor token of that family, keep working.
+async fn a_jti_revocation_ends_one_access_token_only(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (admin, _passkey) = register_admin_with_passkey(&server, "alice").await;
+    let first = sign_in_tokens(&server, &admin).await;
+    let rotated = refresh_as(&server, CLI_CLIENT_ID, None, &refresh_token_of(&first)).await;
+    assert_eq!(rotated.status, StatusCode::OK, "{}", rotated.body);
+    let first_claims = access_claims_of(&server, &first).await;
+
+    assert_eq!(
+        revoke_access(&server, &first_claims).await,
+        Revocation::Revoked
+    );
+    assert_eq!(
+        revoke_access(&server, &first_claims).await,
+        Revocation::Unchanged,
+        "a second revocation of the same JTI changes nothing"
+    );
+    assert_access_refused(
+        &userinfo(&server, Some(&bearer_of(&access_token_of(&first)))).await,
+        "the revoked JTI",
+    );
+    let successor = userinfo(&server, Some(&bearer_of(&access_token_of(&rotated.body)))).await;
+    assert_eq!(successor.status, StatusCode::OK, "{}", successor.body);
+    let next = refresh_as(
+        &server,
+        CLI_CLIENT_ID,
+        None,
+        &refresh_token_of(&rotated.body),
+    )
+    .await;
+    assert_eq!(next.status, StatusCode::OK, "{}", next.body);
+}
+
+/// An access token with no `grant` claim, as before this stage, is revoked by its verified JTI and by nothing
+/// else: a family revocation does not reach it, and it ends at its expiry.
+async fn a_legacy_access_token_is_revoked_by_its_jti_only(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (admin, _passkey) = register_admin_with_passkey(&server, "alice").await;
+    let issued = sign_in_tokens(&server, &admin).await;
+    let mut legacy = access_claims_of(&server, &issued).await;
+    legacy
+        .as_object_mut()
+        .expect("the claims are an object")
+        .remove("grant");
+    let legacy_token = server
+        .app_state
+        .keyring
+        .sign(&legacy)
+        .expect("sign a legacy token");
+    let bearer = bearer_of(&legacy_token);
+    assert_eq!(
+        userinfo(&server, Some(&bearer)).await.status,
+        StatusCode::OK,
+        "a legacy token works before any revocation"
+    );
+
+    assert_eq!(
+        revoke_family(&server, &refresh_token_of(&issued)).await,
+        Revocation::Revoked
+    );
+    assert_eq!(
+        userinfo(&server, Some(&bearer)).await.status,
+        StatusCode::OK,
+        "a family revocation does not reach a token with no grant claim"
+    );
+
+    assert_eq!(revoke_access(&server, &legacy).await, Revocation::Revoked);
+    assert_access_refused(
+        &userinfo(&server, Some(&bearer)).await,
+        "the legacy token after its JTI is revoked",
+    );
+}
+
+/// The `grant` claim is the public reference of the family. It is stable across rotation, it never shows the
+/// internal family ID or the refresh token, and it is absent without `offline_access`.
+async fn the_grant_claim_names_the_family_without_exposing_it(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (admin, _passkey) = register_admin_with_passkey(&server, "alice").await;
+    let first = sign_in_tokens(&server, &admin).await;
+    let refresh = refresh_token_of(&first);
+    let row = server
+        .app_state
+        .store
+        .peek_refresh_token(&server.app_state.tenant.id, &SecretHash::of(&refresh))
+        .await
+        .expect("peek the refresh token")
+        .expect("the refresh token is current");
+    let first_access = access_token_of(&first);
+    let claims = access_claims_of(&server, &first).await;
+    assert_eq!(
+        claims["grant"].as_str(),
+        Some(grant_ref(&row.family_id).as_str()),
+        "the grant claim is the public reference of the family"
+    );
+    assert!(
+        !first_access.contains(&row.family_id),
+        "the internal family ID is never in an access token"
+    );
+    assert!(
+        !first_access.contains(&refresh),
+        "the refresh token is never in an access token"
+    );
+
+    let rotated = refresh_as(&server, CLI_CLIENT_ID, None, &refresh).await;
+    assert_eq!(rotated.status, StatusCode::OK, "{}", rotated.body);
+    let next = access_claims_of(&server, &rotated.body).await;
+    assert_eq!(
+        next["grant"], claims["grant"],
+        "rotation keeps the grant reference"
+    );
+
+    let challenge = challenge_for(VERIFIER);
+    let path = authorize_path(&[
+        ("response_type", "code"),
+        ("client_id", CLI_CLIENT_ID),
+        ("redirect_uri", REDIRECT),
+        ("scope", "openid profile"),
+        ("state", "xyz"),
+        ("nonce", "n-0S6"),
+        ("code_challenge", challenge.as_str()),
+        ("code_challenge_method", "S256"),
+    ]);
+    let response = admin
+        .get(server.base.join(&path).expect("authorize path"))
+        .send()
+        .await
+        .expect("send /authorize");
+    let target = location(&response, &server.base);
+    let code = param(&target, "code").expect("the redirect carries a code");
+    let without = redeem(&server, &code, VERIFIER).await;
+    assert_eq!(without.status, StatusCode::OK, "{}", without.body);
+    assert!(
+        without.body.get("refresh_token").is_none(),
+        "no refresh token without offline_access"
+    );
+    let no_grant = access_claims_of(&server, &without.body).await;
+    assert!(
+        no_grant.get("grant").is_none(),
+        "no grant claim without a refresh family"
+    );
+}
+
+/// A verified access token whose `grant` is not a well-formed reference is refused. A well-formed reference that
+/// names no family revokes nothing.
+async fn a_malformed_grant_claim_is_refused_at_userinfo(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (admin, _passkey) = register_admin_with_passkey(&server, "alice").await;
+    let issued = sign_in_tokens(&server, &admin).await;
+    let mut claims = access_claims_of(&server, &issued).await;
+    claims["grant"] = json!("not-a-grant-reference");
+    let malformed = server
+        .app_state
+        .keyring
+        .sign(&claims)
+        .expect("sign the test token");
+    assert_access_refused(
+        &userinfo(&server, Some(&bearer_of(&malformed))).await,
+        "a malformed grant claim",
+    );
+
+    claims["grant"] = json!("a".repeat(64));
+    let unknown = server
+        .app_state
+        .keyring
+        .sign(&claims)
+        .expect("sign the test token");
+    let accepted = userinfo(&server, Some(&bearer_of(&unknown))).await;
+    assert_eq!(
+        accepted.status,
+        StatusCode::OK,
+        "a well-formed reference that names no family revokes nothing: {}",
+        accepted.body
     );
 }

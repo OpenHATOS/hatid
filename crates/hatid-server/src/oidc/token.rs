@@ -33,7 +33,8 @@ use super::{
 use crate::AppState;
 use crate::session::random_value;
 use crate::store::{
-    AuditEvent, ClientCheck, ClientRow, CodeBinding, RefreshTokenRow, SecretHash, UserRow, now,
+    AuditEvent, ClientCheck, ClientRow, CodeBinding, RefreshTokenRow, SecretHash, UserRow,
+    grant_ref, now,
 };
 
 /// The form fields the token endpoint reads. Unknown fields are ignored. The struct has no `Debug`,
@@ -524,6 +525,8 @@ async fn build_tokens(
         client_id: client.id.clone(),
         jti: Uuid::new_v4().to_string(),
         sid: session.map(|session| session.to_string()),
+        // Named only when this grant issues a refresh token, the family the token belongs to by reference.
+        grant: has_scope(scope, "offline_access").then(|| grant_ref(family)),
         // Read from the user row this request loaded. A disable after that read leaves the token with a
         // generation that is no longer current, so it fails at the server, as it should.
         access_generation: user.access_generation,
