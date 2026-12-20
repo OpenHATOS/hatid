@@ -954,6 +954,324 @@ async fn refresh_status(server: &TestServer, refresh_token: &str) -> StatusCode 
         .status()
 }
 
+/// A confirmation that is submitted after the browser's cookie is gone ends nothing, and it never sends the browser to
+/// the RP. The carried URI and state stay on the server: the answer is the local signed-out page, with no redirect.
+async fn confirmation_without_the_cookie_never_redirects(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    register_rp(&server).await;
+    let alice = new_user(&server, "alice").await;
+    let current = live(&server, &alice).await;
+    let browser = browser_for(&current);
+
+    let asked = get_end_session(
+        &server,
+        &browser,
+        &[
+            ("client_id", CLIENT),
+            ("post_logout_redirect_uri", REGISTERED),
+            ("state", "abc"),
+        ],
+    )
+    .await;
+    assert_eq!(asked.status(), StatusCode::SEE_OTHER);
+    let confirm_path = confirm_path_of(&server, &asked);
+    let page = browser
+        .get(server.base.join(&confirm_path).expect("confirm path"))
+        .send()
+        .await
+        .expect("GET the confirmation page");
+    assert_eq!(page.status(), StatusCode::OK);
+    let action = form_action_of(&page.text().await.expect("the page is text"));
+
+    let response = confirm(&server, &plain_client(), &action, &origin_of(&server)).await;
+    assert!(
+        response.headers().get(LOCATION).is_none(),
+        "a cookie-less confirmation never redirects to the RP, got {:?}",
+        response.headers().get(LOCATION)
+    );
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "the answer is the local signed-out page"
+    );
+    assert_logout_headers(&response, "the cookie-less confirmation");
+    assert!(
+        still_signed_in(&server, &current).await,
+        "a browser without the cookie ends no session"
+    );
+}
+
+/// A `GET` with no session cookie is the local signed-out page, with no redirect. A malformed hint is a local error
+/// with no redirect, and both answers carry the logout headers.
+async fn no_cookie_get_and_malformed_hint_stay_local(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    register_rp(&server).await;
+    let browser = plain_client();
+
+    let signed_out = get_end_session(
+        &server,
+        &browser,
+        &[
+            ("client_id", CLIENT),
+            ("post_logout_redirect_uri", REGISTERED),
+            ("state", "abc"),
+        ],
+    )
+    .await;
+    assert_eq!(signed_out.status(), StatusCode::OK);
+    assert!(
+        signed_out.headers().get(LOCATION).is_none(),
+        "a cookie-less GET is not redirected"
+    );
+    assert_logout_headers(&signed_out, "the cookie-less GET");
+
+    let malformed = get_end_session(&server, &browser, &[("id_token_hint", "not-a-jwt")]).await;
+    assert_eq!(malformed.status(), StatusCode::BAD_REQUEST);
+    assert!(malformed.headers().get(LOCATION).is_none());
+    assert_logout_headers(&malformed, "the malformed hint");
+}
+
+/// A cross-site POST cannot carry the Lax cookie, so the server cannot bind a hint there. It keeps the validated return
+/// for the clean confirmation GET, which the browser sends with its cookie. A hint that matches the live session then
+/// keeps its redirect and `state`, and the confirmation POST goes back to the RP exactly once.
+async fn blind_post_keeps_the_return_once_the_live_cookie_binds(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    register_rp(&server).await;
+    let alice = new_user(&server, "alice").await;
+    let current = live(&server, &alice).await;
+    let (sid, auth_time) = listed(&server, &alice, &current).await;
+    let hint = id_hint(&server, &alice, sid, auth_time, Duration::minutes(10));
+    let browser = browser_for(&current);
+
+    let posted = post_end_session(
+        &server,
+        &plain_client(),
+        &[
+            ("id_token_hint", &hint),
+            ("client_id", CLIENT),
+            ("post_logout_redirect_uri", REGISTERED),
+            ("state", "abc"),
+        ],
+    )
+    .await;
+    assert_eq!(posted.status(), StatusCode::SEE_OTHER, "the POST asks");
+    let confirm_path = confirm_path_of(&server, &posted);
+    assert!(
+        still_signed_in(&server, &current).await,
+        "the POST ends nothing"
+    );
+
+    let page = browser
+        .get(server.base.join(&confirm_path).expect("confirm path"))
+        .send()
+        .await
+        .expect("GET the confirmation page");
+    assert_eq!(page.status(), StatusCode::OK);
+    let action = form_action_of(&page.text().await.expect("the page is text"));
+
+    let done = confirm(&server, &browser, &action, &origin_of(&server)).await;
+    assert_eq!(done.status(), StatusCode::FOUND);
+    assert_eq!(
+        location_of(&server, &done).as_str(),
+        format!("{REGISTERED}?state=abc"),
+        "the return keeps its exact URI and one state"
+    );
+    assert!(
+        !still_signed_in(&server, &current).await,
+        "the live session ends"
+    );
+}
+
+/// A hint that names another session (here a sibling) keeps no return when the cookie is seen at the GET. The
+/// confirmation then ends only the browser's own session, with no redirect, and the sibling stays.
+async fn blind_post_mismatch_drops_the_return(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    register_rp(&server).await;
+    let alice = new_user(&server, "alice").await;
+    let current = live(&server, &alice).await;
+    let sibling = live(&server, &alice).await;
+    let (sid, auth_time) = listed(&server, &alice, &sibling).await;
+    let hint = id_hint(&server, &alice, sid, auth_time, Duration::minutes(10));
+    let browser = browser_for(&current);
+
+    let posted = post_end_session(
+        &server,
+        &plain_client(),
+        &[
+            ("id_token_hint", &hint),
+            ("client_id", CLIENT),
+            ("post_logout_redirect_uri", REGISTERED),
+            ("state", "abc"),
+        ],
+    )
+    .await;
+    assert_eq!(posted.status(), StatusCode::SEE_OTHER);
+    let confirm_path = confirm_path_of(&server, &posted);
+    let page = browser
+        .get(server.base.join(&confirm_path).expect("confirm path"))
+        .send()
+        .await
+        .expect("GET the confirmation page");
+    assert_eq!(page.status(), StatusCode::OK);
+    let action = form_action_of(&page.text().await.expect("the page is text"));
+
+    let done = confirm(&server, &browser, &action, &origin_of(&server)).await;
+    assert!(
+        done.headers().get(LOCATION).is_none(),
+        "a mismatched hint's return is discarded, got {:?}",
+        done.headers().get(LOCATION)
+    );
+    assert_logout_headers(&done, "the mismatched confirmation");
+    assert!(
+        still_signed_in(&server, &sibling).await,
+        "the sibling session stays"
+    );
+}
+
+/// An expired hint that names another session is refused at the GET, where the cookie is seen. It is a local error,
+/// and it ends nothing.
+async fn blind_post_expired_mismatch_is_a_local_error(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    register_rp(&server).await;
+    let alice = new_user(&server, "alice").await;
+    let current = live(&server, &alice).await;
+    let sibling = live(&server, &alice).await;
+    let (sid, auth_time) = listed(&server, &alice, &sibling).await;
+    let hint = id_hint(&server, &alice, sid, auth_time, Duration::minutes(-5));
+    let browser = browser_for(&current);
+
+    let posted = post_end_session(
+        &server,
+        &plain_client(),
+        &[
+            ("id_token_hint", &hint),
+            ("client_id", CLIENT),
+            ("post_logout_redirect_uri", REGISTERED),
+            ("state", "abc"),
+        ],
+    )
+    .await;
+    assert_eq!(posted.status(), StatusCode::SEE_OTHER);
+    let confirm_path = confirm_path_of(&server, &posted);
+    let page = browser
+        .get(server.base.join(&confirm_path).expect("confirm path"))
+        .send()
+        .await
+        .expect("GET the confirmation page");
+    assert_eq!(
+        page.status(),
+        StatusCode::BAD_REQUEST,
+        "the expired mismatch is refused"
+    );
+    assert!(page.headers().get(LOCATION).is_none());
+    assert_logout_headers(&page, "the expired mismatch");
+    assert!(still_signed_in(&server, &current).await, "nothing ends");
+    assert!(
+        still_signed_in(&server, &sibling).await,
+        "the sibling stays"
+    );
+}
+
+/// An expired hint that names the live session is accepted at the GET, where the cookie is seen. Its return is kept.
+async fn blind_post_expired_match_keeps_the_return(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    register_rp(&server).await;
+    let alice = new_user(&server, "alice").await;
+    let current = live(&server, &alice).await;
+    let (sid, auth_time) = listed(&server, &alice, &current).await;
+    let hint = id_hint(&server, &alice, sid, auth_time, Duration::minutes(-5));
+    let browser = browser_for(&current);
+
+    let posted = post_end_session(
+        &server,
+        &plain_client(),
+        &[
+            ("id_token_hint", &hint),
+            ("client_id", CLIENT),
+            ("post_logout_redirect_uri", REGISTERED),
+            ("state", "abc"),
+        ],
+    )
+    .await;
+    assert_eq!(posted.status(), StatusCode::SEE_OTHER);
+    let confirm_path = confirm_path_of(&server, &posted);
+    let page = browser
+        .get(server.base.join(&confirm_path).expect("confirm path"))
+        .send()
+        .await
+        .expect("GET the confirmation page");
+    assert_eq!(page.status(), StatusCode::OK);
+    let action = form_action_of(&page.text().await.expect("the page is text"));
+
+    let done = confirm(&server, &browser, &action, &origin_of(&server)).await;
+    assert_eq!(done.status(), StatusCode::FOUND);
+    assert_eq!(
+        location_of(&server, &done).as_str(),
+        format!("{REGISTERED}?state=abc")
+    );
+    assert!(!still_signed_in(&server, &current).await);
+}
+
+/// A POST that carries the cookie and a matching hint still asks first. It never ends the session on its own.
+async fn post_with_the_cookie_still_asks_first(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    register_rp(&server).await;
+    let alice = new_user(&server, "alice").await;
+    let current = live(&server, &alice).await;
+    let (sid, auth_time) = listed(&server, &alice, &current).await;
+    let hint = id_hint(&server, &alice, sid, auth_time, Duration::minutes(10));
+    let browser = browser_for(&current);
+
+    let posted = post_end_session(
+        &server,
+        &browser,
+        &[
+            ("id_token_hint", &hint),
+            ("client_id", CLIENT),
+            ("post_logout_redirect_uri", REGISTERED),
+            ("state", "abc"),
+        ],
+    )
+    .await;
+    assert_eq!(posted.status(), StatusCode::SEE_OTHER, "the POST asks");
+    confirm_path_of(&server, &posted);
+    assert!(still_signed_in(&server, &current).await);
+}
+
+/// Methods the logout routes do not accept get a local answer that is also `no-store` and `no-referrer`.
+async fn unsupported_methods_keep_the_logout_headers(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let browser = plain_client();
+    for path in [
+        "end_session",
+        "end_session/confirm/00000000-0000-0000-0000-000000000000",
+    ] {
+        let response = browser
+            .put(server.base.join(path).expect("path"))
+            .send()
+            .await
+            .expect("PUT the logout route");
+        assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED, "{path}");
+        assert_logout_headers(&response, path);
+    }
+}
+
 macro_rules! on_both_backends {
     ($($case:ident),+ $(,)?) => {
         mod sqlite {
@@ -989,4 +1307,12 @@ on_both_backends!(
     confirmation_refuses_a_different_session,
     revalidation_drops_a_redirect_removed_before_confirmation,
     valid_hint_ends_the_linked_bearer_and_refresh,
+    confirmation_without_the_cookie_never_redirects,
+    unsupported_methods_keep_the_logout_headers,
+    no_cookie_get_and_malformed_hint_stay_local,
+    blind_post_keeps_the_return_once_the_live_cookie_binds,
+    blind_post_mismatch_drops_the_return,
+    blind_post_expired_mismatch_is_a_local_error,
+    blind_post_expired_match_keeps_the_return,
+    post_with_the_cookie_still_asks_first,
 );

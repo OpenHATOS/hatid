@@ -61,11 +61,15 @@ pub fn router() -> Router<AppState> {
         .route("/userinfo", get(userinfo::userinfo))
         .route(
             "/end_session",
-            get(logout::get_end_session).post(logout::post_end_session),
+            get(logout::get_end_session)
+                .post(logout::post_end_session)
+                .fallback(logout::method_not_allowed),
         )
         .route(
             "/end_session/confirm/{id}",
-            get(logout::confirm_page).post(logout::confirm_submit),
+            get(logout::confirm_page)
+                .post(logout::confirm_submit)
+                .fallback(logout::method_not_allowed),
         )
 }
 

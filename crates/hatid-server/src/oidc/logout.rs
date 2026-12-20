@@ -1,25 +1,28 @@
 //! `GET` and `POST` `/end_session`: `OpenID` Connect RP-Initiated Logout 1.0, and the local confirmation page it may
 //! send the user to.
 //!
-//! A relying party's request ends the browser's session only when a signed ID token of this server names that
-//! very session: its subject, its `sid`, and its `auth_time` all match the live session the cookie holds, and its
-//! `aud` is the client the request names. An expired ID token counts only under that same binding. A token with no
-//! `sid` never binds, so a legacy token never ends a session silently.
+//! A `GET` ends the browser's session directly only when a signed ID token of this server names that very session:
+//! its subject, its `sid`, and its `auth_time` all match the live session the cookie holds, and its `aud` is the
+//! client the request names. An expired ID token counts only under that same binding. A token with no `sid` never
+//! binds, so a legacy token never ends a session silently.
 //!
-//! Every other well-formed request asks the user first, through a `303` to `/end_session/confirm/{id}`. A hint that
-//! does not bind lends nothing to that confirmation: no client, no redirect, no `state`. A `GET` with no live session
+//! Every other well-formed request asks the user first, through a `303` to `/end_session/confirm/{id}`. A `POST`
+//! always asks: it never ends a session on its own, and a cross-site `POST` cannot see the `SameSite=Lax` cookie.
+//! A `POST` with no cookie keeps its validated return and the hint's parsed binding claims in the pending record. The
+//! confirmation `GET`, which the browser sends with its cookie, then checks those claims against the live session. A
+//! matching hint keeps the return. A mismatched one discards it, and an expired mismatch is a local error. A hint that
+//! does not bind lends nothing to the confirmation: no client, no redirect, no `state`. A `GET` with no live session
 //! gets the local signed-out page, never a redirect. A post-logout redirect is built once, after the session change,
 //! from a fresh read of the client's registration. It goes to the exact registered URI, with `state` added once, and
 //! only when the registration still names that URI.
 //!
 //! The raw `id_token_hint` never leaves the request. It is not stored, echoed, placed in a redirect, a form, a log
-//! or an audit row. The pending confirmation holds only validated values, and it is taken exactly once. Every answer
-//! is `no-store`. Pages and redirects keep the default `no-referrer`, except the confirmation page, which sends
-//! `same-origin` so its form POST keeps the origin the confirmation check needs.
+//! or an audit row. The pending confirmation holds only validated values and parsed binding claims, and it is taken
+//! exactly once. Every answer is `no-store`. Pages and redirects keep the default `no-referrer`, except the
+//! confirmation page, which sends `same-origin` so its form POST keeps the origin the confirmation check needs.
 //!
-//! A `POST` is accepted from any origin, because a relying party's `POST` comes from its own site. A `POST` never
-//! ends a session on its own: a cross-site `POST` cannot see the `SameSite=Lax` cookie, so it asks the user first.
-//! The confirmation `POST` requires this server's own origin.
+//! A `POST` is accepted from any origin, because a relying party's `POST` comes from its own site. The confirmation
+//! `POST` requires this server's own origin.
 
 use askama::Template;
 use axum::body::{Body, to_bytes};
@@ -62,14 +65,17 @@ struct ConfirmPage {
     action: String,
 }
 
-/// What a confirmation carries between its two steps. It holds only validated values, never the hint. `session` is
+/// What a confirmation carries between its two steps. It holds only validated values, never the raw hint. `session` is
 /// the hash of the session the user confirms for. It is absent until the confirmation page binds it to the cookie.
+/// `binding` is set only by a cross-site POST, which cannot see the cookie: it holds the hint's parsed binding claims,
+/// and the confirmation GET checks them against the live session before it keeps the return.
 #[derive(Serialize, Deserialize)]
 struct Pending {
     client_id: Option<String>,
     redirect: Option<String>,
     state: Option<String>,
     session: Option<String>,
+    binding: Option<Hint>,
 }
 
 /// The fields of one request, each present at most once. Unknown fields, including `logout_hint` and `ui_locales`,
@@ -82,16 +88,22 @@ struct Params {
     state: Option<String>,
 }
 
-/// An ID token hint after its signature, issuer and claim shape check out. `expired` is whether `exp` has passed.
+/// An ID token hint after its signature, issuer and claim shape check out. Only its binding claims are kept.
+#[derive(Serialize, Deserialize)]
 struct Hint {
     subject: Uuid,
     client: String,
     sid: Option<Uuid>,
     auth_time: i64,
-    expired: bool,
+    expires: i64,
 }
 
 impl Hint {
+    /// Whether `exp` has passed.
+    fn expired(&self) -> bool {
+        self.expires <= now().unix_timestamp()
+    }
+
     /// Whether the hint names `user`'s session `current`: same subject, same `sid`, same sign-in time. A hint with
     /// no `sid` names no session, so it never binds.
     fn binds(&self, user: &SessionUser, current: Uuid) -> bool {
@@ -197,15 +209,19 @@ async fn request(state: &AppState, headers: &HeaderMap, bytes: &[u8], from_post:
             .is_some_and(|sid| hint.binds(user, sid)),
         _ => false,
     };
+    // A POST with no cookie cannot be bound here: a cross-site POST never carries the Lax cookie.
+    let blind_post = from_post && user.is_none() && hint.is_some();
     if let Some(hint) = &hint
         && !bound
-        && hint.expired
+        && hint.expired()
+        && !blind_post
     {
         // An expired hint counts only when it names the live session, so an old hint never ends one.
         return Err(invalid());
     }
 
-    if bound {
+    // Only a GET ends a session directly, and only when the hint binds the live cookie. A POST always asks.
+    if bound && !from_post {
         let user = user.expect("a bound hint has a session");
         return end_now(state, &user, target).await;
     }
@@ -214,9 +230,13 @@ async fn request(state: &AppState, headers: &HeaderMap, bytes: &[u8], from_post:
         return Ok(leave(state, None));
     }
 
-    // Asking. A hint that did not bind lends nothing: the confirmation carries no client, URI or state. Without a
-    // hint, the validated request may carry its return target.
-    let carried = if hint.is_some() { None } else { target };
+    // Asking. A hint that did not bind lends nothing: the confirmation carries no client, URI or state. A hint is
+    // carried for a cookie-less POST, where its binding is checked at the confirmation GET instead.
+    let keep_return = match &hint {
+        None => true,
+        Some(_) => bound || blind_post,
+    };
+    let carried = if keep_return { target } else { None };
     let pending = Pending {
         client_id: carried.as_ref().map(|t| t.client.clone()),
         redirect: carried.as_ref().map(|t| t.uri.clone()),
@@ -224,6 +244,7 @@ async fn request(state: &AppState, headers: &HeaderMap, bytes: &[u8], from_post:
         session: user
             .as_ref()
             .map(|user| user.session_hash.as_str().to_owned()),
+        binding: if blind_post { hint } else { None },
     };
     let id = put_ceremony(state, CEREMONY_KIND, &pending)
         .await
@@ -232,7 +253,7 @@ async fn request(state: &AppState, headers: &HeaderMap, bytes: &[u8], from_post:
 }
 
 async fn confirm_form(state: &AppState, headers: &HeaderMap, id: &str) -> Reply {
-    let Some(pending) = take_pending(state, id).await? else {
+    let Some(mut pending) = take_pending(state, id).await? else {
         return Err(gone());
     };
     let user = current_user(headers, state)
@@ -250,6 +271,19 @@ async fn confirm_form(state: &AppState, headers: &HeaderMap, id: &str) -> Reply 
             Err(changed())
         }
         Some(user) => {
+            // A cookie-less POST carried its hint here. The cookie is visible now, so the hint must name this live
+            // session before its return is kept. Otherwise the return goes, and an expired one is a local error.
+            if let Some(hint) = pending.binding.take() {
+                let current = current_session(state, &user).await?;
+                if !current.is_some_and(|sid| hint.binds(&user, sid)) {
+                    if hint.expired() {
+                        return Err(invalid());
+                    }
+                    pending.client_id = None;
+                    pending.redirect = None;
+                    pending.state = None;
+                }
+            }
             // Bind the page to this session with a fresh one-use record, so its POST can refuse any other session.
             let bound = Pending {
                 session: Some(user.session_hash.as_str().to_owned()),
@@ -288,11 +322,9 @@ async fn finish(state: &AppState, headers: &HeaderMap, id: &str) -> Reply {
     match user {
         Some(user) if user.session_hash.as_str() == bound => end_now(state, &user, target).await,
         Some(_) => Err(changed()),
-        // The user confirmed, and the session is already gone. The redirect is still checked now.
-        None => {
-            let location = final_location(state, target.as_ref()).await?;
-            Ok(leave(state, location.as_deref()))
-        }
+        // The browser that confirmed holds no session cookie. Nothing is ended here, and the carried URI and state
+        // are not followed from a token that names no live session: the answer is the local signed-out page.
+        None => Ok(leave(state, None)),
     }
 }
 
@@ -328,8 +360,19 @@ async fn end_now(state: &AppState, user: &SessionUser, target: Option<Target>) -
             SessionRevocation::Refused => return Err(changed()),
         }
     }
-    let location = final_location(state, target.as_ref()).await?;
+    // The session is already ended. If the registration cannot be read now, the browser gets the local signed-out
+    // page, with the cookie cleared, and no redirect.
+    let location = final_location(state, target.as_ref()).await.unwrap_or(None);
     Ok(leave(state, location.as_deref()))
+}
+
+/// The answer to a method the logout routes do not take. It is a local page, never cached.
+pub async fn method_not_allowed() -> Response {
+    no_store(message_page(
+        StatusCode::METHOD_NOT_ALLOWED,
+        "Method not allowed",
+        "This address does not accept that request.",
+    ))
 }
 
 /// The return a pending confirmation carries, when it has one.
@@ -486,7 +529,7 @@ fn read_hint(state: &AppState, token: &str) -> Result<Hint, Response> {
         client,
         sid,
         auth_time,
-        expired: expires <= now().unix_timestamp(),
+        expires,
     })
 }
 
