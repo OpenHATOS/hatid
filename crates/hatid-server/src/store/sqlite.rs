@@ -5,8 +5,8 @@ use std::str::FromStr;
 
 use async_trait::async_trait;
 use hatid::{GroupId, TenantId, UserId};
-use sqlx::Row;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions, SqliteRow};
+use sqlx::{Connection, Row};
 use time::format_description::well_known::Rfc3339;
 use time::macros::format_description;
 use time::{OffsetDateTime, UtcOffset};
@@ -56,9 +56,49 @@ impl SqliteStore {
     }
 
     async fn migrated(pool: SqlitePool) -> Result<Self, StoreError> {
-        sqlx::migrate!("migrations/sqlite").run(&pool).await?;
+        let migrator = migrator();
+        if !migrations_pending(&pool, &migrator).await {
+            return Ok(Self { pool });
+        }
+        // SQLite's migrator takes no lock, and each migration opens its own deferred transaction,
+        // so two first starts could both read "migration 2 pending" and both apply it. Taking the
+        // write lock with BEGIN IMMEDIATE before the migrator reads the applied list makes a racing
+        // start wait here and then see what the winner committed. The migrator's per-migration
+        // transactions nest inside this one as savepoints, so a failure or an interruption rolls
+        // the whole run back and the next start retries it.
+        let mut conn = pool.acquire().await?;
+        let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
+        migrator.run_direct(None, &mut *tx, false).await?;
+        tx.commit().await?;
         Ok(Self { pool })
     }
+}
+
+/// The SQLite migrations, compiled in.
+fn migrator() -> sqlx::migrate::Migrator {
+    sqlx::migrate!("migrations/sqlite")
+}
+
+/// Whether the file needs the locked path. It skips the lock only when every row in the migrations
+/// table is successful and matches a compiled-in migration by version and checksum, one row for
+/// each. A dirty row, an unknown version or a checksum change falls through to the migrator, which
+/// reports it as it did before. A missing table or a read error also takes the locked path.
+async fn migrations_pending(pool: &SqlitePool, migrator: &sqlx::migrate::Migrator) -> bool {
+    let Ok(rows) = sqlx::query_as::<_, (i64, Vec<u8>, bool)>(
+        "SELECT version, checksum, success FROM _sqlx_migrations",
+    )
+    .fetch_all(pool)
+    .await
+    else {
+        return true;
+    };
+    rows.len() != migrator.migrations.len()
+        || rows.iter().any(|(_, _, success)| !success)
+        || migrator.migrations.iter().any(|migration| {
+            !rows.iter().any(|(version, checksum, _)| {
+                *version == migration.version && checksum.as_slice() == migration.checksum.as_ref()
+            })
+        })
 }
 
 fn decode_err(err: impl std::error::Error + Send + Sync + 'static) -> sqlx::Error {
@@ -1270,5 +1310,349 @@ mod tests {
             "{plan}"
         );
         assert!(!plan.contains("SCAN webauthn_ceremonies"), "{plan}");
+    }
+
+    use std::time::Duration;
+
+    /// The `sqlite:` URL of the database file in `dir`, created by the first connect.
+    fn file_url(dir: &std::path::Path) -> String {
+        format!("sqlite://{}?mode=rwc", dir.join("hatid.db").display())
+    }
+
+    /// Runs the migrations up to `version` only, as an earlier release would have left the file.
+    async fn migrate_to(url: &str, version: i64) {
+        let pool = SqlitePoolOptions::new()
+            .connect(url)
+            .await
+            .expect("connect");
+        migrator()
+            .run_to(version, &pool)
+            .await
+            .expect("migrate to version");
+        pool.close().await;
+    }
+
+    /// Each applied migration version with its row count, in order. A duplicate row would show as 2.
+    async fn applied_rows(url: &str) -> Vec<(i64, i64)> {
+        let pool = SqlitePoolOptions::new()
+            .connect(url)
+            .await
+            .expect("connect");
+        let rows = sqlx::query_as::<_, (i64, i64)>(
+            "SELECT version, COUNT(*) FROM _sqlx_migrations WHERE success GROUP BY version ORDER BY version",
+        )
+        .fetch_all(&pool)
+        .await
+        .expect("read applied migrations");
+        pool.close().await;
+        rows
+    }
+
+    /// What a fully migrated database records: every compiled-in version, applied once.
+    fn all_applied() -> Vec<(i64, i64)> {
+        migrator()
+            .migrations
+            .iter()
+            .map(|m| (m.version, 1))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn open_waits_for_a_migration_already_in_progress() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let url = file_url(dir.path());
+        migrate_to(&url, 1).await;
+
+        // A first start that holds the migration lock and has not committed yet.
+        let holder_pool = SqlitePoolOptions::new()
+            .connect(&url)
+            .await
+            .expect("connect");
+        let mut holder = holder_pool.acquire().await.expect("acquire");
+        let mut tx = holder
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .expect("take the lock");
+        migrator()
+            .run_direct(None, &mut *tx, false)
+            .await
+            .expect("migrate under the lock");
+
+        let opener_url = url.clone();
+        let opener = tokio::spawn(async move { SqliteStore::open(&opener_url).await.map(|_| ()) });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !opener.is_finished(),
+            "a second first start must wait for the lock"
+        );
+
+        tx.commit().await.expect("commit");
+        drop(holder);
+        opener
+            .await
+            .expect("join")
+            .expect("open once the lock is released");
+        assert_eq!(applied_rows(&url).await, all_applied());
+    }
+
+    #[tokio::test]
+    async fn interrupted_migration_leaves_no_trace_and_retries() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let url = file_url(dir.path());
+        migrate_to(&url, 1).await;
+
+        // A first start that migrates under the lock and is then interrupted: its work is rolled back.
+        let holder_pool = SqlitePoolOptions::new()
+            .connect(&url)
+            .await
+            .expect("connect");
+        let mut holder = holder_pool.acquire().await.expect("acquire");
+        let mut tx = holder
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .expect("take the lock");
+        migrator()
+            .run_direct(None, &mut *tx, false)
+            .await
+            .expect("migrate under the lock");
+        tx.rollback().await.expect("roll back the interrupted run");
+        drop(holder);
+
+        SqliteStore::open(&url)
+            .await
+            .expect("retry after the interrupted run");
+        assert_eq!(applied_rows(&url).await, all_applied());
+    }
+
+    #[tokio::test]
+    async fn existing_database_upgrades_in_place() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let url = file_url(dir.path());
+        migrate_to(&url, 1).await;
+        let pool = SqlitePoolOptions::new()
+            .connect(&url)
+            .await
+            .expect("connect");
+        sqlx::query("INSERT INTO tenants (id, slug, issuer, created_at) VALUES ('t1', 'kept', 'https://issuer.example', '2026-01-01T00:00:00.000000000Z')")
+            .execute(&pool)
+            .await
+            .expect("seed a row at version 1");
+        pool.close().await;
+
+        SqliteStore::open(&url)
+            .await
+            .expect("upgrade the existing database");
+        assert_eq!(applied_rows(&url).await, all_applied());
+    }
+
+    /// Whether `column` exists on `table` in the database at `url`.
+    async fn has_column(url: &str, table: &str, column: &str) -> bool {
+        let pool = SqlitePoolOptions::new()
+            .connect(url)
+            .await
+            .expect("connect");
+        let found = sqlx::query("SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2")
+            .bind(table)
+            .bind(column)
+            .fetch_optional(&pool)
+            .await
+            .expect("read the table layout")
+            .is_some();
+        pool.close().await;
+        found
+    }
+
+    /// The tenant slugs in the database at `url`.
+    async fn tenant_slugs(url: &str) -> Vec<String> {
+        let pool = SqlitePoolOptions::new()
+            .connect(url)
+            .await
+            .expect("connect");
+        let rows: Vec<(String,)> = sqlx::query_as("SELECT slug FROM tenants ORDER BY slug")
+            .fetch_all(&pool)
+            .await
+            .expect("read tenants");
+        pool.close().await;
+        rows.into_iter().map(|(slug,)| slug).collect()
+    }
+
+    /// Seeds a tenant at version 1, the kind of row an existing deployment already holds.
+    async fn seed_tenant(url: &str, slug: &str) {
+        let pool = SqlitePoolOptions::new()
+            .connect(url)
+            .await
+            .expect("connect");
+        sqlx::query("INSERT INTO tenants (id, slug, issuer, created_at) VALUES (?1, ?2, 'https://issuer.example', '2026-01-01T00:00:00.000000000Z')")
+            .bind(format!("id-{slug}"))
+            .bind(slug)
+            .execute(&pool)
+            .await
+            .expect("seed a tenant");
+        pool.close().await;
+    }
+
+    /// Migration 3 fails while `webauthn_ceremonies` is absent. Migration 2 succeeds before it in
+    /// the same run. The failed run must roll migration 2 back, and a retry after repair must
+    /// apply both, keeping the seeded row.
+    #[tokio::test]
+    async fn failed_migration_rolls_back_and_retries_after_repair() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let url = file_url(dir.path());
+        migrate_to(&url, 1).await;
+        seed_tenant(&url, "kept").await;
+
+        let pool = SqlitePoolOptions::new()
+            .connect(&url)
+            .await
+            .expect("connect");
+        sqlx::query("ALTER TABLE webauthn_ceremonies RENAME TO webauthn_ceremonies_held")
+            .execute(&pool)
+            .await
+            .expect("hide the table migration 3 needs");
+        pool.close().await;
+
+        let result = SqliteStore::open(&url).await.map(|_| ());
+        assert!(
+            matches!(
+                result,
+                Err(StoreError::Migrate(
+                    sqlx::migrate::MigrateError::ExecuteMigration(_, 3)
+                ))
+            ),
+            "{result:?}"
+        );
+        assert_eq!(
+            applied_rows(&url).await,
+            vec![(1, 1)],
+            "migration 2 must be rolled back"
+        );
+        assert!(
+            !has_column(&url, "setup_tokens", "automatic").await,
+            "migration 2's column must be rolled back"
+        );
+
+        let pool = SqlitePoolOptions::new()
+            .connect(&url)
+            .await
+            .expect("connect");
+        sqlx::query("ALTER TABLE webauthn_ceremonies_held RENAME TO webauthn_ceremonies")
+            .execute(&pool)
+            .await
+            .expect("restore the table");
+        pool.close().await;
+
+        SqliteStore::open(&url).await.expect("retry after repair");
+        assert_eq!(applied_rows(&url).await, all_applied());
+        assert!(has_column(&url, "setup_tokens", "automatic").await);
+        assert_eq!(tenant_slugs(&url).await, vec!["kept"]);
+    }
+
+    /// Read-only opens keep the migrator's own errors. A dirty row is reported as before.
+    #[tokio::test]
+    async fn read_only_open_reports_a_dirty_row() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let url = file_url(dir.path());
+        migrate_to(&url, i64::MAX).await;
+        let pool = SqlitePoolOptions::new()
+            .connect(&url)
+            .await
+            .expect("connect");
+        sqlx::query("UPDATE _sqlx_migrations SET success = 0 WHERE version = 2")
+            .execute(&pool)
+            .await
+            .expect("mark migration 2 dirty");
+        pool.close().await;
+
+        let read_only = format!("sqlite://{}?mode=ro", dir.path().join("hatid.db").display());
+        let result = SqliteStore::open(&read_only).await.map(|_| ());
+        assert!(
+            matches!(
+                result,
+                Err(StoreError::Migrate(sqlx::migrate::MigrateError::Dirty(2)))
+            ),
+            "{result:?}"
+        );
+    }
+
+    /// Read-only opens of a database with a pending migration keep the migrator's own error, which
+    /// comes from the write the migration needs.
+    #[tokio::test]
+    async fn read_only_open_reports_a_pending_migration() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let url = file_url(dir.path());
+        migrate_to(&url, 1).await;
+        seed_tenant(&url, "kept").await;
+
+        let read_only = format!("sqlite://{}?mode=ro", dir.path().join("hatid.db").display());
+        let result = SqliteStore::open(&read_only).await.map(|_| ());
+        assert!(
+            matches!(
+                result,
+                Err(StoreError::Migrate(
+                    sqlx::migrate::MigrateError::ExecuteMigration(_, 2)
+                ))
+            ),
+            "{result:?}"
+        );
+        assert_eq!(applied_rows(&url).await, vec![(1, 1)]);
+    }
+
+    /// Every expected migration is applied and successful, but an extra row is dirty. The migrator
+    /// reports the dirty row, so the open must too, instead of skipping the check.
+    #[tokio::test]
+    async fn dirty_extra_row_is_reported_not_skipped() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let url = file_url(dir.path());
+        migrate_to(&url, i64::MAX).await;
+        let pool = SqlitePoolOptions::new()
+            .connect(&url)
+            .await
+            .expect("connect");
+        sqlx::query("INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) VALUES (99, 'interrupted', 0, x'00', -1)")
+            .execute(&pool)
+            .await
+            .expect("record a dirty row");
+        pool.close().await;
+
+        let result = SqliteStore::open(&url).await.map(|_| ());
+        assert!(
+            matches!(
+                result,
+                Err(StoreError::Migrate(sqlx::migrate::MigrateError::Dirty(99)))
+            ),
+            "{result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_only_open_of_a_migrated_database_still_works() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let url = file_url(dir.path());
+        migrate_to(&url, i64::MAX).await;
+
+        let read_only = format!("sqlite://{}?mode=ro", dir.path().join("hatid.db").display());
+        SqliteStore::open(&read_only)
+            .await
+            .expect("read-only open of a current database");
+    }
+
+    #[tokio::test]
+    async fn concurrent_first_starts_all_succeed_and_migrate_once() {
+        for _ in 0..20 {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let url = file_url(dir.path());
+            let opens: Vec<_> = (0..8)
+                .map(|_| {
+                    let url = url.clone();
+                    tokio::spawn(async move { SqliteStore::open(&url).await.map(|_| ()) })
+                })
+                .collect();
+            for open in opens {
+                open.await
+                    .expect("join")
+                    .expect("every concurrent first start succeeds");
+            }
+            assert_eq!(applied_rows(&url).await, all_applied());
+        }
     }
 }
