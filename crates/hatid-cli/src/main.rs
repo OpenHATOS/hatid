@@ -567,7 +567,7 @@ async fn run(cli: Cli) -> Result<(), Failure> {
     let ctx = Context::new(&cli)?;
     match cli.command {
         Command::Login { server } => commands::login::run(&ctx, &server).await,
-        Command::Logout => commands::logout::run(&ctx),
+        Command::Logout => commands::logout::run(&ctx).await,
         Command::Whoami => commands::whoami::run(&ctx).await,
         Command::User {
             command: UserCommand::List,

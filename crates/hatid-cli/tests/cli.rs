@@ -121,7 +121,7 @@ fn a_profile_that_recorded_the_file_store_logs_out_from_files() {
         .expect("run hatid");
 
     assert_eq!(output.status.code(), Some(0), "{}", stderr_text(&output));
-    assert_eq!(stdout_text(&output), "Signed out.\n");
+    assert_eq!(stdout_text(&output), SIGNED_OUT_UNCONFIRMED);
     assert!(
         sandbox
             .token_store()
@@ -160,10 +160,10 @@ fn a_profile_that_recorded_the_keyring_never_uses_file_tokens() {
         .output()
         .expect("run hatid");
     if logout.status.success() {
-        assert_eq!(
-            stdout_text(&logout),
-            "Signed out.\n",
-            "the keyring answered"
+        assert!(
+            stdout_text(&logout).starts_with("Signed out.\nRemote revocation: "),
+            "the keyring answered: {}",
+            stdout_text(&logout)
         );
     } else {
         assert_eq!(logout.status.code(), Some(1), "{}", stderr_text(&logout));
@@ -205,10 +205,10 @@ fn a_keyring_profile_with_the_file_override_only_signs_out_when_the_keyring_is_c
         .expect("run hatid");
 
     if output.status.success() {
-        assert_eq!(
-            stdout_text(&output),
-            "Signed out.\n",
-            "the keyring answered"
+        assert!(
+            stdout_text(&output).starts_with("Signed out.\nRemote revocation: "),
+            "the keyring answered: {}",
+            stdout_text(&output)
         );
     } else {
         assert_eq!(output.status.code(), Some(1), "{}", stderr_text(&output));
@@ -246,7 +246,7 @@ fn a_legacy_profile_logout_requires_the_keyring_as_well() {
         .expect("run hatid");
 
     if output.status.success() {
-        assert_eq!(stdout_text(&output), "Signed out.\n");
+        assert_eq!(stdout_text(&output), SIGNED_OUT_UNCONFIRMED);
         assert!(
             sandbox
                 .token_store()
@@ -386,7 +386,7 @@ fn logout_json_reports_the_profile_that_was_signed_out() {
     assert_eq!(output.status.code(), Some(0), "{}", stderr_text(&output));
     assert_eq!(
         stdout_json(&output),
-        serde_json::json!({"profile": "default", "signed_out": true})
+        serde_json::json!({"profile": "default", "signed_out": true, "remote_revocation": "unconfirmed"})
     );
 }
 
@@ -466,6 +466,10 @@ fn stderr_text(output: &Output) -> String {
 
 /// The text a command with no stored sign-in prints.
 const NOT_SIGNED_IN: &str = "Not signed in. Run: hatid login --server <url>\n";
+
+/// What a sign-out prints when the stored token is not one the server issued, or no server answers: the
+/// local sign-in is removed, and the revocation is not confirmed.
+const SIGNED_OUT_UNCONFIRMED: &str = "Signed out.\nRemote revocation: not confirmed. The server may still accept the refresh token; the local sign-in was removed.\n";
 
 /// A sign-in the server did not issue, for the cases that never reach it.
 fn synthetic_tokens(expires_at: OffsetDateTime) -> TokenSet {
@@ -592,7 +596,11 @@ fn logout_removes_the_tokens_and_is_idempotent() {
 
     let first = sandbox.command(&["logout"]).output().expect("run hatid");
     assert_eq!(first.status.code(), Some(0), "{}", stderr_text(&first));
-    assert_eq!(stdout_text(&first), "Signed out.\n");
+    // The synthetic token is not one the server issued, so nothing is sent and the revocation is not confirmed.
+    assert_eq!(
+        stdout_text(&first),
+        "Signed out.\nRemote revocation: not confirmed. The server may still accept the refresh token; the local sign-in was removed.\n"
+    );
     assert!(store.load("default").expect("read the store").is_none());
 
     let second = sandbox.command(&["logout"]).output().expect("run hatid");
@@ -1093,19 +1101,24 @@ async fn logout_beats_a_refresh_on(backend: Backend) {
             run(sandbox.command(&["logout"])),
         );
 
+        assert_no_secrets(&whoami, &tokens);
+        assert_no_secrets(&logout, &tokens);
         assert_eq!(
             logout.status.code(),
             Some(0),
             "round {round}: {}",
             stderr_text(&logout)
         );
+        // A whoami that already holds the access token refuses it with 401 once logout has ended the
+        // refresh family, which the server does on revocation. Any other failure is a bug.
+        let refused_after_revocation =
+            whoami.status.code() == Some(1) && stderr_text(&whoami).contains("admin API error 401");
         assert!(
-            matches!(whoami.status.code(), Some(0 | 2)),
-            "round {round}: whoami exits 0 or 2, not {:?}: {}",
+            matches!(whoami.status.code(), Some(0 | 2)) || refused_after_revocation,
+            "round {round}: whoami exits 0, 2 or is refused after revocation, not {:?}: {}",
             whoami.status.code(),
             stderr_text(&whoami)
         );
-        assert_no_secrets(&whoami, &tokens);
         assert!(
             store.load("default").expect("read the store").is_none(),
             "round {round}: a sign-in was left behind after logout"
@@ -1121,6 +1134,107 @@ async fn logout_beats_a_refresh() {
 #[tokio::test]
 async fn logout_beats_a_refresh_postgres() {
     logout_beats_a_refresh_on(Backend::Postgres).await;
+}
+
+/// The server refuses the refresh token presented to its token endpoint with `invalid_grant`.
+async fn refresh_token_is_refused(server: &TestServer, refresh: &str) -> bool {
+    let body = url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs([
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh),
+            ("client_id", "hatid-cli"),
+        ])
+        .finish();
+    let response = reqwest::Client::new()
+        .post(server.base.join("token").expect("the token endpoint URL"))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(body)
+        .send()
+        .await
+        .expect("the token request");
+    let status = response.status();
+    let body: Value = response.json().await.unwrap_or(Value::Null);
+    status.is_client_error() && body["error"] == "invalid_grant"
+}
+
+/// A logout revokes the stored refresh token at the live server before it removes the sign-in. The
+/// server then refuses that refresh token, and a second logout has nothing to revoke.
+async fn logout_revokes_the_refresh_token_on(backend: Backend) {
+    let Some(server) = start(backend).await else {
+        return;
+    };
+    let (browser, _passkey) = register_admin_with_passkey(&server, "alice").await;
+    let tokens = cli_login(&server, &browser).await;
+    let refresh = tokens
+        .refresh_token
+        .clone()
+        .expect("the sign-in has a refresh token");
+    let sandbox = Sandbox::new();
+    sandbox.write_config(server.base.as_str());
+    let store = sandbox.token_store();
+    store.save("default", &tokens).expect("store the sign-in");
+
+    let output = run(sandbox.command(&["--json", "logout"])).await;
+
+    assert_no_secrets(&output, &tokens);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_text(&output));
+    assert_eq!(
+        stdout_json(&output),
+        json!({"profile": "default", "signed_out": true, "remote_revocation": "confirmed"})
+    );
+    assert!(store.load("default").expect("read the store").is_none());
+    assert!(
+        refresh_token_is_refused(&server, &refresh).await,
+        "the server refuses the revoked refresh token"
+    );
+
+    let again = run(sandbox.command(&["--json", "logout"])).await;
+    assert_eq!(again.status.code(), Some(0), "{}", stderr_text(&again));
+    assert_eq!(stdout_json(&again)["remote_revocation"], "not_applicable");
+}
+
+/// An expired sign-in is revoked without a refresh: its refresh token is still ended at the server.
+async fn logout_revokes_an_expired_sign_in_on(backend: Backend) {
+    let Some(server) = start(backend).await else {
+        return;
+    };
+    let (browser, _passkey) = register_admin_with_passkey(&server, "alice").await;
+    let tokens = cli_login(&server, &browser).await;
+    let refresh = tokens
+        .refresh_token
+        .clone()
+        .expect("the sign-in has a refresh token");
+    let sandbox = Sandbox::new();
+    sandbox.write_config(server.base.as_str());
+    sandbox
+        .token_store()
+        .save("default", &expired(&tokens))
+        .expect("store an expired sign-in");
+
+    let output = run(sandbox.command(&["logout"])).await;
+
+    assert_no_secrets(&output, &tokens);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_text(&output));
+    assert_eq!(
+        stdout_text(&output),
+        "Signed out.\nRemote revocation: confirmed by the server.\n"
+    );
+    assert!(
+        refresh_token_is_refused(&server, &refresh).await,
+        "the expired sign-in's refresh token is ended at the server"
+    );
+}
+
+#[tokio::test]
+async fn logout_revokes_the_refresh_token() {
+    logout_revokes_the_refresh_token_on(Backend::Sqlite).await;
+    logout_revokes_an_expired_sign_in_on(Backend::Sqlite).await;
+}
+
+#[tokio::test]
+async fn logout_revokes_the_refresh_token_postgres() {
+    logout_revokes_the_refresh_token_on(Backend::Postgres).await;
+    logout_revokes_an_expired_sign_in_on(Backend::Postgres).await;
 }
 
 /// A stored sign-in issued by one server is never sent to another. The configuration points at a
