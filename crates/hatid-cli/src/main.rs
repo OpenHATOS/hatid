@@ -139,6 +139,9 @@ pub(crate) fn choose_store_kind(
 
 /// The store of `kind` for `hatid_dir`. The keyring is scoped to the directory's identity, so it
 /// never shares accounts with another configuration directory.
+///
+/// # Errors
+/// Returns a failure when the directory's identity cannot be resolved, or the keyring scope is refused.
 pub fn open_store(kind: StoreKind, hatid_dir: &Path) -> Result<Box<dyn TokenStore>, Failure> {
     match kind {
         StoreKind::Keyring => {

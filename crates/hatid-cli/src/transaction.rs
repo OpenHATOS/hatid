@@ -30,6 +30,7 @@
 //! The journal holds profile names, store kinds, and slot keys only. No token is ever written to it.
 
 use std::ffi::{OsStr, OsString};
+use std::fmt::Write as _;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -92,6 +93,10 @@ pub enum Op {
 pub type Hook<'a> = &'a dyn Fn(Op) -> Result<(), Failure>;
 
 /// The hook for production: nothing is injected.
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "a Hook must return a Result, and production never fails"
+)]
 pub fn no_faults(_op: Op) -> Result<(), Failure> {
     Ok(())
 }
@@ -144,11 +149,12 @@ fn entry_credential(profile: &str, entry: &Entry) -> Result<Option<Ref>, Failure
             store: StoreKind::File,
             key: profile.to_owned(),
         })),
-        (None, Some(StoreKind::Keyring), None) => Ok(None),
-        (Some(SLOT_LAYOUT), Some(_), None) => Ok(None),
+        (None, Some(StoreKind::Keyring), None) | (Some(SLOT_LAYOUT), Some(_), None) => Ok(None),
         (Some(SLOT_LAYOUT), Some(store), Some(slot)) => {
             let valid_slot = slot.len() == 32
-                && slot.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+                && slot
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
             if !valid_slot {
                 return Err(invalid());
             }
@@ -246,21 +252,109 @@ fn malformed(path: &Path) -> Failure {
     ))
 }
 
-/// Reads the journal. A missing file is an empty journal. A file that is not a valid journal is an
-/// error: its entries are not trusted, so nothing is removed on their account.
+/// Refuses a `hatid` directory that is not trusted to hold the sign-in state. On Unix the directory
+/// must belong to the current user and must not be writable by group or others, so no other user can
+/// plant a configuration or a journal in it. A directory that only its owner can write (0755 or
+/// stricter) is trusted, as before. A missing directory is trusted: the state lock creates it
+/// owner-only. Other platforms keep no such mode, so nothing is checked there.
 ///
 /// # Errors
-/// Returns a failure when the file cannot be read or does not validate.
-pub fn read_journal(path: &Path) -> Result<Vec<Ref>, Failure> {
-    let text = match fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(err) => {
+/// Returns a failure naming the directory when it is not trusted, or when its metadata cannot be read.
+pub fn ensure_trusted_dir(hatid_dir: &Path) -> Result<(), Failure> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = match fs::metadata(hatid_dir) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => {
+                return Err(Failure::Error(format!(
+                    "cannot read {}: {err}",
+                    hatid_dir.display()
+                )));
+            }
+        };
+        let mode = meta.mode() & 0o777;
+        if meta.uid() != rustix::process::geteuid().as_raw() || mode & 0o022 != 0 {
             return Err(Failure::Error(format!(
-                "cannot read {}: {err}",
-                path.display()
+                "the configuration directory {} is not trusted: it must belong to you and must not be writable by other users (owner {}, mode {mode:o}); no sign-in was used or changed; fix its owner and permissions, for example with: chmod go-w {}",
+                hatid_dir.display(),
+                meta.uid(),
+                hatid_dir.display()
             )));
         }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = hatid_dir;
+    }
+    Ok(())
+}
+
+fn untrusted_journal(path: &Path) -> Failure {
+    Failure::Error(format!(
+        "the switch journal {} is not trusted: it must be a regular file that only you can read and write, and not a link; nothing was removed; if no sign-in change is running, remove that file",
+        path.display()
+    ))
+}
+
+/// Reads the journal's text, or `None` when there is no journal. On Unix the file is opened without
+/// following links, and its type, owner and mode are taken from the open file, so the checks apply to
+/// the bytes that are read.
+#[cfg(unix)]
+fn read_journal_text(path: &Path) -> Result<Option<String>, Failure> {
+    use rustix::fs::{Mode, OFlags};
+    use std::io::Read;
+    use std::os::unix::fs::MetadataExt;
+
+    let read_error =
+        |err: io::Error| Failure::Error(format!("cannot read {}: {err}", path.display()));
+    // NONBLOCK: opening a named pipe for reading would otherwise wait for a writer. The type check on
+    // the open file rejects the pipe, and a regular file is unaffected by the flag.
+    let fd = match rustix::fs::open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        Err(rustix::io::Errno::LOOP) => return Err(untrusted_journal(path)),
+        Err(err) => return Err(read_error(err.into())),
+    };
+    let mut file = fs::File::from(fd);
+    let meta = file.metadata().map_err(read_error)?;
+    if !meta.is_file()
+        || meta.uid() != rustix::process::geteuid().as_raw()
+        || meta.mode() & 0o077 != 0
+    {
+        return Err(untrusted_journal(path));
+    }
+    let mut text = String::new();
+    file.read_to_string(&mut text).map_err(read_error)?;
+    Ok(Some(text))
+}
+
+#[cfg(not(unix))]
+fn read_journal_text(path: &Path) -> Result<Option<String>, Failure> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(Failure::Error(format!(
+            "cannot read {}: {err}",
+            path.display()
+        ))),
+    }
+}
+
+/// Reads the journal. A missing file is an empty journal. A file that is not a valid journal, or is
+/// not a private regular file of the current user, is an error: its entries are not trusted, so
+/// nothing is removed on their account.
+///
+/// # Errors
+/// Returns a failure when the file cannot be read, is not trusted, or does not validate.
+pub fn read_journal(path: &Path) -> Result<Vec<Ref>, Failure> {
+    let Some(text) = read_journal_text(path)? else {
+        return Ok(Vec::new());
     };
     let file: JournalFile = toml::from_str(&text).map_err(|_| malformed(path))?;
     if file.version != JOURNAL_VERSION || !file.refs.iter().all(is_valid_ref) {
@@ -283,9 +377,8 @@ fn write_journal(path: &Path, refs: &[Ref]) -> Result<(), Failure> {
             }
         }
         let dir = path.parent().unwrap_or_else(|| Path::new("."));
-        return profile::sync_dir(dir).map_err(|err| {
-            Failure::Error(format!("cannot sync {}: {err}", dir.display()))
-        });
+        return profile::sync_dir(dir)
+            .map_err(|err| Failure::Error(format!("cannot sync {}: {err}", dir.display())));
     }
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
@@ -311,6 +404,7 @@ fn write_journal(path: &Path, refs: &[Ref]) -> Result<(), Failure> {
 /// Returns a failure when the configuration or the journal cannot be read or rewritten. Nothing is
 /// removed when the configuration cannot be read.
 pub fn settle(hatid_dir: &Path, open: StoreOpener, hook: Hook<'_>) -> Result<Vec<Ref>, Failure> {
+    ensure_trusted_dir(hatid_dir)?;
     let path = journal_path(hatid_dir);
     let refs = read_journal(&path)?;
     if refs.is_empty() {
@@ -322,29 +416,25 @@ pub fn settle(hatid_dir: &Path, open: StoreOpener, hook: Hook<'_>) -> Result<Vec
     // names must still exist, so nothing is removed and no journal entry is dropped until the
     // configuration directory is synced. A failure here leaves the journal exactly as it was.
     hook(Op::ConfigSync)?;
-    profile::sync_dir(hatid_dir).map_err(|err| {
-        Failure::Error(format!("cannot sync {}: {err}", hatid_dir.display()))
-    })?;
+    profile::sync_dir(hatid_dir)
+        .map_err(|err| Failure::Error(format!("cannot sync {}: {err}", hatid_dir.display())))?;
 
     let mut pending: Vec<Ref> = Vec::new();
     for r in refs {
-        let in_force = match authoritative(&config, &r.profile) {
-            Ok(list) => list.contains(&r),
-            // An entry that does not validate is not trusted to say what is in force.
-            Err(_) => {
-                if !pending.contains(&r) {
-                    pending.push(r);
-                }
-                continue;
+        // An entry of this profile that does not validate is not trusted to say what is in force.
+        let Ok(in_force_list) = authoritative(&config, &r.profile) else {
+            if !pending.contains(&r) {
+                pending.push(r);
             }
+            continue;
         };
-        if in_force {
+        if in_force_list.contains(&r) {
             // In force: it is not removed, and its journal entry has done its job.
             continue;
         }
-        if case_collision(&config, &r.profile).is_some() {
-            // The name shares a file with its case-variant twin: nothing is removed on its account
-            // until the configuration is repaired.
+        if removal_is_shared(&config, &r) {
+            // Another entry may still use the file or the account this removal would touch: nothing
+            // is removed on its account until the configuration is repaired.
             if !pending.contains(&r) {
                 pending.push(r);
             }
@@ -365,6 +455,39 @@ pub fn settle(hatid_dir: &Path, open: StoreOpener, hook: Hook<'_>) -> Result<Vec
     hook(Op::JournalRewrite)?;
     write_journal(&path, &pending)?;
     Ok(pending)
+}
+
+/// Whether removing `r` could remove a credential that some entry of `config` may still use. On a
+/// case-insensitive volume, names that differ only by case are one file, so:
+///
+/// - a legacy plain key (`profile`, with no `@`) is shared with every legacy entry whose name differs
+///   only by case, whatever layout the profile itself has now (after a switch it has a slot);
+/// - any key is shared with a sign-in another entry names in the same store, if the two differ only
+///   by case.
+///
+/// Only the entries of a name that differs from `r.profile` by case can share its credentials, because
+/// every key begins with its profile's name. An entry that does not validate and has such a name may
+/// name any of those credentials, so it shares them; any other invalid entry names nothing of this
+/// profile's and does not hold the removal back.
+fn removal_is_shared(config: &Config, r: &Ref) -> bool {
+    let plain = !r.key.contains('@');
+    let legacy_twin = config.profiles.iter().any(|(name, entry)| {
+        plain
+            && name.as_str() != r.profile
+            && name.eq_ignore_ascii_case(&r.profile)
+            && entry.layout.is_none()
+    });
+    legacy_twin
+        || config
+            .profiles
+            .iter()
+            .any(|(name, entry)| match entry_credential(name, entry) {
+                Err(_) => name.eq_ignore_ascii_case(&r.profile),
+                Ok(Some(other)) => {
+                    other != *r && other.store == r.store && other.key.eq_ignore_ascii_case(&r.key)
+                }
+                Ok(None) => false,
+            })
 }
 
 fn dedupe(refs: &mut Vec<Ref>) {
@@ -404,6 +527,7 @@ pub fn apply(
     change: &Change,
     hook: Hook<'_>,
 ) -> Result<Option<String>, Failure> {
+    ensure_trusted_dir(hatid_dir)?;
     let config_file = profile::config_file(hatid_dir);
     let journal = journal_path(hatid_dir);
     let config = profile::load(&config_file)?;
@@ -462,12 +586,13 @@ pub fn apply(
     // The commit point. An error after the replacement may still have published the new entry, so
     // the configuration decides whether the change is committed.
     let published = hook(Op::ConfigPublish)
-        .and_then(|()| profile::write_entry(&config_file, profile_name, &entry).map_err(Failure::from))
+        .and_then(|()| {
+            profile::write_entry(&config_file, profile_name, &entry).map_err(Failure::from)
+        })
         .and_then(|()| hook(Op::ConfigPublished));
     if let Err(err) = published {
         let committed = profile::load(&config_file)
-            .map(|config| config.profiles.get(profile_name) == Some(&entry))
-            .unwrap_or(false);
+            .is_ok_and(|config| config.profiles.get(profile_name) == Some(&entry));
         if !committed {
             return Err(err);
         }
@@ -499,16 +624,20 @@ pub fn apply(
 /// # Errors
 /// Returns a failure when the path cannot be made absolute or its existing part cannot be resolved.
 pub fn dir_identity(hatid_dir: &Path) -> Result<String, Failure> {
-    let failure = |err: io::Error| {
-        Failure::Error(format!("cannot resolve {}: {err}", hatid_dir.display()))
-    };
+    let failure =
+        |err: io::Error| Failure::Error(format!("cannot resolve {}: {err}", hatid_dir.display()));
     let absolute = std::path::absolute(hatid_dir).map_err(failure)?;
     let canonical = canonicalize_allowing_missing(&absolute).map_err(failure)?;
     let mut hasher = Sha256::new();
     hasher.update(b"hatid-dir-identity-v1\0");
     hasher.update(canonical.as_os_str().as_encoded_bytes());
     let digest = hasher.finalize();
-    Ok(digest.iter().take(16).map(|byte| format!("{byte:02x}")).collect())
+    let mut hex = String::with_capacity(32);
+    for byte in digest.iter().take(16) {
+        // Writing to a String cannot fail.
+        let _ = write!(hex, "{byte:02x}");
+    }
+    Ok(hex)
 }
 
 /// Resolves the longest existing prefix of `path` through `fs::canonicalize`, then appends the
@@ -553,15 +682,20 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
 
-    use hatid::client::{FileStore, TokenSet, TokenStore};
+    use hatid::client::{ClientError, FileStore, TokenSet, TokenStore};
     use time::OffsetDateTime;
 
     use super::*;
+    use crate::lock::StateLock;
 
     const OLD_SLOT: &str = "00000000000000000000000000000001";
 
     /// The file store, and a directory standing in for the keyring. Keys are used as they are, so
     /// the fakes need no OS credential store.
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "matches the StoreOpener signature; the fake never fails"
+    )]
     fn open_fake(kind: StoreKind, dir: &Path) -> Result<Box<dyn TokenStore>, Failure> {
         Ok(match kind {
             StoreKind::Keyring => Box::new(FileStore::new(dir.join("fake-keyring"))),
@@ -606,11 +740,63 @@ mod tests {
         new_tokens: Option<TokenSet>,
     }
 
+    /// The change each starting state of [`build`] applies.
+    fn change_for(scenario: usize) -> Change {
+        match scenario {
+            0..=3 => Change::SignedIn {
+                server: server(),
+                store: if scenario == 0 || scenario == 3 {
+                    StoreKind::Keyring
+                } else {
+                    StoreKind::File
+                },
+                tokens: tokens("new"),
+            },
+            4 => Change::SignedOut {
+                server: server(),
+                store: Some(StoreKind::File),
+            },
+            _ => Change::SignedOut {
+                server: server(),
+                store: Some(StoreKind::Keyring),
+            },
+        }
+    }
+
+    /// Writes `text` as an owner-only file, the way this version writes its own files.
+    fn write_private(path: &Path, text: &str) {
+        use std::io::Write;
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options
+            .open(path)
+            .expect("create the file")
+            .write_all(text.as_bytes())
+            .expect("write the file");
+    }
+
+    #[cfg(unix)]
+    fn set_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("set the mode");
+    }
+
+    /// The journal text naming one legacy plain file credential of `default`.
+    const LEGACY_DEFAULT_JOURNAL: &str =
+        "version = 1\n[[refs]]\nprofile = \"default\"\nstore = \"file\"\nkey = \"default\"\n";
+
     /// 0 legacy file to keyring, 1 keyring slot to file, 2 file slot to file (same store),
     /// 3 keyring slot to keyring (same store), 4 file slot to signed out, 5 keyring slot to signed out.
     fn build(scenario: usize, root: &Path) -> Scenario {
         let hatid_dir = root.join("hatid");
         fs::create_dir_all(&hatid_dir).expect("create the directory");
+        #[cfg(unix)]
+        set_mode(&hatid_dir, 0o755);
         let (old_entry, old_ref) = match scenario {
             0 => (
                 Entry {
@@ -660,30 +846,10 @@ mod tests {
             .save(&old_ref.key, &old_tokens)
             .expect("store the old credential");
 
-        let (change, new_store, new_tokens) = match scenario {
-            0 | 1 | 2 | 3 => {
-                let store = match scenario {
-                    0 | 3 => StoreKind::Keyring,
-                    _ => StoreKind::File,
-                };
-                (
-                    Change::SignedIn {
-                        server: server(),
-                        store,
-                        tokens: tokens("new"),
-                    },
-                    Some(store),
-                    Some(tokens("new")),
-                )
-            }
-            _ => (
-                Change::SignedOut {
-                    server: server(),
-                    store: Some(old_ref.store),
-                },
-                None,
-                None,
-            ),
+        let change = change_for(scenario);
+        let (new_store, new_tokens) = match &change {
+            Change::SignedIn { store, tokens, .. } => (Some(*store), Some(tokens.clone())),
+            Change::SignedOut { .. } => (None, None),
         };
         Scenario {
             hatid_dir,
@@ -695,14 +861,15 @@ mod tests {
     }
 
     fn names_in(hatid_dir: &Path, folder: &str) -> Vec<String> {
-        let mut names: Vec<String> = fs::read_dir(hatid_dir.join(folder))
-            .map(|entries| {
+        let mut names: Vec<String> = fs::read_dir(hatid_dir.join(folder)).map_or_else(
+            |_| Vec::new(),
+            |entries| {
                 entries
                     .flatten()
                     .map(|entry| entry.file_name().to_string_lossy().into_owned())
                     .collect()
-            })
-            .unwrap_or_default();
+            },
+        );
         names.sort();
         names
     }
@@ -727,18 +894,32 @@ mod tests {
         match (&sc.change, is_committed) {
             (Change::SignedIn { .. }, true) => {
                 let cur = &auth[0];
-                assert_eq!(Some(cur.store), sc.new_store, "{label}: the new store is named");
                 assert_eq!(
-                    open_fake(cur.store, &sc.hatid_dir).expect("store").load(&cur.key).expect("read"),
+                    Some(cur.store),
+                    sc.new_store,
+                    "{label}: the new store is named"
+                );
+                assert_eq!(
+                    open_fake(cur.store, &sc.hatid_dir)
+                        .expect("store")
+                        .load(&cur.key)
+                        .expect("read"),
                     sc.new_tokens,
                     "{label}: the new sign-in is in force"
                 );
             }
             (Change::SignedIn { .. }, false) => {
                 let (old, old_tokens) = sc.old.clone().expect("an old sign-in");
-                assert_eq!(auth, vec![old.clone()], "{label}: the previous sign-in is in force");
                 assert_eq!(
-                    open_fake(old.store, &sc.hatid_dir).expect("store").load(&old.key).expect("read"),
+                    auth,
+                    vec![old.clone()],
+                    "{label}: the previous sign-in is in force"
+                );
+                assert_eq!(
+                    open_fake(old.store, &sc.hatid_dir)
+                        .expect("store")
+                        .load(&old.key)
+                        .expect("read"),
                     Some(old_tokens),
                     "{label}: the previous sign-in is intact"
                 );
@@ -748,7 +929,10 @@ mod tests {
                 let (old, old_tokens) = sc.old.clone().expect("an old sign-in");
                 assert_eq!(auth, vec![old.clone()], "{label}: still signed in");
                 assert_eq!(
-                    open_fake(old.store, &sc.hatid_dir).expect("store").load(&old.key).expect("read"),
+                    open_fake(old.store, &sc.hatid_dir)
+                        .expect("store")
+                        .load(&old.key)
+                        .expect("read"),
                     Some(old_tokens),
                     "{label}: the sign-in is intact"
                 );
@@ -760,7 +944,11 @@ mod tests {
         let journalled = read_journal(&journal_path(&sc.hatid_dir)).expect("the journal reads");
         let mut expected: Vec<String> = Vec::new();
         for r in auth.iter().chain(journalled.iter()) {
-            let folder = if r.store == StoreKind::File { "tokens" } else { "fake-keyring" };
+            let folder = if r.store == StoreKind::File {
+                "tokens"
+            } else {
+                "fake-keyring"
+            };
             let name = format!("{folder}/{}.json", r.key);
             if !expected.contains(&name) {
                 expected.push(name);
@@ -784,7 +972,10 @@ mod tests {
             }
         }
         if clean {
-            assert!(!journal_path(&sc.hatid_dir).exists(), "{label}: the journal is left behind");
+            assert!(
+                !journal_path(&sc.hatid_dir).exists(),
+                "{label}: the journal is left behind"
+            );
         }
     }
 
@@ -807,18 +998,32 @@ mod tests {
                 for restart in std::iter::once(None).chain(ops.iter().copied().map(Some)) {
                     let root = tempfile::tempdir().expect("a temporary directory");
                     let sc = build(scenario, root.path());
-                    let label = format!("scenario {scenario}, fail at {op:?}, restart fails at {restart:?}");
+                    let label = format!(
+                        "scenario {scenario}, fail at {op:?}, restart fails at {restart:?}"
+                    );
 
-                    let first = apply(&sc.hatid_dir, open_fake, "default", &sc.change, &fail_first(op));
-                    check(&sc, Some(first.is_ok()), &format!("{label}, after the change"), false);
+                    let first = apply(
+                        &sc.hatid_dir,
+                        open_fake,
+                        "default",
+                        &sc.change,
+                        &fail_first(op),
+                    );
+                    check(
+                        &sc,
+                        Some(first.is_ok()),
+                        &format!("{label}, after the change"),
+                        false,
+                    );
 
                     let restart_hook: Box<dyn Fn(Op) -> Result<(), Failure>> = match restart {
                         Some(target) => Box::new(fail_first(target)),
                         None => Box::new(no_faults),
                     };
                     let _ = settle(&sc.hatid_dir, open_fake, &*restart_hook);
-                    settle(&sc.hatid_dir, open_fake, &no_faults)
-                        .unwrap_or_else(|err| panic!("{label}: clean restart failed: {}", failure_text(&err)));
+                    settle(&sc.hatid_dir, open_fake, &no_faults).unwrap_or_else(|err| {
+                        panic!("{label}: clean restart failed: {}", failure_text(&err))
+                    });
                     check(&sc, None, &format!("{label}, after restart"), true);
 
                     let again = settle(&sc.hatid_dir, open_fake, &no_faults).expect("settle again");
@@ -842,19 +1047,42 @@ mod tests {
             tokens: tokens("first"),
         };
 
-        let first = apply(&hatid_dir, open_fake, "default", &change, &fail_first(Op::DestinationSave));
+        let first = apply(
+            &hatid_dir,
+            open_fake,
+            "default",
+            &change,
+            &fail_first(Op::DestinationSave),
+        );
 
-        assert!(first.is_err(), "the first login stopped before its commit point");
-        assert!(journal_path(&hatid_dir).exists(), "the journal names the credential it may create");
-        assert!(!hatid_dir.join("tokens").exists(), "the token directory was never created");
+        assert!(
+            first.is_err(),
+            "the first login stopped before its commit point"
+        );
+        assert!(
+            journal_path(&hatid_dir).exists(),
+            "the journal names the credential it may create"
+        );
+        assert!(
+            !hatid_dir.join("tokens").exists(),
+            "the token directory was never created"
+        );
 
         let pending = settle(&hatid_dir, open_fake, &no_faults).expect("the restart succeeds");
         assert!(pending.is_empty(), "nothing is left pending: {pending:?}");
         assert!(!journal_path(&hatid_dir).exists(), "the journal is cleared");
-        assert!(!hatid_dir.join("tokens").exists(), "a restart creates nothing");
-        assert!(authoritative(&profile::load(&profile::config_file(&hatid_dir)).expect("config"), "default")
-            .expect("valid")
-            .is_empty());
+        assert!(
+            !hatid_dir.join("tokens").exists(),
+            "a restart creates nothing"
+        );
+        assert_eq!(
+            authoritative(
+                &profile::load(&profile::config_file(&hatid_dir)).expect("config"),
+                "default"
+            )
+            .expect("valid"),
+            Vec::new()
+        );
     }
 
     /// A removal that fails before its journal entry is dropped keeps the entry, and the next
@@ -863,12 +1091,21 @@ mod tests {
     fn a_failed_removal_keeps_its_entry_until_a_later_command_removes_it() {
         let root = tempfile::tempdir().expect("a temporary directory");
         let sc = build(1, root.path());
-        let result = apply(&sc.hatid_dir, open_fake, "default", &sc.change, &fail_first(Op::Remove));
-        assert_eq!(result.expect("committed").is_some(), true, "a pending removal is reported");
+        let result = apply(
+            &sc.hatid_dir,
+            open_fake,
+            "default",
+            &sc.change,
+            &fail_first(Op::Remove),
+        );
+        assert!(
+            result.expect("committed").is_some(),
+            "a pending removal is reported"
+        );
         assert!(journal_path(&sc.hatid_dir).exists());
 
         let pending = settle(&sc.hatid_dir, open_fake, &no_faults).expect("settle");
-        assert!(pending.is_empty());
+        assert_eq!(pending, Vec::new());
         check(&sc, Some(true), "after the next command", true);
     }
 
@@ -880,12 +1117,18 @@ mod tests {
         let hatid_dir = root.path().join("hatid");
         fs::create_dir_all(&hatid_dir).expect("create the directory");
         let other = open_fake(StoreKind::Keyring, &hatid_dir).expect("store");
-        other.save("default", &tokens("someone-elses")).expect("store");
+        other
+            .save("default", &tokens("someone-elses"))
+            .expect("store");
         let text = "version = 1\n[[refs]]\nprofile = \"default\"\nstore = \"keyring\"\nkey = \"default\"\n";
-        fs::write(journal_path(&hatid_dir), text).expect("write the journal");
+        write_private(&journal_path(&hatid_dir), text);
 
         let err = settle(&hatid_dir, open_fake, &no_faults).expect_err("the journal is refused");
-        assert!(failure_text(&err).contains("malformed"), "{}", failure_text(&err));
+        assert!(
+            failure_text(&err).contains("malformed"),
+            "{}",
+            failure_text(&err)
+        );
         assert!(other.load("default").expect("read").is_some());
     }
 
@@ -896,11 +1139,14 @@ mod tests {
         fs::create_dir_all(&hatid_dir).expect("create the directory");
         let store = open_fake(StoreKind::File, &hatid_dir).expect("store");
         store.save("default", &tokens("kept")).expect("store");
-        fs::write(journal_path(&hatid_dir), "not = [valid").expect("write the journal");
+        write_private(&journal_path(&hatid_dir), "not = [valid");
 
         assert!(settle(&hatid_dir, open_fake, &no_faults).is_err());
         assert!(store.load("default").expect("read").is_some());
-        assert!(journal_path(&hatid_dir).exists(), "the malformed journal is kept");
+        assert!(
+            journal_path(&hatid_dir).exists(),
+            "the malformed journal is kept"
+        );
     }
 
     /// An entry that breaks the layout rules is refused for its profile alone. Its credentials are
@@ -917,41 +1163,83 @@ mod tests {
         fs::write(profile::config_file(&hatid_dir), &text).expect("write");
         let config = profile::load(&profile::config_file(&hatid_dir)).expect("config");
 
-        assert!(authoritative(&config, "default").is_err(), "unknown layout 3 is refused");
+        assert!(
+            authoritative(&config, "default").is_err(),
+            "unknown layout 3 is refused"
+        );
         assert_eq!(authoritative(&config, "other").expect("valid").len(), 1);
         let refused = apply(
             &hatid_dir,
             open_fake,
             "default",
-            &Change::SignedIn { server: server(), store: StoreKind::File, tokens: tokens("x") },
+            &Change::SignedIn {
+                server: server(),
+                store: StoreKind::File,
+                tokens: tokens("x"),
+            },
             &no_faults,
         );
         assert!(refused.is_err());
-        assert_eq!(fs::read_to_string(profile::config_file(&hatid_dir)).expect("read"), text, "nothing was written");
+        assert_eq!(
+            fs::read_to_string(profile::config_file(&hatid_dir)).expect("read"),
+            text,
+            "nothing was written"
+        );
     }
 
     #[test]
     fn layout_and_store_must_agree() {
         let bad = [
             // A slot without the layout is a legacy entry with a slot: refused.
-            Entry { server: server(), store: Some(StoreKind::File), layout: None, slot: Some(OLD_SLOT.into()) },
+            Entry {
+                server: server(),
+                store: Some(StoreKind::File),
+                layout: None,
+                slot: Some(OLD_SLOT.into()),
+            },
             // A layout without a store cannot say where its sign-in is.
-            Entry { server: server(), store: None, layout: Some(SLOT_LAYOUT), slot: Some(OLD_SLOT.into()) },
+            Entry {
+                server: server(),
+                store: None,
+                layout: Some(SLOT_LAYOUT),
+                slot: Some(OLD_SLOT.into()),
+            },
             // A slot that is not 32 lower-case hex digits.
-            Entry { server: server(), store: Some(StoreKind::File), layout: Some(SLOT_LAYOUT), slot: Some("../escape".into()) },
-            Entry { server: server(), store: Some(StoreKind::File), layout: Some(SLOT_LAYOUT), slot: Some("ABCDEF".into()) },
+            Entry {
+                server: server(),
+                store: Some(StoreKind::File),
+                layout: Some(SLOT_LAYOUT),
+                slot: Some("../escape".into()),
+            },
+            Entry {
+                server: server(),
+                store: Some(StoreKind::File),
+                layout: Some(SLOT_LAYOUT),
+                slot: Some("ABCDEF".into()),
+            },
         ];
         for entry in bad {
             let mut config = Config::default();
             config.profiles.insert("default".into(), entry.clone());
-            assert!(authoritative(&config, "default").is_err(), "{entry:?} must be refused");
+            assert!(
+                authoritative(&config, "default").is_err(),
+                "{entry:?} must be refused"
+            );
         }
         let mut config = Config::default();
         config.profiles.insert(
             "default".into(),
-            Entry { server: server(), store: Some(StoreKind::File), layout: Some(SLOT_LAYOUT), slot: None },
+            Entry {
+                server: server(),
+                store: Some(StoreKind::File),
+                layout: Some(SLOT_LAYOUT),
+                slot: None,
+            },
         );
-        assert!(authoritative(&config, "default").expect("valid").is_empty(), "signed out");
+        assert!(
+            authoritative(&config, "default").expect("valid").is_empty(),
+            "signed out"
+        );
     }
 
     #[test]
@@ -959,7 +1247,10 @@ mod tests {
         let slot = new_slot();
         assert_eq!(slot.len(), 32);
         let key = slot_key("default", &slot);
-        assert!(validate_profile(&key).is_err(), "a slot key is not a profile name");
+        assert!(
+            validate_profile(&key).is_err(),
+            "a slot key is not a profile name"
+        );
         assert!(validate_key(&key).is_ok());
         assert!(validate_key(&slot_key("default", "ABCDEF")).is_err());
         assert!(validate_profile("Work").is_err(), "upper case is refused");
@@ -977,8 +1268,17 @@ mod tests {
 
         let direct = dir_identity(&hatid).expect("identity");
         assert_eq!(direct.len(), 32);
-        for alias in [base.join(".").join("hatid"), base.join("x").join("..").join("hatid"), base.join("link")] {
-            assert_eq!(dir_identity(&alias).expect("identity"), direct, "{}", alias.display());
+        for alias in [
+            base.join(".").join("hatid"),
+            base.join("x").join("..").join("hatid"),
+            base.join("link"),
+        ] {
+            assert_eq!(
+                dir_identity(&alias).expect("identity"),
+                direct,
+                "{}",
+                alias.display()
+            );
         }
     }
 
@@ -994,7 +1294,10 @@ mod tests {
         let lower = base.join("hatid");
         fs::create_dir_all(&upper).expect("create");
         fs::create_dir_all(&lower).expect("create");
-        assert_ne!(dir_identity(&upper).expect("identity"), dir_identity(&lower).expect("identity"));
+        assert_ne!(
+            dir_identity(&upper).expect("identity"),
+            dir_identity(&lower).expect("identity")
+        );
 
         let a = base.join(OsStr::from_bytes(b"d\xff"));
         let b = base.join(OsStr::from_bytes(b"d\xfe"));
@@ -1013,7 +1316,10 @@ mod tests {
         let hatid = root.path().join("not-yet").join("hatid");
         let before = dir_identity(&hatid).expect("identity before creation");
         fs::create_dir_all(&hatid).expect("create");
-        assert_eq!(dir_identity(&hatid).expect("identity after creation"), before);
+        assert_eq!(
+            dir_identity(&hatid).expect("identity after creation"),
+            before
+        );
     }
 
     /// A dangling link in the configuration path is not a missing name: its identity would change
@@ -1025,5 +1331,571 @@ mod tests {
         let base = root.path();
         std::os::unix::fs::symlink(base.join("missing-target"), base.join("link")).expect("link");
         assert!(dir_identity(&base.join("link").join("hatid")).is_err());
+    }
+
+    /// The journal entry for a legacy plain file credential, as an earlier change would have written it.
+    /// A legacy twin of `Work` in the configuration is the case that makes its removal unsafe.
+    #[test]
+    fn a_legacy_plain_removal_is_kept_while_a_legacy_case_twin_exists_after_the_slot_is_published()
+    {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let hatid_dir = root.path().join("hatid");
+        fs::create_dir_all(&hatid_dir).expect("create the directory");
+        #[cfg(unix)]
+        set_mode(&hatid_dir, 0o755);
+        // `work` has moved to a slot. `Work` is a legacy keyring entry: it names nothing in force, but
+        // on a case-insensitive volume its file would be `work.json`.
+        let text = format!(
+            "[profiles.work]\nserver = \"http://localhost:8080\"\nstore = \"file\"\nlayout = 2\nslot = \"{OLD_SLOT}\"\n\
+             [profiles.Work]\nserver = \"http://localhost:8080\"\nstore = \"keyring\"\n"
+        );
+        write_private(&profile::config_file(&hatid_dir), &text);
+        let store = FileStore::new(hatid_dir.join("tokens"));
+        store
+            .save("work", &tokens("legacy-work"))
+            .expect("the legacy credential");
+        write_private(
+            &journal_path(&hatid_dir),
+            "version = 1\n[[refs]]\nprofile = \"work\"\nstore = \"file\"\nkey = \"work\"\n",
+        );
+
+        let pending = settle(&hatid_dir, open_fake, &no_faults).expect("settle");
+
+        assert_eq!(
+            pending,
+            vec![Ref {
+                profile: "work".into(),
+                store: StoreKind::File,
+                key: "work".into()
+            }],
+            "the removal waits for the configuration to stop naming a case twin"
+        );
+        assert!(
+            store.load("work").expect("read").is_some(),
+            "the file is not removed"
+        );
+    }
+
+    /// A journalled slot key is kept when another entry names the same key in another case: on a
+    /// case-insensitive volume they are one file.
+    #[test]
+    fn a_journalled_slot_key_is_kept_while_another_entry_names_it_in_another_case() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let hatid_dir = root.path().join("hatid");
+        fs::create_dir_all(hatid_dir.join("tokens")).expect("create the directory");
+        #[cfg(unix)]
+        set_mode(&hatid_dir, 0o755);
+        let text = format!(
+            "[profiles.Work]\nserver = \"http://localhost:8080\"\nstore = \"file\"\nlayout = 2\nslot = \"{OLD_SLOT}\"\n"
+        );
+        write_private(&profile::config_file(&hatid_dir), &text);
+        // `Work`'s sign-in, as its file name is spelt on disk. Only its presence matters here.
+        let twin = hatid_dir
+            .join("tokens")
+            .join(format!("Work@{OLD_SLOT}.json"));
+        fs::write(&twin, "stand-in").expect("the twin's file");
+        let journalled = format!(
+            "version = 1\n[[refs]]\nprofile = \"work\"\nstore = \"file\"\nkey = \"work@{OLD_SLOT}\"\n"
+        );
+        write_private(&journal_path(&hatid_dir), &journalled);
+
+        let pending = settle(&hatid_dir, open_fake, &no_faults).expect("settle");
+
+        assert_eq!(pending.len(), 1, "the entry stays pending: {pending:?}");
+        assert!(twin.exists(), "the twin's file is kept");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_journal_that_is_a_link_is_refused_and_nothing_it_names_is_removed() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let hatid_dir = root.path().join("hatid");
+        fs::create_dir_all(&hatid_dir).expect("create the directory");
+        set_mode(&hatid_dir, 0o755);
+        let store = open_fake(StoreKind::File, &hatid_dir).expect("store");
+        store.save("default", &tokens("kept")).expect("store");
+        let victim = root.path().join("victim.toml");
+        write_private(&victim, LEGACY_DEFAULT_JOURNAL);
+        std::os::unix::fs::symlink(&victim, journal_path(&hatid_dir)).expect("link the journal");
+
+        let err =
+            settle(&hatid_dir, open_fake, &no_faults).expect_err("a linked journal is refused");
+
+        assert!(
+            failure_text(&err).contains("is not trusted"),
+            "{}",
+            failure_text(&err)
+        );
+        assert!(
+            store.load("default").expect("read").is_some(),
+            "nothing was removed"
+        );
+        assert_eq!(
+            fs::read_to_string(&victim).expect("the target"),
+            LEGACY_DEFAULT_JOURNAL
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_journal_that_others_can_read_is_refused() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let hatid_dir = root.path().join("hatid");
+        fs::create_dir_all(&hatid_dir).expect("create the directory");
+        set_mode(&hatid_dir, 0o755);
+        let store = open_fake(StoreKind::File, &hatid_dir).expect("store");
+        store.save("default", &tokens("kept")).expect("store");
+        fs::write(journal_path(&hatid_dir), LEGACY_DEFAULT_JOURNAL).expect("write the journal");
+        set_mode(&journal_path(&hatid_dir), 0o644);
+
+        let err = settle(&hatid_dir, open_fake, &no_faults)
+            .expect_err("a journal others can read is refused");
+
+        assert!(
+            failure_text(&err).contains("is not trusted"),
+            "{}",
+            failure_text(&err)
+        );
+        assert!(
+            store.load("default").expect("read").is_some(),
+            "nothing was removed"
+        );
+    }
+
+    /// A directory that others can write is not trusted: nothing is removed from it and no sign-in is
+    /// written into it. A directory only its owner can write is trusted as before.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_others_can_write_is_not_trusted_to_settle_or_sign_in() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let hatid_dir = root.path().join("hatid");
+        fs::create_dir_all(&hatid_dir).expect("create the directory");
+        set_mode(&hatid_dir, 0o755);
+        let store = open_fake(StoreKind::File, &hatid_dir).expect("store");
+        store.save("default", &tokens("kept")).expect("store");
+        write_private(&journal_path(&hatid_dir), LEGACY_DEFAULT_JOURNAL);
+        set_mode(&hatid_dir, 0o775);
+
+        let err =
+            settle(&hatid_dir, open_fake, &no_faults).expect_err("the directory is not trusted");
+        assert!(
+            failure_text(&err).contains("is not trusted"),
+            "{}",
+            failure_text(&err)
+        );
+        assert!(
+            store.load("default").expect("read").is_some(),
+            "nothing was removed"
+        );
+
+        let change = Change::SignedIn {
+            server: server(),
+            store: StoreKind::File,
+            tokens: tokens("new"),
+        };
+        let err = apply(&hatid_dir, open_fake, "default", &change, &no_faults)
+            .expect_err("no sign-in is written");
+        assert!(
+            failure_text(&err).contains("is not trusted"),
+            "{}",
+            failure_text(&err)
+        );
+        assert_eq!(
+            names_in(&hatid_dir, "tokens"),
+            vec!["default.json".to_owned()],
+            "no credential was added"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_only_its_owner_can_write_is_trusted() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let hatid_dir = root.path().join("hatid");
+        fs::create_dir_all(&hatid_dir).expect("create the directory");
+        set_mode(&hatid_dir, 0o755);
+        let store = open_fake(StoreKind::File, &hatid_dir).expect("store");
+        store.save("default", &tokens("old")).expect("store");
+        write_private(&journal_path(&hatid_dir), LEGACY_DEFAULT_JOURNAL);
+
+        let pending =
+            settle(&hatid_dir, open_fake, &no_faults).expect("a 0755 directory is trusted");
+
+        assert_eq!(pending, Vec::new());
+        assert!(
+            store.load("default").expect("read").is_none(),
+            "the legacy credential is removed"
+        );
+    }
+
+    /// A store that keeps its tokens but refuses every save, as the owner-only check does on a file
+    /// system that cannot keep files owner-only.
+    struct RefusesSaves {
+        inner: FileStore,
+    }
+
+    impl TokenStore for RefusesSaves {
+        fn load(&self, profile: &str) -> Result<Option<TokenSet>, ClientError> {
+            self.inner.load(profile)
+        }
+
+        fn save(&self, profile: &str, _ts: &TokenSet) -> Result<(), ClientError> {
+            Err(ClientError::OwnerOnlyNotEnforced {
+                path: profile.to_owned(),
+            })
+        }
+
+        fn delete(&self, profile: &str) -> Result<(), ClientError> {
+            self.inner.delete(profile)
+        }
+    }
+
+    fn open_refusing_files(kind: StoreKind, dir: &Path) -> Result<Box<dyn TokenStore>, Failure> {
+        match kind {
+            StoreKind::Keyring => open_fake(kind, dir),
+            StoreKind::File => Ok(Box::new(RefusesSaves {
+                inner: FileStore::new(dir.join("tokens")),
+            })),
+        }
+    }
+
+    /// The destination refuses the new credential. The change stops before its commit point: the old
+    /// configuration and the old credential are kept, its file is not rewritten, and the next command
+    /// settles the journal.
+    #[cfg(unix)]
+    #[test]
+    fn a_destination_that_refuses_owner_only_files_keeps_the_previous_sign_in() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let sc = build(2, root.path());
+        let old_file = sc
+            .hatid_dir
+            .join("tokens")
+            .join(format!("{}.json", slot_key("default", OLD_SLOT)));
+        let before = fs::read(&old_file).expect("the old credential's file");
+
+        let err = apply(
+            &sc.hatid_dir,
+            open_refusing_files,
+            "default",
+            &change_for(2),
+            &no_faults,
+        )
+        .expect_err("the save is refused");
+
+        assert!(
+            failure_text(&err).contains("owner-only"),
+            "{}",
+            failure_text(&err)
+        );
+        check(&sc, Some(false), "after the refused save", false);
+        assert_eq!(
+            fs::read(&old_file).expect("still there"),
+            before,
+            "the old token is never rewritten"
+        );
+        let pending =
+            settle(&sc.hatid_dir, open_fake, &no_faults).expect("the next command settles");
+        assert_eq!(pending, Vec::new());
+        check(&sc, None, "after the next command", true);
+    }
+
+    /// Restores a directory's mode when dropped, so a failing test still lets its directory be removed.
+    #[cfg(unix)]
+    struct ModeGuard {
+        path: PathBuf,
+        mode: u32,
+    }
+
+    #[cfg(unix)]
+    impl Drop for ModeGuard {
+        fn drop(&mut self) {
+            set_mode(&self.path, self.mode);
+        }
+    }
+
+    /// A store whose save makes the `hatid` directory read-only, so the configuration cannot be
+    /// replaced: a real file-system failure, not an injected one.
+    #[cfg(unix)]
+    struct LocksDirAfterSave {
+        inner: FileStore,
+        dir: PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl TokenStore for LocksDirAfterSave {
+        fn load(&self, profile: &str) -> Result<Option<TokenSet>, ClientError> {
+            self.inner.load(profile)
+        }
+
+        fn save(&self, profile: &str, ts: &TokenSet) -> Result<(), ClientError> {
+            self.inner.save(profile, ts)?;
+            set_mode(&self.dir, 0o555);
+            Ok(())
+        }
+
+        fn delete(&self, profile: &str) -> Result<(), ClientError> {
+            self.inner.delete(profile)
+        }
+    }
+
+    #[cfg(unix)]
+    fn open_locking_after_save(
+        kind: StoreKind,
+        dir: &Path,
+    ) -> Result<Box<dyn TokenStore>, Failure> {
+        match kind {
+            StoreKind::Keyring => open_fake(kind, dir),
+            StoreKind::File => Ok(Box::new(LocksDirAfterSave {
+                inner: FileStore::new(dir.join("tokens")),
+                dir: dir.to_owned(),
+            })),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_real_configuration_write_failure_keeps_the_previous_sign_in_and_the_next_command_finishes()
+    {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let sc = build(2, root.path());
+        let _restore = ModeGuard {
+            path: sc.hatid_dir.clone(),
+            mode: 0o755,
+        };
+
+        let result = apply(
+            &sc.hatid_dir,
+            open_locking_after_save,
+            "default",
+            &change_for(2),
+            &no_faults,
+        );
+
+        assert!(result.is_err(), "the configuration cannot be replaced");
+        assert!(
+            fs::write(sc.hatid_dir.join("probe"), b"x").is_err(),
+            "the directory is read-only for this test; running as root would not fail"
+        );
+        check(&sc, Some(false), "after the failed publish", false);
+
+        set_mode(&sc.hatid_dir, 0o755);
+        settle(&sc.hatid_dir, open_fake, &no_faults)
+            .expect("the next command finishes the cleanup");
+        check(&sc, None, "after the next command", true);
+    }
+
+    /// The exit code of a child process that stopped at its cut point.
+    const ABRUPT_EXIT_CODE: i32 = 86;
+    /// The environment variable that turns [`abrupt_exit_child`] into the child process.
+    const ABRUPT_CHILD_ENV: &str = "HATID_ABRUPT_EXIT_CHILD";
+    /// Every point of a change where a failure is injected.
+    const ALL_OPS: [Op; 7] = [
+        Op::JournalWrite,
+        Op::DestinationSave,
+        Op::ConfigSync,
+        Op::ConfigPublish,
+        Op::ConfigPublished,
+        Op::Remove,
+        Op::JournalRewrite,
+    ];
+
+    /// Runs only as a child process of [`an_abrupt_exit_at_every_cut_point_is_recovered_by_the_next_command`]:
+    /// it runs the change under the real state lock, and the process exits, without unwinding, just
+    /// before the named step. Under a normal test run it does nothing.
+    #[test]
+    fn abrupt_exit_child() {
+        let Ok(spec) = std::env::var(ABRUPT_CHILD_ENV) else {
+            return;
+        };
+        let mut parts = spec.splitn(3, '|');
+        let scenario: usize = parts
+            .next()
+            .and_then(|text| text.parse().ok())
+            .expect("a scenario");
+        let dir = PathBuf::from(parts.next().expect("a directory"));
+        let step = parts.next().expect("a step");
+        let target = *ALL_OPS
+            .iter()
+            .find(|op| format!("{op:?}") == step)
+            .expect("a known step");
+        let _lock = StateLock::acquire(&dir).expect("the state lock");
+        let die_before = |op: Op| -> Result<(), Failure> {
+            if op == target {
+                std::process::exit(ABRUPT_EXIT_CODE);
+            }
+            Ok(())
+        };
+        let _ = apply(
+            &dir,
+            open_fake,
+            "default",
+            &change_for(scenario),
+            &die_before,
+        );
+    }
+
+    /// Adds an entry that breaks the layout rules, as a hand edit might leave it.
+    fn add_malformed_entry(hatid_dir: &Path, name: &str) {
+        let path = profile::config_file(hatid_dir);
+        let mut text = fs::read_to_string(&path).expect("read the configuration");
+        let _ = write!(
+            text,
+            "[profiles.{name}]\nserver = \"http://localhost:8080\"\nlayout = 3\n"
+        );
+        fs::write(&path, text).expect("write the configuration");
+    }
+
+    /// An entry of another profile that breaks the layout rules names no credential of this one, so it
+    /// does not hold back this profile's cleanup: the switch is committed and the old credential removed.
+    #[test]
+    fn an_unrelated_malformed_entry_does_not_block_cleanup() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let sc = build(2, root.path());
+        add_malformed_entry(&sc.hatid_dir, "broken");
+
+        let note = apply(
+            &sc.hatid_dir,
+            open_fake,
+            "default",
+            &change_for(2),
+            &no_faults,
+        )
+        .expect("the change is committed");
+
+        assert_eq!(note, None, "nothing is left pending");
+        check(&sc, None, "after the switch", true);
+    }
+
+    /// A malformed entry whose name differs from a legacy profile only by case may name that profile's
+    /// file, so the removal waits until the configuration is repaired.
+    #[test]
+    fn a_malformed_case_twin_still_holds_back_a_legacy_removal() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let hatid_dir = root.path().join("hatid");
+        fs::create_dir_all(&hatid_dir).expect("create the directory");
+        #[cfg(unix)]
+        set_mode(&hatid_dir, 0o755);
+        let text = format!(
+            "[profiles.work]\nserver = \"http://localhost:8080\"\nstore = \"file\"\nlayout = 2\nslot = \"{OLD_SLOT}\"\n\
+             [profiles.Work]\nserver = \"http://localhost:8080\"\nlayout = 3\n"
+        );
+        write_private(&profile::config_file(&hatid_dir), &text);
+        let store = FileStore::new(hatid_dir.join("tokens"));
+        store
+            .save("work", &tokens("legacy-work"))
+            .expect("the legacy credential");
+        write_private(
+            &journal_path(&hatid_dir),
+            "version = 1\n[[refs]]\nprofile = \"work\"\nstore = \"file\"\nkey = \"work\"\n",
+        );
+
+        let pending = settle(&hatid_dir, open_fake, &no_faults).expect("settle");
+
+        assert_eq!(pending.len(), 1, "the removal is held back: {pending:?}");
+        assert!(
+            store.load("work").expect("read").is_some(),
+            "the file is kept"
+        );
+    }
+
+    /// A journal that is a named pipe is refused without blocking: opening a FIFO for reading waits for
+    /// a writer that never comes, so the check must run on a non-blocking open.
+    #[cfg(unix)]
+    #[test]
+    fn a_journal_that_is_a_fifo_is_refused_without_blocking() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let hatid_dir = root.path().join("hatid");
+        fs::create_dir_all(&hatid_dir).expect("create the directory");
+        set_mode(&hatid_dir, 0o755);
+        rustix::fs::mkfifoat(
+            rustix::fs::CWD,
+            journal_path(&hatid_dir),
+            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+        )
+        .expect("make the FIFO");
+
+        let (sent, received) = std::sync::mpsc::channel();
+        let dir = hatid_dir.clone();
+        std::thread::spawn(move || {
+            let _ = sent.send(settle(&dir, open_fake, &no_faults).map(|_| ()));
+        });
+        let result = received
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("settle returns without a writer for the FIFO");
+
+        let err = result.expect_err("a FIFO is not a journal");
+        assert!(
+            failure_text(&err).contains("is not trusted"),
+            "{}",
+            failure_text(&err)
+        );
+    }
+
+    fn assert_journal_holds_no_tokens(hatid_dir: &Path) {
+        if let Ok(text) = fs::read_to_string(journal_path(hatid_dir)) {
+            for word in ["access_token", "refresh_token", "-refresh", "id_token"] {
+                assert!(
+                    !text.contains(word),
+                    "the journal holds a token field: {text}"
+                );
+            }
+        }
+    }
+
+    /// The process dies at each cut point of each starting state, in its own process, under the real
+    /// state lock. The disk then holds exactly one sign-in in force, with its credential, and the next
+    /// command (under the lock) leaves no stray credential and no journal secret behind.
+    #[test]
+    fn an_abrupt_exit_at_every_cut_point_is_recovered_by_the_next_command() {
+        let exe = std::env::current_exe().expect("the test binary");
+        for scenario in 0..6 {
+            for op in ALL_OPS {
+                if scenario >= 4 && op == Op::DestinationSave {
+                    continue; // A sign-out saves no credential, so this step is never reached.
+                }
+                let root = tempfile::tempdir().expect("a temporary directory");
+                let sc = build(scenario, root.path());
+                let label = format!("scenario {scenario}, exit before {op:?}");
+
+                let status = std::process::Command::new(&exe)
+                    .args([
+                        "--exact",
+                        "transaction::tests::abrupt_exit_child",
+                        "--test-threads=1",
+                        "--nocapture",
+                    ])
+                    .env(
+                        ABRUPT_CHILD_ENV,
+                        format!("{scenario}|{}|{op:?}", sc.hatid_dir.display()),
+                    )
+                    .status()
+                    .expect("run the child process");
+                assert_eq!(
+                    status.code(),
+                    Some(ABRUPT_EXIT_CODE),
+                    "{label}: the cut point was reached"
+                );
+
+                let committed = matches!(
+                    op,
+                    Op::ConfigPublished | Op::ConfigSync | Op::Remove | Op::JournalRewrite
+                );
+                check(
+                    &sc,
+                    Some(committed),
+                    &format!("{label}, after the exit"),
+                    false,
+                );
+                assert_journal_holds_no_tokens(&sc.hatid_dir);
+
+                {
+                    let _lock = StateLock::acquire(&sc.hatid_dir).expect("the state lock");
+                    settle(&sc.hatid_dir, open_fake, &no_faults).unwrap_or_else(|err| {
+                        panic!("{label}: the next command failed: {}", failure_text(&err))
+                    });
+                }
+                check(&sc, None, &format!("{label}, after the next command"), true);
+            }
+        }
     }
 }

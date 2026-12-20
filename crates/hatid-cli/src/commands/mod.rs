@@ -58,9 +58,13 @@ async fn current_sign_in(ctx: &Context) -> Result<(Url, TokenSet), Failure> {
 /// lock. The server URL must be usable, and the stored token must belong to the server, before
 /// anything else happens with it.
 ///
-/// The store is opened for the kind the configuration names. With `HATID_TOKEN_STORE=file` the file
-/// store is read at the same key, which keeps the documented override: it never reads the keyring.
+/// The store opened is the one the configuration names for the credential in force, and nothing else.
+/// Under `HATID_TOKEN_STORE=file` a file credential is read as it is. A keyring credential is refused
+/// before any store is opened: the override does not read the keyring, and a file token at the same
+/// key is not the same sign-in, so it is never used in its place. Moving the profile to files is a
+/// login with the override, which switches the configuration (see `transaction.rs`).
 pub fn load_sign_in_opt(ctx: &Context) -> Result<Option<SignIn>, Failure> {
+    transaction::ensure_trusted_dir(&ctx.hatid_dir)?;
     let config = profile::load(&ctx.config_file)?;
     transaction::ensure_no_case_collision(&config, &ctx.profile)?;
     let Some(entry) = config.profiles.get(&ctx.profile) else {
@@ -72,23 +76,21 @@ pub fn load_sign_in_opt(ctx: &Context) -> Result<Option<SignIn>, Failure> {
     else {
         return Ok(None);
     };
-    let read = if ctx.env_file {
-        Ref {
-            store: StoreKind::File,
-            ..cred
-        }
-    } else {
-        cred
-    };
-    let store = (ctx.open)(read.store, &ctx.hatid_dir)?;
-    let Some(tokens) = store.load(&read.key)? else {
+    if ctx.env_file && cred.store == StoreKind::Keyring {
+        return Err(Failure::Error(format!(
+            "profile {profile:?} keeps its sign-in in the OS credential store, and HATID_TOKEN_STORE=file does not read it; nothing was read. To use the keyring sign-in, unset HATID_TOKEN_STORE. To move this profile to files, sign in again with the override set: HATID_TOKEN_STORE=file hatid --profile {profile} login --server <url>",
+            profile = ctx.profile
+        )));
+    }
+    let store = (ctx.open)(cred.store, &ctx.hatid_dir)?;
+    let Some(tokens) = store.load(&cred.key)? else {
         return Ok(None);
     };
     binding::check_usable(&entry.server)?;
     binding::require_issued_by(&tokens.access_token, &entry.server)?;
     Ok(Some(SignIn {
         server: entry.server.clone(),
-        cred: read,
+        cred,
         tokens,
     }))
 }
@@ -181,6 +183,10 @@ mod tests {
     }
 
     /// Fake stores: the file store, and a directory standing in for the keyring.
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "matches the StoreOpener signature; the fake never fails"
+    )]
     fn fake_open(kind: StoreKind, dir: &Path) -> Result<Box<dyn TokenStore>, Failure> {
         Ok(match kind {
             StoreKind::Keyring => Box::new(FileStore::new(dir.join("fake-keyring"))),
@@ -241,10 +247,28 @@ mod tests {
     fn a_logout_during_a_failed_refresh_is_not_signed_in() {
         let root = tempfile::tempdir().expect("a temporary directory");
         let (ctx, hatid_dir) = fixture(root.path());
-        sign_in(&ctx, &server(), sign_in_tokens(token(SERVER.trim_end_matches('/'), "old"), "r", time::Duration::ZERO));
+        sign_in(
+            &ctx,
+            &server(),
+            sign_in_tokens(
+                token(SERVER.trim_end_matches('/'), "old"),
+                "r",
+                time::Duration::ZERO,
+            ),
+        );
         let snapshot = load_sign_in(&ctx).expect("the sign-in");
         // Logout runs while the refresh is in flight.
-        transaction::apply(&hatid_dir, fake_open, "default", &Change::SignedOut { server: server(), store: Some(StoreKind::File) }, &no_faults).expect("logout");
+        transaction::apply(
+            &hatid_dir,
+            fake_open,
+            "default",
+            &Change::SignedOut {
+                server: server(),
+                store: Some(StoreKind::File),
+            },
+            &no_faults,
+        )
+        .expect("logout");
 
         let result = store_refreshed_locked(&ctx, &snapshot, Err(refresh_failure()));
 
@@ -256,10 +280,32 @@ mod tests {
     fn a_logout_during_a_successful_refresh_discards_the_successor() {
         let root = tempfile::tempdir().expect("a temporary directory");
         let (ctx, hatid_dir) = fixture(root.path());
-        sign_in(&ctx, &server(), sign_in_tokens(token(SERVER.trim_end_matches('/'), "old"), "r", time::Duration::ZERO));
+        sign_in(
+            &ctx,
+            &server(),
+            sign_in_tokens(
+                token(SERVER.trim_end_matches('/'), "old"),
+                "r",
+                time::Duration::ZERO,
+            ),
+        );
         let snapshot = load_sign_in(&ctx).expect("the sign-in");
-        transaction::apply(&hatid_dir, fake_open, "default", &Change::SignedOut { server: server(), store: Some(StoreKind::File) }, &no_faults).expect("logout");
-        let renewed = sign_in_tokens(token(SERVER.trim_end_matches('/'), "new"), "r2", time::Duration::hours(1));
+        transaction::apply(
+            &hatid_dir,
+            fake_open,
+            "default",
+            &Change::SignedOut {
+                server: server(),
+                store: Some(StoreKind::File),
+            },
+            &no_faults,
+        )
+        .expect("logout");
+        let renewed = sign_in_tokens(
+            token(SERVER.trim_end_matches('/'), "new"),
+            "r2",
+            time::Duration::hours(1),
+        );
 
         let result = store_refreshed_locked(&ctx, &snapshot, Ok(renewed));
 
@@ -271,7 +317,15 @@ mod tests {
     fn a_failed_refresh_with_the_sign_in_still_stored_keeps_the_snapshot() {
         let root = tempfile::tempdir().expect("a temporary directory");
         let (ctx, _) = fixture(root.path());
-        sign_in(&ctx, &server(), sign_in_tokens(token(SERVER.trim_end_matches('/'), "old"), "r", time::Duration::ZERO));
+        sign_in(
+            &ctx,
+            &server(),
+            sign_in_tokens(
+                token(SERVER.trim_end_matches('/'), "old"),
+                "r",
+                time::Duration::ZERO,
+            ),
+        );
         let snapshot = load_sign_in(&ctx).expect("the sign-in");
 
         let result = store_refreshed_locked(&ctx, &snapshot, Err(refresh_failure()));
@@ -284,9 +338,21 @@ mod tests {
     fn a_successful_refresh_with_the_sign_in_still_stored_saves_the_successor() {
         let root = tempfile::tempdir().expect("a temporary directory");
         let (ctx, _) = fixture(root.path());
-        sign_in(&ctx, &server(), sign_in_tokens(token(SERVER.trim_end_matches('/'), "old"), "r", time::Duration::ZERO));
+        sign_in(
+            &ctx,
+            &server(),
+            sign_in_tokens(
+                token(SERVER.trim_end_matches('/'), "old"),
+                "r",
+                time::Duration::ZERO,
+            ),
+        );
         let snapshot = load_sign_in(&ctx).expect("the sign-in");
-        let renewed = sign_in_tokens(token(SERVER.trim_end_matches('/'), "new"), "r2", time::Duration::hours(1));
+        let renewed = sign_in_tokens(
+            token(SERVER.trim_end_matches('/'), "new"),
+            "r2",
+            time::Duration::hours(1),
+        );
 
         let result = store_refreshed_locked(&ctx, &snapshot, Ok(renewed.clone()));
 
@@ -514,11 +580,27 @@ mod tests {
     fn a_different_account_signed_in_during_the_refresh_is_not_used() {
         let root = tempfile::tempdir().expect("a temporary directory");
         let (ctx, _) = fixture(root.path());
-        sign_in(&ctx, &server(), sign_in_tokens(token(SERVER.trim_end_matches('/'), "old"), "r", time::Duration::ZERO));
+        sign_in(
+            &ctx,
+            &server(),
+            sign_in_tokens(
+                token(SERVER.trim_end_matches('/'), "old"),
+                "r",
+                time::Duration::ZERO,
+            ),
+        );
         let snapshot = load_sign_in(&ctx).expect("the sign-in");
-        let other = sign_in_tokens(token(SERVER.trim_end_matches('/'), "someone-else"), "o", time::Duration::hours(1));
+        let other = sign_in_tokens(
+            token(SERVER.trim_end_matches('/'), "someone-else"),
+            "o",
+            time::Duration::hours(1),
+        );
         sign_in(&ctx, &server(), other.clone());
-        let renewed = sign_in_tokens(token(SERVER.trim_end_matches('/'), "new"), "r2", time::Duration::hours(1));
+        let renewed = sign_in_tokens(
+            token(SERVER.trim_end_matches('/'), "new"),
+            "r2",
+            time::Duration::hours(1),
+        );
 
         let result = store_refreshed_locked(&ctx, &snapshot, Ok(renewed));
 
@@ -530,9 +612,21 @@ mod tests {
     fn a_successor_from_another_server_is_not_saved() {
         let root = tempfile::tempdir().expect("a temporary directory");
         let (ctx, _) = fixture(root.path());
-        sign_in(&ctx, &server(), sign_in_tokens(token(SERVER.trim_end_matches('/'), "old"), "r", time::Duration::ZERO));
+        sign_in(
+            &ctx,
+            &server(),
+            sign_in_tokens(
+                token(SERVER.trim_end_matches('/'), "old"),
+                "r",
+                time::Duration::ZERO,
+            ),
+        );
         let snapshot = load_sign_in(&ctx).expect("the sign-in");
-        let foreign = sign_in_tokens(token("https://other.example", "new"), "r2", time::Duration::hours(1));
+        let foreign = sign_in_tokens(
+            token("https://other.example", "new"),
+            "r2",
+            time::Duration::hours(1),
+        );
 
         let result = store_refreshed_locked(&ctx, &snapshot, Ok(foreign));
 
@@ -546,12 +640,107 @@ mod tests {
     fn a_stored_token_from_another_issuer_is_refused_before_any_request() {
         let root = tempfile::tempdir().expect("a temporary directory");
         let (ctx, _) = fixture(root.path());
-        let foreign = sign_in_tokens(token("https://other.example", "x"), "r", time::Duration::hours(1));
+        let foreign = sign_in_tokens(
+            token("https://other.example", "x"),
+            "r",
+            time::Duration::hours(1),
+        );
         sign_in(&ctx, &server(), foreign);
 
         let result = runtime().block_on(current_sign_in(&ctx));
 
-        let Err(Failure::Error(text)) = result else { panic!("a mismatched issuer is refused") };
+        let Err(Failure::Error(text)) = result else {
+            panic!("a mismatched issuer is refused")
+        };
         assert_eq!(text, binding::MISMATCH);
+    }
+
+    /// The keyring must never be opened for an override read. Its opener fails the test if called.
+    fn open_keyring_must_not_be_called(
+        kind: StoreKind,
+        dir: &Path,
+    ) -> Result<Box<dyn TokenStore>, Failure> {
+        match kind {
+            StoreKind::Keyring => panic!("the keyring was opened for an override read"),
+            StoreKind::File => fake_open(kind, dir),
+        }
+    }
+
+    /// Writes a configuration whose `default` names `store` with `slot`.
+    fn write_slot_entry(hatid_dir: &Path, store: &str, slot: &str) {
+        std::fs::create_dir_all(hatid_dir).expect("create the directory");
+        std::fs::write(
+            profile::config_file(hatid_dir),
+            format!(
+                "[profiles.default]\nserver = \"{SERVER}\"\nstore = \"{store}\"\nlayout = 2\nslot = \"{slot}\"\n"
+            ),
+        )
+        .expect("write the configuration");
+    }
+
+    const SLOT: &str = "0123456789abcdef0123456789abcdef";
+
+    /// A profile that records the keyring is not read from files under `HATID_TOKEN_STORE=file`, even
+    /// when a file token of the same server sits at its slot key. The keyring is not opened either.
+    #[test]
+    fn a_keyring_sign_in_is_not_read_from_files_under_the_override() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let (base, hatid_dir) = fixture(root.path());
+        let ctx = Context {
+            env_file: true,
+            open: open_keyring_must_not_be_called,
+            ..base
+        };
+        write_slot_entry(&hatid_dir, "keyring", SLOT);
+        let decoy = sign_in_tokens(
+            token(SERVER.trim_end_matches('/'), "decoy"),
+            "r",
+            time::Duration::hours(1),
+        );
+        FileStore::new(hatid_dir.join("tokens"))
+            .save(&format!("default@{SLOT}"), &decoy)
+            .expect("the decoy file");
+
+        let result = load_sign_in_opt(&ctx);
+
+        let Err(Failure::Error(text)) = result else {
+            panic!("the override refuses the keyring sign-in")
+        };
+        assert!(text.contains("HATID_TOKEN_STORE=file"), "{text}");
+        assert!(
+            text.contains("hatid --profile default login --server"),
+            "the login-switch guidance: {text}"
+        );
+        assert_eq!(
+            FileStore::new(hatid_dir.join("tokens"))
+                .load(&format!("default@{SLOT}"))
+                .expect("read"),
+            Some(decoy),
+            "the decoy file is untouched"
+        );
+    }
+
+    /// A profile that records files keeps reading its file sign-in under the override.
+    #[test]
+    fn a_file_sign_in_is_still_read_under_the_override() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let (base, hatid_dir) = fixture(root.path());
+        let ctx = Context {
+            env_file: true,
+            ..base
+        };
+        write_slot_entry(&hatid_dir, "file", SLOT);
+        let stored = sign_in_tokens(
+            token(SERVER.trim_end_matches('/'), "file"),
+            "r",
+            time::Duration::hours(1),
+        );
+        FileStore::new(hatid_dir.join("tokens"))
+            .save(&format!("default@{SLOT}"), &stored)
+            .expect("the file sign-in");
+
+        let sign_in = load_sign_in_opt(&ctx).expect("read").expect("signed in");
+
+        assert_eq!(sign_in.tokens, stored);
     }
 }

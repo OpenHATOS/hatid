@@ -29,6 +29,11 @@ toml.workspace = true
 url.workspace = true
 uuid.workspace = true
 
+# The effective user and no-follow opens, to trust only the user's own state directory and journal.
+# Already in the lock file through `hatid`, so this adds no new crate.
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs", "process"] }
+
 [dev-dependencies]
 assert_cmd.workspace = true
 # Runs the sign-in and the admin API in process, as the other crates' integration tests do.

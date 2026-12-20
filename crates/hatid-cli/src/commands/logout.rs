@@ -66,9 +66,10 @@ pub fn run(ctx: &Context) -> Result<(), Failure> {
 
 #[cfg(test)]
 mod tests {
+    use std::fmt::Write as _;
     use std::path::Path;
 
-    use hatid::client::{ClientError, FileStore, TokenSet, TokenStore};
+    use hatid::client::{FileStore, TokenSet, TokenStore};
     use time::OffsetDateTime;
     use url::Url;
 
@@ -87,6 +88,10 @@ mod tests {
         }
     }
 
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "matches the StoreOpener signature; the fake never fails"
+    )]
     fn open_fake(kind: StoreKind, dir: &Path) -> Result<Box<dyn TokenStore>, Failure> {
         Ok(match kind {
             StoreKind::Keyring => Box::new(FileStore::new(dir.join("fake-keyring"))),
@@ -95,7 +100,10 @@ mod tests {
     }
 
     /// Opens the file store, and a keyring that is not available: every keyring operation fails.
-    fn open_unavailable_keyring(kind: StoreKind, dir: &Path) -> Result<Box<dyn TokenStore>, Failure> {
+    fn open_unavailable_keyring(
+        kind: StoreKind,
+        dir: &Path,
+    ) -> Result<Box<dyn TokenStore>, Failure> {
         match kind {
             StoreKind::Keyring => Err(Failure::Error("the keyring is unavailable".to_owned())),
             StoreKind::File => Ok(Box::new(FileStore::new(dir.join("tokens")))),
@@ -130,9 +138,38 @@ mod tests {
         .expect("sign in");
     }
 
+    /// A hand-edited entry of another profile that breaks the layout rules.
+    fn add_malformed_entry(hatid_dir: &Path, name: &str) {
+        let path = profile::config_file(hatid_dir);
+        let mut text = std::fs::read_to_string(&path).expect("read the configuration");
+        let _ = write!(
+            text,
+            "[profiles.{name}]\nserver = \"http://localhost:8080\"\nlayout = 3\n"
+        );
+        std::fs::write(&path, text).expect("write the configuration");
+    }
+
+    /// An unrelated malformed entry does not stop this profile from signing out.
+    #[test]
+    fn logout_works_beside_an_unrelated_malformed_entry() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let hatid_dir = root.path().join("hatid");
+        sign_in(&hatid_dir, StoreKind::File, "a");
+        add_malformed_entry(&hatid_dir, "broken");
+
+        run(&ctx(&hatid_dir, open_fake, false)).expect("logout still works");
+
+        assert!(in_force(&hatid_dir).is_none());
+        assert_eq!(names(&hatid_dir, "tokens"), 0, "the credential is removed");
+        assert!(!transaction::journal_path(&hatid_dir).exists());
+    }
+
     fn in_force(hatid_dir: &Path) -> Option<String> {
         let config = profile::load(&profile::config_file(hatid_dir)).expect("config");
-        let cred = authoritative(&config, "default").expect("valid").into_iter().next()?;
+        let cred = authoritative(&config, "default")
+            .expect("valid")
+            .into_iter()
+            .next()?;
         open_fake(cred.store, hatid_dir)
             .expect("store")
             .load(&cred.key)
@@ -141,7 +178,7 @@ mod tests {
     }
 
     fn names(dir: &Path, folder: &str) -> usize {
-        std::fs::read_dir(dir.join(folder)).map(|entries| entries.count()).unwrap_or(0)
+        std::fs::read_dir(dir.join(folder)).map_or(0, Iterator::count)
     }
 
     #[test]
@@ -189,14 +226,23 @@ mod tests {
 
         run(&ctx(&hatid_dir, open_fake, true)).expect("logout");
 
-        assert_eq!(FileStore::new(hatid_dir.join("tokens")).load("default").expect("read"), None);
+        assert_eq!(
+            FileStore::new(hatid_dir.join("tokens"))
+                .load("default")
+                .expect("read"),
+            None
+        );
         // The signed-out entry is valid for the layout rules, and names the file store it came from.
-        let config = profile::load(&profile::config_file(&hatid_dir)).expect("the entry still loads");
+        let config =
+            profile::load(&profile::config_file(&hatid_dir)).expect("the entry still loads");
         let entry = config.profiles.get("default").expect("the entry is kept");
         assert_eq!(entry.layout, Some(profile::SLOT_LAYOUT));
         assert_eq!(entry.store, Some(StoreKind::File));
         assert_eq!(entry.slot, None);
-        assert!(authoritative(&config, "default").expect("valid after logout").is_empty());
+        assert_eq!(
+            authoritative(&config, "default").expect("valid after logout"),
+            Vec::new()
+        );
         // And signing in again works from that state.
         transaction::apply(
             &hatid_dir,
@@ -221,25 +267,25 @@ mod tests {
         sign_in(&hatid_dir, StoreKind::Keyring, "a");
 
         let result = run(&ctx(&hatid_dir, open_unavailable_keyring, false));
-        let Err(Failure::Error(text)) = result else { panic!("logout must not succeed") };
+        let Err(Failure::Error(text)) = result else {
+            panic!("logout must not succeed")
+        };
         assert!(text.starts_with("could not sign out"), "{text}");
         assert!(text.contains("keyring"), "{text}");
-        assert!(in_force(&hatid_dir).is_none(), "the configuration no longer names it");
-        assert!(transaction::journal_path(&hatid_dir).exists(), "the removal is still journalled");
+        assert!(
+            in_force(&hatid_dir).is_none(),
+            "the configuration no longer names it"
+        );
+        assert!(
+            transaction::journal_path(&hatid_dir).exists(),
+            "the removal is still journalled"
+        );
 
         // A later command with a working keyring settles it.
-        let settled = transaction::settle(&hatid_dir, open_fake, &transaction::no_faults).expect("settle");
-        assert!(settled.is_empty());
+        let settled =
+            transaction::settle(&hatid_dir, open_fake, &transaction::no_faults).expect("settle");
+        assert_eq!(settled, Vec::new());
         assert!(!transaction::journal_path(&hatid_dir).exists());
         assert_eq!(names(&hatid_dir, "fake-keyring"), 0);
-    }
-
-    #[test]
-    fn logout_json_reports_the_profile() {
-        let root = tempfile::tempdir().expect("a temporary directory");
-        let hatid_dir = root.path().join("hatid");
-        sign_in(&hatid_dir, StoreKind::File, "a");
-        run(&ctx(&hatid_dir, open_fake, true)).expect("logout");
-        let _ = ClientError::NoRefreshToken;
     }
 }

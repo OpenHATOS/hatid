@@ -1620,4 +1620,46 @@ mod tests {
         assert_eq!(meta.permissions().mode() & 0o777, 0o700);
         assert_eq!(meta.uid(), rustix::process::geteuid().as_raw());
     }
+
+    /// Scoped accounts are `<scope>:<key>`: the scope is the part before the first `:`, so two scopes
+    /// never share an account, and a key that breaks the key rules is refused before any keyring call.
+    #[test]
+    fn scoped_keyring_accounts_are_prefixed_and_their_scopes_are_validated() {
+        let store = ScopedKeyringStore::new("0123abcd").expect("a valid scope");
+        assert_eq!(
+            store.account("default").expect("account"),
+            "0123abcd:default"
+        );
+        let slot = "0123456789abcdef0123456789abcdef";
+        assert_eq!(
+            store.account(&format!("default@{slot}")).expect("account"),
+            format!("0123abcd:default@{slot}")
+        );
+        assert!(
+            store.account("../escape").is_err(),
+            "an invalid key is refused"
+        );
+        assert!(
+            store.account("Work").is_err(),
+            "an upper-case profile is refused"
+        );
+
+        let longest = "a".repeat(64);
+        assert!(
+            ScopedKeyringStore::new(longest).is_ok(),
+            "64 characters is the limit"
+        );
+        for bad in [
+            String::new(),
+            "a:b".to_owned(),
+            "a b".to_owned(),
+            "a/b".to_owned(),
+            "a".repeat(65),
+        ] {
+            assert!(
+                ScopedKeyringStore::new(bad.clone()).is_err(),
+                "scope {bad:?} is refused"
+            );
+        }
+    }
 }

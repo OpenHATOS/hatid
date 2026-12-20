@@ -115,7 +115,10 @@ pub fn commit_sign_in(
 
 /// [`commit_sign_in`] with a hook that can inject failures at each step of the change. Tests use it
 /// to stop the change at any point.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each argument is a separate input of the change; a struct would only rename them"
+)]
 pub fn commit_sign_in_with(
     open: StoreOpener,
     hatid_dir: &std::path::Path,
@@ -186,6 +189,10 @@ mod tests {
     }
 
     /// The file store, and a directory standing in for the keyring. Keys are used as they are.
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "matches the StoreOpener signature; the fake never fails"
+    )]
     fn open_fake(kind: StoreKind, dir: &Path) -> Result<Box<dyn TokenStore>, Failure> {
         Ok(match kind {
             StoreKind::Keyring => Box::new(FileStore::new(dir.join("fake-keyring"))),
@@ -207,7 +214,12 @@ mod tests {
         (root, hatid_dir)
     }
 
-    fn login(hatid_dir: &Path, access: &str, env_file: bool, probe: fn() -> bool) -> Result<Option<String>, Failure> {
+    fn login(
+        hatid_dir: &Path,
+        access: &str,
+        env_file: bool,
+        probe: fn() -> bool,
+    ) -> Result<Option<String>, Failure> {
         commit_sign_in(
             open_fake,
             hatid_dir,
@@ -222,7 +234,10 @@ mod tests {
     /// The access token of the sign-in in force, read through the configuration.
     fn in_force(hatid_dir: &Path) -> Option<String> {
         let config = profile::load(&profile::config_file(hatid_dir)).expect("config");
-        let cred = authoritative(&config, "default").expect("valid").into_iter().next()?;
+        let cred = authoritative(&config, "default")
+            .expect("valid")
+            .into_iter()
+            .next()?;
         open_fake(cred.store, hatid_dir)
             .expect("store")
             .load(&cred.key)
@@ -236,9 +251,15 @@ mod tests {
     }
 
     fn entries(dir: &Path, name: &str) -> Vec<String> {
-        std::fs::read_dir(dir.join(name))
-            .map(|entries| entries.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect())
-            .unwrap_or_default()
+        std::fs::read_dir(dir.join(name)).map_or_else(
+            |_| Vec::new(),
+            |entries| {
+                entries
+                    .flatten()
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect()
+            },
+        )
     }
 
     #[test]
@@ -265,7 +286,10 @@ mod tests {
 
         assert_eq!(recorded(&hatid_dir2), Some(StoreKind::File));
         assert_eq!(in_force(&hatid_dir2).as_deref(), Some("new"));
-        assert!(entries(&hatid_dir2, "fake-keyring").is_empty(), "the old keyring credential is gone");
+        assert!(
+            entries(&hatid_dir2, "fake-keyring").is_empty(),
+            "the old keyring credential is gone"
+        );
         assert_eq!(entries(&hatid_dir2, "tokens").len(), 1);
         assert!(!transaction::journal_path(&hatid_dir2).exists());
         let _ = hatid_dir;
@@ -288,8 +312,11 @@ mod tests {
         std::fs::write(&config, "[profiles.default\n").expect("write a broken file");
 
         assert!(login(&hatid_dir, "new", true, keyring_unused).is_err());
-        assert_eq!(std::fs::read_to_string(&config).expect("read"), "[profiles.default\n");
-        assert!(entries(&hatid_dir, "tokens").is_empty());
+        assert_eq!(
+            std::fs::read_to_string(&config).expect("read"),
+            "[profiles.default\n"
+        );
+        assert_eq!(entries(&hatid_dir, "tokens"), Vec::<String>::new());
         assert!(!transaction::journal_path(&hatid_dir).exists());
     }
 
@@ -316,7 +343,10 @@ mod tests {
             .expect("store")
             .load("default")
             .expect("read");
-        assert_eq!(legacy.map(|t| t.access_token), Some("other-directory".to_owned()));
+        assert_eq!(
+            legacy.map(|t| t.access_token),
+            Some("other-directory".to_owned())
+        );
     }
 
     /// A failed change before the commit point keeps the previous sign-in in force and says so.
@@ -325,11 +355,13 @@ mod tests {
         let (_root, hatid_dir) = setup();
         login(&hatid_dir, "old", true, keyring_unused).expect("first login");
 
-        let failure = |op: Op| move |seen: Op| {
-            if seen == op {
-                Err(Failure::Error(format!("injected at {seen:?}")))
-            } else {
-                Ok(())
+        let failure = |op: Op| {
+            move |seen: Op| {
+                if seen == op {
+                    Err(Failure::Error(format!("injected at {seen:?}")))
+                } else {
+                    Ok(())
+                }
             }
         };
         let result = commit_sign_in_with(
@@ -343,10 +375,16 @@ mod tests {
             &failure(Op::ConfigPublish),
         );
 
-        let Err(Failure::Error(text)) = result else { panic!("the login fails") };
+        let Err(Failure::Error(text)) = result else {
+            panic!("the login fails")
+        };
         assert!(text.ends_with("the previous sign-in was kept"), "{text}");
         assert_eq!(in_force(&hatid_dir).as_deref(), Some("old"));
-        assert_eq!(entries(&hatid_dir, "tokens").len(), 1, "the unnamed new credential is removed");
+        assert_eq!(
+            entries(&hatid_dir, "tokens").len(),
+            1,
+            "the unnamed new credential is removed"
+        );
     }
 
     /// A profile whose name differs from another entry only by case fails closed, and the other
@@ -373,7 +411,10 @@ mod tests {
         );
 
         assert!(result.is_err(), "{result:?}");
-        assert_eq!(std::fs::read_to_string(profile::config_file(&hatid_dir)).expect("read"), before);
+        assert_eq!(
+            std::fs::read_to_string(profile::config_file(&hatid_dir)).expect("read"),
+            before
+        );
     }
 
     /// A lone upper-case legacy entry does not stop the lower-case profile from signing in again.
@@ -397,5 +438,27 @@ mod tests {
             keyring_unused,
         )
         .expect("the lower-case profile signs in");
+    }
+
+    /// A profile recorded as keyring signs in again while the file token directory is broken: the
+    /// keyring path never touches that directory.
+    #[test]
+    fn a_recorded_keyring_login_does_not_need_the_file_token_directory() {
+        let (_root, hatid_dir) = setup();
+        login(&hatid_dir, "first", false, keyring_works).expect("the first login on the keyring");
+        assert_eq!(recorded(&hatid_dir), Some(StoreKind::Keyring));
+        // `tokens` is a file, not a directory, so no file token can be saved there.
+        std::fs::write(hatid_dir.join("tokens"), "not a directory")
+            .expect("break the token directory");
+
+        login(&hatid_dir, "second", false, keyring_unused).expect("the keyring login succeeds");
+
+        assert_eq!(in_force(&hatid_dir).as_deref(), Some("second"));
+        assert_eq!(recorded(&hatid_dir), Some(StoreKind::Keyring));
+        assert_eq!(
+            entries(&hatid_dir, "fake-keyring").len(),
+            1,
+            "only the new keyring credential is left"
+        );
     }
 }

@@ -183,9 +183,10 @@ pub fn write_entry(path: &Path, profile: &str, entry: &Entry) -> Result<(), Conf
 /// may already be in place.
 pub fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), ConfigError> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
-    let name = path
-        .file_name()
-        .map_or_else(|| "file".to_owned(), |name| name.to_string_lossy().into_owned());
+    let name = path.file_name().map_or_else(
+        || "file".to_owned(),
+        |name| name.to_string_lossy().into_owned(),
+    );
     let temp = dir.join(format!(".{name}.{}.tmp", Uuid::new_v4().simple()));
     let result = write_then_rename(&temp, path, bytes);
     if result.is_err() {
@@ -239,7 +240,9 @@ pub fn store_for(config: &Config, profile: &str) -> Option<StoreKind> {
     config.profiles.get(profile).and_then(|entry| entry.store)
 }
 
-/// The server a profile signs in to, if the configuration names one.
+/// The server a profile signs in to, if the configuration names one. Test helper: production code reads
+/// the entry itself.
+#[cfg(test)]
 #[must_use]
 pub fn server_for<'a>(config: &'a Config, profile: &str) -> Option<&'a Url> {
     config.profiles.get(profile).map(|entry| &entry.server)
@@ -442,7 +445,11 @@ mod tests {
             .expect("list the directory")
             .filter_map(Result::ok)
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .filter(|name| name.ends_with(".tmp"))
+            .filter(|name| {
+                std::path::Path::new(name)
+                    .extension()
+                    .is_some_and(|ext| ext == "tmp")
+            })
             .collect();
         assert!(leftovers.is_empty(), "temporary files left: {leftovers:?}");
     }

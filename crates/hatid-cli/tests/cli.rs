@@ -250,6 +250,190 @@ fn a_legacy_profile_logout_requires_the_keyring_as_well() {
     }
 }
 
+/// Under `HATID_TOKEN_STORE=file`, a keyring-recorded sign-in is refused with the login-switch guidance.
+/// A file token at its slot key is neither used nor printed, and the file is left as it was.
+#[test]
+fn the_file_override_refuses_a_keyring_sign_in_and_never_uses_a_file_token_at_its_slot() {
+    let sandbox = Sandbox::new();
+    let slot = "0123456789abcdef0123456789abcdef";
+    std::fs::create_dir_all(sandbox.hatid_dir()).expect("create the configuration directory");
+    std::fs::write(
+        sandbox.config_file(),
+        format!(
+            "[profiles.default]\nserver = \"http://localhost:8080\"\nstore = \"keyring\"\nlayout = 2\nslot = \"{slot}\"\n"
+        ),
+    )
+    .expect("write the configuration");
+    let decoy = synthetic_tokens(OffsetDateTime::now_utc() + TimeDuration::hours(1));
+    sandbox
+        .token_store()
+        .save(&format!("default@{slot}"), &decoy)
+        .expect("store a file decoy at the slot");
+
+    let output = sandbox.command(&["whoami"]).output().expect("run hatid");
+
+    assert_eq!(output.status.code(), Some(1), "{}", stderr_text(&output));
+    assert_eq!(stdout_text(&output), "");
+    assert!(
+        stderr_text(&output).contains("hatid --profile default login"),
+        "{}",
+        stderr_text(&output)
+    );
+    assert_no_secrets(&output, &decoy);
+    assert_eq!(
+        sandbox
+            .token_store()
+            .load(&format!("default@{slot}"))
+            .expect("read the decoy"),
+        Some(decoy),
+        "the file decoy is untouched"
+    );
+}
+
+/// A profile name with upper-case letters is refused, and the message names the lower-case name to use.
+#[test]
+fn an_upper_case_profile_is_refused_with_the_lower_case_recovery() {
+    let sandbox = Sandbox::new();
+
+    let output = sandbox
+        .command(&["--profile", "Work", "whoami"])
+        .output()
+        .expect("run hatid");
+
+    assert_eq!(output.status.code(), Some(1), "{}", stderr_text(&output));
+    assert!(
+        stderr_text(&output).contains("hatid --profile work login"),
+        "{}",
+        stderr_text(&output)
+    );
+}
+
+/// Two legacy profiles that differ only by case fail closed through a normal command, and the
+/// configuration is left exactly as it was.
+#[test]
+fn case_twin_profiles_fail_closed_through_a_normal_command() {
+    let sandbox = Sandbox::new();
+    let text = "[profiles.Work]\nserver = \"http://localhost:8080\"\n[profiles.work]\nserver = \"http://localhost:8080\"\n";
+    std::fs::create_dir_all(sandbox.hatid_dir()).expect("create the configuration directory");
+    std::fs::write(sandbox.config_file(), text).expect("write the configuration");
+
+    let output = sandbox
+        .command(&["--profile", "work", "whoami"])
+        .output()
+        .expect("run hatid");
+
+    assert_eq!(output.status.code(), Some(1), "{}", stderr_text(&output));
+    assert!(
+        stderr_text(&output).contains("differ only by case"),
+        "{}",
+        stderr_text(&output)
+    );
+    assert_eq!(
+        std::fs::read_to_string(sandbox.config_file()).expect("read"),
+        text
+    );
+}
+
+/// A legacy keyring entry (no layout) is never adopted: without the override the profile is signed out,
+/// and no keyring is opened for it.
+#[test]
+fn a_legacy_keyring_entry_is_not_adopted_by_the_binary() {
+    let sandbox = Sandbox::new();
+    std::fs::create_dir_all(sandbox.hatid_dir()).expect("create the configuration directory");
+    std::fs::write(
+        sandbox.config_file(),
+        "[profiles.default]\nserver = \"http://localhost:8080\"\nstore = \"keyring\"\n",
+    )
+    .expect("write a legacy configuration");
+
+    let output = command_without_store_override(&sandbox, &["whoami"])
+        .output()
+        .expect("run hatid");
+
+    assert_eq!(output.status.code(), Some(2), "{}", stderr_text(&output));
+    assert_eq!(stdout_text(&output), "");
+}
+
+/// Logout with `--json` prints the profile and that it is signed out.
+#[test]
+fn logout_json_reports_the_profile_that_was_signed_out() {
+    let sandbox = Sandbox::new();
+    write_config_with_store(&sandbox, "default", "http://localhost:8080", "file");
+    sandbox
+        .token_store()
+        .save(
+            "default",
+            &synthetic_tokens(OffsetDateTime::now_utc() + TimeDuration::hours(1)),
+        )
+        .expect("store a sign-in");
+
+    let output = sandbox
+        .command(&["--json", "logout"])
+        .output()
+        .expect("run hatid");
+
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_text(&output));
+    assert_eq!(
+        stdout_json(&output),
+        serde_json::json!({"profile": "default", "signed_out": true})
+    );
+}
+
+/// A configuration directory that others can write is not trusted: logout refuses it and removes
+/// nothing from it.
+#[test]
+fn a_configuration_directory_others_can_write_is_not_trusted() {
+    use std::os::unix::fs::PermissionsExt;
+    let sandbox = Sandbox::new();
+    write_config_with_store(&sandbox, "default", "http://localhost:8080", "file");
+    sandbox
+        .token_store()
+        .save(
+            "default",
+            &synthetic_tokens(OffsetDateTime::now_utc() + TimeDuration::hours(1)),
+        )
+        .expect("store a sign-in");
+    std::fs::set_permissions(sandbox.hatid_dir(), std::fs::Permissions::from_mode(0o777))
+        .expect("make the directory writable by others");
+
+    let output = sandbox.command(&["logout"]).output().expect("run hatid");
+
+    assert_eq!(output.status.code(), Some(1), "{}", stderr_text(&output));
+    assert!(
+        stderr_text(&output).contains("is not trusted"),
+        "{}",
+        stderr_text(&output)
+    );
+    assert!(
+        sandbox
+            .token_store()
+            .load("default")
+            .expect("read")
+            .is_some(),
+        "the sign-in is kept"
+    );
+}
+
+/// Two configuration directories with the same profile name do not share a sign-in: the sign-in of one
+/// is not visible from the other.
+#[test]
+fn two_configuration_directories_with_one_profile_name_do_not_share_a_sign_in() {
+    let signed_in = Sandbox::new();
+    let other = Sandbox::new();
+    write_config_with_store(&signed_in, "default", "http://localhost:8080", "file");
+    let tokens = synthetic_tokens(OffsetDateTime::now_utc() + TimeDuration::hours(1));
+    signed_in
+        .token_store()
+        .save("default", &tokens)
+        .expect("store the sign-in");
+    write_config_with_store(&other, "default", "http://localhost:8080", "file");
+
+    let output = other.command(&["whoami"]).output().expect("run hatid");
+
+    assert_eq!(output.status.code(), Some(2), "{}", stderr_text(&output));
+    assert_no_secrets(&output, &tokens);
+}
+
 /// Runs a command on a blocking thread, so the server in this process keeps serving meanwhile.
 async fn run(mut command: Command) -> Output {
     tokio::task::spawn_blocking(move || command.output().expect("run the hatid binary"))
