@@ -1,0 +1,395 @@
+//! The account page. A signed-in user lists their own passkeys, adds one and removes another. Adding
+//! and removing need a sign-in from the last five minutes (see [`session::RECENT_SIGN_IN`]). The add
+//! ceremony checks that again when it finishes, and the store checks it under the user's lock when the
+//! change is committed, so a sign-in that ages out between the steps cannot make a change.
+//!
+//! Every state-changing request must name this server's origin (see [`super::same_origin`]). The
+//! listing never includes passkey state or credential IDs: each row shows only a name and two times.
+
+use askama::Template;
+use axum::Json;
+use axum::body::Bytes;
+use axum::extract::{Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Redirect, Response};
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
+use uuid::Uuid;
+use webauthn_rs::prelude::{
+    CreationChallengeResponse, CredentialID, PasskeyRegistration, RegisterPublicKeyCredential,
+};
+
+use super::setup::{DUPLICATE_PASSKEY, NOT_RESIDENT, no_store};
+use super::{
+    ApiError, CEREMONY_EXPIRED, Started, encode_credential_id, internal_error, message_page,
+    put_ceremony, render, reports_non_resident, require_resident_key, same_origin, take_ceremony,
+};
+use crate::AppState;
+use crate::session::{RECENT_SIGN_IN, SessionUser, is_recent};
+use crate::store::{
+    AccountChange, AuditEvent, CREDENTIAL_REGISTERED, PasskeyRemoval, PasskeyRow, RecentSession,
+    StoreError, now,
+};
+
+/// Where a sign-in returns the browser to after the account page asked for one.
+const ACCOUNT_PATH: &str = "/account";
+/// The sign-in link for an account page that needs a recent sign-in.
+const SIGNIN_FOR_ACCOUNT: &str = "/signin?return_to=%2Faccount";
+
+/// Shown when a change needs a sign-in from the last five minutes.
+const REAUTH_REQUIRED: &str =
+    "Sign in again to change your passkeys. Your last sign-in is older than five minutes.";
+/// Shown for a state-changing request from another origin.
+const CROSS_ORIGIN: &str =
+    "This request did not come from this server's own pages, so it was refused.";
+/// The name a new passkey gets when the user gives none.
+const DEFAULT_PASSKEY_NAME: &str = "Passkey";
+/// The longest name a passkey may carry.
+const MAX_NAME_CHARS: usize = 64;
+
+#[derive(Template)]
+#[template(path = "account.html")]
+struct AccountPage {
+    username: String,
+    passkeys: Vec<PasskeyView>,
+    recent: bool,
+    notice: &'static str,
+}
+
+/// One row of the passkey list: the fields the page shows, and nothing else.
+struct PasskeyView {
+    id: String,
+    name: String,
+    created: String,
+    last_used: String,
+}
+
+/// The page's query: `?notice=`, one of a fixed set of codes that each name a message.
+#[derive(Deserialize)]
+pub struct PageQuery {
+    notice: Option<String>,
+}
+
+/// The form that removes a passkey.
+#[derive(Deserialize)]
+pub struct RemoveForm {
+    passkey_id: String,
+}
+
+/// The body that finishes an add ceremony. `name` is optional; the form also carries it at start, which is
+/// ignored there.
+#[derive(Deserialize)]
+pub struct AddFinish {
+    ceremony_id: Uuid,
+    credential: RegisterPublicKeyCredential,
+    #[serde(default)]
+    name: String,
+}
+
+/// Server-held state between the add start and finish. It records whose session started the change, so a
+/// finish from another session or for another user is refused.
+#[derive(Serialize, Deserialize)]
+struct AddState {
+    registration: PasskeyRegistration,
+    user_id: Uuid,
+    /// The session's hash, as its 64 hex characters.
+    session_hash: String,
+}
+
+/// `GET /account`: the signed-in user's passkeys, with the controls for changing them. Anyone without a
+/// session is sent to sign in, and comes back here.
+pub async fn page(
+    State(state): State<AppState>,
+    user: Option<SessionUser>,
+    Query(query): Query<PageQuery>,
+) -> Response {
+    let Some(user) = user else {
+        return Redirect::to(SIGNIN_FOR_ACCOUNT).into_response();
+    };
+    let rows = match state
+        .store
+        .passkeys_for_user(&state.tenant.id, &user.user_id)
+        .await
+    {
+        Ok(rows) => rows,
+        Err(err) => return internal_error(err),
+    };
+    let passkeys = rows
+        .into_iter()
+        .map(|row| PasskeyView {
+            id: row.id.to_string(),
+            name: row.name,
+            created: format_time(row.created_at),
+            last_used: row.last_used_at.map_or_else(String::new, format_time),
+        })
+        .collect();
+    no_store(render(
+        StatusCode::OK,
+        &AccountPage {
+            username: user.username.clone(),
+            passkeys,
+            recent: is_recent(user.auth_time, now()),
+            notice: notice_text(query.notice.as_deref()),
+        },
+    ))
+}
+
+/// `POST /account/passkeys/start`: a registration challenge for an additional passkey. It needs a session
+/// from the last five minutes, and it excludes the passkeys the user already has.
+///
+/// # Errors
+///
+/// Returns 403 for a request from another origin, 401 when there is no session or it is not recent, and 500
+/// when the store or the WebAuthn library fails.
+pub async fn add_start(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    user: Option<SessionUser>,
+    _body: Bytes,
+) -> Result<Json<Started<CreationChallengeResponse>>, ApiError> {
+    check_origin(&state, &headers)?;
+    let user = recent_user(user)?;
+
+    let existing = state
+        .store
+        .passkeys_for_user(&state.tenant.id, &user.user_id)
+        .await?;
+    let exclude: Vec<CredentialID> = existing
+        .iter()
+        .filter_map(|row| URL_SAFE_NO_PAD.decode(&row.credential_id).ok())
+        .collect();
+    let (mut options, registration) = state
+        .webauthn
+        .start_passkey_registration(
+            user.user_id.0,
+            &user.username,
+            &user.username,
+            Some(exclude),
+        )
+        .map_err(ApiError::internal)?;
+    require_resident_key(&mut options);
+    let ceremony_id = put_ceremony(
+        &state,
+        "account-add",
+        &AddState {
+            registration,
+            user_id: user.user_id.0,
+            session_hash: user.session_hash.as_str().to_owned(),
+        },
+    )
+    .await?;
+    Ok(Json(Started {
+        ceremony_id,
+        options,
+    }))
+}
+
+/// `POST /account/passkeys/finish`: verifies the new passkey and stores it, if the ceremony was started by
+/// this session and the session is still recent.
+///
+/// # Errors
+///
+/// Returns 403 for another origin, 401 when the sign-in is no longer recent, 410 for a ceremony that is
+/// expired, spent, or started by another session or user, 400 for a passkey that fails verification, is not
+/// resident, or is already registered, and 500 when the store fails.
+pub async fn add_finish(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    user: Option<SessionUser>,
+    Json(request): Json<AddFinish>,
+) -> Result<Response, ApiError> {
+    check_origin(&state, &headers)?;
+    let user = recent_user(user)?;
+    let pending: AddState = take_ceremony(&state, "account-add", request.ceremony_id).await?;
+    if pending.user_id != user.user_id.0 || pending.session_hash != user.session_hash.as_str() {
+        return Err(ApiError::new(StatusCode::GONE, CEREMONY_EXPIRED));
+    }
+
+    let passkey = state
+        .webauthn
+        .finish_passkey_registration(&request.credential, &pending.registration)
+        .map_err(|_| {
+            ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "The passkey could not be registered. Start again.",
+            )
+        })?;
+    if reports_non_resident(&request.credential) {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, NOT_RESIDENT));
+    }
+    let credential_id = encode_credential_id(passkey.cred_id().as_slice());
+    let passkey_json = serde_json::to_string(&passkey).map_err(ApiError::internal)?;
+    let row = PasskeyRow {
+        id: Uuid::new_v4(),
+        user_id: user.user_id.clone(),
+        credential_id,
+        passkey_json,
+        name: clean_name(&request.name),
+        created_at: now(),
+        last_used_at: None,
+    };
+    let audit = AuditEvent {
+        actor: Some(user.user_id.clone()),
+        action: "user.passkey.add".to_owned(),
+        detail: json!({ "user_id": user.user_id.0.to_string(), "passkey_id": row.id.to_string() }),
+    };
+    let session = RecentSession {
+        id_hash: &user.session_hash,
+        user: &user.user_id,
+        max_age: RECENT_SIGN_IN,
+    };
+    match state
+        .store
+        .add_passkey_recent(&state.tenant.id, &session, row, audit)
+        .await
+    {
+        Ok(AccountChange::Applied) => Ok(no_store(
+            Json(json!({ "redirect": "/account?notice=added" })).into_response(),
+        )),
+        Ok(AccountChange::ReauthRequired) => {
+            Err(ApiError::new(StatusCode::UNAUTHORIZED, REAUTH_REQUIRED))
+        }
+        Err(StoreError::Conflict(message)) if message == CREDENTIAL_REGISTERED => {
+            Err(ApiError::new(StatusCode::BAD_REQUEST, DUPLICATE_PASSKEY))
+        }
+        Err(other) => Err(other.into()),
+    }
+}
+
+/// `POST /account/passkeys/remove`: deletes one of the user's own passkeys. The store refuses the last one,
+/// and a removal of a passkey that is not this user's. The answer is a redirect back to the account page
+/// with a notice, or to sign in again when the sign-in is not recent.
+pub async fn remove(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    user: Option<SessionUser>,
+    axum::Form(form): axum::Form<RemoveForm>,
+) -> Response {
+    if !same_origin(&state, &headers) {
+        return message_page(StatusCode::FORBIDDEN, "Request refused", CROSS_ORIGIN);
+    }
+    let Some(user) = user else {
+        return Redirect::to(SIGNIN_FOR_ACCOUNT).into_response();
+    };
+    if !is_recent(user.auth_time, now()) {
+        return Redirect::to(SIGNIN_FOR_ACCOUNT).into_response();
+    }
+    let Ok(passkey_id) = Uuid::parse_str(&form.passkey_id) else {
+        return see_account("missing");
+    };
+
+    let audit = AuditEvent {
+        actor: Some(user.user_id.clone()),
+        action: "user.passkey.remove".to_owned(),
+        detail: json!({ "user_id": user.user_id.0.to_string(), "passkey_id": passkey_id.to_string() }),
+    };
+    let session = RecentSession {
+        id_hash: &user.session_hash,
+        user: &user.user_id,
+        max_age: RECENT_SIGN_IN,
+    };
+    match state
+        .store
+        .remove_passkey_recent(&state.tenant.id, &session, passkey_id, audit)
+        .await
+    {
+        Ok(PasskeyRemoval::Removed) => see_account("removed"),
+        Ok(PasskeyRemoval::ReauthRequired) => Redirect::to(SIGNIN_FOR_ACCOUNT).into_response(),
+        Ok(PasskeyRemoval::NotFound) => see_account("missing"),
+        Ok(PasskeyRemoval::LastPasskey) => see_account("last"),
+        Err(err) => internal_error(err),
+    }
+}
+
+/// The session a change may rest on, or the 401 that asks for a sign-in again.
+fn recent_user(user: Option<SessionUser>) -> Result<SessionUser, ApiError> {
+    match user {
+        Some(user) if is_recent(user.auth_time, now()) => Ok(user),
+        _ => Err(ApiError::new(StatusCode::UNAUTHORIZED, REAUTH_REQUIRED)),
+    }
+}
+
+fn check_origin(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
+    if same_origin(state, headers) {
+        Ok(())
+    } else {
+        Err(ApiError::new(StatusCode::FORBIDDEN, CROSS_ORIGIN))
+    }
+}
+
+/// A redirect to the account page carrying one notice code.
+fn see_account(notice: &str) -> Response {
+    Redirect::to(&format!("{ACCOUNT_PATH}?notice={notice}")).into_response()
+}
+
+/// The message for a notice code. An unknown code shows nothing, so the query cannot inject text.
+fn notice_text(code: Option<&str>) -> &'static str {
+    match code {
+        Some("added") => "Passkey added.",
+        Some("removed") => "Passkey removed.",
+        Some("last") => {
+            "You cannot remove your last passkey. Add another passkey first, then remove this one."
+        }
+        Some("missing") => "That passkey is no longer on this account.",
+        _ => "",
+    }
+}
+
+/// The name a passkey is given: trimmed, without control characters, at most 64 characters, and a default
+/// when nothing is left.
+fn clean_name(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_NAME_CHARS)
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        DEFAULT_PASSKEY_NAME.to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// An RFC 3339 timestamp, or an empty string if it cannot be formatted.
+fn format_time(at: OffsetDateTime) -> String {
+    at.format(&Rfc3339).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::header;
+
+    use super::*;
+
+    #[test]
+    fn names_are_trimmed_bounded_and_never_empty() {
+        assert_eq!(clean_name("  Work laptop  "), "Work laptop");
+        assert_eq!(clean_name("   "), DEFAULT_PASSKEY_NAME);
+        assert_eq!(clean_name("a\nb\u{7}c"), "abc");
+        assert_eq!(clean_name(&"x".repeat(200)).chars().count(), MAX_NAME_CHARS);
+    }
+
+    #[test]
+    fn only_fixed_notice_codes_show_text() {
+        assert_eq!(notice_text(Some("removed")), "Passkey removed.");
+        assert_eq!(notice_text(Some("<script>")), "");
+        assert_eq!(notice_text(None), "");
+    }
+
+    #[test]
+    fn redirects_to_the_account_page_carry_only_fixed_codes() {
+        let response = see_account("last");
+        assert_eq!(
+            response
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok()),
+            Some("/account?notice=last")
+        );
+    }
+}

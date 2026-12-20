@@ -1,0 +1,20 @@
+{% extends "base.html" %}
+{% block title %}Recover the account {{ username }}{% endblock %}
+{% block content %}
+  <h1>Recover the account {{ username }}</h1>
+  <p>An administrator issued this recovery link for <strong>{{ username }}</strong>{% if !display_name.is_empty() %} ({{ display_name }}){% endif %}. Register a new passkey to replace the lost one.</p>
+  <p class="warning" role="alert">Registering a new passkey replaces every passkey on this account. Every browser that is signed in to this account is signed out, and the old passkeys stop working.</p>
+  <p class="issuer">Issuer: <strong>{{ issuer }}</strong></p>
+  {% if warn_localhost %}
+  <p class="warning" role="alert">This issuer is <code>localhost</code>, but this page was opened from another host. A passkey bound to <code>localhost</code> cannot be used from here. Open this link on the server itself, at <code>localhost</code>.</p>
+  {% endif %}
+  {% if script_needed %}
+  <p class="warning" role="alert">Passkey registration needs JavaScript. Turn JavaScript on, then try again.</p>
+  {% endif %}
+  <form id="reset-form" method="post" action="/reset" data-passkey-flow="register" data-start="/reset/passkey/start" data-finish="/reset/passkey/finish">
+    <input type="hidden" name="token" value="{{ token }}">
+    <button type="submit">Register a new passkey for {{ username }}</button>
+  </form>
+  <p id="status" role="status" aria-live="polite"></p>
+  <noscript><p>Registering a passkey needs JavaScript.</p></noscript>
+{% endblock %}

@@ -14,7 +14,6 @@ use webauthn_rs::prelude::{DiscoverableAuthentication, Passkey, PublicKeyCredent
 use crate::AppState;
 use crate::oidc::authorize;
 use crate::session;
-use crate::store::now;
 
 use super::{ApiError, Started, encode_credential_id, put_ceremony, render, take_ceremony};
 
@@ -24,12 +23,14 @@ const SIGNIN_FAILED: &str = "That passkey could not sign you in. Try again.";
 #[template(path = "signin.html")]
 struct SigninPage {
     return_to: String,
+    notice: &'static str,
 }
 
 /// The sign-in page's query: `?return_to=`.
 #[derive(Deserialize)]
 pub struct PageQuery {
     return_to: Option<String>,
+    notice: Option<String>,
 }
 
 /// The start request. Its `return_to` is checked again before it is kept.
@@ -58,8 +59,17 @@ pub async fn page(Query(query): Query<PageQuery>) -> Response {
         StatusCode::OK,
         &SigninPage {
             return_to: safe_return_to(query.return_to.as_deref()),
+            notice: notice_text(query.notice.as_deref()),
         },
     )
+}
+
+/// The message for a notice code that another page sends the user here with. An unknown code shows nothing.
+fn notice_text(code: Option<&str>) -> &'static str {
+    match code {
+        Some("recovered") => "Your passkey was replaced. Sign in with the new passkey.",
+        _ => "",
+    }
 }
 
 /// `POST /signin/passkey/start`: a discoverable-credential challenge and its ceremony.
@@ -138,25 +148,28 @@ pub async fn finish(
 
     passkey.update_credential(&result);
     let passkey_json = serde_json::to_string(&passkey).map_err(ApiError::internal)?;
-    state
-        .store
-        .update_passkey(&state.tenant.id, &row.credential_id, &passkey_json, now())
-        .await?;
 
     let user = state
         .store
         .get_user(&state.tenant.id, &row.user_id)
         .await?
         .ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, SIGNIN_FAILED))?;
+    // The passkey's new state and the session are stored in one transaction, under the user's lock. A
+    // reset that removed the passkey after the assertion was verified leaves no session behind.
+    let started =
+        session::start_with_passkey(&state, user.id.clone(), &row.credential_id, &passkey_json)
+            .await?
+            .ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, SIGNIN_FAILED))?;
     // The assertion is verified and the session exists before anything is authorized. The authorization
     // request this sign-in was started for, if any, is completed now, as this user, so no later request
     // has to pass the freshness check again. Any other return path is followed as it is.
-    let (cookie, auth_time) = session::start(&state, user.id.clone()).await?;
     let just_signed_in = session::SessionUser {
         user_id: user.id,
         username: user.username,
-        auth_time,
+        auth_time: started.auth_time,
+        session_hash: started.session_hash,
     };
+    let cookie = started.cookie;
     let redirect =
         match authorize::continue_after_signin(&state, &pending.return_to, just_signed_in).await? {
             Some(location) => location,

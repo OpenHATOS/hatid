@@ -10,15 +10,13 @@ mod common;
 use common::*;
 use hatid::{CLI_CLIENT_ID, UserId};
 use hatid_server::enrollment::{new_enrollment, new_token};
-use hatid_server::store::{
-    AuditEvent, NewEnrollment, NewUser, ResetIssue, SecretHash, SessionRow,
-};
+use hatid_server::store::{AuditEvent, NewEnrollment, NewUser, ResetIssue, SecretHash, SessionRow};
+use reqwest::StatusCode;
 use reqwest::header::{
     AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, COOKIE, HeaderMap, LOCATION, ORIGIN,
     REFERRER_POLICY,
 };
 use reqwest::redirect::Policy;
-use reqwest::StatusCode;
 use serde_json::{Value, json};
 use time::{Duration, OffsetDateTime};
 use url::Url;
@@ -107,7 +105,11 @@ async fn issue_reset_with(
         )
         .await
         .expect("issue the reset link");
-    assert_eq!(outcome, ResetIssue::Issued, "the reset link for {token:.4}… is issued");
+    assert_eq!(
+        outcome,
+        ResetIssue::Issued,
+        "the reset link for {token:.4}… is issued"
+    );
 }
 
 /// A client that sends `raw` as the session cookie and does not follow redirects.
@@ -115,7 +117,9 @@ fn browser_with_session(raw: &str) -> reqwest::Client {
     let mut headers = HeaderMap::new();
     headers.insert(
         COOKIE,
-        format!("{SESSION_COOKIE}={raw}").parse().expect("a cookie header"),
+        format!("{SESSION_COOKIE}={raw}")
+            .parse()
+            .expect("a cookie header"),
     );
     reqwest::Client::builder()
         .default_headers(headers)
@@ -186,7 +190,11 @@ async fn token_response(server: &TestServer, browser: &reqwest::Client) -> Value
         .send()
         .await
         .expect("send /token");
-    assert_eq!(issued.status(), StatusCode::OK, "the token request succeeds");
+    assert_eq!(
+        issued.status(),
+        StatusCode::OK,
+        "the token request succeeds"
+    );
     issued.json::<Value>().await.expect("a token response")
 }
 
@@ -207,7 +215,10 @@ async fn refresh(server: &TestServer, refresh_token: &str) -> (StatusCode, Value
         .await
         .expect("send /token");
     let status = response.status();
-    (status, response.json::<Value>().await.unwrap_or(Value::Null))
+    (
+        status,
+        response.json::<Value>().await.unwrap_or(Value::Null),
+    )
 }
 
 /// The reset page for `token`, as a browser opens it.
@@ -266,7 +277,10 @@ async fn add_start(
     }
     let response = request.send().await.expect("send the add start");
     let status = response.status();
-    (status, response.json::<Value>().await.unwrap_or(Value::Null))
+    (
+        status,
+        response.json::<Value>().await.unwrap_or(Value::Null),
+    )
 }
 
 /// Finishes an add ceremony with `credential`, from `browser`, as a same-origin request.
@@ -288,7 +302,10 @@ async fn add_finish(
         .await
         .expect("send the add finish");
     let status = response.status();
-    (status, response.json::<Value>().await.unwrap_or(Value::Null))
+    (
+        status,
+        response.json::<Value>().await.unwrap_or(Value::Null),
+    )
 }
 
 /// Adds `passkey` from the account page of `browser`: a start, the authenticator's answer, and a
@@ -393,12 +410,16 @@ async fn reset_replaces_every_credential_session_and_refresh_token(backend: Back
     let page = open_reset_page(&server, &token).await;
     assert_eq!(page.status(), StatusCode::OK);
     assert_eq!(
-        page.headers().get(CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+        page.headers()
+            .get(CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
         Some("no-store"),
         "a recovery page that carries a token is never cached"
     );
     assert_eq!(
-        page.headers().get(REFERRER_POLICY).and_then(|v| v.to_str().ok()),
+        page.headers()
+            .get(REFERRER_POLICY)
+            .and_then(|v| v.to_str().ok()),
         Some("no-referrer")
     );
     let html = page.text().await.expect("the page body");
@@ -417,9 +438,12 @@ async fn reset_replaces_every_credential_session_and_refresh_token(backend: Back
     );
 
     // The superseded passkey can no longer sign in, and the new one can.
-    let (_, status, _) =
-        signin_attempt(&server, &mut old, "/", UserHandle::Owner).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED, "the old passkey is refused");
+    let (_, status, _) = signin_attempt(&server, &mut old, "/", UserHandle::Owner).await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "the old passkey is refused"
+    );
     let _new_browser = signin(&server, &mut fresh).await;
 
     // The old session is gone: the account page and the authorization endpoint both ask for sign-in.
@@ -429,7 +453,7 @@ async fn reset_replaces_every_credential_session_and_refresh_token(backend: Back
         .await
         .expect("GET /account");
     assert_eq!(account.status(), StatusCode::SEE_OTHER);
-    assert!(location_of(&server, &account).path() == "/signin");
+    assert_eq!(location_of(&server, &account).path(), "/signin");
     let mut authorize = server.base.join("authorize").expect("path");
     authorize.query_pairs_mut().extend_pairs([
         ("response_type", "code"),
@@ -439,7 +463,11 @@ async fn reset_replaces_every_credential_session_and_refresh_token(backend: Back
         ("code_challenge", CHALLENGE),
         ("code_challenge_method", "S256"),
     ]);
-    let authorize = carol_browser.get(authorize).send().await.expect("GET /authorize");
+    let authorize = carol_browser
+        .get(authorize)
+        .send()
+        .await
+        .expect("GET /authorize");
     assert_eq!(
         location_of(&server, &authorize).path(),
         "/signin",
@@ -459,22 +487,38 @@ async fn reset_replaces_every_credential_session_and_refresh_token(backend: Back
         .send()
         .await
         .expect("GET /userinfo");
-    assert_eq!(profile.status(), StatusCode::OK, "documented: access tokens last until expiry");
+    assert_eq!(
+        profile.status(),
+        StatusCode::OK,
+        "documented: access tokens last until expiry"
+    );
 
-    let completed = audit_actions(&server, "user.reset.complete").await;
-    assert_eq!(completed, vec![Some(carol.clone())], "one recovery, by carol");
-    let issued = audit_actions(&server, "user.reset.issue").await;
-    assert_eq!(issued, vec![Some(admin)], "the administrator issued it");
+    assert_reset_audit(&server, &admin, &carol, &token).await;
+}
+
+/// The reset's audit trail: one issue by the administrator, one completion by the user, and no event that
+/// carries the raw token.
+async fn assert_reset_audit(server: &TestServer, admin: &UserId, carol: &UserId, token: &str) {
+    assert_eq!(
+        audit_actions(server, "user.reset.complete").await,
+        vec![Some(carol.clone())],
+        "one recovery, by carol"
+    );
+    assert_eq!(
+        audit_actions(server, "user.reset.issue").await,
+        vec![Some(admin.clone())],
+        "the administrator issued it"
+    );
     let tenant = server.app_state.tenant.id.clone();
-    let rows = server
+    for row in server
         .app_state
         .store
         .list_audit(&tenant)
         .await
-        .expect("audit");
-    for row in rows {
+        .expect("audit")
+    {
         assert!(
-            !row.detail.to_string().contains(&token),
+            !row.detail.to_string().contains(token),
             "no audit event carries the raw token"
         );
     }
@@ -491,7 +535,10 @@ async fn reset_link_is_single_use_expires_and_is_replaced_by_a_reissue(backend: 
     let used = issue_reset(&server, &admin, &carol).await;
     let (status, _) = reset_with(&server, &used, &mut TestPasskey::resident()).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(open_reset_page(&server, &used).await.status(), StatusCode::GONE);
+    assert_eq!(
+        open_reset_page(&server, &used).await.status(),
+        StatusCode::GONE
+    );
     assert_eq!(reset_start(&server, &used).await.0, StatusCode::GONE);
 
     // An expired link is refused.
@@ -508,14 +555,21 @@ async fn reset_link_is_single_use_expires_and_is_replaced_by_a_reissue(backend: 
         },
     )
     .await;
-    assert_eq!(open_reset_page(&server, &expired).await.status(), StatusCode::GONE);
+    assert_eq!(
+        open_reset_page(&server, &expired).await.status(),
+        StatusCode::GONE
+    );
     assert_eq!(reset_start(&server, &expired).await.0, StatusCode::GONE);
 
     // A reissue revokes the earlier link: only the newest one recovers the account.
     let (erin, _erin_passkey) = enrolled(&server, "erin").await;
     let first = issue_reset(&server, &admin, &erin).await;
     let second = issue_reset(&server, &admin, &erin).await;
-    assert_eq!(reset_start(&server, &first).await.0, StatusCode::GONE, "superseded link");
+    assert_eq!(
+        reset_start(&server, &first).await.0,
+        StatusCode::GONE,
+        "superseded link"
+    );
     let (status, body) = reset_with(&server, &second, &mut TestPasskey::resident()).await;
     assert_eq!(status, StatusCode::OK, "{body}");
 }
@@ -532,7 +586,12 @@ async fn reset_links_and_enrollment_links_do_not_cross(backend: Backend) {
     let mut enroll_page = server.base.join("enroll").expect("path");
     enroll_page.query_pairs_mut().append_pair("token", &reset);
     assert_eq!(
-        plain_client().get(enroll_page).send().await.expect("GET /enroll").status(),
+        plain_client()
+            .get(enroll_page)
+            .send()
+            .await
+            .expect("GET /enroll")
+            .status(),
         StatusCode::GONE
     );
 
@@ -560,7 +619,10 @@ async fn reset_links_and_enrollment_links_do_not_cross(backend: Backend) {
         )
         .await
         .expect("create frank with an enrollment link");
-    assert_eq!(open_reset_page(&server, &enrollment).await.status(), StatusCode::GONE);
+    assert_eq!(
+        open_reset_page(&server, &enrollment).await.status(),
+        StatusCode::GONE
+    );
     assert_eq!(reset_start(&server, &enrollment).await.0, StatusCode::GONE);
 }
 
@@ -576,7 +638,10 @@ async fn reset_with_another_users_credential_keeps_the_link(backend: Backend) {
     // Dave's authenticator answers the reset: its credential belongs to someone else, so it is refused.
     let (status, body) = reset_with(&server, &token, &mut dave_passkey).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    assert_eq!(open_reset_page(&server, &token).await.status(), StatusCode::OK);
+    assert_eq!(
+        open_reset_page(&server, &token).await.status(),
+        StatusCode::OK
+    );
 
     // The link still recovers carol with a new credential.
     let (status, body) = reset_with(&server, &token, &mut TestPasskey::resident()).await;
@@ -597,9 +662,17 @@ async fn account_page_needs_a_session_and_lists_only_my_passkeys(backend: Backen
         .expect("GET /account");
     assert_eq!(anonymous.status(), StatusCode::SEE_OTHER);
     let sent_to = location_of(&server, &anonymous);
-    assert_eq!(sent_to.path(), "/signin", "anonymous visitors are sent to sign in");
     assert_eq!(
-        sent_to.query_pairs().find(|(k, _)| k == "return_to").map(|(_, v)| v.into_owned()).as_deref(),
+        sent_to.path(),
+        "/signin",
+        "anonymous visitors are sent to sign in"
+    );
+    assert_eq!(
+        sent_to
+            .query_pairs()
+            .find(|(k, _)| k == "return_to")
+            .map(|(_, v)| v.into_owned())
+            .as_deref(),
         Some("/account"),
         "and come back to the account page"
     );
@@ -611,7 +684,9 @@ async fn account_page_needs_a_session_and_lists_only_my_passkeys(backend: Backen
         .expect("GET /account");
     assert_eq!(page.status(), StatusCode::OK);
     assert_eq!(
-        page.headers().get(CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+        page.headers()
+            .get(CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
         Some("no-store")
     );
     let html = page.text().await.expect("the page body");
@@ -622,8 +697,14 @@ async fn account_page_needs_a_session_and_lists_only_my_passkeys(backend: Backen
         mine.len(),
         "the page lists only the signed-in user's passkeys"
     );
-    assert!(html.contains(&mine[0].to_string()), "each row names its passkey");
-    assert!(!html.contains("\"cred\""), "no serialized passkey state is rendered");
+    assert!(
+        html.contains(&mine[0].to_string()),
+        "each row names its passkey"
+    );
+    assert!(
+        !html.contains("\"cred\""),
+        "no serialized passkey state is rendered"
+    );
     let credential = {
         let tenant = server.app_state.tenant.id.clone();
         server
@@ -635,7 +716,10 @@ async fn account_page_needs_a_session_and_lists_only_my_passkeys(backend: Backen
             .credential_id
             .clone()
     };
-    assert!(!html.contains(&credential), "credential IDs are not rendered");
+    assert!(
+        !html.contains(&credential),
+        "credential IDs are not rendered"
+    );
 }
 
 async fn adding_a_passkey_needs_a_recent_sign_in_at_start(backend: Backend) {
@@ -646,7 +730,11 @@ async fn adding_a_passkey_needs_a_recent_sign_in_at_start(backend: Backend) {
 
     // No session at all.
     let (status, _) = add_start(&server, &plain_client(), Some(&origin_of(&server))).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED, "an anonymous add is refused");
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "an anonymous add is refused"
+    );
 
     // A session from six minutes ago is older than the five-minute window.
     let stale = session_signed_in_at(
@@ -658,7 +746,9 @@ async fn adding_a_passkey_needs_a_recent_sign_in_at_start(backend: Backend) {
     let (status, body) = add_start(&server, &stale, Some(&origin_of(&server))).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
     assert!(
-        body["error"].as_str().is_some_and(|text| text.contains("Sign in again")),
+        body["error"]
+            .as_str()
+            .is_some_and(|text| text.contains("Sign in again")),
         "the refusal tells the user to sign in again: {body}"
     );
 
@@ -681,7 +771,11 @@ async fn adding_a_passkey_is_bound_to_its_ceremony_session(backend: Backend) {
     assert_eq!(status, StatusCode::OK, "{started}");
     let credential = TestPasskey::resident().register(&server.base, &started["options"]);
     let (status, body) = add_finish(&server, &other, &started["ceremony_id"], credential).await;
-    assert_eq!(status, StatusCode::GONE, "a ceremony finished from another session is refused: {body}");
+    assert_eq!(
+        status,
+        StatusCode::GONE,
+        "a ceremony finished from another session is refused: {body}"
+    );
 
     // The ceremony was spent by that attempt, so the owner starts again and succeeds.
     let (status, body) = add_passkey(&server, &started_on, &mut TestPasskey::resident()).await;
@@ -699,13 +793,18 @@ async fn a_passkey_added_from_the_account_page_signs_in(backend: Backend) {
     let (status, body) = add_passkey(&server, &browser, &mut second).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(
-        body["redirect"].as_str().is_some_and(|to| to.starts_with("/account")),
+        body["redirect"]
+            .as_str()
+            .is_some_and(|to| to.starts_with("/account")),
         "the add returns to the account page: {body}"
     );
     assert_eq!(passkey_ids(&server, &carol).await.len(), 2);
     let _again = signin(&server, &mut second).await;
     let _original = signin(&server, &mut carol_passkey).await;
-    assert_eq!(audit_actions(&server, "user.passkey.add").await, vec![Some(carol)]);
+    assert_eq!(
+        audit_actions(&server, "user.passkey.add").await,
+        vec![Some(carol)]
+    );
 }
 
 async fn adding_a_passkey_rechecks_the_recent_sign_in_at_finish(backend: Backend) {
@@ -728,8 +827,15 @@ async fn adding_a_passkey_rechecks_the_recent_sign_in_at_finish(backend: Backend
     }
     let (status, body) = add_finish(&server, &browser, &started["ceremony_id"], credential).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
-    assert_eq!(passkey_ids(&server, &carol).await.len(), 1, "nothing was added");
-    assert!(audit_actions(&server, "user.passkey.add").await.is_empty());
+    assert_eq!(
+        passkey_ids(&server, &carol).await.len(),
+        1,
+        "nothing was added"
+    );
+    assert_eq!(
+        audit_actions(&server, "user.passkey.add").await,
+        Vec::<Option<UserId>>::new()
+    );
 }
 
 async fn removing_a_passkey_needs_a_recent_sign_in(backend: Backend) {
@@ -749,9 +855,20 @@ async fn removing_a_passkey_needs_a_recent_sign_in(backend: Backend) {
     .await;
     let response = remove_passkey(&server, &stale, Some(&origin_of(&server)), ids[0]).await;
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
-    assert_eq!(location_of(&server, &response).path(), "/signin", "a stale sign-in asks again");
-    assert_eq!(passkey_ids(&server, &carol).await, ids, "nothing was removed");
-    assert!(audit_actions(&server, "user.passkey.remove").await.is_empty());
+    assert_eq!(
+        location_of(&server, &response).path(),
+        "/signin",
+        "a stale sign-in asks again"
+    );
+    assert_eq!(
+        passkey_ids(&server, &carol).await,
+        ids,
+        "nothing was removed"
+    );
+    assert_eq!(
+        audit_actions(&server, "user.passkey.remove").await,
+        Vec::<Option<UserId>>::new()
+    );
 }
 
 async fn removing_a_passkey_keeps_the_others_and_the_account_working(backend: Backend) {
@@ -773,7 +890,10 @@ async fn removing_a_passkey_keeps_the_others_and_the_account_working(backend: Ba
         "notice=removed"
     );
     assert_eq!(passkey_ids(&server, &carol).await, vec![ids[1]]);
-    assert_eq!(audit_actions(&server, "user.passkey.remove").await, vec![Some(carol.clone())]);
+    assert_eq!(
+        audit_actions(&server, "user.passkey.remove").await,
+        vec![Some(carol.clone())]
+    );
 
     // The removed passkey is refused; the remaining one still signs in.
     let (_, status, _) = signin_attempt(&server, &mut first, "/", UserHandle::Owner).await;
@@ -798,9 +918,19 @@ async fn the_last_passkey_cannot_be_removed(backend: Backend) {
 
     let response = remove_passkey(&server, &browser, Some(&origin_of(&server)), ids[0]).await;
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
-    assert_eq!(location_of(&server, &response).query().unwrap_or_default(), "notice=last");
-    assert_eq!(passkey_ids(&server, &carol).await, ids, "the only passkey stays");
-    assert!(audit_actions(&server, "user.passkey.remove").await.is_empty());
+    assert_eq!(
+        location_of(&server, &response).query().unwrap_or_default(),
+        "notice=last"
+    );
+    assert_eq!(
+        passkey_ids(&server, &carol).await,
+        ids,
+        "the only passkey stays"
+    );
+    assert_eq!(
+        audit_actions(&server, "user.passkey.remove").await,
+        Vec::<Option<UserId>>::new()
+    );
 }
 
 async fn a_user_cannot_remove_another_users_passkey(backend: Backend) {
@@ -811,11 +941,23 @@ async fn a_user_cannot_remove_another_users_passkey(backend: Backend) {
     let (carol, _carol_passkey) = enrolled(&server, "carol").await;
     let carol_ids = passkey_ids(&server, &carol).await;
 
-    let response =
-        remove_passkey(&server, &alice_browser, Some(&origin_of(&server)), carol_ids[0]).await;
+    let response = remove_passkey(
+        &server,
+        &alice_browser,
+        Some(&origin_of(&server)),
+        carol_ids[0],
+    )
+    .await;
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
-    assert_eq!(location_of(&server, &response).query().unwrap_or_default(), "notice=missing");
-    assert_eq!(passkey_ids(&server, &carol).await, carol_ids, "carol keeps her passkey");
+    assert_eq!(
+        location_of(&server, &response).query().unwrap_or_default(),
+        "notice=missing"
+    );
+    assert_eq!(
+        passkey_ids(&server, &carol).await,
+        carol_ids,
+        "carol keeps her passkey"
+    );
 }
 
 async fn cross_origin_account_writes_are_refused(backend: Backend) {
@@ -830,16 +972,28 @@ async fn cross_origin_account_writes_are_refused(backend: Backend) {
 
     // A JSON add from another origin, and one with no origin at all, are both refused.
     let (status, _) = add_start(&server, &browser, Some(hostile)).await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "a hostile origin cannot start an add");
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "a hostile origin cannot start an add"
+    );
     let (status, _) = add_start(&server, &browser, None).await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "a request with no origin cannot start an add");
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "a request with no origin cannot start an add"
+    );
 
     // A removal form from another origin is refused, and the passkey stays.
     let response = remove_passkey(&server, &browser, Some(hostile), ids[0]).await;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
     let response = remove_passkey(&server, &browser, None, ids[0]).await;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
-    assert_eq!(passkey_ids(&server, &carol).await, ids, "both passkeys survive");
+    assert_eq!(
+        passkey_ids(&server, &carol).await,
+        ids,
+        "both passkeys survive"
+    );
 
     // The same request from this server's own origin is accepted.
     let (status, _) = add_start(&server, &browser, Some(&origin_of(&server))).await;

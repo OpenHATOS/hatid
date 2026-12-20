@@ -4,9 +4,11 @@
 //! that `assets/passkey.js` drives. Each ceremony's state is stored in the database under a random
 //! ID and taken exactly once.
 
+pub mod account;
 pub mod assets;
 pub mod csp;
 pub mod enroll;
+pub mod reset;
 pub mod setup;
 pub mod signin;
 
@@ -27,6 +29,8 @@ use uuid::Uuid;
 use webauthn_rs::prelude::{CreationChallengeResponse, RegisterPublicKeyCredential};
 use webauthn_rs_proto::extensions::RequestRegistrationExtensions;
 use webauthn_rs_proto::options::{AuthenticatorSelectionCriteria, ResidentKeyRequirement};
+
+use axum::http::HeaderMap;
 
 use crate::AppState;
 use crate::session::SessionUser;
@@ -93,12 +97,31 @@ pub fn router(state: AppState) -> Router {
         .route("/signin", get(signin::page))
         .route("/signin/passkey/start", post(signin::start))
         .route("/signin/passkey/finish", post(signin::finish))
+        .route("/reset", get(reset::page).post(reset::form_fallback))
+        .route("/reset/passkey/start", post(reset::start))
+        .route("/reset/passkey/finish", post(reset::finish))
+        .route("/account", get(account::page))
+        .route("/account/passkeys/start", post(account::add_start))
+        .route("/account/passkeys/finish", post(account::add_finish))
+        .route("/account/passkeys/remove", post(account::remove))
         .route("/assets/{name}", get(assets::serve))
         .merge(crate::oidc::router())
         .merge(crate::admin_api::router())
         .fallback(not_found)
         .layer(middleware::from_fn(csp::apply))
         .with_state(state)
+}
+
+/// Whether a request names this server's own origin in `Origin`. Browsers send `Origin` on every
+/// cross-site and same-site POST, so a state-changing request from another page, or one with no origin
+/// at all, does not pass. A `SameSite=Lax` session cookie already stays off cross-site POSTs; this check
+/// covers the rest, including requests from other browsers' tools.
+pub(crate) fn same_origin(state: &AppState, headers: &HeaderMap) -> bool {
+    let expected = state.config.issuer.origin().ascii_serialization();
+    headers
+        .get(axum::http::header::ORIGIN)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|origin| origin == expected)
 }
 
 /// The message page shared by every error and status screen.
