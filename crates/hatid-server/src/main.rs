@@ -7,6 +7,7 @@ use hatid_server::bootstrap;
 use hatid_server::build_app;
 use hatid_server::config::Config;
 use hatid_server::crypto::master_key::MasterKey;
+use hatid_server::data_dir;
 use hatid_server::store;
 use tokio::net::TcpListener;
 use url::Url;
@@ -62,11 +63,11 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let config = Config::load(cli.config.as_deref(), &env)?;
-    std::fs::create_dir_all(&config.data_dir)?;
 
     match cli.command.unwrap_or(Command::Serve) {
         Command::Serve => serve(config, &env).await?,
         Command::SetupLink => {
+            data_dir::prepare(&config.data_dir)?;
             let store = store::connect(&config.database_url).await?;
             let link = bootstrap::mint_setup_link(&store).await?;
             println!("{link}");

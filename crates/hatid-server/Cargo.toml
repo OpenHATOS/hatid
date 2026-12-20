@@ -45,6 +45,10 @@ uuid.workspace = true
 webauthn-rs.workspace = true
 webauthn-rs-proto.workspace = true
 
+# Directory creation relative to a held parent handle, and the effective user ID.
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs", "process"] }
+
 [dev-dependencies]
 # Integration tests run against the test helpers, so the crate enables its own feature.
 hatid-server = { path = ".", features = ["test-support", "test-support-client"] }
