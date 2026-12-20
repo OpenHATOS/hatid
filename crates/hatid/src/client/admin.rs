@@ -9,8 +9,8 @@ use url::Url;
 
 use crate::admin::{
     ApiError, Client, CreateClientRequest, CreateClientResponse, CreateUserRequest,
-    CreateUserResponse, EnrollmentLink, ResetLink, RotateSecretResponse, UpdateClientRequest, User,
-    WhoAmI,
+    CreateUserResponse, EnrollmentLink, ResetLink, RotateSecretResponse, UpdateClientRequest,
+    UpdateUserRequest, User, WhoAmI,
 };
 use crate::{ClientId, UserId};
 
@@ -82,6 +82,76 @@ impl AdminClient {
             .send()
             .await?;
         decode(response).await
+    }
+
+    /// One user of the tenant.
+    ///
+    /// # Errors
+    /// Returns [`ClientError::UnsafeUrl`] if the server URL breaks the transport rules,
+    /// [`ClientError::Api`] for an unknown user (404) or a refused token, and transport errors otherwise.
+    pub async fn show_user(&self, user: &UserId) -> Result<User, ClientError> {
+        let id = user.to_string();
+        let response = self
+            .request(Method::GET, &["api", "v1", "users", &id])?
+            .send()
+            .await?;
+        decode(response).await
+    }
+
+    /// Changes the fields `request` names. An omitted field is kept. A null clears `display_name` or
+    /// `email`. A refused change is a [`ClientError::Api`] error.
+    ///
+    /// # Errors
+    /// Returns [`ClientError::UnsafeUrl`] if the server URL breaks the transport rules,
+    /// [`ClientError::Api`] for a refused change (409 for a taken username, 422 for a rule such as a
+    /// verified address without an address, 404 for an unknown user), and transport errors otherwise.
+    pub async fn update_user(
+        &self,
+        user: &UserId,
+        request: &UpdateUserRequest,
+    ) -> Result<User, ClientError> {
+        let id = user.to_string();
+        let response = self
+            .request(Method::PATCH, &["api", "v1", "users", &id])?
+            .json(request)
+            .send()
+            .await?;
+        decode(response).await
+    }
+
+    /// Disables a user, ending the user's live sessions, codes, refresh tokens and links. A disabled
+    /// user's tokens stop working at once. Disabling a disabled user changes nothing.
+    ///
+    /// # Errors
+    /// Returns [`ClientError::UnsafeUrl`] if the server URL breaks the transport rules,
+    /// [`ClientError::Api`] for an unknown user (404), the last usable administrator (409), or a refused
+    /// token, and transport errors otherwise.
+    pub async fn disable_user(&self, user: &UserId) -> Result<User, ClientError> {
+        self.user_state(user, "disable").await
+    }
+
+    /// Enables a user. Enabling restores sign-in, and no credential that a disable ended comes back.
+    ///
+    /// # Errors
+    /// Returns [`ClientError::UnsafeUrl`] if the server URL breaks the transport rules,
+    /// [`ClientError::Api`] for an unknown user (404) or a refused token, and transport errors otherwise.
+    pub async fn enable_user(&self, user: &UserId) -> Result<User, ClientError> {
+        self.user_state(user, "enable").await
+    }
+
+    /// Deletes a user and everything that depends on the user. The audit trail is kept.
+    ///
+    /// # Errors
+    /// Returns [`ClientError::UnsafeUrl`] if the server URL breaks the transport rules,
+    /// [`ClientError::Api`] for an unknown user (404), the last usable administrator (409), or a refused
+    /// token, and transport errors otherwise.
+    pub async fn delete_user(&self, user: &UserId) -> Result<(), ClientError> {
+        let id = user.to_string();
+        let response = self
+            .request(Method::DELETE, &["api", "v1", "users", &id])?
+            .send()
+            .await?;
+        ensure_success(response).await
     }
 
     /// Issues a fresh enrollment link for an existing user who has no passkey yet. The link replaces
@@ -223,6 +293,16 @@ impl AdminClient {
         }
         let built = http_client()?;
         Ok(self.http.get_or_init(|| built))
+    }
+
+    /// POSTs the enable or disable action of one user and decodes the user it returns.
+    async fn user_state(&self, user: &UserId, action: &str) -> Result<User, ClientError> {
+        let id = user.to_string();
+        let response = self
+            .request(Method::POST, &["api", "v1", "users", &id, action])?
+            .send()
+            .await?;
+        decode(response).await
     }
 
     /// A request to `segments` under the server's path, with the bearer token. The URL is built

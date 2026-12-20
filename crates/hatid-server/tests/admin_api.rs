@@ -10,6 +10,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use common::*;
+use hatid::admin::{CreateUserRequest, UpdateUserRequest};
+use hatid::client::ClientError;
 use hatid::{ADMIN_SCOPE, ADMINS_GROUP, CLI_CLIENT_ID, GroupId, UserId};
 use hatid_server::store::{AdminAuthority, AuditEvent, AuditRow};
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, LOCATION, WWW_AUTHENTICATE};
@@ -1643,4 +1645,898 @@ on_both_backends!(
     a_demoted_administrators_token_cannot_mutate,
     userinfo_groups_follow_current_membership,
     fresh_id_tokens_and_refreshes_carry_the_current_groups,
+    user_lifecycle_routes_refuse_non_administrators,
+    a_disabled_administrator_cannot_use_the_lifecycle_routes,
+    user_show_reports_the_user_state,
+    user_update_clears_and_keeps_fields_by_their_presence,
+    user_update_refuses_blank_and_invalid_values,
+    user_update_refuses_a_taken_username,
+    user_update_of_an_unknown_user_is_not_found,
+    disable_and_enable_report_the_state_and_are_idempotent,
+    the_last_usable_administrator_cannot_be_disabled_or_deleted,
+    deleting_a_user_removes_it_and_keeps_the_audit_trail,
+    a_reenabled_user_keeps_no_token_from_before_the_disable_over_http,
+    lifecycle_changes_are_audited_once_and_never_carry_an_email,
+    typed_client_drives_the_user_lifecycle,
 );
+
+/// The user route for `id`, with an optional action segment such as `disable`.
+fn user_path(id: &UserId, action: Option<&str>) -> String {
+    match action {
+        Some(action) => format!("/api/v1/users/{id}/{action}"),
+        None => format!("/api/v1/users/{id}"),
+    }
+}
+
+/// The stored row of `id`, read through the store.
+async fn stored_user(server: &TestServer, id: &UserId) -> hatid_server::store::UserRow {
+    let tenant = server.app_state.tenant.id.clone();
+    server
+        .app_state
+        .store
+        .get_user(&tenant, id)
+        .await
+        .expect("read the user")
+        .expect("the user exists")
+}
+
+/// The audit events named `action` that the server holds for its tenant, oldest first.
+async fn events_named(server: &TestServer, action: &str) -> Vec<AuditRow> {
+    server
+        .app_state
+        .store
+        .list_audit(&server.app_state.tenant.id)
+        .await
+        .expect("list audit events")
+        .into_iter()
+        .filter(|event| event.action == action)
+        .collect()
+}
+
+/// A non-administrator, enrolled and signed in, with a bearer credential that carries no admin scope.
+async fn plain_member_auth(server: &TestServer, alice_auth: &str, name: &str) -> (UserId, String) {
+    let (user, mut passkey) = enrolled_user(server, alice_auth, name).await;
+    let client = signin(server, &mut passkey).await;
+    let auth = bearer_header(&token_response(server, &client, PLAIN_REQUEST).await);
+    (user, auth)
+}
+
+async fn user_lifecycle_routes_refuse_non_administrators(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (alice, alice_auth) = alice_setup(&server).await;
+    let (_bob, bob_auth) = plain_member_auth(&server, &alice_auth, "bob").await;
+    let (carol, _passkey) = enrolled_user(&server, &alice_auth, "carol").await;
+    let before = stored_user(&server, &carol).await;
+
+    let attempts = [
+        (Method::GET, user_path(&carol, None), None),
+        (
+            Method::PATCH,
+            user_path(&carol, None),
+            Some(json!({"display_name": "Hacked"})),
+        ),
+        (Method::POST, user_path(&carol, Some("disable")), None),
+        (Method::POST, user_path(&carol, Some("enable")), None),
+        (Method::DELETE, user_path(&carol, None), None),
+    ];
+    for (method, path, body) in attempts {
+        let label = format!("{method} {path}");
+        let reply = api(&server, method, &path, Some(&bob_auth), body).await;
+        assert_eq!(
+            reply.status,
+            StatusCode::FORBIDDEN,
+            "{label}: {}",
+            reply.body
+        );
+    }
+    assert_eq!(
+        stored_user(&server, &carol).await,
+        before,
+        "a refused non-administrator changes nothing"
+    );
+    assert_eq!(events_named(&server, "user.update").await.len(), 0);
+    assert_eq!(events_named(&server, "user.disable").await.len(), 0);
+    assert_eq!(events_named(&server, "user.delete").await.len(), 0);
+    let _ = alice;
+}
+
+async fn a_disabled_administrator_cannot_use_the_lifecycle_routes(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (alice, alice_auth) = alice_setup(&server).await;
+    let (carol, mut passkey) = enrolled_user(&server, &alice_auth, "carol").await;
+    set_admin(&server, &alice, &carol, true).await;
+    let carol_client = signin(&server, &mut passkey).await;
+    let carol_auth = bearer_header(&token_response(&server, &carol_client, ADMIN_REQUEST).await);
+    let (dave, _passkey) = enrolled_user(&server, &alice_auth, "dave").await;
+
+    let disabled = api(
+        &server,
+        Method::POST,
+        &user_path(&carol, Some("disable")),
+        Some(&alice_auth),
+        None,
+    )
+    .await;
+    assert_eq!(disabled.status, StatusCode::OK, "{}", disabled.body);
+
+    let attempts = [
+        (
+            Method::PATCH,
+            user_path(&dave, None),
+            Some(json!({"display_name": "Changed"})),
+        ),
+        (Method::POST, user_path(&dave, Some("disable")), None),
+        (Method::DELETE, user_path(&dave, None), None),
+    ];
+    for (method, path, body) in attempts {
+        let label = format!("{method} {path}");
+        let reply = api(&server, method, &path, Some(&carol_auth), body).await;
+        assert_eq!(
+            reply.status,
+            StatusCode::UNAUTHORIZED,
+            "{label}: {}",
+            reply.body
+        );
+    }
+    assert!(
+        stored_user(&server, &dave).await.enabled,
+        "dave is still enabled"
+    );
+    assert_eq!(stored_user(&server, &dave).await.display_name, None);
+    assert_eq!(events_named(&server, "user.delete").await.len(), 0);
+}
+
+async fn user_show_reports_the_user_state(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (_alice, auth) = alice_setup(&server).await;
+    let created = create_user(
+        &server,
+        &auth,
+        json!({"username": "carol", "email": "carol@example.test", "display_name": "Carol"}),
+    )
+    .await;
+    let carol = UserId(
+        Uuid::parse_str(created.body["user"]["id"].as_str().expect("an ID")).expect("a UUID"),
+    );
+
+    let shown = api(
+        &server,
+        Method::GET,
+        &user_path(&carol, None),
+        Some(&auth),
+        None,
+    )
+    .await;
+    assert_eq!(shown.status, StatusCode::OK, "{}", shown.body);
+    assert_eq!(shown.body["username"], "carol");
+    assert_eq!(shown.body["email"], "carol@example.test");
+    assert_eq!(
+        shown.body["email_verified"], true,
+        "an administrator's address is verified"
+    );
+    assert_eq!(shown.body["display_name"], "Carol");
+    assert_eq!(shown.body["enabled"], true, "a new user is enabled");
+    assert_eq!(shown.body["is_admin"], false);
+
+    let malformed = api(
+        &server,
+        Method::GET,
+        "/api/v1/users/not-a-uuid",
+        Some(&auth),
+        None,
+    )
+    .await;
+    assert_eq!(
+        malformed.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        malformed.body
+    );
+
+    let unknown = api(
+        &server,
+        Method::GET,
+        &user_path(&UserId(Uuid::new_v4()), None),
+        Some(&auth),
+        None,
+    )
+    .await;
+    assert_eq!(unknown.status, StatusCode::NOT_FOUND, "{}", unknown.body);
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "one walk through each field rule, in order"
+)]
+async fn user_update_clears_and_keeps_fields_by_their_presence(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (_alice, auth) = alice_setup(&server).await;
+    let created = create_user(
+        &server,
+        &auth,
+        json!({"username": "carol", "email": "carol@example.test", "display_name": "Carol"}),
+    )
+    .await;
+    let carol = UserId(
+        Uuid::parse_str(created.body["user"]["id"].as_str().expect("an ID")).expect("a UUID"),
+    );
+    let path = user_path(&carol, None);
+
+    // An omitted field is kept.
+    let renamed = api(
+        &server,
+        Method::PATCH,
+        &path,
+        Some(&auth),
+        Some(json!({"username": "carol2"})),
+    )
+    .await;
+    assert_eq!(renamed.status, StatusCode::OK, "{}", renamed.body);
+    assert_eq!(renamed.body["username"], "carol2");
+    assert_eq!(
+        renamed.body["email"], "carol@example.test",
+        "an omitted email is kept"
+    );
+    assert_eq!(
+        renamed.body["display_name"], "Carol",
+        "an omitted display name is kept"
+    );
+
+    // A null clears a field.
+    let cleared_name = api(
+        &server,
+        Method::PATCH,
+        &path,
+        Some(&auth),
+        Some(json!({"display_name": null})),
+    )
+    .await;
+    assert_eq!(cleared_name.status, StatusCode::OK, "{}", cleared_name.body);
+    assert!(
+        cleared_name.body["display_name"].is_null(),
+        "null clears the display name"
+    );
+    assert_eq!(cleared_name.body["email"], "carol@example.test");
+
+    // A new address is verified by default.
+    let new_address = api(
+        &server,
+        Method::PATCH,
+        &path,
+        Some(&auth),
+        Some(json!({"email": "new@example.test"})),
+    )
+    .await;
+    assert_eq!(new_address.status, StatusCode::OK, "{}", new_address.body);
+    assert_eq!(new_address.body["email"], "new@example.test");
+    assert_eq!(
+        new_address.body["email_verified"], true,
+        "a new address is verified by default"
+    );
+
+    // An explicit false unverifies an unchanged address.
+    let unverified = api(
+        &server,
+        Method::PATCH,
+        &path,
+        Some(&auth),
+        Some(json!({"email_verified": false})),
+    )
+    .await;
+    assert_eq!(unverified.status, StatusCode::OK, "{}", unverified.body);
+    assert_eq!(unverified.body["email"], "new@example.test");
+    assert_eq!(unverified.body["email_verified"], false);
+
+    // Verifying needs an address: a null clears it and clears verification with it.
+    let cleared_email = api(
+        &server,
+        Method::PATCH,
+        &path,
+        Some(&auth),
+        Some(json!({"email": null})),
+    )
+    .await;
+    assert_eq!(
+        cleared_email.status,
+        StatusCode::OK,
+        "{}",
+        cleared_email.body
+    );
+    assert!(
+        cleared_email.body["email"].is_null(),
+        "null clears the address"
+    );
+    assert_eq!(cleared_email.body["email_verified"], false);
+
+    let verified_without_address = api(
+        &server,
+        Method::PATCH,
+        &path,
+        Some(&auth),
+        Some(json!({"email_verified": true})),
+    )
+    .await;
+    assert_eq!(
+        verified_without_address.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        verified_without_address.body
+    );
+    assert_eq!(verified_without_address.body["error"], "validation");
+
+    let back = api(
+        &server,
+        Method::PATCH,
+        &path,
+        Some(&auth),
+        Some(json!({"email": "back@example.test", "email_verified": true})),
+    )
+    .await;
+    assert_eq!(back.status, StatusCode::OK, "{}", back.body);
+    assert_eq!(back.body["email_verified"], true);
+
+    let empty = api(&server, Method::PATCH, &path, Some(&auth), Some(json!({}))).await;
+    assert_eq!(
+        empty.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "an update that names no field: {}",
+        empty.body
+    );
+
+    let stored = stored_user(&server, &carol).await;
+    assert_eq!(stored.username, "carol2");
+    assert_eq!(stored.email.as_deref(), Some("back@example.test"));
+    assert!(stored.email_verified);
+    assert_eq!(stored.display_name, None);
+}
+
+async fn user_update_refuses_blank_and_invalid_values(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (_alice, auth) = alice_setup(&server).await;
+    let created = create_user(
+        &server,
+        &auth,
+        json!({"username": "carol", "email": "carol@example.test", "display_name": "Carol"}),
+    )
+    .await;
+    let carol = UserId(
+        Uuid::parse_str(created.body["user"]["id"].as_str().expect("an ID")).expect("a UUID"),
+    );
+    let path = user_path(&carol, None);
+    let before = stored_user(&server, &carol).await;
+
+    let refused_422 = [
+        json!({"email": "   "}),
+        json!({"email": ""}),
+        json!({"display_name": "  "}),
+        json!({"display_name": ""}),
+        json!({"username": ""}),
+        json!({"username": "Bad Name"}),
+        json!({"username": "a".repeat(65)}),
+    ];
+    for body in refused_422 {
+        let label = body.to_string();
+        let reply = api(&server, Method::PATCH, &path, Some(&auth), Some(body)).await;
+        assert_eq!(
+            reply.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{label}: {}",
+            reply.body
+        );
+    }
+    // A null username cannot clear the name, a null verification flag is not read as omitted, and an
+    // unknown field is refused. All three are bad requests.
+    for body in [
+        json!({"username": null}),
+        json!({"email_verified": null}),
+        json!({"role": "admin"}),
+    ] {
+        let label = body.to_string();
+        let reply = api(&server, Method::PATCH, &path, Some(&auth), Some(body)).await;
+        assert_eq!(
+            reply.status,
+            StatusCode::BAD_REQUEST,
+            "{label}: {}",
+            reply.body
+        );
+    }
+    assert_eq!(
+        stored_user(&server, &carol).await,
+        before,
+        "a refused update changes nothing"
+    );
+}
+
+async fn user_update_of_an_unknown_user_is_not_found(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (alice, auth) = alice_setup(&server).await;
+    let missing = UserId(Uuid::new_v4());
+    let alice_before = stored_user(&server, &alice).await;
+
+    let patched = api(
+        &server,
+        Method::PATCH,
+        &user_path(&missing, None),
+        Some(&auth),
+        Some(json!({"display_name": "Ghost"})),
+    )
+    .await;
+    assert_eq!(patched.status, StatusCode::NOT_FOUND, "{}", patched.body);
+    assert_eq!(patched.body["error"], "not_found");
+    assert!(
+        events_named(&server, "user.update").await.is_empty(),
+        "a refused change writes no event"
+    );
+    assert_eq!(
+        stored_user(&server, &alice).await,
+        alice_before,
+        "alice is unchanged"
+    );
+}
+
+async fn user_update_refuses_a_taken_username(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (_alice, auth) = alice_setup(&server).await;
+    let carol =
+        UserId(Uuid::parse_str(&create_plain_user(&server, &auth, "carol").await).expect("a UUID"));
+    let dave =
+        UserId(Uuid::parse_str(&create_plain_user(&server, &auth, "dave").await).expect("a UUID"));
+
+    let to_dave = api(
+        &server,
+        Method::PATCH,
+        &user_path(&carol, None),
+        Some(&auth),
+        Some(json!({"username": "dave"})),
+    )
+    .await;
+    assert_eq!(to_dave.status, StatusCode::CONFLICT, "{}", to_dave.body);
+    assert_eq!(to_dave.body["error"], "conflict");
+
+    let to_alice = api(
+        &server,
+        Method::PATCH,
+        &user_path(&carol, None),
+        Some(&auth),
+        Some(json!({"username": "alice"})),
+    )
+    .await;
+    assert_eq!(to_alice.status, StatusCode::CONFLICT, "{}", to_alice.body);
+
+    let own = api(
+        &server,
+        Method::PATCH,
+        &user_path(&carol, None),
+        Some(&auth),
+        Some(json!({"username": "carol"})),
+    )
+    .await;
+    assert_eq!(
+        own.status,
+        StatusCode::OK,
+        "keeping one's own name is no clash: {}",
+        own.body
+    );
+
+    assert_eq!(stored_user(&server, &carol).await.username, "carol");
+    assert_eq!(stored_user(&server, &dave).await.username, "dave");
+}
+
+async fn disable_and_enable_report_the_state_and_are_idempotent(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (_alice, auth) = alice_setup(&server).await;
+    let carol =
+        UserId(Uuid::parse_str(&create_plain_user(&server, &auth, "carol").await).expect("a UUID"));
+
+    for expected in [StatusCode::OK, StatusCode::OK] {
+        let reply = api(
+            &server,
+            Method::POST,
+            &user_path(&carol, Some("disable")),
+            Some(&auth),
+            None,
+        )
+        .await;
+        assert_eq!(reply.status, expected, "{}", reply.body);
+        assert_eq!(reply.body["enabled"], false);
+    }
+    let listed = api(&server, Method::GET, "/api/v1/users", Some(&auth), None).await;
+    let carol_row = listed
+        .body
+        .as_array()
+        .expect("a list")
+        .iter()
+        .find(|user| user["username"] == "carol")
+        .expect("carol is listed")
+        .clone();
+    assert_eq!(
+        carol_row["enabled"], false,
+        "the list reports the disabled state"
+    );
+
+    for _ in 0..2 {
+        let reply = api(
+            &server,
+            Method::POST,
+            &user_path(&carol, Some("enable")),
+            Some(&auth),
+            None,
+        )
+        .await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        assert_eq!(reply.body["enabled"], true);
+    }
+
+    let unknown = api(
+        &server,
+        Method::POST,
+        &user_path(&UserId(Uuid::new_v4()), Some("disable")),
+        Some(&auth),
+        None,
+    )
+    .await;
+    assert_eq!(unknown.status, StatusCode::NOT_FOUND, "{}", unknown.body);
+    let malformed = api(
+        &server,
+        Method::POST,
+        "/api/v1/users/not-a-uuid/enable",
+        Some(&auth),
+        None,
+    )
+    .await;
+    assert_eq!(
+        malformed.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        malformed.body
+    );
+
+    assert_eq!(
+        events_named(&server, "user.disable").await.len(),
+        1,
+        "a repeated disable writes no event"
+    );
+    assert_eq!(
+        events_named(&server, "user.enable").await.len(),
+        1,
+        "a repeated enable writes no event"
+    );
+}
+
+async fn the_last_usable_administrator_cannot_be_disabled_or_deleted(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (alice, auth) = alice_setup(&server).await;
+
+    let disable = api(
+        &server,
+        Method::POST,
+        &user_path(&alice, Some("disable")),
+        Some(&auth),
+        None,
+    )
+    .await;
+    assert_eq!(disable.status, StatusCode::CONFLICT, "{}", disable.body);
+    assert_eq!(disable.body["error"], "conflict");
+
+    let delete = api(
+        &server,
+        Method::DELETE,
+        &user_path(&alice, None),
+        Some(&auth),
+        None,
+    )
+    .await;
+    assert_eq!(delete.status, StatusCode::CONFLICT, "{}", delete.body);
+
+    let whoami = api(&server, Method::GET, "/api/v1/whoami", Some(&auth), None).await;
+    assert_eq!(
+        whoami.status,
+        StatusCode::OK,
+        "the refused change leaves alice an administrator: {}",
+        whoami.body
+    );
+    assert!(stored_user(&server, &alice).await.enabled);
+    assert_eq!(events_named(&server, "user.disable").await.len(), 0);
+    assert_eq!(events_named(&server, "user.delete").await.len(), 0);
+}
+
+async fn deleting_a_user_removes_it_and_keeps_the_audit_trail(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (alice, auth) = alice_setup(&server).await;
+    let carol =
+        UserId(Uuid::parse_str(&create_plain_user(&server, &auth, "carol").await).expect("a UUID"));
+
+    let deleted = api(
+        &server,
+        Method::DELETE,
+        &user_path(&carol, None),
+        Some(&auth),
+        None,
+    )
+    .await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.body);
+
+    let shown = api(
+        &server,
+        Method::GET,
+        &user_path(&carol, None),
+        Some(&auth),
+        None,
+    )
+    .await;
+    assert_eq!(shown.status, StatusCode::NOT_FOUND, "{}", shown.body);
+    let again = api(
+        &server,
+        Method::DELETE,
+        &user_path(&carol, None),
+        Some(&auth),
+        None,
+    )
+    .await;
+    assert_eq!(again.status, StatusCode::NOT_FOUND, "{}", again.body);
+    let listed = api(&server, Method::GET, "/api/v1/users", Some(&auth), None).await;
+    assert!(
+        listed
+            .body
+            .as_array()
+            .expect("a list")
+            .iter()
+            .all(|user| user["username"] != "carol"),
+        "carol is no longer listed"
+    );
+
+    let created = user_create_events(&server).await;
+    assert!(
+        created
+            .iter()
+            .any(|event| event.actor.as_ref() == Some(&alice)
+                && event.detail["user_id"] == carol.to_string()),
+        "the creation event, naming alice as its actor, is kept after the delete"
+    );
+    let removals = events_named(&server, "user.delete").await;
+    assert_eq!(removals.len(), 1, "one delete event");
+    assert_eq!(removals[0].actor.as_ref(), Some(&alice));
+}
+
+async fn a_reenabled_user_keeps_no_token_from_before_the_disable_over_http(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (alice, alice_auth) = alice_setup(&server).await;
+    let (carol, mut passkey) = enrolled_user(&server, &alice_auth, "carol").await;
+    set_admin(&server, &alice, &carol, true).await;
+    let carol_client = signin(&server, &mut passkey).await;
+    let before = bearer_header(&token_response(&server, &carol_client, ADMIN_REQUEST).await);
+    let whoami = || api(&server, Method::GET, "/api/v1/whoami", Some(&before), None);
+    assert_eq!(
+        whoami().await.status,
+        StatusCode::OK,
+        "the token works before the disable"
+    );
+
+    let disabled = api(
+        &server,
+        Method::POST,
+        &user_path(&carol, Some("disable")),
+        Some(&alice_auth),
+        None,
+    )
+    .await;
+    assert_eq!(disabled.status, StatusCode::OK, "{}", disabled.body);
+    assert_eq!(
+        whoami().await.status,
+        StatusCode::UNAUTHORIZED,
+        "refused while disabled"
+    );
+
+    let enabled = api(
+        &server,
+        Method::POST,
+        &user_path(&carol, Some("enable")),
+        Some(&alice_auth),
+        None,
+    )
+    .await;
+    assert_eq!(enabled.status, StatusCode::OK, "{}", enabled.body);
+    assert_eq!(
+        whoami().await.status,
+        StatusCode::UNAUTHORIZED,
+        "the old token is not revived by a re-enable"
+    );
+
+    let fresh_client = signin(&server, &mut passkey).await;
+    let fresh = bearer_header(&token_response(&server, &fresh_client, ADMIN_REQUEST).await);
+    let fresh_whoami = api(&server, Method::GET, "/api/v1/whoami", Some(&fresh), None).await;
+    assert_eq!(
+        fresh_whoami.status,
+        StatusCode::OK,
+        "a sign-in after the re-enable works: {}",
+        fresh_whoami.body
+    );
+}
+
+async fn lifecycle_changes_are_audited_once_and_never_carry_an_email(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (_alice, auth) = alice_setup(&server).await;
+    let created = create_user(
+        &server,
+        &auth,
+        json!({"username": "carol", "email": "carol@example.test"}),
+    )
+    .await;
+    let carol = UserId(
+        Uuid::parse_str(created.body["user"]["id"].as_str().expect("an ID")).expect("a UUID"),
+    );
+    let patch = json!({"email": "new@example.test", "display_name": "Carol"});
+
+    for _ in 0..2 {
+        let reply = api(
+            &server,
+            Method::PATCH,
+            &user_path(&carol, None),
+            Some(&auth),
+            Some(patch.clone()),
+        )
+        .await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    }
+    let updates = events_named(&server, "user.update").await;
+    assert_eq!(
+        updates.len(),
+        1,
+        "the first change is audited and the repeat is a no-op"
+    );
+    let detail = updates[0].detail.to_string();
+    assert!(
+        detail.contains("email") && detail.contains("display_name"),
+        "the changed fields are named: {detail}"
+    );
+    assert!(
+        !detail.contains("new@example.test") && !detail.contains("carol@example.test"),
+        "no address in the audit: {detail}"
+    );
+
+    for _ in 0..2 {
+        let reply = api(
+            &server,
+            Method::POST,
+            &user_path(&carol, Some("disable")),
+            Some(&auth),
+            None,
+        )
+        .await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    }
+    assert_eq!(events_named(&server, "user.disable").await.len(), 1);
+}
+
+/// The typed admin client drives the same user lifecycle as the HTTP routes: omitted and null fields,
+/// verification, username clashes, disable and enable, delete, and the last-administrator refusal.
+async fn typed_client_drives_the_user_lifecycle(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (alice, alice_auth) = alice_setup(&server).await;
+    let token = alice_auth.trim_start_matches("Bearer ").to_owned();
+    let client = hatid::client::AdminClient::new(server.base.clone(), token);
+
+    let created = client
+        .create_user(&CreateUserRequest {
+            username: "carol".to_owned(),
+            email: Some("carol@example.test".to_owned()),
+            display_name: Some("Carol".to_owned()),
+        })
+        .await
+        .expect("create carol");
+    let carol = created.user.id.clone();
+
+    let shown = client.show_user(&carol).await.expect("show carol");
+    assert!(shown.enabled, "a new user is enabled");
+    assert!(
+        shown.email_verified,
+        "an administrator's address is verified"
+    );
+
+    // An omitted field is kept, and a null clears a field.
+    let cleared = client
+        .update_user(
+            &carol,
+            &UpdateUserRequest {
+                display_name: Some(None),
+                ..UpdateUserRequest::default()
+            },
+        )
+        .await
+        .expect("clear the display name");
+    assert_eq!(cleared.display_name, None);
+    assert_eq!(cleared.email.as_deref(), Some("carol@example.test"));
+
+    let no_address = client
+        .update_user(
+            &carol,
+            &UpdateUserRequest {
+                email: Some(None),
+                ..UpdateUserRequest::default()
+            },
+        )
+        .await
+        .expect("clear the address");
+    assert_eq!(no_address.email, None);
+    assert!(
+        !no_address.email_verified,
+        "clearing the address clears verification"
+    );
+
+    let verified_nothing = client
+        .update_user(
+            &carol,
+            &UpdateUserRequest {
+                email_verified: Some(true),
+                ..UpdateUserRequest::default()
+            },
+        )
+        .await;
+    assert!(
+        matches!(verified_nothing, Err(ClientError::Api { status: 422, .. })),
+        "verifying without an address is a 422: {verified_nothing:?}"
+    );
+
+    let taken_name = client
+        .update_user(
+            &carol,
+            &UpdateUserRequest {
+                username: Some("alice".to_owned()),
+                ..UpdateUserRequest::default()
+            },
+        )
+        .await;
+    assert!(
+        matches!(taken_name, Err(ClientError::Api { status: 409, .. })),
+        "a taken username is a 409: {taken_name:?}"
+    );
+
+    let disabled = client.disable_user(&carol).await.expect("disable carol");
+    assert!(!disabled.enabled);
+    let listed = client.list_users().await.expect("list users");
+    assert!(
+        listed.iter().any(|user| user.id == carol && !user.enabled),
+        "the list reports carol as disabled"
+    );
+    let enabled = client.enable_user(&carol).await.expect("enable carol");
+    assert!(enabled.enabled);
+
+    let last_admin = client.delete_user(&alice).await;
+    assert!(
+        matches!(last_admin, Err(ClientError::Api { status: 409, .. })),
+        "the last usable administrator cannot be deleted: {last_admin:?}"
+    );
+
+    client.delete_user(&carol).await.expect("delete carol");
+    let gone = client.show_user(&carol).await;
+    assert!(
+        matches!(gone, Err(ClientError::Api { status: 404, .. })),
+        "a deleted user is not found: {gone:?}"
+    );
+}

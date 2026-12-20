@@ -30,6 +30,12 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/whoami", get(auth::whoami))
         .route("/api/v1/users", get(users::list).post(users::create))
         .route(
+            "/api/v1/users/{id}",
+            get(users::show).patch(users::update).delete(users::delete),
+        )
+        .route("/api/v1/users/{id}/disable", post(users::disable))
+        .route("/api/v1/users/{id}/enable", post(users::enable))
+        .route(
             "/api/v1/users/{id}/enrollment",
             post(users::reissue_enrollment),
         )
