@@ -1434,6 +1434,61 @@ async fn max_age_and_prompt_values_are_validated(backend: Backend) {
     }
 }
 
+/// The sign-in finish response sets a cookie and names a redirect that may carry an authorization
+/// code, so no cache may store it. The check runs on the real finish request, for both a continued
+/// authorization request and a plain return path.
+async fn signin_finish_response_is_not_cacheable(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (_fresh, passkey) = register_admin_with_passkey(&server, "alice").await;
+    let anonymous = plain_client();
+    let continued = cli_path_with(&[("max_age", "0")]);
+
+    for (return_to, continues) in [(continued.as_str(), true), ("/", false)] {
+        let (status, started) = post_json(
+            &anonymous,
+            &server,
+            "/signin/passkey/start",
+            json!({"return_to": return_to}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{started}");
+        let credential = passkey.sign_in(&server.base, &started["options"], UserHandle::Owner);
+        let response = anonymous
+            .post(
+                server
+                    .base
+                    .join("/signin/passkey/finish")
+                    .expect("finish path"),
+            )
+            .json(&json!({"ceremony_id": started["ceremony_id"], "credential": credential}))
+            .send()
+            .await
+            .expect("send the finish request");
+        assert_eq!(response.status(), StatusCode::OK, "{return_to}");
+        assert_eq!(
+            header_text(&response, CACHE_CONTROL).as_deref(),
+            Some("no-store"),
+            "{return_to}: the finish response must not be cached"
+        );
+        assert!(
+            header_text(&response, reqwest::header::SET_COOKIE).is_some(),
+            "{return_to}: the finish response sets the session cookie"
+        );
+        let body = response
+            .json::<Value>()
+            .await
+            .expect("the finish body is JSON");
+        let redirect = body["redirect"].as_str().expect("a redirect");
+        if continues {
+            callback_code(&server, redirect);
+        } else {
+            assert_eq!(redirect, "/", "a plain return path is followed as it is");
+        }
+    }
+}
+
 macro_rules! on_both_backends {
     ($($case:ident),+ $(,)?) => {
         mod sqlite {
@@ -1485,4 +1540,5 @@ on_both_backends!(
     unregistered_return_is_not_continued,
     prompt_none_reports_login_required,
     max_age_and_prompt_values_are_validated,
+    signin_finish_response_is_not_cacheable,
 );

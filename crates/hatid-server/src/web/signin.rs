@@ -4,7 +4,7 @@
 use askama::Template;
 use axum::Json;
 use axum::extract::{Query, State};
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -162,8 +162,12 @@ pub async fn finish(
             Some(location) => location,
             None => pending.return_to,
         };
+    // The redirect may carry an authorization code, so no cache may store this response.
     Ok((
-        [(header::SET_COOKIE, cookie)],
+        [
+            (header::SET_COOKIE, cookie),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+        ],
         Json(json!({ "redirect": redirect })),
     )
         .into_response())
