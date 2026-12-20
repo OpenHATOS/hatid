@@ -181,6 +181,115 @@ pub struct UserRow {
     pub display_name: Option<String>,
     /// When the account was created, in UTC.
     pub created_at: OffsetDateTime,
+    /// Whether the account may sign in and use its tokens. A disabled account keeps its passkeys and
+    /// groups, but holds no live session, code, refresh token or link.
+    pub enabled: bool,
+    /// Bumped by every disable. An access token carries the generation it was issued under, so a
+    /// token from before a disable stays refused after a re-enable.
+    pub access_generation: i64,
+}
+
+/// Field changes for [`Store::update_user_audited`]. `None` leaves a field alone. For `display_name` and
+/// `email`, `Some(None)` clears the field.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UserPatch {
+    /// A new login name, unique within the tenant.
+    pub username: Option<String>,
+    /// A new display name, or `Some(None)` to clear it.
+    pub display_name: Option<Option<String>>,
+    /// A new contact address, or `Some(None)` to clear it.
+    pub email: Option<Option<String>>,
+    /// Whether the address is verified. Clearing the address clears this too. Verifying requires an
+    /// address.
+    pub email_verified: Option<bool>,
+}
+
+/// The outcome of [`Store::update_user_audited`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UserWrite {
+    /// The user now holds the patched values. No event is written when nothing changed.
+    Updated(UserRow),
+    /// No user of the tenant has that ID.
+    NoSuchUser,
+    /// The patch verifies an address the user does not have.
+    VerifiedWithoutEmail,
+    /// The new username belongs to another user of the tenant.
+    UsernameTaken,
+}
+
+/// The outcome of [`Store::set_user_enabled_audited`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UserState {
+    /// The enabled flag changed. A disable has already ended the user's live state.
+    Changed(UserRow),
+    /// The user already had this state. Nothing was written.
+    Unchanged(UserRow),
+    /// No user of the tenant has that ID.
+    NoSuchUser,
+    /// Disabling the user would leave no usable administrator.
+    LastAdministrator,
+}
+
+/// The outcome of [`Store::delete_user_audited`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UserDelete {
+    /// The user and everything that depends on it were removed. The principal row stays as a
+    /// tombstone, so audit events that name the user still resolve.
+    Deleted,
+    /// No user of the tenant has that ID.
+    NoSuchUser,
+    /// Deleting the user would leave no usable administrator.
+    LastAdministrator,
+}
+
+/// A group of the tenant. Its ID is stable across renames.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupRow {
+    /// Group identifier.
+    pub id: GroupId,
+    /// Tenant the group belongs to.
+    pub tenant_id: TenantId,
+    /// Name, unique within the tenant.
+    pub name: String,
+}
+
+/// The outcome of a group create or rename.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GroupWrite {
+    /// The group now holds the name.
+    Done(GroupRow),
+    /// Another group of the tenant has that name.
+    NameTaken,
+    /// The name is reserved for the built-in administrators group.
+    Reserved,
+    /// No group of the tenant has that ID.
+    NoSuchGroup,
+}
+
+/// The outcome of [`Store::delete_group_audited`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroupDelete {
+    /// The group and its memberships were removed. The users themselves are untouched.
+    Deleted,
+    /// No group of the tenant has that ID.
+    NoSuchGroup,
+    /// The built-in administrators group cannot be deleted.
+    Reserved,
+}
+
+/// The outcome of [`Store::set_membership_audited`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Membership {
+    /// The membership changed.
+    Changed,
+    /// The user already had that membership. Nothing was written.
+    Unchanged,
+    /// No group of the tenant has that ID.
+    NoSuchGroup,
+    /// No user of the tenant has that ID.
+    NoSuchUser,
+    /// Removing the user from the administrators group would leave no usable administrator.
+    LastAdministrator,
 }
 
 /// An OAuth client. Its primary key is `(tenant, id)`, so the tenant comes from the method call.
@@ -509,6 +618,109 @@ pub trait Store: Send + Sync {
         tenant: &TenantId,
         user: &UserId,
     ) -> Result<Vec<String>, StoreError>;
+
+    /// Applies `patch` to the user's details, and appends `audit` if anything changed, in one transaction.
+    /// Nothing is written for a refused patch. A verified address needs an address.
+    async fn update_user_audited(
+        &self,
+        tenant: &TenantId,
+        user: &UserId,
+        patch: UserPatch,
+        audit: AuditEvent,
+    ) -> Result<UserWrite, StoreError> {
+        unimplemented!("issue #15: lifecycle store operation")
+    }
+    /// Enables or disables a user, with `audit`, in one transaction. Disabling ends every live credential
+    /// of the user at once: sessions are deleted; unused authorization codes, live refresh tokens, and
+    /// unspent enrollment and reset links are spent or revoked; user-bound ceremonies are deleted; the
+    /// access generation is bumped. Passkeys and group memberships are kept. Enabling restores sign-in,
+    /// but restores no ended credential. Disabling the last usable administrator is refused.
+    async fn set_user_enabled_audited(
+        &self,
+        tenant: &TenantId,
+        user: &UserId,
+        enabled: bool,
+        audit: AuditEvent,
+    ) -> Result<UserState, StoreError> {
+        unimplemented!("issue #15: lifecycle store operation")
+    }
+    /// Deletes a user and every row that depends on it, with `audit`, in one transaction: passkeys, sessions,
+    /// authorization codes, refresh tokens, external identities, enrollment and reset links, user-bound
+    /// ceremonies, and group memberships. The principal row stays as a tombstone so that audit events
+    /// naming the user keep their actor. Deleting the last usable administrator is refused.
+    async fn delete_user_audited(
+        &self,
+        tenant: &TenantId,
+        user: &UserId,
+        audit: AuditEvent,
+    ) -> Result<UserDelete, StoreError> {
+        unimplemented!("issue #15: lifecycle store operation")
+    }
+
+    /// Creates a group with `id` and `name`, with `audit`, in one transaction. A name already in use is
+    /// [`GroupWrite::NameTaken`]; the reserved administrators group name is [`GroupWrite::Reserved`].
+    async fn create_group_audited(
+        &self,
+        tenant: &TenantId,
+        id: GroupId,
+        name: &str,
+        audit: AuditEvent,
+    ) -> Result<GroupWrite, StoreError> {
+        unimplemented!("issue #15: lifecycle store operation")
+    }
+    /// Renames a group, with `audit`, in one transaction. The built-in administrators group can be neither
+    /// renamed nor renamed to.
+    async fn rename_group_audited(
+        &self,
+        tenant: &TenantId,
+        group: &GroupId,
+        name: &str,
+        audit: AuditEvent,
+    ) -> Result<GroupWrite, StoreError> {
+        unimplemented!("issue #15: lifecycle store operation")
+    }
+    /// Deletes a group and its memberships, with `audit`, in one transaction. The users are kept.
+    async fn delete_group_audited(
+        &self,
+        tenant: &TenantId,
+        group: &GroupId,
+        audit: AuditEvent,
+    ) -> Result<GroupDelete, StoreError> {
+        unimplemented!("issue #15: lifecycle store operation")
+    }
+    /// Returns the group with this ID in this tenant.
+    async fn get_group(
+        &self,
+        tenant: &TenantId,
+        group: &GroupId,
+    ) -> Result<Option<GroupRow>, StoreError> {
+        unimplemented!("issue #15: lifecycle store operation")
+    }
+    /// Lists the tenant's groups, ordered by name.
+    async fn list_groups(&self, tenant: &TenantId) -> Result<Vec<GroupRow>, StoreError> {
+        unimplemented!("issue #15: lifecycle store operation")
+    }
+    /// Lists the members of a group, ordered by username. An unknown group has no members.
+    async fn group_members(
+        &self,
+        tenant: &TenantId,
+        group: &GroupId,
+    ) -> Result<Vec<UserRow>, StoreError> {
+        unimplemented!("issue #15: lifecycle store operation")
+    }
+    /// Adds the user to the group, or removes the user from it, with `audit`, in one transaction. Adding a
+    /// member twice or removing a non-member changes nothing and writes no event. Removing the last usable
+    /// administrator from the administrators group is refused.
+    async fn set_membership_audited(
+        &self,
+        tenant: &TenantId,
+        group: &GroupId,
+        user: &UserId,
+        present: bool,
+        audit: AuditEvent,
+    ) -> Result<Membership, StoreError> {
+        unimplemented!("issue #15: lifecycle store operation")
+    }
 
     /// Inserts a client, or replaces the client with the same ID in this tenant.
     async fn upsert_client(&self, tenant: &TenantId, client: ClientRow) -> Result<(), StoreError>;
@@ -995,6 +1207,8 @@ pub enum EnrollmentIssue {
     /// The user already has a passkey. Enrollment never adds a second one: an enrolled user recovers
     /// through an administrator's reset link, and adds passkeys from the account page.
     AlreadyEnrolled,
+    /// The user is disabled. Enabling the account comes first; a link is never issued to a disabled user.
+    Disabled,
 }
 
 /// What completes an enrollment: the passkey to store, and the audit event to append in the same
@@ -1017,6 +1231,8 @@ pub enum ResetIssue {
     /// The user has no passkey. Such a user enrolls through issue #12's link instead, so the two
     /// purposes never mix.
     NotEnrolled,
+    /// The user is disabled, so no reset link is issued until the account is enabled again.
+    Disabled,
 }
 
 /// What completes a reset: the passkey that replaces the user's credentials, and the audit event.
@@ -1175,6 +1391,8 @@ pub(super) fn new_user_row(tenant: &TenantId, id: UserId, user: NewUser) -> User
         email_verified: user.email_verified,
         display_name: user.display_name,
         created_at: now(),
+        enabled: true,
+        access_generation: 0,
     }
 }
 

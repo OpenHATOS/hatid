@@ -32,6 +32,9 @@ const NOT_ENROLLED: &str =
 /// The longest username the server accepts.
 const USERNAME_MAX_LEN: usize = 64;
 
+/// Shown when a link is requested for a disabled user.
+const DISABLED: &str = "this user is disabled, so no link is issued until the account is enabled";
+
 /// Shown when a supplied email is blank or only whitespace.
 const EMAIL_BLANK: &str = "email must be omitted or a non-blank address";
 
@@ -152,6 +155,7 @@ pub(crate) async fn reissue_enrollment(
         )),
         EnrollmentIssue::NoSuchUser => Err(Failure::not_found(NO_SUCH_USER)),
         EnrollmentIssue::AlreadyEnrolled => Err(Failure::conflict(ALREADY_ENROLLED)),
+        EnrollmentIssue::Disabled => Err(Failure::conflict(DISABLED)),
     }
 }
 
@@ -196,6 +200,7 @@ pub(crate) async fn issue_reset(
         )),
         ResetIssue::NoSuchUser => Err(Failure::not_found(NO_SUCH_USER)),
         ResetIssue::NotEnrolled => Err(Failure::conflict(NOT_ENROLLED)),
+        ResetIssue::Disabled => Err(Failure::conflict(DISABLED)),
     }
 }
 

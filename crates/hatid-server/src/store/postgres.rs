@@ -76,6 +76,8 @@ fn user_from_row(row: &PgRow) -> Result<UserRow, sqlx::Error> {
         email_verified: row.try_get("email_verified")?,
         display_name: row.try_get("display_name")?,
         created_at: row.try_get("created_at")?,
+        enabled: row.try_get("enabled")?,
+        access_generation: row.try_get("access_generation")?,
     })
 }
 
@@ -681,7 +683,7 @@ async fn complete_reset_tx(
     insert_passkey_tx(tx, tenant, user, &completion.passkey).await?;
     audit_tx(tx, tenant, &completion.audit, at).await?;
     let row = sqlx::query(
-        "SELECT id, tenant_id, username, email, email_verified, display_name, created_at \
+        "SELECT id, tenant_id, username, email, email_verified, display_name, created_at, enabled, access_generation \
          FROM users WHERE tenant_id = $1 AND id = $2",
     )
     .bind(tenant)
@@ -852,7 +854,7 @@ impl Store for PgStore {
     ) -> Result<Option<UserRow>, StoreError> {
         let row = sqlx::query(
             "SELECT u.id, u.tenant_id, u.username, u.email, u.email_verified, u.display_name, \
-             u.created_at, e.expires_at FROM enrollment_tokens e \
+             u.created_at, u.enabled, u.access_generation, e.expires_at FROM enrollment_tokens e \
              JOIN users u ON u.tenant_id = e.tenant_id AND u.id = e.user_id \
              WHERE e.tenant_id = $1 AND e.token_hash = $2 AND e.purpose = 'enroll' \
              AND e.used_at IS NULL AND e.revoked_at IS NULL \
@@ -926,7 +928,7 @@ impl Store for PgStore {
             return Ok(None);
         }
         let row = sqlx::query(
-            "SELECT id, tenant_id, username, email, email_verified, display_name, created_at \
+            "SELECT id, tenant_id, username, email, email_verified, display_name, created_at, enabled, access_generation \
              FROM users WHERE tenant_id = $1 AND id = $2",
         )
         .bind(tenant.0)
@@ -987,7 +989,7 @@ impl Store for PgStore {
     ) -> Result<Option<UserRow>, StoreError> {
         let row = sqlx::query(
             "SELECT u.id, u.tenant_id, u.username, u.email, u.email_verified, u.display_name, \
-             u.created_at, e.expires_at FROM enrollment_tokens e \
+             u.created_at, u.enabled, u.access_generation, e.expires_at FROM enrollment_tokens e \
              JOIN users u ON u.tenant_id = e.tenant_id AND u.id = e.user_id \
              WHERE e.tenant_id = $1 AND e.token_hash = $2 AND e.purpose = 'reset' \
              AND e.used_at IS NULL AND e.revoked_at IS NULL \
@@ -1282,6 +1284,8 @@ impl Store for PgStore {
             username: completion.username.clone(),
             email: None,
             email_verified: false,
+            enabled: true,
+            access_generation: 0,
             display_name: completion.display_name.clone(),
             created_at: current,
         };
@@ -1319,7 +1323,7 @@ impl Store for PgStore {
         user: &UserId,
     ) -> Result<Option<UserRow>, StoreError> {
         let row = sqlx::query(
-            "SELECT id, tenant_id, username, email, email_verified, display_name, created_at \
+            "SELECT id, tenant_id, username, email, email_verified, display_name, created_at, enabled, access_generation \
              FROM users WHERE tenant_id = $1 AND id = $2",
         )
         .bind(tenant.0)
@@ -1331,7 +1335,7 @@ impl Store for PgStore {
 
     async fn list_users(&self, tenant: &TenantId) -> Result<Vec<UserRow>, StoreError> {
         let rows = sqlx::query(
-            "SELECT id, tenant_id, username, email, email_verified, display_name, created_at \
+            "SELECT id, tenant_id, username, email, email_verified, display_name, created_at, enabled, access_generation \
              FROM users WHERE tenant_id = $1 ORDER BY username",
         )
         .bind(tenant.0)
