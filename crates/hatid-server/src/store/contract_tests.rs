@@ -14890,6 +14890,956 @@ async fn postgres_0007_upgrade_keeps_legacy_accounts_enabled_with_their_details(
     );
 }
 
+/// A refresh token's expiry, auth time, family, revoked instant and rotated instant, as one row.
+type RefreshInstants = (
+    OffsetDateTime,
+    OffsetDateTime,
+    String,
+    Option<OffsetDateTime>,
+    Option<OffsetDateTime>,
+);
+
+/// Migration 0008 on PostgreSQL, from a schema written through 0007. A live and an expired session, a spent and
+/// an open code, and a current, a rotated and a revoked refresh token all keep their instants and flags. Each
+/// session gains its own public ID and no legacy grant is linked. A single-session revoke leaves the legacy
+/// grants live, and the composite key refuses a link to another user's session.
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one upgrade case states each preserved row and its check in order"
+)]
+async fn postgres_0008_upgrade_keeps_sessions_grants_and_flags() {
+    let Ok(url) = std::env::var("HATID_TEST_POSTGRES_URL") else {
+        eprintln!("skipping PostgreSQL upgrade test: HATID_TEST_POSTGRES_URL is not set");
+        return;
+    };
+    let schema = create_postgres_schema(&url).await;
+    let options = PgConnectOptions::from_str(&url)
+        .expect("valid test PostgreSQL URL")
+        .options([("search_path", schema.as_str())]);
+    let (tenant, alice, bob) = (
+        TenantId(Uuid::new_v4()),
+        UserId(Uuid::new_v4()),
+        UserId(Uuid::new_v4()),
+    );
+    let legacy = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(options.clone())
+        .await
+        .expect("connect");
+    sqlx::migrate!("migrations/postgres")
+        .run_to(7, &legacy)
+        .await
+        .expect("migrate to 0007");
+    sqlx::query("INSERT INTO tenants (id, slug, issuer, created_at) VALUES ($1, 'default', 'https://issuer.example.test', now())")
+        .bind(tenant.0)
+        .execute(&legacy)
+        .await
+        .expect("tenant");
+    for (id, name) in [(alice.0, "alice"), (bob.0, "bob")] {
+        sqlx::query(
+            "INSERT INTO principals (id, tenant_id, kind, created_at) VALUES ($1, $2, 'user', now())",
+        )
+        .bind(id)
+        .bind(tenant.0)
+        .execute(&legacy)
+        .await
+        .expect("principal");
+        sqlx::query(
+            "INSERT INTO users (id, tenant_id, username, created_at) VALUES ($1, $2, $3, now())",
+        )
+        .bind(id)
+        .bind(tenant.0)
+        .bind(name)
+        .execute(&legacy)
+        .await
+        .expect("legacy user");
+    }
+    sqlx::query(
+        "INSERT INTO clients (id, tenant_id, name, client_type, secret_hash, redirect_uris_json, \
+         grant_types_json, scopes_json, skip_consent) \
+         VALUES ('hatid-cli', $1, 'CLI', 'public', NULL, '[]', '[]', '[]', FALSE)",
+    )
+    .bind(tenant.0)
+    .execute(&legacy)
+    .await
+    .expect("client");
+    for (raw, lifetime) in [("legacy-live", "1 hour"), ("legacy-expired", "-1 hour")] {
+        sqlx::query(
+            "INSERT INTO sessions (id_hash, tenant_id, user_id, created_at, expires_at) \
+             VALUES ($1, $2, $3, now(), now() + $4::interval)",
+        )
+        .bind(hash_secret(raw).as_str())
+        .bind(tenant.0)
+        .bind(alice.0)
+        .bind(lifetime)
+        .execute(&legacy)
+        .await
+        .expect("legacy session");
+    }
+    let live_expiry: OffsetDateTime =
+        sqlx::query_scalar("SELECT expires_at FROM sessions WHERE id_hash = $1")
+            .bind(hash_secret("legacy-live").as_str())
+            .fetch_one(&legacy)
+            .await
+            .expect("legacy expiry");
+    for (raw, spent) in [("legacy-code", false), ("legacy-spent", true)] {
+        let used_at: Option<OffsetDateTime> = spent.then(now);
+        sqlx::query(
+            "INSERT INTO auth_codes (code_hash, tenant_id, client_id, user_id, redirect_uri, scope, nonce, \
+             code_challenge, auth_time, expires_at, used_at) \
+             VALUES ($1, $2, 'hatid-cli', $3, 'http://127.0.0.1/callback', 'openid', NULL, NULL, now(), \
+             now() + interval '10 minutes', $4)",
+        )
+        .bind(hash_secret(raw).as_str())
+        .bind(tenant.0)
+        .bind(alice.0)
+        .bind(used_at)
+        .execute(&legacy)
+        .await
+        .expect("legacy code");
+    }
+    for (raw, family, revoked, rotated) in [
+        ("legacy-refresh", "legacy:one", false, false),
+        ("legacy-rotated", "legacy:two", true, true),
+        ("legacy-revoked", "legacy:three", true, false),
+    ] {
+        // A rotated token that the rotation also ended carries one instant in both columns, as SQLite's does.
+        let stamp = now();
+        let revoked_at: Option<OffsetDateTime> = revoked.then_some(stamp);
+        let rotated_at: Option<OffsetDateTime> = rotated.then_some(stamp);
+        sqlx::query(
+            "INSERT INTO refresh_tokens (token_hash, tenant_id, client_id, user_id, family_id, scope, \
+             auth_time, expires_at, revoked_at, rotated_at) \
+             VALUES ($1, $2, 'hatid-cli', $3, $4, 'openid offline_access', now(), now() + interval '1 day', $5, $6)",
+        )
+        .bind(hash_secret(raw).as_str())
+        .bind(tenant.0)
+        .bind(alice.0)
+        .bind(family)
+        .bind(revoked_at)
+        .bind(rotated_at)
+        .execute(&legacy)
+        .await
+        .expect("legacy refresh token");
+    }
+    let mut legacy_refresh: Vec<(&str, RefreshInstants)> = Vec::new();
+    for raw in ["legacy-refresh", "legacy-rotated", "legacy-revoked"] {
+        let row: RefreshInstants = sqlx::query_as(
+            "SELECT expires_at, auth_time, family_id, revoked_at, rotated_at FROM refresh_tokens \
+             WHERE token_hash = $1",
+        )
+        .bind(hash_secret(raw).as_str())
+        .fetch_one(&legacy)
+        .await
+        .expect("legacy refresh row");
+        legacy_refresh.push((raw, row));
+    }
+    let mut legacy_codes = Vec::new();
+    for raw in ["legacy-code", "legacy-spent"] {
+        let row: (OffsetDateTime, OffsetDateTime) =
+            sqlx::query_as("SELECT expires_at, auth_time FROM auth_codes WHERE code_hash = $1")
+                .bind(hash_secret(raw).as_str())
+                .fetch_one(&legacy)
+                .await
+                .expect("legacy code row");
+        legacy_codes.push((raw, row));
+    }
+    legacy.close().await;
+
+    let store: DynStore = Arc::new(
+        super::postgres::PgStore::connect_with(options.clone())
+            .await
+            .expect("open upgrades to 0008"),
+    );
+    let mut conn = PgConnection::connect_with(&options)
+        .await
+        .expect("raw connection");
+
+    let (public, expires, revoked): (Uuid, OffsetDateTime, Option<OffsetDateTime>) =
+        sqlx::query_as("SELECT public_id, expires_at, revoked_at FROM sessions WHERE id_hash = $1")
+            .bind(hash_secret("legacy-live").as_str())
+            .fetch_one(&mut conn)
+            .await
+            .expect("legacy live session survives");
+    assert_eq!(expires, live_expiry, "a legacy expiry instant is unchanged");
+    assert!(revoked.is_none(), "an upgrade revokes nothing");
+    assert_eq!(public.get_version_num(), 4, "public ID is a version 4 UUID");
+    let expired_public: Uuid =
+        sqlx::query_scalar("SELECT public_id FROM sessions WHERE id_hash = $1")
+            .bind(hash_secret("legacy-expired").as_str())
+            .fetch_one(&mut conn)
+            .await
+            .expect("legacy expired session survives");
+    assert_ne!(
+        public, expired_public,
+        "each legacy session gets its own public ID"
+    );
+    assert!(
+        store
+            .get_session(&tenant, &hash_secret("legacy-live"))
+            .await
+            .expect("get live")
+            .is_some(),
+        "a legacy cookie still signs in after the upgrade"
+    );
+    assert!(
+        store
+            .get_session(&tenant, &hash_secret("legacy-expired"))
+            .await
+            .expect("get expired")
+            .is_none(),
+        "an expired legacy cookie still does not sign in"
+    );
+
+    let (link, used): (Option<Uuid>, Option<OffsetDateTime>) =
+        sqlx::query_as("SELECT session_public_id, used_at FROM auth_codes WHERE code_hash = $1")
+            .bind(hash_secret("legacy-spent").as_str())
+            .fetch_one(&mut conn)
+            .await
+            .expect("spent legacy code survives");
+    assert!(
+        link.is_none(),
+        "a legacy code is not guessed onto a session"
+    );
+    assert!(used.is_some(), "a spent legacy code stays spent");
+    assert!(
+        code_is_unspent(&store, &tenant, "legacy-code").await,
+        "an open legacy code stays unspent"
+    );
+
+    for (raw, want_revoked, want_rotated) in [
+        ("legacy-refresh", false, false),
+        ("legacy-rotated", true, true),
+        ("legacy-revoked", true, false),
+    ] {
+        let (revoked_at, rotated_at, link): (
+            Option<OffsetDateTime>,
+            Option<OffsetDateTime>,
+            Option<Uuid>,
+        ) = sqlx::query_as(
+            "SELECT revoked_at, rotated_at, session_public_id FROM refresh_tokens WHERE token_hash = $1",
+        )
+        .bind(hash_secret(raw).as_str())
+        .fetch_one(&mut conn)
+        .await
+        .expect("legacy refresh token survives");
+        assert_eq!(
+            revoked_at.is_some(),
+            want_revoked,
+            "{raw}: revoked_at is kept"
+        );
+        assert_eq!(
+            rotated_at.is_some(),
+            want_rotated,
+            "{raw}: rotated_at is kept"
+        );
+        assert!(
+            link.is_none(),
+            "{raw}: a legacy refresh token is not guessed onto a session"
+        );
+    }
+    for (raw, before) in &legacy_refresh {
+        let after: RefreshInstants = sqlx::query_as(
+            "SELECT expires_at, auth_time, family_id, revoked_at, rotated_at FROM refresh_tokens \
+             WHERE token_hash = $1",
+        )
+        .bind(hash_secret(raw).as_str())
+        .fetch_one(&mut conn)
+        .await
+        .expect("upgraded refresh row");
+        assert_eq!(
+            &after, before,
+            "{raw}: expiry, auth time, family and both end instants are unchanged"
+        );
+    }
+    for (raw, before) in &legacy_codes {
+        let after: (OffsetDateTime, OffsetDateTime) =
+            sqlx::query_as("SELECT expires_at, auth_time FROM auth_codes WHERE code_hash = $1")
+                .bind(hash_secret(raw).as_str())
+                .fetch_one(&mut conn)
+                .await
+                .expect("upgraded code row");
+        assert_eq!(&after, before, "{raw}: expiry and auth time are unchanged");
+    }
+    assert!(
+        token_is_current(&store, &tenant, "legacy-refresh").await,
+        "the current legacy refresh token is still current"
+    );
+
+    // A session of bob's cannot take a code of alice's: the composite key names the user too.
+    raw_session(&options, &tenant, &bob, "bob-cookie").await;
+    let bob_session: Uuid = sqlx::query_scalar("SELECT public_id FROM sessions WHERE id_hash = $1")
+        .bind(hash_secret("bob-cookie").as_str())
+        .fetch_one(&mut conn)
+        .await
+        .expect("bob's session");
+    let cross = sqlx::query(
+        "INSERT INTO auth_codes (code_hash, tenant_id, client_id, user_id, redirect_uri, scope, nonce, \
+         code_challenge, auth_time, expires_at, used_at, session_public_id) \
+         VALUES ($1, $2, 'hatid-cli', $3, 'http://127.0.0.1/callback', 'openid', NULL, NULL, now(), \
+         now() + interval '10 minutes', NULL, $4)",
+    )
+    .bind(hash_secret("cross-code").as_str())
+    .bind(tenant.0)
+    .bind(alice.0)
+    .bind(bob_session)
+    .execute(&mut conn)
+    .await;
+    let err = cross.expect_err("a link to another user's session is refused");
+    assert!(
+        err.to_string().contains("auth_codes_session_fkey"),
+        "refused by the composite key, not an unrelated error: {err}"
+    );
+
+    store
+        .create_session(session_row(&tenant, &alice, "cookie-target"))
+        .await
+        .expect("target session");
+    let target: Uuid = sqlx::query_scalar("SELECT public_id FROM sessions WHERE id_hash = $1")
+        .bind(hash_secret("cookie-target").as_str())
+        .fetch_one(&mut conn)
+        .await
+        .expect("target public ID");
+    let current = hash_secret("legacy-live");
+    let outcome = store
+        .revoke_session_audited(
+            &tenant,
+            &alice,
+            target,
+            super::SessionActor::SelfSession { current: &current },
+            lifecycle_audit(&alice, "session.revoke", json!({})),
+        )
+        .await
+        .expect("revoke the target");
+    assert!(
+        matches!(outcome, super::SessionRevocation::Revoked(_)),
+        "the target is revoked: {outcome:?}"
+    );
+    assert!(
+        code_is_unspent(&store, &tenant, "legacy-code").await,
+        "an unlinked legacy code survives a single-session revoke"
+    );
+    assert!(
+        token_is_current(&store, &tenant, "legacy-refresh").await,
+        "an unlinked legacy refresh token survives a single-session revoke"
+    );
+}
+
+/// Migration 0008 on PostgreSQL, the old-writer case: a binary from before 0008 names no public ID, so its
+/// session insert is refused by NOT NULL, while its grant insert, which names no link, still stores.
+#[tokio::test]
+async fn postgres_0008_old_writer_session_insert_is_refused_grants_still_store() {
+    let Ok(url) = std::env::var("HATID_TEST_POSTGRES_URL") else {
+        eprintln!("skipping PostgreSQL old-writer test: HATID_TEST_POSTGRES_URL is not set");
+        return;
+    };
+    let schema = create_postgres_schema(&url).await;
+    let options = PgConnectOptions::from_str(&url)
+        .expect("valid test PostgreSQL URL")
+        .options([("search_path", schema.as_str())]);
+    let store: DynStore = Arc::new(
+        super::postgres::PgStore::connect_with(options.clone())
+            .await
+            .expect("open PostgreSQL store"),
+    );
+    let tenant = new_tenant(&store, "default").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    new_client(&store, &tenant.id, "hatid-cli").await;
+    let mut conn = PgConnection::connect_with(&options)
+        .await
+        .expect("raw connection");
+
+    let refused = sqlx::query(
+        "INSERT INTO sessions (id_hash, tenant_id, user_id, created_at, expires_at) \
+         VALUES ($1, $2, $3, now(), now() + interval '1 hour')",
+    )
+    .bind(hash_secret("old-writer-cookie").as_str())
+    .bind(tenant.id.0)
+    .bind(alice.id.0)
+    .execute(&mut conn)
+    .await;
+    let err = refused.expect_err("an old-writer session insert with no public ID is refused");
+    assert!(
+        err.to_string().contains("public_id"),
+        "refused by the public ID, not an unrelated error: {err}"
+    );
+    let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE tenant_id = $1")
+        .bind(tenant.id.0)
+        .fetch_one(&mut conn)
+        .await
+        .expect("count sessions");
+    assert_eq!(stored, 0, "nothing was stored by the refused insert");
+
+    sqlx::query(
+        "INSERT INTO auth_codes (code_hash, tenant_id, client_id, user_id, redirect_uri, scope, nonce, \
+         code_challenge, auth_time, expires_at, used_at) \
+         VALUES ($1, $2, 'hatid-cli', $3, 'http://127.0.0.1/callback', 'openid', NULL, NULL, now(), \
+         now() + interval '10 minutes', NULL)",
+    )
+    .bind(hash_secret("old-writer-code").as_str())
+    .bind(tenant.id.0)
+    .bind(alice.id.0)
+    .execute(&mut conn)
+    .await
+    .expect("an old-writer grant without a link still stores");
+    assert!(
+        code_is_unspent(&store, &tenant.id, "old-writer-code").await,
+        "the unlinked grant is unspent"
+    );
+    sqlx::query(
+        "INSERT INTO refresh_tokens (token_hash, tenant_id, client_id, user_id, family_id, scope, auth_time, \
+         expires_at, revoked_at, rotated_at) \
+         VALUES ($1, $2, 'hatid-cli', $3, 'old-writer-family', 'openid offline_access', now(), \
+         now() + interval '1 day', NULL, NULL)",
+    )
+    .bind(hash_secret("old-writer-refresh").as_str())
+    .bind(tenant.id.0)
+    .bind(alice.id.0)
+    .execute(&mut conn)
+    .await
+    .expect("an old-writer refresh token without a link still stores");
+    assert!(
+        token_is_current(&store, &tenant.id, "old-writer-refresh").await,
+        "the unlinked refresh token is current"
+    );
+}
+
+/// Holds one user's row lock in a rival transaction. Session, grant and reset writes take that lock first.
+async fn rival_locks_user(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tenant: &TenantId,
+    user: &UserId,
+) {
+    sqlx::query("SELECT id FROM users WHERE tenant_id = $1 AND id = $2 FOR UPDATE")
+        .bind(tenant.0)
+        .bind(user.0)
+        .fetch_one(&mut **tx)
+        .await
+        .expect("the rival locks the user");
+}
+
+/// Alice with two live sessions: `cookie-a` acts and `cookie-b` is the target. Each holds a linked redeemed
+/// refresh token, `refresh-a1` and `refresh-b1`. Returns the target's public ID.
+async fn alice_with_two_linked_sessions(
+    store: &DynStore,
+    tenant: &TenantId,
+    user: &UserId,
+) -> Uuid {
+    new_client(store, tenant, "hatid-cli").await;
+    for cookie in ["cookie-a", "cookie-b"] {
+        store
+            .create_session(session_row(tenant, user, cookie))
+            .await
+            .expect("session");
+    }
+    redeem_linked_code(store, tenant, user, "cookie-a", "code-a", "refresh-a1").await;
+    redeem_linked_code(store, tenant, user, "cookie-b", "code-b", "refresh-b1").await;
+    other_public_id(store, tenant, user, "cookie-a").await
+}
+
+/// A self revoke of the target by `cookie-a`, on its own task so that it can queue behind a rival.
+fn spawn_revoke_target(
+    store: &DynStore,
+    tenant: &TenantId,
+    user: &UserId,
+    target: Uuid,
+) -> tokio::task::JoinHandle<Result<super::SessionRevocation, StoreError>> {
+    let (store, tenant, user) = (store.clone(), tenant.clone(), user.clone());
+    tokio::spawn(async move {
+        let current = hash_secret("cookie-a");
+        store
+            .revoke_session_audited(
+                &tenant,
+                &user,
+                target,
+                super::SessionActor::SelfSession { current: &current },
+                lifecycle_audit(&user, "session.revoke", json!({})),
+            )
+            .await
+    })
+}
+
+/// A redemption of `code`, which is linked to the target session, with `successor` as its refresh token.
+fn spawn_redeem(
+    store: &DynStore,
+    tenant: &TenantId,
+    user: &UserId,
+    code: &'static str,
+    successor: RefreshTokenRow,
+) -> tokio::task::JoinHandle<Result<Option<AuthCodeRow>, StoreError>> {
+    let (store, tenant, user) = (store.clone(), tenant.clone(), user.clone());
+    tokio::spawn(async move {
+        store
+            .redeem_auth_code(
+                &tenant,
+                &hash_secret(code),
+                CodeBinding {
+                    client_id: "hatid-cli",
+                    grant: "authorization_code",
+                    secret_hash: None,
+                    redirect_uri: REDIRECT,
+                    challenge: Some("challenge-1"),
+                },
+                Some(successor),
+                issued_audit(&user),
+            )
+            .await
+    })
+}
+
+/// A rotation of `origin`, which is linked to the target session, to `successor`.
+fn spawn_rotate(
+    store: &DynStore,
+    tenant: &TenantId,
+    user: &UserId,
+    origin: &'static str,
+    successor: RefreshTokenRow,
+) -> tokio::task::JoinHandle<Result<Option<RefreshTokenRow>, StoreError>> {
+    let (store, tenant, user) = (store.clone(), tenant.clone(), user.clone());
+    tokio::spawn(async move {
+        store
+            .rotate_refresh_token(
+                &tenant,
+                &hash_secret(origin),
+                refresh_check("hatid-cli"),
+                Some(successor),
+                issued_audit(&user),
+            )
+            .await
+    })
+}
+
+/// Redeem of the open code `code-b-open`, linked to the target session, with its successor `refresh-b2`,
+/// queued behind a user lock. `revoke_first` queues the revoke ahead of the redeem instead.
+async fn redeem_races_revoke_on_the_user_lock(app: &str, revoke_first: bool) {
+    let Some((store, options)) = pg_lock_fixture(app).await else {
+        return;
+    };
+    let tenant = new_tenant(&store, "default").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    let target = alice_with_two_linked_sessions(&store, &tenant.id, &alice.id).await;
+    assert!(
+        store
+            .create_auth_code_for_session(
+                auth_code(&tenant.id, &alice.id, "code-b-open", future()),
+                &hash_secret("cookie-b"),
+            )
+            .await
+            .expect("link the code"),
+        "a live session takes the code"
+    );
+    let code = store
+        .peek_auth_code(&tenant.id, &hash_secret("code-b-open"))
+        .await
+        .expect("peek")
+        .expect("the code is live");
+    let successor = code_continuation(&code, "refresh-b2");
+
+    let mut rival = PgConnection::connect_with(&options)
+        .await
+        .expect("rival connection");
+    let mut observer = PgConnection::connect_with(&options)
+        .await
+        .expect("observer connection");
+    let mut rival_tx = rival.begin().await.expect("begin rival transaction");
+    rival_locks_user(&mut rival_tx, &tenant.id, &alice.id).await;
+    let (revoke, redeem) = if revoke_first {
+        let revoke = spawn_revoke_target(&store, &tenant.id, &alice.id, target);
+        wait_for_lock_waiters(&mut observer, app, 1).await;
+        let redeem = spawn_redeem(&store, &tenant.id, &alice.id, "code-b-open", successor);
+        wait_for_lock_waiters(&mut observer, app, 2).await;
+        (revoke, redeem)
+    } else {
+        let redeem = spawn_redeem(&store, &tenant.id, &alice.id, "code-b-open", successor);
+        wait_for_lock_waiters(&mut observer, app, 1).await;
+        let revoke = spawn_revoke_target(&store, &tenant.id, &alice.id, target);
+        wait_for_lock_waiters(&mut observer, app, 2).await;
+        (revoke, redeem)
+    };
+    rival_tx.commit().await.expect("release the user");
+
+    let redeemed = redeem.await.expect("join redeem").expect("redeem");
+    let revoked = revoke.await.expect("join revoke").expect("revoke");
+    let super::SessionRevocation::Revoked(end) = revoked else {
+        panic!("the target is revoked: {revoked:?}");
+    };
+    if revoke_first {
+        assert!(
+            redeemed.is_none(),
+            "a redeem queued behind the revoke finds the code ended"
+        );
+        assert_eq!(
+            (end.auth_codes, end.refresh_tokens),
+            (1, 1),
+            "the revoke ends the open code and b1"
+        );
+    } else {
+        assert!(
+            redeemed.is_some(),
+            "the redeem runs first and spends the code"
+        );
+        assert_eq!(
+            (end.auth_codes, end.refresh_tokens),
+            (0, 2),
+            "the revoke ends b1 and the successor the redeem issued"
+        );
+    }
+    assert!(
+        !code_is_unspent(&store, &tenant.id, "code-b-open").await,
+        "the code is spent"
+    );
+    assert!(
+        !token_is_current(&store, &tenant.id, "refresh-b2").await,
+        "no successor of the target survives"
+    );
+    assert!(
+        !token_is_current(&store, &tenant.id, "refresh-b1").await,
+        "the target's own token is ended"
+    );
+    assert!(
+        token_is_current(&store, &tenant.id, "refresh-a1").await,
+        "another session's token survives"
+    );
+}
+
+/// Rotation of `refresh-b1` to `refresh-b2`, queued behind a user lock. `revoke_first` queues the revoke ahead.
+async fn rotate_races_revoke_on_the_user_lock(app: &str, revoke_first: bool) {
+    let Some((store, options)) = pg_lock_fixture(app).await else {
+        return;
+    };
+    let tenant = new_tenant(&store, "default").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    let target = alice_with_two_linked_sessions(&store, &tenant.id, &alice.id).await;
+    let origin = stored_refresh(&store, &tenant.id, "refresh-b1").await;
+    let successor = continuation(&origin, "refresh-b2");
+
+    let mut rival = PgConnection::connect_with(&options)
+        .await
+        .expect("rival connection");
+    let mut observer = PgConnection::connect_with(&options)
+        .await
+        .expect("observer connection");
+    let mut rival_tx = rival.begin().await.expect("begin rival transaction");
+    rival_locks_user(&mut rival_tx, &tenant.id, &alice.id).await;
+    let (revoke, rotation) = if revoke_first {
+        let revoke = spawn_revoke_target(&store, &tenant.id, &alice.id, target);
+        wait_for_lock_waiters(&mut observer, app, 1).await;
+        let rotation = spawn_rotate(&store, &tenant.id, &alice.id, "refresh-b1", successor);
+        wait_for_lock_waiters(&mut observer, app, 2).await;
+        (revoke, rotation)
+    } else {
+        let rotation = spawn_rotate(&store, &tenant.id, &alice.id, "refresh-b1", successor);
+        wait_for_lock_waiters(&mut observer, app, 1).await;
+        let revoke = spawn_revoke_target(&store, &tenant.id, &alice.id, target);
+        wait_for_lock_waiters(&mut observer, app, 2).await;
+        (revoke, rotation)
+    };
+    rival_tx.commit().await.expect("release the user");
+
+    let rotated = rotation.await.expect("join rotation").expect("rotate");
+    let revoked = revoke.await.expect("join revoke").expect("revoke");
+    assert!(
+        matches!(revoked, super::SessionRevocation::Revoked(_)),
+        "the target is revoked: {revoked:?}"
+    );
+    if revoke_first {
+        assert!(
+            rotated.is_none(),
+            "a rotation queued behind the revoke finds its origin ended"
+        );
+    } else {
+        assert!(rotated.is_some(), "the rotation runs first");
+    }
+    assert!(
+        !token_is_current(&store, &tenant.id, "refresh-b2").await,
+        "a successor rotated before or after the revoke does not survive it"
+    );
+    assert!(
+        token_is_current(&store, &tenant.id, "refresh-a1").await,
+        "another session's token survives"
+    );
+}
+
+#[tokio::test]
+async fn postgres_redeem_queued_before_revoke_is_ended_by_it() {
+    let app = format!("hatid-redeem-first-{}", Uuid::new_v4().simple());
+    redeem_races_revoke_on_the_user_lock(&app, false).await;
+}
+
+#[tokio::test]
+async fn postgres_revoke_queued_before_redeem_refuses_the_redeem() {
+    let app = format!("hatid-revoke-redeem-{}", Uuid::new_v4().simple());
+    redeem_races_revoke_on_the_user_lock(&app, true).await;
+}
+
+#[tokio::test]
+async fn postgres_rotation_queued_before_revoke_leaves_no_successor() {
+    let app = format!("hatid-rotate-first-{}", Uuid::new_v4().simple());
+    rotate_races_revoke_on_the_user_lock(&app, false).await;
+}
+
+#[tokio::test]
+async fn postgres_revoke_queued_before_rotation_refuses_the_rotation() {
+    let app = format!("hatid-revoke-rotate-{}", Uuid::new_v4().simple());
+    rotate_races_revoke_on_the_user_lock(&app, true).await;
+}
+
+/// Client `app-d` with one grant linked to the target, redeemed before the race. A rival holds the client's row
+/// lock, so the revoke and the client delete both queue behind it, in the order `delete_first` gives.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one race states both lock orders, their outcomes and the surviving grants in turn"
+)]
+async fn client_delete_races_revoke(app: &str, delete_first: bool) {
+    let Some((store, options)) = pg_lock_fixture(app).await else {
+        return;
+    };
+    let tenant = new_tenant(&store, "default").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    let target = alice_with_two_linked_sessions(&store, &tenant.id, &alice.id).await;
+    new_client(&store, &tenant.id, "app-d").await;
+    assert!(
+        store
+            .create_auth_code_for_session(
+                AuthCodeRow {
+                    client_id: "app-d".to_owned(),
+                    ..auth_code(&tenant.id, &alice.id, "code-d", future())
+                },
+                &hash_secret("cookie-b"),
+            )
+            .await
+            .expect("link the code"),
+        "a live session takes the code"
+    );
+    let code = store
+        .peek_auth_code(&tenant.id, &hash_secret("code-d"))
+        .await
+        .expect("peek")
+        .expect("the code is live");
+    store
+        .redeem_auth_code(
+            &tenant.id,
+            &hash_secret("code-d"),
+            CodeBinding {
+                client_id: "app-d",
+                grant: "authorization_code",
+                secret_hash: None,
+                redirect_uri: REDIRECT,
+                challenge: Some("challenge-1"),
+            },
+            Some(code_continuation(&code, "refresh-d1")),
+            issued_audit(&alice.id),
+        )
+        .await
+        .expect("redeem")
+        .expect("the linked code redeems");
+
+    let mut rival = PgConnection::connect_with(&options)
+        .await
+        .expect("rival connection");
+    let mut observer = PgConnection::connect_with(&options)
+        .await
+        .expect("observer connection");
+    let mut rival_tx = rival.begin().await.expect("begin rival transaction");
+    rival_locks_client(&mut rival_tx, &tenant.id, "app-d", true).await;
+    let delete_task = |store: DynStore, tenant: TenantId, user: UserId| {
+        tokio::spawn(async move {
+            store
+                .delete_client_audited(
+                    &tenant,
+                    "app-d",
+                    lifecycle_audit(&user, "client.delete", json!({})),
+                )
+                .await
+        })
+    };
+    let (deleted, revoked) = if delete_first {
+        let deleted = delete_task(store.clone(), tenant.id.clone(), alice.id.clone());
+        wait_for_lock_waiters(&mut observer, app, 1).await;
+        let revoked = spawn_revoke_target(&store, &tenant.id, &alice.id, target);
+        wait_for_lock_waiters(&mut observer, app, 2).await;
+        (deleted, revoked)
+    } else {
+        let revoked = spawn_revoke_target(&store, &tenant.id, &alice.id, target);
+        wait_for_lock_waiters(&mut observer, app, 1).await;
+        let deleted = delete_task(store.clone(), tenant.id.clone(), alice.id.clone());
+        wait_for_lock_waiters(&mut observer, app, 2).await;
+        (deleted, revoked)
+    };
+    rival_tx.commit().await.expect("release the client");
+
+    deleted
+        .await
+        .expect("join delete")
+        .expect("the client delete commits");
+    let super::SessionRevocation::Revoked(end) =
+        revoked.await.expect("join revoke").expect("revoke")
+    else {
+        panic!("the target is revoked");
+    };
+    let expected = if delete_first { 1 } else { 2 };
+    assert_eq!(
+        (end.auth_codes, end.refresh_tokens),
+        (0, expected),
+        "the revoke ends b1 and, only when it runs first, the app-d token the redeem issued"
+    );
+    assert!(
+        store
+            .list_clients(&tenant.id)
+            .await
+            .expect("list clients")
+            .iter()
+            .all(|client| client.id != "app-d"),
+        "the client is gone"
+    );
+    assert!(
+        !token_is_current(&store, &tenant.id, "refresh-d1").await,
+        "the app-d successor does not survive"
+    );
+    assert!(
+        !token_is_current(&store, &tenant.id, "refresh-b1").await,
+        "the target's own token is ended"
+    );
+    assert!(
+        token_is_current(&store, &tenant.id, "refresh-a1").await,
+        "another session's token survives"
+    );
+}
+
+#[tokio::test]
+async fn postgres_client_delete_queued_before_revoke_leaves_no_successor() {
+    let app = format!("hatid-delete-first-{}", Uuid::new_v4().simple());
+    client_delete_races_revoke(&app, true).await;
+}
+
+#[tokio::test]
+async fn postgres_revoke_queued_before_client_delete_leaves_no_successor() {
+    let app = format!("hatid-revoke-delete-{}", Uuid::new_v4().simple());
+    client_delete_races_revoke(&app, false).await;
+}
+
+/// SQLite: a revoke whose first poll waits behind a held write lock ends its linked token once the lock is
+/// released, and a code issued to the same session afterwards is refused.
+#[tokio::test]
+async fn sqlite_revoke_pinned_behind_the_write_lock_ends_its_successor() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let url = format!("sqlite://{}/hatid.db?mode=rwc", dir.path().display());
+    let store: DynStore = Arc::new(
+        super::sqlite::SqliteStore::open(&url)
+            .await
+            .expect("open SQLite store"),
+    );
+    let tenant = new_tenant(&store, "default").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    let target = alice_with_two_linked_sessions(&store, &tenant.id, &alice.id).await;
+
+    let mut rival = sqlx::SqliteConnection::connect(&url)
+        .await
+        .expect("rival connection");
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut rival)
+        .await
+        .expect("rival takes the write lock");
+    let current = hash_secret("cookie-a");
+    let mut revoke = Box::pin(store.revoke_session_audited(
+        &tenant.id,
+        &alice.id,
+        target,
+        super::SessionActor::SelfSession { current: &current },
+        lifecycle_audit(&alice.id, "session.revoke", json!({})),
+    ));
+    assert!(
+        first_poll_is_pending(&mut revoke).await,
+        "the revoke's first poll waits behind the rival's write lock"
+    );
+    sqlx::query("COMMIT")
+        .execute(&mut rival)
+        .await
+        .expect("rival releases the write lock");
+
+    let super::SessionRevocation::Revoked(end) = revoke.await.expect("revoke") else {
+        panic!("the target is revoked");
+    };
+    assert_eq!(
+        (end.auth_codes, end.refresh_tokens),
+        (0, 1),
+        "the revoke ends b1 only"
+    );
+    assert!(!token_is_current(&store, &tenant.id, "refresh-b1").await);
+    assert!(token_is_current(&store, &tenant.id, "refresh-a1").await);
+    let late = store
+        .create_auth_code_for_session(
+            auth_code(&tenant.id, &alice.id, "code-late", future()),
+            &hash_secret("cookie-b"),
+        )
+        .await
+        .expect("issue after the revoke");
+    assert!(!late, "a code for a session ended by the revoke is refused");
+}
+
+/// SQLite: a code issue whose first poll waits behind a held write lock is ended by a revoke that follows it.
+#[tokio::test]
+async fn sqlite_code_issue_pinned_behind_the_write_lock_is_ended_by_a_later_revoke() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let url = format!("sqlite://{}/hatid.db?mode=rwc", dir.path().display());
+    let store: DynStore = Arc::new(
+        super::sqlite::SqliteStore::open(&url)
+            .await
+            .expect("open SQLite store"),
+    );
+    let tenant = new_tenant(&store, "default").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    let target = alice_with_two_linked_sessions(&store, &tenant.id, &alice.id).await;
+
+    let mut rival = sqlx::SqliteConnection::connect(&url)
+        .await
+        .expect("rival connection");
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut rival)
+        .await
+        .expect("rival takes the write lock");
+    let cookie_b = hash_secret("cookie-b");
+    let mut issue = Box::pin(store.create_auth_code_for_session(
+        auth_code(&tenant.id, &alice.id, "code-late", future()),
+        &cookie_b,
+    ));
+    assert!(
+        first_poll_is_pending(&mut issue).await,
+        "the issue's first poll waits behind the rival's write lock"
+    );
+    sqlx::query("COMMIT")
+        .execute(&mut rival)
+        .await
+        .expect("rival releases the write lock");
+    assert!(
+        issue.await.expect("issue"),
+        "the live session takes the code"
+    );
+
+    let current = hash_secret("cookie-a");
+    let outcome = store
+        .revoke_session_audited(
+            &tenant.id,
+            &alice.id,
+            target,
+            super::SessionActor::SelfSession { current: &current },
+            lifecycle_audit(&alice.id, "session.revoke", json!({})),
+        )
+        .await
+        .expect("revoke after the issue");
+    let super::SessionRevocation::Revoked(end) = outcome else {
+        panic!("the target is revoked: {outcome:?}");
+    };
+    assert_eq!(
+        (end.auth_codes, end.refresh_tokens),
+        (1, 1),
+        "the revoke ends the issued code and b1"
+    );
+    assert!(!code_is_unspent(&store, &tenant.id, "code-late").await);
+    assert!(!token_is_current(&store, &tenant.id, "refresh-b1").await);
+}
+
 /// PostgreSQL parity with the SQLite delete test: deleting a user removes that user's external identities, and
 /// keeps the principal row as the tombstone that the user's audit events name.
 #[tokio::test]

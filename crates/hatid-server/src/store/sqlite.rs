@@ -4637,6 +4637,34 @@ mod lifecycle_fixture_tests {
             ],
         )
         .await;
+        raw_write(
+            &pool,
+            "INSERT INTO refresh_tokens (token_hash, tenant_id, client_id, user_id, family_id, scope, \
+             auth_time, expires_at, revoked_at, rotated_at) \
+             VALUES (?1, ?2, 'hatid-cli', ?3, 'legacy:two', 'openid offline_access', ?4, ?5, ?4, ?4)",
+            &[
+                hash_secret("legacy-rotated").as_str().to_owned(),
+                tenant.0.to_string(),
+                alice.0.to_string(),
+                issued.clone(),
+                refresh_until.clone(),
+            ],
+        )
+        .await;
+        raw_write(
+            &pool,
+            "INSERT INTO refresh_tokens (token_hash, tenant_id, client_id, user_id, family_id, scope, \
+             auth_time, expires_at, revoked_at, rotated_at) \
+             VALUES (?1, ?2, 'hatid-cli', ?3, 'legacy:three', 'openid offline_access', ?4, ?5, ?4, NULL)",
+            &[
+                hash_secret("legacy-revoked").as_str().to_owned(),
+                tenant.0.to_string(),
+                alice.0.to_string(),
+                issued.clone(),
+                refresh_until.clone(),
+            ],
+        )
+        .await;
         pool.close().await;
 
         let store = SqliteStore::open(&url)
@@ -4733,6 +4761,28 @@ mod lifecycle_fixture_tests {
                 .is_some(),
             "a legacy refresh token is still current after the upgrade"
         );
+        for (raw, rotated_want, revoked_want) in [
+            ("legacy-rotated", Some(&issued), Some(&issued)),
+            ("legacy-revoked", None, Some(&issued)),
+        ] {
+            let (rotated, revoked): (Option<String>, Option<String>) = sqlx::query_as(
+                "SELECT rotated_at, revoked_at FROM refresh_tokens WHERE token_hash = ?1",
+            )
+            .bind(hash_secret(raw).as_str())
+            .fetch_one(pool)
+            .await
+            .expect("legacy refresh row survives");
+            assert_eq!(
+                rotated.as_ref(),
+                rotated_want,
+                "{raw}: the upgrade keeps rotated_at"
+            );
+            assert_eq!(
+                revoked.as_ref(),
+                revoked_want,
+                "{raw}: the upgrade keeps revoked_at"
+            );
+        }
     }
 
     /// After the upgrade, a binary from before 0008 cannot store a session, since its insert names no public
@@ -4796,6 +4846,27 @@ mod lifecycle_fixture_tests {
         .execute(pool)
         .await
         .expect("an old-writer grant without a link still stores");
+        sqlx::query(
+            "INSERT INTO refresh_tokens (token_hash, tenant_id, client_id, user_id, family_id, scope, \
+             auth_time, expires_at, revoked_at, rotated_at) \
+             VALUES (?1, ?2, 'hatid-cli', ?3, 'old-writer-family', 'openid offline_access', ?4, ?5, NULL, NULL)",
+        )
+        .bind(hash_secret("old-writer-refresh").as_str())
+        .bind(tenant.0.to_string())
+        .bind(alice.0.to_string())
+        .bind(encode_ts(now()))
+        .bind(encode_ts(now() + Duration::days(1)))
+        .execute(pool)
+        .await
+        .expect("an old-writer refresh token without a link still stores");
+        assert!(
+            store
+                .peek_refresh_token(&tenant, &hash_secret("old-writer-refresh"))
+                .await
+                .expect("peek")
+                .is_some(),
+            "the unlinked refresh token is current"
+        );
     }
 
     /// A grant's session link must name a session of its own user. A link to another user's session, even in
