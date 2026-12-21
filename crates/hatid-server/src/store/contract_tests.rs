@@ -3823,18 +3823,25 @@ pub(super) async fn first_poll_is_pending<F: std::future::Future>(
     .await
 }
 
+/// How long a barrier test waits for the statement probe before it fails instead of hanging.
+const BARRIER_BOUND: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// The SQLite counterpart: a write lock held by another connection is held while the link is live,
 /// and the link expires before the lock is released. The completion must then refuse, because it
-/// reads the clock after it returns. The first poll being pending is not proof that the `BEGIN
-/// IMMEDIATE` was queued behind the lock (see `first_poll_is_pending`), so this test does not claim it.
+/// reads the clock after it returns.
+///
+/// The test does not rely on the first poll. It waits for the statement probe, which fires after the
+/// pool has pinged the connection and when the `BEGIN IMMEDIATE` statement starts running in SQLite.
+/// The rival still holds the write lock at that point, so the statement is queued behind it.
 #[tokio::test]
 async fn sqlite_enrollment_expiry_is_rechecked_after_waiting_for_the_write_lock() {
     let dir = tempfile::tempdir().expect("temp dir");
     let url = format!("sqlite://{}/hatid.db?mode=rwc", dir.path().display());
+    let probe = Arc::new(super::sqlite::StatementProbe::default());
     let store: DynStore = Arc::new(
-        super::sqlite::SqliteStore::open(&url)
+        super::sqlite::SqliteStore::open_probed(&url, probe.clone())
             .await
-            .expect("open SQLite store"),
+            .expect("open probed SQLite store"),
     );
     let tenant = new_tenant(&store, "default").await;
     let raw = "held-write-lock-link";
@@ -3850,18 +3857,28 @@ async fn sqlite_enrollment_expiry_is_rechecked_after_waiting_for_the_write_lock(
     assert_link_live(expires_at, "the completion started behind the write lock");
 
     let hash = SecretHash::of(raw);
-    let mut completion = Box::pin(store.complete_enrollment(
-        &tenant.id,
-        &hash,
-        enrollment_completion(&carol, "cred-write-wait"),
-    ));
+    let statement_started = probe.arm();
+    let completion = {
+        let store = store.clone();
+        let tenant_id = tenant.id.clone();
+        let completion = enrollment_completion(&carol, "cred-write-wait");
+        tokio::spawn(async move {
+            store
+                .complete_enrollment(&tenant_id, &hash, completion)
+                .await
+        })
+    };
+    tokio::time::timeout(BARRIER_BOUND, statement_started)
+        .await
+        .expect("the BEGIN IMMEDIATE statement started within the bound")
+        .expect("the statement probe fired");
     assert!(
-        first_poll_is_pending(&mut completion).await,
-        "the completion is still in flight after its first poll, with the rival's write lock held"
+        !completion.is_finished(),
+        "the completion is still waiting behind the rival's write lock after its statement started"
     );
     assert_link_live(
         expires_at,
-        "the link was still live when the completion was first polled",
+        "the link was still live when the statement started",
     );
     wait_past_expiry(expires_at).await;
     sqlx::query("COMMIT")
@@ -3869,7 +3886,10 @@ async fn sqlite_enrollment_expiry_is_rechecked_after_waiting_for_the_write_lock(
         .await
         .expect("rival releases the write lock");
 
-    let outcome = completion.await.expect("completion");
+    let outcome = completion
+        .await
+        .expect("completion task")
+        .expect("completion");
     assert!(
         outcome.is_none(),
         "a link that expired while the completion waited for the write lock is not spent"
@@ -18023,16 +18043,21 @@ async fn sqlite_reset_expiry_is_rechecked_after_waiting_for_the_write_lock() {
     );
 }
 
-/// A reset cancelled while it waits for the SQLite write lock leaves no transaction open: the lock is
-/// free afterwards and the link is still spendable.
+/// A reset cancelled after its `BEGIN IMMEDIATE` statement has started, while a rival still holds the
+/// SQLite write lock, changes nothing. Afterwards the lock is free, the link is still spendable, no
+/// credential was replaced, no recovery was audited, and a retry spends the link.
+///
+/// The cancel point is the statement probe, not the first poll, so the statement is known to be in
+/// SQLite rather than in the pool's connection acquire.
 #[tokio::test]
 async fn sqlite_cancelled_reset_leaves_no_open_transaction() {
     let dir = tempfile::tempdir().expect("temp dir");
     let url = format!("sqlite://{}/hatid.db?mode=rwc", dir.path().display());
+    let probe = Arc::new(super::sqlite::StatementProbe::default());
     let store: DynStore = Arc::new(
-        super::sqlite::SqliteStore::open(&url)
+        super::sqlite::SqliteStore::open_probed(&url, probe.clone())
             .await
-            .expect("open SQLite store"),
+            .expect("open probed SQLite store"),
     );
     let tenant = new_tenant(&store, "default").await;
     let admin = new_user_in(&store, &tenant.id, "admin").await;
@@ -18053,27 +18078,41 @@ async fn sqlite_cancelled_reset_leaves_no_open_transaction() {
         .execute(&mut rival)
         .await
         .expect("rival takes the write lock");
-    {
-        let cancel = hash_secret("cancel-link");
-        let mut pending = Box::pin(store.complete_reset(
-            &tenant.id,
-            &cancel,
-            reset_completion(&carol.id, "cred-cancelled"),
-        ));
-        assert!(
-            first_poll_is_pending(&mut pending).await,
-            "the reset's first poll must wait behind the rival"
-        );
-        // Dropping the future here cancels the reset while it waits.
-    }
+
+    let cancel = hash_secret("cancel-link");
+    let statement_started = probe.arm();
+    let pending = {
+        let store = store.clone();
+        let tenant_id = tenant.id.clone();
+        let cancel = cancel.clone();
+        let completion = reset_completion(&carol.id, "cred-cancelled");
+        tokio::spawn(async move { store.complete_reset(&tenant_id, &cancel, completion).await })
+    };
+    tokio::time::timeout(BARRIER_BOUND, statement_started)
+        .await
+        .expect("the BEGIN IMMEDIATE statement started within the bound")
+        .expect("the statement probe fired");
+    assert!(
+        !pending.is_finished(),
+        "the reset is still waiting behind the rival after its statement started"
+    );
+    // Cancel the reset while its statement is queued behind the rival's write lock.
+    pending.abort();
+    assert!(
+        pending
+            .await
+            .expect_err("the reset was cancelled")
+            .is_cancelled()
+    );
     sqlx::query("COMMIT")
         .execute(&mut rival)
         .await
         .expect("rival releases the write lock");
+
     assert_write_lock_is_free(&url).await;
     assert!(
         store
-            .peek_reset(&tenant.id, &hash_secret("cancel-link"))
+            .peek_reset(&tenant.id, &cancel)
             .await
             .expect("peek")
             .is_some(),
@@ -18088,6 +18127,20 @@ async fn sqlite_cancelled_reset_leaves_no_open_transaction() {
         1,
         "the cancelled reset replaced nothing"
     );
+    assert_eq!(
+        audit_count(&store, &tenant.id, "user.reset.complete").await,
+        0,
+        "the cancelled reset audited no recovery"
+    );
+    let retry = store
+        .complete_reset(
+            &tenant.id,
+            &cancel,
+            reset_completion(&carol.id, "cred-retry"),
+        )
+        .await
+        .expect("retry");
+    assert!(retry.is_some(), "the retry spends the link");
 }
 
 /// Issuing a reset leaves every credential the user holds usable, and reissuing revokes only the
