@@ -44,6 +44,10 @@ enum Command {
         /// The hatid server, such as `https://id.example.test`
         #[arg(long)]
         server: String,
+        /// Sign in with a code instead of the browser: the link and the code are printed on stderr,
+        /// and no browser is opened.
+        #[arg(long)]
+        device: bool,
     },
     /// Delete the stored sign-in for the profile. The saved server is kept.
     Logout,
@@ -572,7 +576,7 @@ impl Context {
 async fn run(cli: Cli) -> Result<(), Failure> {
     let ctx = Context::new(&cli)?;
     match cli.command {
-        Command::Login { server } => commands::login::run(&ctx, &server).await,
+        Command::Login { server, device } => commands::login::run(&ctx, &server, device).await,
         Command::Logout => commands::logout::run(&ctx).await,
         Command::Whoami => commands::whoami::run(&ctx).await,
         Command::User {

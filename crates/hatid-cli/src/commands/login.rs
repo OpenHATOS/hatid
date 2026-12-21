@@ -1,7 +1,12 @@
-//! `hatid login`: signs in through the browser, then saves the sign-in and the server under the
-//! profile.
+//! `hatid login`: signs in through the browser, or with `--device` by a code, then saves the sign-in
+//! and the server under the profile.
 
-use hatid::client::{LoginOptions, TokenSet, login_loopback, validate_profile};
+use std::io::Write as _;
+
+use hatid::client::{
+    ClientError, DevicePrompt, LoginOptions, TokenSet, login_device, login_loopback,
+    validate_profile,
+};
 use hatid::{ADMIN_SCOPE, CLI_CLIENT_ID};
 use serde::Serialize;
 use url::Url;
@@ -23,7 +28,7 @@ struct SignedIn<'a> {
     server: &'a str,
 }
 
-pub async fn run(ctx: &Context, server: &str) -> Result<(), Failure> {
+pub async fn run(ctx: &Context, server: &str, device: bool) -> Result<(), Failure> {
     let issuer =
         Url::parse(server).map_err(|err| Failure::Error(format!("invalid server URL: {err}")))?;
     // A bad profile name fails before the browser opens. The check is lexical: it opens no store,
@@ -37,18 +42,70 @@ pub async fn run(ctx: &Context, server: &str) -> Result<(), Failure> {
         client_id: CLI_CLIENT_ID.to_owned(),
         scopes,
     };
-    // A browser that cannot be opened (headless, or over SSH) is a warning, not a failure: the
-    // link is printed, and the listener keeps waiting for the callback.
-    let tokens = login_loopback(&options, |authorize| {
-        eprintln!("Open this link to sign in:\n{authorize}");
-        if let Err(err) = open::that(authorize.as_str()) {
-            eprintln!("warning: could not open a browser ({err}); open the link above yourself");
-        }
-        Ok(())
-    })
-    .await?;
+    let tokens = if device {
+        sign_in_with_code(&options).await?
+    } else {
+        // A browser that cannot be opened (headless, or over SSH) is a warning, not a failure: the
+        // link is printed, and the listener keeps waiting for the callback.
+        login_loopback(&options, |authorize| {
+            eprintln!("Open this link to sign in:\n{authorize}");
+            if let Err(err) = open::that(authorize.as_str()) {
+                eprintln!(
+                    "warning: could not open a browser ({err}); open the link above yourself"
+                );
+            }
+            Ok(())
+        })
+        .await?
+    };
+    save_sign_in(ctx, &issuer, &tokens)
+}
 
-    if binding::issuer_of(&tokens.access_token)? != binding::expected_issuer(&issuer) {
+/// Signs in with a code: the link and the code are shown once on stderr, then the sign-in polls
+/// until it is approved, refused or expires. No browser is opened and no listener is started.
+async fn sign_in_with_code(options: &LoginOptions) -> Result<TokenSet, Failure> {
+    let mut prompt_failed = false;
+    let result = login_device(options, |prompt| {
+        show_code(prompt).map_err(|_| {
+            prompt_failed = true;
+            ClientError::Protocol("the sign-in prompt could not be written".to_owned())
+        })
+    })
+    .await;
+    match result {
+        Ok(tokens) => Ok(tokens),
+        // The prompt is the only way to approve the sign-in, so a prompt that cannot be shown stops
+        // it before any poll. The text is this command's own, not the library's.
+        Err(_) if prompt_failed => Err(Failure::Error(
+            "the sign-in code could not be shown on stderr; nothing was saved".to_owned(),
+        )),
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// Writes the link and the code to stderr, each control character escaped, and flushes before the
+/// poll starts, so the person sees them before anything waits.
+fn show_code(prompt: &DevicePrompt) -> std::io::Result<()> {
+    let mut stderr = std::io::stderr().lock();
+    writeln!(stderr, "To sign in, open this link on any device:")?;
+    writeln!(stderr, "{}", escape_control(prompt.verification_uri()))?;
+    writeln!(
+        stderr,
+        "and enter this code: {}",
+        escape_control(prompt.user_code())
+    )?;
+    writeln!(
+        stderr,
+        "The code expires in {} seconds.",
+        prompt.expires_in().as_secs()
+    )?;
+    stderr.flush()
+}
+
+/// Checks that the sign-in came from `issuer`, saves it under the profile, and prints the result.
+/// Both ways to sign in end here, so the saved result and the printed result are the same.
+fn save_sign_in(ctx: &Context, issuer: &Url, tokens: &TokenSet) -> Result<(), Failure> {
+    if binding::issuer_of(&tokens.access_token)? != binding::expected_issuer(issuer) {
         return Err(Failure::Error(
             "the sign-in was not issued by the server given to --server; nothing was saved"
                 .to_owned(),
@@ -58,8 +115,8 @@ pub async fn run(ctx: &Context, server: &str) -> Result<(), Failure> {
         ctx.open,
         &ctx.hatid_dir,
         &ctx.profile,
-        &tokens,
-        &issuer,
+        tokens,
+        issuer,
         ctx.env_file,
         ctx.probe,
     )?;
