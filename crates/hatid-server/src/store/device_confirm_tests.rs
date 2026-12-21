@@ -38,6 +38,7 @@ fn full_grants() -> serde_json::Value {
 
 fn app_row(scopes: &serde_json::Value) -> ClientRow {
     ClientRow {
+        target_client_id: None,
         id: APP.to_owned(),
         name: "Confirm App".to_owned(),
         client_type: "public".to_owned(),

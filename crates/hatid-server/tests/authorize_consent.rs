@@ -61,6 +61,7 @@ macro_rules! on_both_backends {
 
 fn client_row(id: &str, name: &str, redirect: &str, skip_consent: bool) -> ClientRow {
     ClientRow {
+        target_client_id: None,
         id: id.to_owned(),
         name: name.to_owned(),
         client_type: "public".to_owned(),

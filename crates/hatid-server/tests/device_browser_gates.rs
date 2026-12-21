@@ -150,6 +150,7 @@ async fn register_client(server: &TestServer) {
         .upsert_client(
             &tenant,
             ClientRow {
+                target_client_id: None,
                 id: PUBLIC.to_owned(),
                 name: format!("Device {PUBLIC}"),
                 client_type: "public".to_owned(),

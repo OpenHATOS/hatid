@@ -126,6 +126,7 @@ async fn register_rp(server: &TestServer) {
         .upsert_client(
             &tenant,
             ClientRow {
+                target_client_id: None,
                 id: CLIENT.to_owned(),
                 name: CLIENT.to_owned(),
                 client_type: "public".to_owned(),
@@ -788,6 +789,7 @@ async fn revalidation_drops_a_redirect_removed_before_confirmation(backend: Back
         .upsert_client(
             &tenant,
             ClientRow {
+                target_client_id: None,
                 id: CLIENT.to_owned(),
                 name: CLIENT.to_owned(),
                 client_type: "public".to_owned(),
@@ -1383,6 +1385,7 @@ async fn removed_registration_leaves_the_confirmation_strict(backend: Backend) {
         .upsert_client(
             &tenant,
             ClientRow {
+                target_client_id: None,
                 id: CLIENT.to_owned(),
                 name: CLIENT.to_owned(),
                 client_type: "public".to_owned(),
@@ -1436,6 +1439,7 @@ async fn register_rp_with(server: &TestServer, uris: &[&str]) {
         .upsert_client(
             &tenant,
             ClientRow {
+                target_client_id: None,
                 id: CLIENT.to_owned(),
                 name: CLIENT.to_owned(),
                 client_type: "public".to_owned(),

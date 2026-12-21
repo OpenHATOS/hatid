@@ -159,6 +159,7 @@ async fn register_clients(server: &TestServer) {
             .upsert_client(
                 &tenant,
                 ClientRow {
+                    target_client_id: None,
                     id: id.to_owned(),
                     name: format!("Device {id}"),
                     client_type: client_type.to_owned(),
@@ -602,6 +603,7 @@ async fn a_registered_admin_scope_is_admitted(backend: Backend) {
         .upsert_client(
             &tenant,
             ClientRow {
+                target_client_id: None,
                 id: "device-cli".to_owned(),
                 name: "Device CLI".to_owned(),
                 client_type: "public".to_owned(),
@@ -641,6 +643,7 @@ async fn omitted_scope_needs_openid_registered(backend: Backend) {
         .upsert_client(
             &tenant,
             ClientRow {
+                target_client_id: None,
                 id: "device-profile-only".to_owned(),
                 name: "Profile only".to_owned(),
                 client_type: "public".to_owned(),

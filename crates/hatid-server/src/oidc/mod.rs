@@ -10,6 +10,7 @@ pub mod discovery;
 pub mod logout;
 pub mod redirect;
 pub mod revoke;
+mod service;
 pub mod token;
 pub mod userinfo;
 

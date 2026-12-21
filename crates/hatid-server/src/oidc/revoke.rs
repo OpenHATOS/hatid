@@ -93,27 +93,40 @@ async fn revoke_request(state: &AppState, headers: &HeaderMap, body: Body) -> Re
         secret_hash: client.secret_hash.as_deref(),
     };
 
-    let stored = match access_token_of(state, &client, token) {
-        Some((user, identity)) => {
-            state
-                .store
-                .revoke_access_token(
-                    &state.tenant.id,
-                    &user,
-                    credential,
-                    &identity.jti,
-                    identity.expires_at,
-                )
-                .await
-        }
-        None => {
-            state
-                .store
-                .revoke_refresh_family(&state.tenant.id, credential, &SecretHash::of(token))
-                .await
+    let stored = if let Some((jti, expires)) = super::service::owned_token(state, &client, token) {
+        state
+            .store
+            .revoke_service_token(
+                &state.tenant.id,
+                credential,
+                client.target_client_id.as_deref().unwrap_or_default(),
+                &jti,
+                expires,
+            )
+            .await
+    } else {
+        match access_token_of(state, &client, token) {
+            Some((user, identity)) => {
+                state
+                    .store
+                    .revoke_access_token(
+                        &state.tenant.id,
+                        &user,
+                        credential,
+                        &identity.jti,
+                        identity.expires_at,
+                    )
+                    .await
+            }
+            None => {
+                state
+                    .store
+                    .revoke_refresh_family(&state.tenant.id, credential, &SecretHash::of(token))
+                    .await
+            }
         }
     };
-    match stored.map_err(Failure::server)? {
+    match stored.map_err(|_| Failure::server("revocation failed"))? {
         // The credential the client authenticated with was changed under the store's lock. That is a
         // refused client, answered as the token endpoint answers one.
         Revocation::ClientRefused => Err(Failure::invalid_client(

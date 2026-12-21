@@ -481,7 +481,7 @@ async fn create_validation_refusals_write_nothing(backend: Backend) {
     let (admin, _passkey) = register_admin_with_passkey(&server, "alice").await;
     let auth = bearer_for(&server, &admin, ADMIN_REQUEST).await;
 
-    let cases: [(&str, Value, StatusCode); 13] = [
+    let cases: [(&str, Value, StatusCode); 14] = [
         (
             "a fragment",
             json!({"name": "a", "client_type": "public", "redirect_uris": ["https://app.example.test/cb#x"]}),
@@ -541,6 +541,11 @@ async fn create_validation_refusals_write_nothing(backend: Backend) {
             "a caller-chosen identifier",
             json!({"id": CLI_CLIENT_ID, "name": "a", "client_type": "public", "redirect_uris": [APP_REDIRECT]}),
             StatusCode::BAD_REQUEST,
+        ),
+        (
+            "a target before service registration is enabled",
+            json!({"name": "a", "client_type": "confidential", "redirect_uris": [APP_REDIRECT], "target_client_id": "synthetic"}),
+            StatusCode::UNPROCESSABLE_ENTITY,
         ),
         (
             "an unknown field",
@@ -1264,6 +1269,7 @@ async fn rotation_refuses_a_malformed_stored_row_before_writing(backend: Backend
     let auth = bearer_for(&server, &admin, ADMIN_REQUEST).await;
     let tenant = server.app_state.tenant.id.clone();
     let before = hatid_server::store::ClientRow {
+        target_client_id: None,
         id: "legacy-vault".to_owned(),
         name: "Legacy".to_owned(),
         client_type: "confidential".to_owned(),
@@ -1352,6 +1358,238 @@ async fn api_update_removing_a_grant_refuses_then_restores(backend: Backend) {
     assert_eq!(redeemed.status, StatusCode::OK);
 }
 
+async fn delete_resource_after_changes(server: &TestServer, auth: &str, target: &str) {
+    let target_path = format!("/api/v1/clients/{target}");
+    assert_eq!(
+        api(
+            server,
+            Method::PATCH,
+            &target_path,
+            Some(auth),
+            Some(json!({"name":"Renamed resource"}))
+        )
+        .await
+        .status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        api(
+            server,
+            Method::POST,
+            &format!("{target_path}/rotate-secret"),
+            Some(auth),
+            None
+        )
+        .await
+        .status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        api(server, Method::DELETE, &target_path, Some(auth), None)
+            .await
+            .status,
+        StatusCode::NO_CONTENT
+    );
+}
+
+async fn service_registration_lifecycle(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (admin, _) = register_admin_with_passkey(&server, "service-admin").await;
+    let auth = bearer_for(&server, &admin, ADMIN_REQUEST).await;
+    let resource = create(&server, &auth, json!({"name":"Resource", "client_type":"confidential", "redirect_uris":[], "grant_types":[], "scopes":[], "skip_consent":true})).await;
+    let target = id_of_created(&resource);
+    assert_eq!(resource.body["client"]["skip_consent"], false);
+    let caller = create(&server, &auth, json!({"name":"Caller", "client_type":"confidential", "redirect_uris":[], "grant_types":["client_credentials"], "scopes":["api:read"], "target_client_id":target})).await;
+    let id = id_of_created(&caller);
+    assert!(
+        caller.body["client"]["target_client_id"].as_str() == Some(target.as_str()),
+        "target is preserved"
+    );
+    let secret = secret_of(&caller);
+    delete_resource_after_changes(&server, &auth, &target).await;
+    let path = format!("/api/v1/clients/{id}");
+    let shown = api(&server, Method::GET, &path, Some(&auth), None).await;
+    assert_eq!(shown.status, StatusCode::OK);
+    assert_no_secret_material(&shown.body.to_string(), &secret);
+    let listed = api(&server, Method::GET, "/api/v1/clients", Some(&auth), None).await;
+    assert_eq!(listed.status, StatusCode::OK);
+    assert_no_secret_material(&listed.body.to_string(), &secret);
+    let patched = api(
+        &server,
+        Method::PATCH,
+        &path,
+        Some(&auth),
+        Some(json!({"name":"Renamed", "scopes":["api:write"]})),
+    )
+    .await;
+    assert_eq!(patched.status, StatusCode::OK);
+    for body in [
+        json!({"grant_types":["authorization_code"]}),
+        json!({"redirect_uris":[APP_REDIRECT]}),
+        json!({"skip_consent":true}),
+        json!({"post_logout_redirect_uris":[]}),
+    ] {
+        assert_eq!(
+            api(&server, Method::PATCH, &path, Some(&auth), Some(body))
+                .await
+                .status,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
+    assert_eq!(
+        api(
+            &server,
+            Method::PATCH,
+            &path,
+            Some(&auth),
+            Some(json!({"target_client_id":target}))
+        )
+        .await
+        .status,
+        StatusCode::BAD_REQUEST
+    );
+    let rotated = api(
+        &server,
+        Method::POST,
+        &format!("{path}/rotate-secret"),
+        Some(&auth),
+        None,
+    )
+    .await;
+    assert_eq!(rotated.status, StatusCode::OK);
+    let changed = secret_of(&rotated) != secret;
+    assert!(changed, "rotation replaces the secret");
+    assert_eq!(
+        api(&server, Method::DELETE, &path, Some(&auth), None)
+            .await
+            .status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        api(&server, Method::GET, &path, Some(&auth), None)
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+}
+
+async fn service_registration_refusals(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (admin, _) = register_admin_with_passkey(&server, "service-check").await;
+    let auth = bearer_for(&server, &admin, ADMIN_REQUEST).await;
+    let resource = create(&server, &auth, json!({"name":"Resource", "client_type":"confidential", "redirect_uris":[], "grant_types":[], "scopes":[]})).await;
+    let target = id_of_created(&resource);
+    let base = json!({"name":"Caller", "client_type":"confidential", "redirect_uris":[], "grant_types":["client_credentials"], "scopes":["api:read"], "target_client_id":target});
+    for (field, value) in [
+        ("target_client_id", json!("BAD")),
+        ("client_type", json!("public")),
+        ("redirect_uris", json!([APP_REDIRECT])),
+        (
+            "grant_types",
+            json!(["client_credentials", "authorization_code"]),
+        ),
+        ("scopes", json!([])),
+        ("scopes", json!(["openid"])),
+        ("scopes", json!(["api:read", "api:read"])),
+        ("post_logout_redirect_uris", json!([BYE])),
+    ] {
+        let mut invalid = base.clone();
+        invalid[field] = value;
+        assert_eq!(
+            create(&server, &auth, invalid).await.status,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
+    for scopes in [
+        json!(["a".repeat(65)]),
+        json!((0..33).map(|i| format!("api:{i}")).collect::<Vec<_>>()),
+        json!(["hatid:admin"]),
+        json!(["api:read api:write"]),
+    ] {
+        let mut invalid = base.clone();
+        invalid["scopes"] = scopes;
+        assert_eq!(
+            create(&server, &auth, invalid).await.status,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
+    for scopes in [
+        json!(["a".repeat(64)]),
+        json!((0..32).map(|i| format!("api:{i}")).collect::<Vec<_>>()),
+    ] {
+        let mut valid = base.clone();
+        valid["scopes"] = scopes;
+        assert_eq!(
+            create(&server, &auth, valid).await.status,
+            StatusCode::CREATED
+        );
+    }
+    let path = format!("/api/v1/clients/{target}");
+    for body in [
+        json!({"scopes":["api:read"]}),
+        json!({"grant_types":["client_credentials"]}),
+        json!({"redirect_uris":[APP_REDIRECT]}),
+    ] {
+        assert_eq!(
+            api(&server, Method::PATCH, &path, Some(&auth), Some(body))
+                .await
+                .status,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
+    let human = create(&server, &auth, confidential_body("Human")).await;
+    let human_id = id_of_created(&human);
+    assert_eq!(
+        api(
+            &server,
+            Method::PATCH,
+            &format!("/api/v1/clients/{human_id}"),
+            Some(&auth),
+            Some(json!({"grant_types":["client_credentials"]}))
+        )
+        .await
+        .status,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+}
+
+async fn service_target_conflicts(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (admin, _) = register_admin_with_passkey(&server, "target-check").await;
+    let auth = bearer_for(&server, &admin, ADMIN_REQUEST).await;
+    let body = |target: &str| json!({"name":"Caller", "client_type":"confidential", "redirect_uris":[], "grant_types":["client_credentials"], "scopes":["api:read"], "target_client_id":target});
+    assert_eq!(
+        create(&server, &auth, body(&Uuid::new_v4().to_string()))
+            .await
+            .status,
+        StatusCode::CONFLICT
+    );
+    let public = create(&server, &auth, public_body("Public target")).await;
+    let public_id = id_of_created(&public);
+    assert_eq!(
+        create(&server, &auth, body(&public_id)).await.status,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        create(&server, &auth, body(CLI_CLIENT_ID)).await.status,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let resource = create(&server, &auth, json!({"name":"Resource", "client_type":"confidential", "redirect_uris":[], "grant_types":[], "scopes":[]})).await;
+    let resource_id = id_of_created(&resource);
+    let caller = create(&server, &auth, body(&resource_id)).await;
+    let caller_id = id_of_created(&caller);
+    assert_eq!(
+        create(&server, &auth, body(&caller_id)).await.status,
+        StatusCode::CONFLICT
+    );
+}
+
 macro_rules! on_both_backends {
     ($($case:ident),+ $(,)?) => {
         mod sqlite {
@@ -1377,6 +1615,9 @@ macro_rules! on_both_backends {
 }
 
 on_both_backends!(
+    service_registration_lifecycle,
+    service_registration_refusals,
+    service_target_conflicts,
     client_routes_refuse_missing_or_non_admin_credentials,
     public_and_confidential_clients_are_registered_and_never_echo_secrets,
     create_validation_refusals_write_nothing,

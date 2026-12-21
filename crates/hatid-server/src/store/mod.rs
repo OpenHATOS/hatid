@@ -7,6 +7,8 @@
 
 mod device;
 pub use device::*;
+mod service;
+pub use service::ServiceIssuance;
 mod postgres;
 mod postgres_tls;
 mod sqlite;
@@ -27,6 +29,8 @@ mod device_confirm_tests;
 mod device_migration_tests;
 #[cfg(test)]
 mod device_tests;
+#[cfg(test)]
+mod service_tests;
 
 use std::fmt::{self, Write as _};
 use std::sync::Arc;
@@ -360,6 +364,8 @@ pub enum Membership {
 /// An OAuth client. Its primary key is `(tenant, id)`, so the tenant comes from the method call.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ClientRow {
+    /// Immutable service audience, when present.
+    pub target_client_id: Option<String>,
     /// Client identifier, such as `hatid-cli`.
     pub id: String,
     /// Display name.
@@ -380,11 +386,62 @@ pub struct ClientRow {
     pub post_logout_redirect_uris_json: String,
 }
 
+impl ClientRow {
+    /// Whether this row is an untargeted confidential resource with no capabilities.
+    #[must_use]
+    pub fn is_resource_only(&self) -> bool {
+        self.client_type == "confidential"
+            && self.target_client_id.is_none()
+            && [
+                &self.redirect_uris_json,
+                &self.grant_types_json,
+                &self.scopes_json,
+                &self.post_logout_redirect_uris_json,
+            ]
+            .iter()
+            .all(|value| serde_json::from_str::<Vec<String>>(value).is_ok_and(|v| v.is_empty()))
+    }
+}
+
+/// Validate a machine client's explicit application scope allowlist.
+#[must_use]
+pub fn valid_service_scopes(scopes: &[String]) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    !scopes.is_empty()
+        && scopes.len() <= 32
+        && scopes
+            .iter()
+            .all(|scope| valid_scope_token(scope) && seen.insert(scope))
+}
+
+/// Whether one scope name matches the machine scope grammar: at most 64 bytes, starting with an ASCII
+/// lower-case letter, continuing with lower-case letters, digits, `:`, `.`, `_` or `-`, never a human
+/// scope name and never a `hatid:` scope.
+#[must_use]
+fn valid_scope_token(scope: &str) -> bool {
+    let bytes = scope.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 64
+        && bytes[0].is_ascii_lowercase()
+        && bytes.iter().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b':' | b'.' | b'_' | b'-')
+        })
+        && !matches!(
+            scope,
+            "openid" | "profile" | "email" | "offline_access" | "groups"
+        )
+        && !scope.starts_with("hatid:")
+}
+
 // Manual `Debug`: the stored secret hash is shown only as present or absent.
 impl fmt::Debug for ClientRow {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ClientRow")
             .field("id", &self.id)
+            .field(
+                "target_client_id",
+                &redacted_option(self.target_client_id.as_deref()),
+            )
             .field("name", &self.name)
             .field("client_type", &self.client_type)
             .field("secret_hash", &redacted_option(self.secret_hash.as_deref()))
@@ -943,7 +1000,11 @@ pub trait Store: Send + Sync {
     /// Inserts a new client and appends `audit`, in one transaction. A client with the same ID is a
     /// [`StoreError::Conflict`]: nothing is overwritten and no event is written. The built-in
     /// `hatid-cli` client is a [`StoreError::Conflict`] with [`BUILT_IN_CLIENT`], whether or not its row
-    /// exists; only [`Store::upsert_client`] (bootstrap and tests) may write it.
+    /// exists; only [`Store::upsert_client`] (bootstrap and tests) may write it. A client that names a
+    /// target is a service caller: under the create's write lock its own identifier, credential and
+    /// registration must be a machine caller's shape and its target a current eligible audience,
+    /// otherwise [`StoreError::Conflict`] with [`SERVICE_CALLER_SHAPE`] or [`SERVICE_TARGET_CONFLICT`],
+    /// with no event written.
     async fn create_client_audited(
         &self,
         tenant: &TenantId,
@@ -1432,8 +1493,61 @@ pub trait Store: Send + Sync {
         grant_ref: Option<&str>,
         at: OffsetDateTime,
     ) -> Result<bool, StoreError>;
-    /// Deletes expired tombstones: at most `limit` rows from each of the two tables, oldest first, by the
-    /// indexed expiry. Returns the total deleted. Live rows are never deleted.
+    /// Judges a client-credentials issuance under the tenant's write locks. The caller's row is read
+    /// under its lock and must still exist, still match `client`'s credential, and be a confidential
+    /// machine caller in its current shape — canonical UUID identifier and usable secret hash
+    /// included — whose immutable `target_client_id` is exactly the canonical `target_client_id`;
+    /// otherwise [`ServiceIssuance::ClientRefused`] (missing, rotated or wrong type) or
+    /// [`ServiceIssuance::Unauthorized`] (wrong shape, another target, or a target that is
+    /// missing or not eligible) is returned and nothing is written. `scope` must be a nonempty subset
+    /// of the caller's current allowed scopes in the strict grammar, the full allowed set included,
+    /// with single ASCII spaces, no duplicates and at most 32 names; otherwise
+    /// [`ServiceIssuance::InvalidScope`]. `expires_at` is compared with a fresh clock read under the
+    /// locks before audit. An expired window is [`ServiceIssuance::Expired`] and nothing is written.
+    /// On success a `token.service_issued` audit
+    /// event with no actor and a detail of exactly `{client_id, target_client_id}` is appended in the
+    /// same transaction. Commit does not guarantee successful network delivery. The caller must check
+    /// remaining lifetime before constructing a response. Any transaction failure rolls everything back.
+    async fn issue_service_token_audited(
+        &self,
+        tenant: &TenantId,
+        client: ClientCredentialCheck<'_>,
+        target_client_id: &str,
+        scope: &str,
+        expires_at: OffsetDateTime,
+    ) -> Result<ServiceIssuance, StoreError>;
+    /// Records a service-token revocation tombstone under the caller's lock. The caller's row must
+    /// still exist and match `client`'s current credential; a deleted caller is
+    /// [`Revocation::Unchanged`] and a stale one [`Revocation::ClientRefused`], and nothing changes.
+    /// `target_client_id` must equal the caller's own immutable target: another audience is not this
+    /// caller's token, so nothing changes. An already expired token is unchanged. The JTI is stored
+    /// only as its domain-separated hash, expiring at the token's own expiry capped to the access
+    /// lifetime. Only a newly recorded tombstone appends a `token.access_revoked` audit event with no
+    /// actor and a detail of exactly `{client_id, target_client_id}`, so a repeated call is
+    /// idempotent and writes no second event. The target need not still exist or still be eligible.
+    async fn revoke_service_token(
+        &self,
+        tenant: &TenantId,
+        client: ClientCredentialCheck<'_>,
+        target_client_id: &str,
+        jti: &str,
+        token_expires_at: OffsetDateTime,
+    ) -> Result<Revocation, StoreError>;
+    /// Whether an unexpired service-token tombstone for `(tenant, client_id, jti)` exists at `at`.
+    /// Takes no lock and reads only live rows: an expired tombstone is not a revocation. A token of
+    /// another tenant, client or JTI matches no row.
+    async fn service_token_revoked(
+        &self,
+        tenant: &TenantId,
+        client_id: &str,
+        jti: &str,
+        at: OffsetDateTime,
+    ) -> Result<bool, StoreError>;
+
+    /// Deletes expired tombstones: at most `limit` rows from each of the three tables, oldest first, by the
+    /// indexed expiry. The three cleanup statements commit independently and all are attempted. On any
+    /// failure the first error is returned after possible partial success. The total is returned only
+    /// on full success. The existing caller logs failures. Live rows are never deleted.
     async fn purge_revocation_tombstones(
         &self,
         now: OffsetDateTime,
@@ -1553,6 +1667,14 @@ pub const BUILT_IN_CLIENT: &str = "the built-in hatid-cli client cannot be chang
 /// confidential client without one, or a type that is neither.
 pub const INCONSISTENT_CLIENT: &str =
     "a public client has no secret and a confidential client has one";
+/// Conflict message for creating a service caller whose target client is missing or not eligible.
+pub const SERVICE_TARGET_CONFLICT: &str = "the service target client is missing or not eligible";
+/// Conflict message for creating a client whose target names it as a service caller, but whose
+/// registration is not a machine caller's shape.
+pub const SERVICE_CALLER_SHAPE: &str =
+    "a service caller's registration does not match a machine caller";
+/// Conflict message for a patch that would change a service caller's or a resource's kind or shape.
+pub const SERVICE_IMMUTABLE: &str = "a service caller or resource registration cannot change kind";
 /// Conflict message for a code issue whose client registration no longer allows it, or whose client is
 /// gone. Nothing is stored and no event is written.
 pub const CLIENT_CHANGED: &str = "the client's registration changed; start the request again";
@@ -2684,6 +2806,43 @@ pub(super) fn unique_violation(err: sqlx::Error, message: &str) -> StoreError {
 #[cfg(test)]
 mod tests {
     use super::{connect, hash_secret};
+
+    #[test]
+    fn service_scope_fixture_and_resource_shape() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../hatid/tests/fixtures/api-audiences-v1.json"
+        ))
+        .expect("fixture");
+        for case in fixture["scope_registration"].as_array().expect("cases") {
+            let scopes: Vec<String> =
+                serde_json::from_value(case["scopes"].clone()).expect("scopes");
+            assert_eq!(
+                super::valid_service_scopes(&scopes),
+                case["valid"].as_bool().expect("valid")
+            );
+        }
+        let mut row = super::ClientRow {
+            target_client_id: None,
+            id: String::new(),
+            name: String::new(),
+            client_type: "confidential".into(),
+            secret_hash: None,
+            redirect_uris_json: "[]".into(),
+            grant_types_json: "[]".into(),
+            scopes_json: "[]".into(),
+            skip_consent: false,
+            post_logout_redirect_uris_json: "[]".into(),
+        };
+        assert!(row.is_resource_only());
+        row.scopes_json = "[null]".into();
+        assert!(!row.is_resource_only());
+        row.scopes_json = "[]".into();
+        row.target_client_id = Some("synthetic".into());
+        assert!(!row.is_resource_only());
+        row.target_client_id = None;
+        row.client_type = "public".into();
+        assert!(!row.is_resource_only());
+    }
 
     #[test]
     fn hash_secret_is_sha256_lowercase_hex() {

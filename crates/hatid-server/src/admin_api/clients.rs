@@ -64,7 +64,7 @@ pub(crate) async fn create(
 ) -> Result<Response, Failure> {
     let Json(request) =
         body.map_err(|rejection| Failure::invalid_request(&rejection.body_text()))?;
-    let valid = client_validation::validate_new(&NewClient {
+    let input = NewClient {
         name: &request.name,
         client_type: &request.client_type,
         redirect_uris: &request.redirect_uris,
@@ -72,7 +72,16 @@ pub(crate) async fn create(
         scopes: request.scopes.as_deref(),
         skip_consent: request.skip_consent,
         post_logout_redirect_uris: request.post_logout_redirect_uris.as_deref(),
-    })
+    };
+    let resource = request.target_client_id.is_none()
+        && request.redirect_uris.is_empty()
+        && request.grant_types.as_ref().is_some_and(Vec::is_empty)
+        && request.scopes.as_ref().is_some_and(Vec::is_empty);
+    let valid = if request.target_client_id.is_some() || resource {
+        client_validation::validate_service_new(&input, request.target_client_id.as_deref())
+    } else {
+        client_validation::validate_new(&input)
+    }
     .map_err(|errors| validation_failure(&errors))?;
 
     let id = Uuid::new_v4().to_string();
@@ -84,6 +93,7 @@ pub(crate) async fn create(
         (None, None)
     };
     let row = ClientRow {
+        target_client_id: request.target_client_id,
         id: id.clone(),
         name: valid.name,
         client_type: valid.client_type,
@@ -164,8 +174,12 @@ pub(crate) async fn update(
         skip_consent: request.skip_consent,
         post_logout_redirect_uris: request.post_logout_redirect_uris.as_deref(),
     };
-    let valid_patch = client_validation::validate_update(&current.client_type, &update)
-        .map_err(|errors| validation_failure(&errors))?;
+    let valid_patch = if current.target_client_id.is_some() || current.is_resource_only() {
+        client_validation::validate_service_update(&current, &update)
+    } else {
+        client_validation::validate_update(&current.client_type, &update)
+    }
+    .map_err(|errors| validation_failure(&errors))?;
     let audit = AuditEvent {
         actor: Some(admin.user_id),
         action: "client.update".to_owned(),
@@ -303,6 +317,7 @@ fn changed_fields(request: &UpdateClientRequest) -> Vec<&'static str> {
 /// The API view of a stored client. It has no field for the secret hash, so it cannot leak.
 fn client_view(row: &ClientRow) -> Result<Client, Failure> {
     Ok(Client {
+        target_client_id: row.target_client_id.clone(),
         id: ClientId(row.id.clone()),
         name: row.name.clone(),
         client_type: row.client_type.clone(),

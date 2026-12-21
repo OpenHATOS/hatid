@@ -75,6 +75,7 @@ async fn new_app_client(store: &DynStore, tenant: &TenantId) {
         .upsert_client(
             tenant,
             ClientRow {
+                target_client_id: None,
                 id: "app".to_owned(),
                 name: "App".to_owned(),
                 client_type: "public".to_owned(),
@@ -95,6 +96,7 @@ async fn new_client(store: &DynStore, tenant: &TenantId, client_id: &str) {
         .upsert_client(
             tenant,
             ClientRow {
+                target_client_id: None,
                 id: client_id.to_owned(),
                 name: "hatid CLI".to_owned(),
                 client_type: "public".to_owned(),
@@ -5458,6 +5460,7 @@ const APP_REDIRECT: &str = "https://app.example/callback";
 /// An admin-registered public client that allows the authorization code and refresh grants.
 fn public_client(id: &str, name: &str) -> ClientRow {
     ClientRow {
+        target_client_id: None,
         id: id.to_owned(),
         name: name.to_owned(),
         client_type: "public".to_owned(),
@@ -6896,6 +6899,82 @@ async fn client_list_is_ordered_and_tenant_scoped(store: DynStore) {
     );
     assert_eq!(client_of(&store, &two.id, "a-app").await.name, "Zulu");
     assert_eq!(client_of(&store, &one.id, "a-app").await.name, "Alpha");
+}
+
+async fn client_target_roundtrip_keeps_binding(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let admin = new_user_in(&store, &tenant.id, "admin").await;
+    let target = "22222222-2222-4222-8222-222222222222";
+    let caller = "11111111-1111-4111-8111-111111111111";
+    store
+        .upsert_client(
+            &tenant.id,
+            ClientRow {
+                target_client_id: None,
+                id: target.to_owned(),
+                name: "Target resource".to_owned(),
+                client_type: "confidential".to_owned(),
+                secret_hash: Some(hash_secret("synthetic-target-secret").as_str().to_owned()),
+                redirect_uris_json: "[]".to_owned(),
+                grant_types_json: "[]".to_owned(),
+                scopes_json: "[]".to_owned(),
+                skip_consent: false,
+                post_logout_redirect_uris_json: "[]".to_owned(),
+            },
+        )
+        .await
+        .expect("insert target fixture");
+    let row = ClientRow {
+        target_client_id: Some(target.to_owned()),
+        id: caller.to_owned(),
+        name: "Target fixture".to_owned(),
+        client_type: "confidential".to_owned(),
+        secret_hash: Some(hash_secret("synthetic-secret").as_str().to_owned()),
+        redirect_uris_json: "[]".to_owned(),
+        grant_types_json: json!(["client_credentials"]).to_string(),
+        scopes_json: json!(["api:read"]).to_string(),
+        skip_consent: false,
+        post_logout_redirect_uris_json: "[]".to_owned(),
+    };
+    store
+        .upsert_client(&tenant.id, row)
+        .await
+        .expect("insert fixture");
+    assert!(
+        matches!(client_of(&store, &tenant.id, caller).await.target_client_id.as_deref(), Some(value) if value == target)
+    );
+    let listed = store.list_clients(&tenant.id).await.expect("list");
+    assert!(
+        listed
+            .iter()
+            .any(|row| row.id == caller && row.target_client_id.as_deref() == Some(target))
+    );
+    let patched = store
+        .update_client_audited(
+            &tenant.id,
+            caller,
+            ClientPatch {
+                name: Some("Renamed".into()),
+                ..ClientPatch::default()
+            },
+            client_audit(&admin.id, "client.update", caller),
+        )
+        .await
+        .expect("patch");
+    assert!(matches!(patched.target_client_id.as_deref(), Some(value) if value == target));
+    let rotated = store
+        .rotate_client_secret_audited(
+            &tenant.id,
+            caller,
+            &hash_secret("synthetic-new-secret"),
+            client_audit(&admin.id, "client.secret.rotate", caller),
+        )
+        .await
+        .expect("rotate");
+    assert!(matches!(rotated.target_client_id.as_deref(), Some(value) if value == target));
+    assert!(
+        matches!(client_of(&store, &tenant.id, caller).await.target_client_id.as_deref(), Some(value) if value == target)
+    );
 }
 
 /// The registered post-logout redirect list is stored exactly, read back through every read path, and changed
@@ -11596,6 +11675,7 @@ macro_rules! contract_cases {
             client_lifecycle_is_tenant_scoped,
             client_mutations_roll_back_on_audit_failure,
             client_list_is_ordered_and_tenant_scoped,
+            client_target_roundtrip_keeps_binding,
             client_post_logout_redirects_are_stored_and_patched_independently,
             code_issue_refuses_a_client_changed_since_the_request,
             code_issue_refuses_a_deleted_client,
@@ -12176,10 +12256,36 @@ pub(super) async fn sqlite_table_snapshot(
     .expect("list tables");
     let mut snapshot = std::collections::BTreeMap::new();
     for name in names {
-        let rows = sqlx::query(sqlx::AssertSqlSafe(format!("SELECT * FROM \"{name}\"")))
-            .fetch_all(&mut *conn)
+        let columns: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT name FROM pragma_table_info('{name}') WHERE name <> 'target_client_id' ORDER BY cid")))
+            .fetch_all(&mut *conn).await.expect("list columns");
+        if name == "clients" {
+            let has_target: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM pragma_table_info('clients') WHERE name = 'target_client_id'",
+            )
+            .fetch_one(&mut *conn)
             .await
-            .expect("read a table");
+            .expect("inspect clients");
+            if has_target == 1 {
+                let nonnull: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM clients WHERE target_client_id IS NOT NULL",
+                )
+                .fetch_one(&mut *conn)
+                .await
+                .expect("inspect target defaults");
+                assert_eq!(nonnull, 0);
+            }
+        }
+        let projection = columns
+            .iter()
+            .map(|c| format!("\"{c}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {projection} FROM \"{name}\""
+        )))
+        .fetch_all(&mut *conn)
+        .await
+        .expect("read a table");
         let mut cells: Vec<String> = rows
             .iter()
             .map(|row| {
@@ -12217,8 +12323,27 @@ pub(super) async fn postgres_table_snapshot(
     .expect("list tables");
     let mut snapshot = std::collections::BTreeMap::new();
     for name in names {
+        let columns: Vec<String> = sqlx::query_scalar("SELECT column_name::text FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1 AND column_name <> 'target_client_id' ORDER BY ordinal_position")
+            .bind(&name).fetch_all(&mut *conn).await.expect("list columns");
+        if name == "clients" {
+            let has_target: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'clients' AND column_name = 'target_client_id'").fetch_one(&mut *conn).await.expect("inspect clients");
+            if has_target == 1 {
+                let nonnull: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM clients WHERE target_client_id IS NOT NULL",
+                )
+                .fetch_one(&mut *conn)
+                .await
+                .expect("inspect target defaults");
+                assert_eq!(nonnull, 0);
+            }
+        }
+        let projection = columns
+            .iter()
+            .map(|c| format!("\"{c}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
         let mut rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-            "SELECT row_to_json(t)::text FROM \"{name}\" AS t"
+            "SELECT row_to_json(t)::text FROM (SELECT {projection} FROM \"{name}\") AS t"
         )))
         .fetch_all(&mut *conn)
         .await
@@ -12235,6 +12360,10 @@ pub(super) async fn postgres_table_snapshot(
 pub(super) fn expect_new_device_grants(
     after: &mut std::collections::BTreeMap<String, Vec<String>>,
 ) {
+    assert!(
+        after.remove("service_token_revocations") == Some(Vec::new()),
+        "service revocations start empty"
+    );
     assert_eq!(
         after.remove("device_grants"),
         Some(Vec::new()),

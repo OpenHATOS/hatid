@@ -183,6 +183,7 @@ async fn register_grafana(server: &TestServer) {
         .upsert_client(
             &tenant,
             ClientRow {
+                target_client_id: None,
                 id: "grafana".to_owned(),
                 name: "Grafana".to_owned(),
                 client_type: "confidential".to_owned(),
