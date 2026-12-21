@@ -36,6 +36,7 @@ pub async fn configuration(State(state): State<AppState>) -> Json<Discovery> {
             "client_secret_post".to_owned(),
         ],
         end_session_endpoint: Some(format!("{issuer}/end_session")),
+        device_authorization_endpoint: None,
     })
 }
 
