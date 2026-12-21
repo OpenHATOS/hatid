@@ -282,6 +282,8 @@ When `update` names `--post-logout-redirect`, the list replaces the whole list, 
 
 ### Grants and scopes
 
+See [V1 API audiences](docs/api-audiences.md) for the planned machine-to-API contract.
+
 - `--grant` takes `authorization_code`, `refresh_token`, or the device grant `urn:ietf:params:oauth:grant-type:device_code`. Omitted, the application gets the first two. The device grant is never a default: name it to allow it, and see [Signing in without a browser](#signing-in-without-a-browser). Client credentials is planned (#23), and until it lands the server refuses it.
 - `--scope` takes one scope name. Omitted, the application gets the standard scopes `openid`, `profile`, `email`, `groups` and `offline_access`.
 - `hatid:admin` is never granted by default. Name it with `--scope hatid:admin` to allow it. Even then, a user receives the scope only when that user is an administrator.
@@ -746,5 +748,3 @@ just deny      # cargo-deny: licenses, advisories, bans, sources
 `hatid-server` and `hatid-cli` are licensed under AGPL-3.0-only (see `LICENSE`).
 `hatid` is licensed under MIT OR Apache-2.0 (see `LICENSE-MIT` and `LICENSE-APACHE`).
 The container image carries these license texts under `/usr/share/licenses/hatid/`; see [container image licenses](docs/container-image.md).
-
-See [API audiences: V1 decision](docs/api-audiences.md) for the planned machine-to-API contract.
