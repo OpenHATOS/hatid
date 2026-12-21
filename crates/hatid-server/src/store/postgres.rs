@@ -20,8 +20,9 @@ use super::{
     CLIENT_CHANGED, CLIENT_TAKEN, CONSENT_CHANGED, CONSENT_KIND, CONSENT_REAP_BATCH,
     CONSENT_REQUEST_TTL, CodeAdmission, ConsentSnapshot, PUBLIC_CLIENT_HAS_NO_SECRET,
     USER_DISABLED, admits_client, admits_code_issue, admits_credential, client_allows_grant,
-    client_allows_redirect, client_allows_scope, consent_redirect_admissible, fresh_for_max_age,
-    granted_scopes, json_list, jti_hash, refuse_built_in, refuse_inconsistent, requests_admin,
+    client_allows_redirect, client_allows_scope, consent_client_admits,
+    consent_redirect_admissible, fresh_for_max_age, granted_scopes, json_list, jti_hash,
+    refuse_built_in, refuse_inconsistent, requests_admin,
 };
 use crate::oidc::{ACCESS_TOKEN_TTL, AUTH_CODE_TTL};
 
@@ -2369,10 +2370,17 @@ impl Store for PgStore {
         let client = client_shared_tx(&mut tx, tenant.0, &request.client_id).await?;
         // The clock is read after every wait, so each check below judges the moment it runs.
         let at = now();
-        let Some((session_public_id, auth_time)) =
-            session_identity_tx(&mut tx, tenant.0, session, user.0, at, None).await?
-        else {
-            return Ok(None);
+        // The client is already locked above, so judging it before the session adds no wait. A lost session answers
+        // `Ok(None)` only for a client that still admits this request; any change is refused either way.
+        let session = session_identity_tx(&mut tx, tenant.0, session, user.0, at, None).await?;
+        let Some((session_public_id, auth_time)) = session else {
+            if client
+                .as_ref()
+                .is_some_and(|client| consent_client_admits(client, &request))
+            {
+                return Ok(None);
+            }
+            return Err(StoreError::Conflict(CLIENT_CHANGED.to_owned()));
         };
         // `max_age = 0` is granted only by a fresh interactive sign-in. A positive limit is judged under the lock.
         if request.max_age == Some(0) && !request.fresh_login {
@@ -2381,16 +2389,9 @@ impl Store for PgStore {
         if !fresh_for_max_age(auth_time, request.max_age, at) {
             return Err(StoreError::Conflict(CONSENT_CHANGED.to_owned()));
         }
-        let Some(client) = client else {
+        let Some(client) = client.filter(|client| consent_client_admits(client, &request)) else {
             return Err(StoreError::Conflict(CLIENT_CHANGED.to_owned()));
         };
-        // A client that skips consent is served by the skip path. Only a forced request may ask for consent of it.
-        if !client_allows_grant(&client, "authorization_code")
-            || !consent_redirect_admissible(&client, &request.redirect_uri)
-            || (client.skip_consent && !request.forced)
-        {
-            return Err(StoreError::Conflict(CLIENT_CHANGED.to_owned()));
-        }
         let granted =
             consent_granted_tx(&mut tx, tenant.0, user.0, &client, &request.requested_scope)
                 .await?;

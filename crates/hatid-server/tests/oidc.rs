@@ -1245,19 +1245,24 @@ async fn malformed_grants_refuse_code_issue_locally(backend: Backend) {
         .expect("send /authorize");
     assert_local_error_page(&direct, "a signed-in request");
 
-    // The continuation is not a redirect to the client. The browser returns to the request, which then gets
-    // the same local page.
-    let (signed_in, redirect) = signin_with_return_to(&server, &mut passkey, &path).await;
+    // A refusal after the sign-in is a local failure of the sign-in itself. The browser is not sent to the request,
+    // which would sign it in again, nor to the client: the finish is a fixed local 500 with no redirect. The request
+    // itself still answers with the local page on a GET.
+    let (_signed_in, status, finished) =
+        signin_attempt(&server, &mut passkey, &path, UserHandle::Owner).await;
     assert_eq!(
-        redirect, path,
-        "a refused continuation returns to the request"
+        status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "the sign-in finish is a local 500"
     );
-    let after = signed_in
-        .get(server.base.join(&redirect).expect("return path"))
-        .send()
-        .await
-        .expect("send /authorize after sign-in");
-    assert_local_error_page(&after, "the request after sign-in");
+    assert!(
+        finished.get("redirect").is_none(),
+        "the sign-in finish names no redirect"
+    );
+    assert!(
+        finished["error"].as_str() == Some("The server could not finish this request. Try again."),
+        "the sign-in finish carries the generic error body"
+    );
 }
 
 /// A redirect URI removed after a code was issued refuses the redemption and keeps the code. A new request to

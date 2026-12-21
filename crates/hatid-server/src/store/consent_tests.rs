@@ -890,8 +890,17 @@ async fn other_tenant_and_user_see_no_request(backend: Backend) {
         .expect("register the other tenant's client");
     second_session(&store, &other.id, &bob.id, "cookie-b").await;
 
+    // The other tenant's client admits this redirect, so the answer is the lost session, not a changed client.
     let wrong_tenant = store
-        .create_consent_request(&other.id, &user, &hash_secret("cookie-a"), request(false))
+        .create_consent_request(
+            &other.id,
+            &user,
+            &hash_secret("cookie-a"),
+            NewConsentRequest {
+                redirect_uri: "https://other.example/cb".to_owned(),
+                ..request(false)
+            },
+        )
         .await
         .expect("a session of another tenant is not an error");
     assert!(
@@ -1767,7 +1776,49 @@ async fn loopback_dynamic_port_callback_still_creates_views_and_decides(backend:
     );
 }
 
+/// A creation whose session is no longer live answers `Ok(None)` only while the client still admits the request.
+/// A changed client, redirect or consent setting answers `CLIENT_CHANGED` even when the session is also lost, so the
+/// caller never uses a superseded redirect for a local sign-in or an error.
+async fn lost_session_still_refuses_a_changed_client(backend: Backend) {
+    let Backend { store, raw } = backend;
+    let (tenant, user) = fixture(&store, false).await;
+    let lost = hash_secret("cookie-gone");
+    let created = store
+        .create_consent_request(&tenant, &user, &lost, request(false))
+        .await;
+    assert!(
+        matches!(created, Ok(None)),
+        "a lost session with a valid client is Ok(None)"
+    );
+
+    raw.set_client_redirects(APP, "[]").await;
+    let created = store
+        .create_consent_request(&tenant, &user, &lost, request(false))
+        .await;
+    assert!(
+        matches!(created, Err(StoreError::Conflict(ref m)) if m == CLIENT_CHANGED),
+        "a lost session with a removed redirect is CLIENT_CHANGED, not Ok(None)"
+    );
+
+    store
+        .upsert_client(&tenant, app(false))
+        .await
+        .expect("restore the registration");
+    store
+        .upsert_client(&tenant, app(true))
+        .await
+        .expect("the client now skips consent");
+    let created = store
+        .create_consent_request(&tenant, &user, &lost, request(false))
+        .await;
+    assert!(
+        matches!(created, Err(StoreError::Conflict(ref m)) if m == CLIENT_CHANGED),
+        "a lost session with a skip-consent client is CLIENT_CHANGED, not Ok(None)"
+    );
+}
+
 backend_cases!(
+    lost_session_still_refuses_a_changed_client,
     legacy_callback_refuses_every_decision_and_keeps_the_request,
     legacy_callback_is_refused_when_a_request_is_created,
     loopback_dynamic_port_callback_still_creates_views_and_decides,

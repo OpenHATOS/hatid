@@ -1806,6 +1806,15 @@ pub(super) fn consent_redirect_admissible(client: &ClientRow, redirect_uri: &str
         && redirect::canonical_origin(redirect_uri).is_some()
 }
 
+/// Whether a consent request may be created for `client`: the client allows the authorization code grant and admits
+/// the request's redirect URI canonically, and it consents to the request. A client that skips consent is served by
+/// the skip path, so only a forced request may ask for its consent. Both stores run this under the client's lock.
+pub(super) fn consent_client_admits(client: &ClientRow, request: &NewConsentRequest) -> bool {
+    client_allows_grant(client, "authorization_code")
+        && consent_redirect_admissible(client, &request.redirect_uri)
+        && (!client.skip_consent || request.forced)
+}
+
 /// Whether the client row still admits an authorization code issue under `admission`: the client is the
 /// code's client, still allows the authorization code grant, the code's redirect URI and every scope in the
 /// code, and the consent condition of `admission` still holds.
@@ -1826,7 +1835,7 @@ fn admits_code_issue(client: &ClientRow, code: &AuthCodeRow, admission: CodeAdmi
 /// The scopes a request is granted: the requested scopes the client allows, in request order and without
 /// repeats. `hatid:admin` is kept only when `admin` is true. The same rule as the authorization endpoint's
 /// `granted_scope`.
-pub(super) fn granted_scopes(allowed: &[String], requested: &str, admin: bool) -> Vec<String> {
+pub(crate) fn granted_scopes(allowed: &[String], requested: &str, admin: bool) -> Vec<String> {
     let mut granted: Vec<String> = Vec::new();
     for scope in requested.split_whitespace() {
         let permitted = allowed.iter().any(|item| item == scope) && (scope != ADMIN_SCOPE || admin);
@@ -1838,7 +1847,7 @@ pub(super) fn granted_scopes(allowed: &[String], requested: &str, admin: bool) -
 }
 
 /// Whether a requested scope names `hatid:admin`, so that the admin membership must be read.
-pub(super) fn requests_admin(requested: &str) -> bool {
+pub(crate) fn requests_admin(requested: &str) -> bool {
     requested
         .split_whitespace()
         .any(|scope| scope == ADMIN_SCOPE)
