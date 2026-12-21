@@ -945,17 +945,38 @@ fn signing_key(tenant: &TenantId, kid: &str) -> SigningKeyRow {
     }
 }
 
+/// The `key.create` event a bootstrap writes for a key it stored. Its detail is the public `kid` and
+/// `alg`, never key material.
+fn key_create_audit(kid: &str) -> AuditEvent {
+    AuditEvent {
+        actor: None,
+        action: "key.create".to_owned(),
+        detail: json!({ "kid": kid, "alg": "ES256" }),
+    }
+}
+
+/// The `key.create` events the store holds for `tenant`, oldest first.
+async fn key_create_events(store: &DynStore, tenant: &TenantId) -> Vec<AuditRow> {
+    store
+        .list_audit(tenant)
+        .await
+        .expect("list audit events")
+        .into_iter()
+        .filter(|event| event.action == "key.create")
+        .collect()
+}
+
 async fn add_signing_key_if_none_inserts_once(store: DynStore) {
     let tenant = new_tenant(&store, "default").await;
     assert!(
         store
-            .add_signing_key_if_none(signing_key(&tenant.id, "kid-a"))
+            .add_signing_key_if_none(signing_key(&tenant.id, "kid-a"), key_create_audit("kid-a"))
             .await
             .expect("first insert")
     );
     assert!(
         !store
-            .add_signing_key_if_none(signing_key(&tenant.id, "kid-b"))
+            .add_signing_key_if_none(signing_key(&tenant.id, "kid-b"), key_create_audit("kid-b"))
             .await
             .expect("second insert")
     );
@@ -965,6 +986,12 @@ async fn add_signing_key_if_none_inserts_once(store: DynStore) {
         .expect("list keys");
     assert_eq!(keys.len(), 1);
     assert_eq!(keys[0].kid, "kid-a");
+
+    // Only the stored key is audited: the refused second insert writes no event.
+    let events = key_create_events(&store, &tenant.id).await;
+    assert_eq!(events.len(), 1, "one event for the one stored key");
+    assert_eq!(events[0].actor, None, "the bootstrap has no actor");
+    assert_eq!(events[0].detail, json!({ "kid": "kid-a", "alg": "ES256" }));
 
     // Rotation still adds a key next to the active one.
     store
@@ -979,6 +1006,102 @@ async fn add_signing_key_if_none_inserts_once(store: DynStore) {
             .len(),
         2
     );
+}
+
+/// The first key's audit event cannot be stored, so the start fails and the key is not stored. The
+/// fault is installed by the backend before this runs. Nothing is stored and no event is written.
+async fn add_signing_key_refuses_when_its_audit_fails(store: &DynStore, tenant: &TenantId) {
+    let failed = store
+        .add_signing_key_if_none(
+            signing_key(tenant, "kid-doomed"),
+            key_create_audit("kid-doomed"),
+        )
+        .await;
+    assert!(
+        matches!(failed, Err(StoreError::Db(_))),
+        "the injected audit fault is a database error"
+    );
+    assert!(
+        store
+            .active_signing_keys(tenant)
+            .await
+            .expect("list keys")
+            .is_empty(),
+        "the key rolled back with its audit event"
+    );
+    assert_eq!(
+        key_create_events(store, tenant).await.len(),
+        0,
+        "a refused key writes no event"
+    );
+}
+
+/// Once the fault is cleared, the same first key is stored, with its one event.
+async fn add_signing_key_stores_after_the_fault_clears(store: &DynStore, tenant: &TenantId) {
+    assert!(
+        store
+            .add_signing_key_if_none(
+                signing_key(tenant, "kid-doomed"),
+                key_create_audit("kid-doomed")
+            )
+            .await
+            .expect("retry after the fault")
+    );
+    assert_eq!(
+        store
+            .active_signing_keys(tenant)
+            .await
+            .expect("list keys")
+            .len(),
+        1
+    );
+    assert_eq!(key_create_events(store, tenant).await.len(), 1);
+}
+
+/// SQLite: the fault is a trigger on the in-memory database the store uses, removed before the retry.
+#[tokio::test]
+async fn sqlite_key_audit_failure_rolls_back_the_key() {
+    let concrete = super::sqlite::SqliteStore::in_memory()
+        .await
+        .expect("open in-memory SQLite");
+    let pool = concrete.pool_for_tests().clone();
+    sqlx::query(SQLITE_KEY_AUDIT_FAILURE)
+        .execute(&pool)
+        .await
+        .expect("install the key audit fault");
+    let store: DynStore = Arc::new(concrete);
+    let tenant = new_tenant(&store, "default").await;
+    add_signing_key_refuses_when_its_audit_fails(&store, &tenant.id).await;
+    sqlx::query("DROP TRIGGER fail_injected_key_audit")
+        .execute(&pool)
+        .await
+        .expect("remove the key audit fault");
+    add_signing_key_stores_after_the_fault_clears(&store, &tenant.id).await;
+}
+
+/// PostgreSQL: the fault is a trigger in the test's own schema, removed before the retry.
+#[tokio::test]
+async fn postgres_key_audit_failure_rolls_back_the_key() {
+    let app = format!("hatid-key-audit-{}", Uuid::new_v4().simple());
+    let Some((store, options)) = pg_lock_fixture(&app).await else {
+        return;
+    };
+    let mut conn = PgConnection::connect_with(&options)
+        .await
+        .expect("connection for the key audit fault");
+    for statement in [POSTGRES_AUDIT_FAILURE_FUNCTION, POSTGRES_KEY_AUDIT_FAILURE] {
+        sqlx::query(statement)
+            .execute(&mut conn)
+            .await
+            .expect("install the key audit fault");
+    }
+    let tenant = new_tenant(&store, "default").await;
+    add_signing_key_refuses_when_its_audit_fails(&store, &tenant.id).await;
+    sqlx::query("DROP TRIGGER fail_injected_key_audit ON audit_events")
+        .execute(&mut conn)
+        .await
+        .expect("remove the key audit fault");
+    add_signing_key_stores_after_the_fault_clears(&store, &tenant.id).await;
 }
 
 /// Expands the contract case list as `#[tokio::test]` functions in the calling module. The list
@@ -12346,7 +12469,8 @@ async fn postgres_first_key_insert_ignores_a_repeatable_read_default() {
     let racer = {
         let store = store.clone();
         let ours = signing_key(&tenant.id, "kid-ours");
-        tokio::spawn(async move { store.add_signing_key_if_none(ours).await })
+        let audit = key_create_audit("kid-ours");
+        tokio::spawn(async move { store.add_signing_key_if_none(ours, audit).await })
     };
     // Commit only once the racing insert's backend is blocked by the rival's backend.
     let mut queued = false;
@@ -12378,6 +12502,10 @@ async fn postgres_first_key_insert_ignores_a_repeatable_read_default() {
         .expect("list keys");
     let kids: Vec<&str> = keys.iter().map(|key| key.kid.as_str()).collect();
     assert_eq!(kids, ["kid-rival"]);
+    assert!(
+        key_create_events(&store, &tenant.id).await.is_empty(),
+        "the loser of the race writes no event"
+    );
 }
 
 /// Polls until at least `count` of the racing connections in `app` wait on a lock, so the test can
@@ -14099,6 +14227,12 @@ const POSTGRES_AUDIT_FAILURE_FUNCTION: &str = "CREATE OR REPLACE FUNCTION fail_i
      RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected audit failure'; END $$";
 const POSTGRES_AUDIT_FAILURE: &str = "CREATE TRIGGER fail_injected_audit BEFORE INSERT ON audit_events \
      FOR EACH ROW WHEN (NEW.action = 'audit.inject_failure') EXECUTE FUNCTION fail_injected_audit()";
+/// The fault for the first key's `key.create` event, on each backend. It reuses the PostgreSQL fault
+/// function above.
+const SQLITE_KEY_AUDIT_FAILURE: &str = "CREATE TRIGGER fail_injected_key_audit BEFORE INSERT ON audit_events \
+     WHEN NEW.action = 'key.create' BEGIN SELECT RAISE(ABORT, 'injected audit failure'); END";
+const POSTGRES_KEY_AUDIT_FAILURE: &str = "CREATE TRIGGER fail_injected_key_audit BEFORE INSERT ON audit_events \
+     FOR EACH ROW WHEN (NEW.action = 'key.create') EXECUTE FUNCTION fail_injected_audit()";
 
 /// Every audited lifecycle and group write rolls back all of its changes when its audit event cannot be
 /// stored. The administrator is valid, so the refusal comes from the database after the change, not from

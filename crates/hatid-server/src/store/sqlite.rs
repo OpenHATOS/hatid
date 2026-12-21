@@ -3862,9 +3862,16 @@ impl Store for SqliteStore {
         Ok(())
     }
 
-    async fn add_signing_key_if_none(&self, key: SigningKeyRow) -> Result<bool, StoreError> {
-        // One INSERT ... SELECT statement. SQLite takes the write lock before it reads, so the
-        // existence check and the insert cannot interleave with another writer.
+    async fn add_signing_key_if_none(
+        &self,
+        key: SigningKeyRow,
+        audit: AuditEvent,
+    ) -> Result<bool, StoreError> {
+        // BEGIN IMMEDIATE takes the write lock before the existence check, so the check and the insert
+        // cannot interleave with another writer. The audit event is appended only when the insert
+        // stored the key.
+        let tenant = key.tenant_id.0.to_string();
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let result = sqlx::query(
             "INSERT INTO signing_keys (kid, tenant_id, alg, sealed_private_key, public_jwk_json, \
              created_at, retired_at) \
@@ -3872,15 +3879,21 @@ impl Store for SqliteStore {
              WHERE NOT EXISTS (SELECT 1 FROM signing_keys WHERE tenant_id = ?2 AND retired_at IS NULL)",
         )
         .bind(key.kid)
-        .bind(key.tenant_id.0.to_string())
+        .bind(&tenant)
         .bind(key.alg)
         .bind(key.sealed_private_key)
         .bind(key.public_jwk_json)
         .bind(encode_ts(key.created_at))
         .bind(key.retired_at.map(encode_ts))
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
-        Ok(result.rows_affected() == 1)
+        if result.rows_affected() != 1 {
+            tx.commit().await?;
+            return Ok(false);
+        }
+        audit_tx(&mut tx, &tenant, &audit, &encode_ts(now())).await?;
+        tx.commit().await?;
+        Ok(true)
     }
 
     async fn active_signing_keys(

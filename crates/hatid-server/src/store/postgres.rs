@@ -3920,13 +3920,18 @@ impl Store for PgStore {
         Ok(())
     }
 
-    async fn add_signing_key_if_none(&self, key: SigningKeyRow) -> Result<bool, StoreError> {
+    async fn add_signing_key_if_none(
+        &self,
+        key: SigningKeyRow,
+        audit: AuditEvent,
+    ) -> Result<bool, StoreError> {
         // The session may default to a stricter level, such as REPEATABLE READ, whose snapshot
         // would predate a commit made while this statement waits. So READ COMMITTED is set first,
         // before any query in the transaction takes a snapshot.
         // Concurrent inserts for one tenant wait on this transaction-scoped advisory lock, so
         // each sees the other's committed key. Under READ COMMITTED the bare statement alone
         // would not be enough.
+        // The audit event is appended in the same transaction, and only when the insert stored the key.
         let mut tx = self.pool.begin().await?;
         sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             .execute(&mut *tx)
@@ -3935,6 +3940,7 @@ impl Store for PgStore {
             .bind(key.tenant_id.0.to_string())
             .execute(&mut *tx)
             .await?;
+        let tenant = key.tenant_id.0;
         let result = sqlx::query(
             "INSERT INTO signing_keys (kid, tenant_id, alg, sealed_private_key, public_jwk_json, \
              created_at, retired_at) \
@@ -3944,7 +3950,7 @@ impl Store for PgStore {
              AND retired_at IS NULL)",
         )
         .bind(key.kid)
-        .bind(key.tenant_id.0)
+        .bind(tenant)
         .bind(key.alg)
         .bind(key.sealed_private_key)
         .bind(key.public_jwk_json)
@@ -3952,8 +3958,13 @@ impl Store for PgStore {
         .bind(key.retired_at)
         .execute(&mut *tx)
         .await?;
+        if result.rows_affected() != 1 {
+            tx.commit().await?;
+            return Ok(false);
+        }
+        audit_tx(&mut tx, tenant, &audit, now()).await?;
         tx.commit().await?;
-        Ok(result.rows_affected() == 1)
+        Ok(true)
     }
 
     async fn active_signing_keys(

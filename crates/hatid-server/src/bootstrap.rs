@@ -12,6 +12,7 @@ use std::fmt;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use hatid::{ADMINS_GROUP, CLI_CLIENT_ID, TenantId};
+use serde_json::json;
 use thiserror::Error;
 use time::Duration;
 use url::Url;
@@ -19,7 +20,7 @@ use url::Url;
 use crate::config::Config;
 use crate::crypto::master_key::MasterKey;
 use crate::crypto::signing::{Keyring, SigningError, generate_es256};
-use crate::store::{ClientRow, DynStore, SecretHash, StoreError, TenantRow};
+use crate::store::{AuditEvent, ClientRow, DynStore, SecretHash, StoreError, TenantRow};
 
 const DEFAULT_TENANT_SLUG: &str = "default";
 const SETUP_TOKEN_TTL: Duration = Duration::HOUR;
@@ -113,9 +114,13 @@ pub async fn run(
     if store.active_signing_keys(&tenant.id).await?.is_empty() {
         // Atomic in the store, so a racing bootstrap cannot add a second initial key. Whichever
         // key ends up stored, the load below checks it.
-        store
-            .add_signing_key_if_none(generate_es256(master, tenant.id.clone()))
-            .await?;
+        let key = generate_es256(master, tenant.id.clone());
+        let audit = AuditEvent {
+            actor: None,
+            action: "key.create".to_owned(),
+            detail: json!({ "kid": key.kid, "alg": key.alg }),
+        };
+        store.add_signing_key_if_none(key, audit).await?;
     }
     // Loading proves every active key opens with this master key and matches its public half.
     Keyring::load(store, master, tenant.id.clone()).await?;
@@ -240,6 +245,7 @@ mod tests {
     use base64::Engine as _;
     use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
     use serde::{Deserialize, Serialize};
+    use serde_json::json;
     use sqlx::sqlite::SqlitePool;
     use tempfile::tempdir;
 
@@ -454,7 +460,7 @@ mod tests {
             .map(|result| result.expect("both racing bootstraps succeed"))
             .collect();
         assert_eq!(boots[0].tenant.id, boots[1].tenant.id);
-        let (tenants, keys) = rt.block_on(async {
+        let (tenants, keys, key_events) = rt.block_on(async {
             let pool = SqlitePool::connect(&cfg.database_url)
                 .await
                 .expect("second connection");
@@ -466,9 +472,15 @@ mod tests {
                 .fetch_one(&pool)
                 .await
                 .expect("count keys");
-            (tenants, keys)
+            let key_events: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM audit_events WHERE action = 'key.create'")
+                    .fetch_one(&pool)
+                    .await
+                    .expect("count key events");
+            (tenants, keys, key_events)
         });
-        assert_eq!((tenants, keys), (1, 1));
+        // The loser stores no key and so writes no event.
+        assert_eq!((tenants, keys, key_events), (1, 1, 1));
     }
 
     #[tokio::test]
@@ -704,6 +716,77 @@ mod tests {
                 "round {round}"
             );
         }
+    }
+
+    /// Reads the `key.create` events of the database behind `cfg`: the actor and the stored detail.
+    async fn key_create_events(cfg: &Config) -> Vec<(Option<String>, String)> {
+        let pool = SqlitePool::connect(&cfg.database_url)
+            .await
+            .expect("second connection");
+        sqlx::query_as(
+            "SELECT actor_principal_id, detail_json FROM audit_events \
+             WHERE action = 'key.create' ORDER BY id",
+        )
+        .fetch_all(&pool)
+        .await
+        .expect("read key events")
+    }
+
+    /// The first key is audited once, with no actor and only its public `kid` and `alg`. When that
+    /// audit cannot be stored, the start fails and the key is not stored either. Once the fault is
+    /// gone, the next start stores the key with its one event, and a later start adds none.
+    #[tokio::test]
+    async fn first_key_is_audited_once_and_a_failed_audit_stores_no_key() {
+        let dir = tempdir().expect("temp dir");
+        let cfg = config(dir.path(), None);
+        let (store, master) = open(&cfg).await;
+        let pool = SqlitePool::connect(&cfg.database_url)
+            .await
+            .expect("fault connection");
+        sqlx::query(
+            "CREATE TRIGGER fail_key_audit BEFORE INSERT ON audit_events \
+             WHEN NEW.action = 'key.create' BEGIN SELECT RAISE(ABORT, 'test fault'); END",
+        )
+        .execute(&pool)
+        .await
+        .expect("install the key audit fault");
+
+        let refused = run(&store, &master, &cfg).await;
+        assert!(
+            matches!(refused, Err(BootstrapError::Store(_))),
+            "a key whose audit cannot be stored fails the start as a store error"
+        );
+        assert_eq!(count_rows(&cfg, "signing_keys").await, 0);
+        assert_eq!(
+            key_create_events(&cfg).await.len(),
+            0,
+            "no event for a refused key"
+        );
+
+        sqlx::query("DROP TRIGGER fail_key_audit")
+            .execute(&pool)
+            .await
+            .expect("remove the key audit fault");
+        let first = run(&store, &master, &cfg)
+            .await
+            .expect("the start succeeds once the fault is gone");
+        let keys = store
+            .active_signing_keys(&first.tenant.id)
+            .await
+            .expect("keys");
+        assert_eq!(keys.len(), 1);
+        let events = key_create_events(&cfg).await;
+        assert_eq!(events.len(), 1, "one event for the one stored key");
+        assert_eq!(events[0].0, None, "system actor");
+        let detail: serde_json::Value = serde_json::from_str(&events[0].1).expect("detail is JSON");
+        assert_eq!(detail, json!({ "kid": keys[0].kid, "alg": "ES256" }));
+
+        run(&store, &master, &cfg).await.expect("a later start");
+        assert_eq!(
+            key_create_events(&cfg).await.len(),
+            1,
+            "no event without a new key"
+        );
     }
 
     /// Makes every insert into `signing_keys` first store `rival` and then skip the insert itself,

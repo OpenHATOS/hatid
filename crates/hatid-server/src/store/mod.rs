@@ -1356,12 +1356,18 @@ pub trait Store: Send + Sync {
         limit: u32,
     ) -> Result<u64, StoreError>;
 
-    /// Stores a signing key.
+    /// Stores a signing key with no audit event. Only test fixtures call it. Production code must not:
+    /// key rotation (issue #25) needs an audited form of this insert before it is wired to any route.
     async fn add_signing_key(&self, key: SigningKeyRow) -> Result<(), StoreError>;
-    /// Stores the key only if its tenant has no active key. The check and the insert are atomic,
-    /// so two concurrent bootstraps cannot both insert. Returns `true` if the key was stored.
-    /// Rotation still adds keys with [`Store::add_signing_key`].
-    async fn add_signing_key_if_none(&self, key: SigningKeyRow) -> Result<bool, StoreError>;
+    /// Stores the key only if its tenant has no active key, and appends `audit` in the same transaction,
+    /// only when the key is stored. The check and the insert are atomic, so two concurrent bootstraps
+    /// cannot both insert, and a refused insert appends no event. If the audit cannot be stored, the
+    /// key is not stored either. Returns `true` if the key was stored.
+    async fn add_signing_key_if_none(
+        &self,
+        key: SigningKeyRow,
+        audit: AuditEvent,
+    ) -> Result<bool, StoreError>;
     /// Lists the tenant's keys that have not been retired, ordered by creation time.
     async fn active_signing_keys(
         &self,

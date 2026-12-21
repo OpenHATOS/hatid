@@ -324,6 +324,12 @@ To replace the passkeys of an existing administrator instead, sign in as another
 
 Run `hatid-server setup-link` only where you control the server's data. Anyone who can run it can create an administrator.
 
+## Signing keys
+
+The first start creates one ES256 signing key for the default tenant, and writes its `key.create` audit event in the same transaction. The event has no actor, because the system made it, and its detail holds only the key's public ID and algorithm: `{"kid": ..., "alg": "ES256"}`. It never holds the key or any other key material. A start that finds an active key creates no key and writes no event. If the event cannot be stored, the key is not stored either, and the start fails. Fix the cause and start again.
+
+The server does not rotate or retire signing keys yet. Rotation and retirement are issue #25, so the key that the first start created is the only one the server uses.
+
 ## PostgreSQL connections
 
 hatid chooses how to secure each PostgreSQL connection from the destination sqlx will dial. sqlx resolves the URL and the environment first (`PGHOST`, `PGHOSTADDR`, `PGSSLMODE`, `PGSSLROOTCERT` and the URL's parameters), and the policy checks the result.
