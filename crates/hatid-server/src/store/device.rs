@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 type HmacSha256 = Hmac<Sha256>;
 
-use super::{ClientCheck, RefreshTokenRow, SecretHash};
+use super::{ClientCheck, RefreshTokenRow, SecretHash, StoreError};
 use hatid::{TenantId, UserId};
 
 /// The grant type string a device client sends at `/token`.
@@ -36,6 +36,12 @@ pub const DEVICE_SUCCESSOR_MISMATCH: &str =
 /// (the proof came from a different grant or an earlier state): nothing is written, and the grant stays approved.
 pub const DEVICE_PROOF_MISMATCH: &str =
     "the presented proof does not match the approved device grant";
+
+/// Conflict text for the legacy user-code decision named with [`DeviceDecision::ApproveWithoutAdmin`]. That variant
+/// is only meaningful when the browser showed the displayed scope, so it needs the confirmation ceremony, which binds
+/// the grant, client, user, session and display. Nothing is written.
+pub const DEVICE_CONFIRMATION_REQUIRED: &str =
+    "an approval without hatid:admin needs its confirmation ceremony";
 
 /// SHA-256 of the device code under the device-code domain. The raw code is never stored.
 #[must_use]
@@ -124,7 +130,39 @@ impl fmt::Debug for NewDeviceGrant<'_> {
     }
 }
 
-/// What the human confirmation page may show for a live pending grant. Nothing else.
+/// The internal, redacted identity of a pending grant: the hash of its device code. The confirmation ceremony binds
+/// to it, so a decision can only ever reach the grant the page was shown. It is never rendered, logged or put in an
+/// error; its `Debug` shows presence only.
+#[derive(Clone, PartialEq, Eq)]
+pub struct DeviceGrantIdentity {
+    device_code_hash: SecretHash,
+}
+
+impl DeviceGrantIdentity {
+    /// Validated factory for the crate's web layer: rebuilds the identity from the 64-character hex device-code hash
+    /// stored in a one-use ceremony row. Refuses any other text. It carries no authority by itself: every decision
+    /// still requires the live session named by the ceremony, checked under the lock.
+    pub(crate) fn from_ceremony_hex(device_code_hash_hex: &str) -> Result<Self, StoreError> {
+        Ok(Self {
+            device_code_hash: SecretHash::from_hex(device_code_hash_hex)?,
+        })
+    }
+
+    /// The device-code hash the ceremony is bound to. Internal use only.
+    #[must_use]
+    pub(crate) fn device_code_hash(&self) -> &SecretHash {
+        &self.device_code_hash
+    }
+}
+
+impl fmt::Debug for DeviceGrantIdentity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("DeviceGrantIdentity([redacted])")
+    }
+}
+
+/// What the human confirmation page may show for a live pending grant. Nothing else is shown; the `identity` is
+/// carried only so a confirmation ceremony can bind to this exact grant.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceGrantView {
     /// Client identifier.
@@ -135,15 +173,186 @@ pub struct DeviceGrantView {
     pub requested_scope: String,
     /// When the grant stops being valid.
     pub expires_at: OffsetDateTime,
+    /// The redacted internal identity of this grant. Internal use only.
+    pub identity: DeviceGrantIdentity,
 }
 
 /// The human's decision on a pending grant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeviceDecision {
-    /// Allow the client.
+    /// Allow the client with exactly the requested scope. Refused unless the approvable scope equals the request.
     Approve,
+    /// Allow the client with the requested scope minus `hatid:admin`. Only for a non-member whose request names
+    /// `hatid:admin`, and only through the confirmation ceremony that displayed that variant. Nothing else is omitted.
+    ApproveWithoutAdmin,
     /// Deny the client. Issues nothing.
     Deny,
+}
+
+/// Which approval a confirmation page displayed. A ceremony approves only the variant it showed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalVariant {
+    /// The full requested scope.
+    Strict,
+    /// The requested scope without `hatid:admin`, shown to a non-member.
+    WithoutAdmin,
+}
+
+/// What a decision does: deny, or approve a particular displayed variant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Choice {
+    /// Deny.
+    Deny,
+    /// Approve the given variant.
+    Approve(ApprovalVariant),
+}
+
+/// The choice a decision makes. Pure and shared by both backends.
+pub(super) fn choice_of(decision: DeviceDecision) -> Choice {
+    match decision {
+        DeviceDecision::Approve => Choice::Approve(ApprovalVariant::Strict),
+        DeviceDecision::ApproveWithoutAdmin => Choice::Approve(ApprovalVariant::WithoutAdmin),
+        DeviceDecision::Deny => Choice::Deny,
+    }
+}
+
+/// The scope a displayed variant names, or `None` when the variant is not offered for this request. `WithoutAdmin`
+/// is offered only when the request names `hatid:admin` and something else remains. Pure and shared by both backends.
+pub(super) fn displayed_scope(requested: &str, variant: ApprovalVariant) -> Option<String> {
+    match variant {
+        ApprovalVariant::Strict => Some(requested.to_owned()),
+        ApprovalVariant::WithoutAdmin => {
+            if !requested
+                .split_whitespace()
+                .any(|scope| scope == hatid::ADMIN_SCOPE)
+            {
+                return None;
+            }
+            let rest: Vec<&str> = requested
+                .split_whitespace()
+                .filter(|scope| *scope != hatid::ADMIN_SCOPE)
+                .collect();
+            (!rest.is_empty()).then(|| rest.join(" "))
+        }
+    }
+}
+
+/// A one-use confirmation ceremony's bound facts, supplied by the browser layer from the grant view and the signed-in
+/// session. Every field must still match the grant and the session under the lock, or the decision is refused. The
+/// tenant is the `confirm_device_grant` argument. Its `Debug` redacts the session and identity.
+#[derive(Clone, PartialEq, Eq)]
+pub struct DeviceConfirmation {
+    /// The grant the page showed, from [`DeviceGrantView::identity`].
+    pub identity: DeviceGrantIdentity,
+    /// The client the grant belongs to.
+    pub client_id: String,
+    /// The user the page was shown to, which must own the session.
+    pub user_id: UserId,
+    /// Hash of the session the page was shown to.
+    pub session: SecretHash,
+    /// The session's public ID (`sid`), which must still be the session's.
+    pub session_public_id: Uuid,
+    /// The session's authentication time, which must still be the session's.
+    pub auth_time: OffsetDateTime,
+    /// The user's access generation the page showed.
+    pub generation: i64,
+    /// The approval the page displayed. Only this variant may be approved.
+    pub displayed: ApprovalVariant,
+    /// When the ceremony stops being valid. It must not be later than the grant's expiry.
+    pub expires_at: OffsetDateTime,
+}
+
+impl fmt::Debug for DeviceConfirmation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DeviceConfirmation")
+            .field("identity", &self.identity)
+            .field("client_id", &self.client_id)
+            .field("user_id", &self.user_id)
+            .field("session", &"<redacted>")
+            .field("session_public_id", &"<redacted>")
+            .field("auth_time", &self.auth_time)
+            .field("generation", &self.generation)
+            .field("displayed", &self.displayed)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+/// What a decision must find and match. The legacy typed decision finds its row by user code, and its session decides.
+/// The confirmation ceremony finds its row by device-code hash and must match the ceremony's client, user, session,
+/// generation and display. Both backends run one transaction path for both.
+#[derive(Clone, Copy)]
+pub(super) enum DecisionBinding<'a> {
+    /// The legacy typed decision.
+    UserCode(&'a SecretHash),
+    /// The confirmation ceremony.
+    Ceremony(&'a DeviceConfirmation),
+}
+
+/// The refusal that the grant's lifetime and the ceremony's binding give before any session or state check, or `None`
+/// when both still hold. A ceremony for another client, or one that outlives its grant, is `Unknown`: it does not
+/// name this grant. An expired row or ceremony is `Expired`. Pure, shared by both backends.
+pub(super) fn lifetime_refusal(
+    binding: DecisionBinding<'_>,
+    row_client: &str,
+    row_expires_at: OffsetDateTime,
+    at: OffsetDateTime,
+) -> Option<DeviceDecisionOutcome> {
+    if let DecisionBinding::Ceremony(ceremony) = binding {
+        if ceremony.client_id != row_client || ceremony.expires_at > row_expires_at {
+            return Some(DeviceDecisionOutcome::Unknown);
+        }
+        if ceremony.expires_at <= at {
+            return Some(DeviceDecisionOutcome::Expired);
+        }
+    }
+    (row_expires_at <= at).then_some(DeviceDecisionOutcome::Expired)
+}
+
+/// Whether the ceremony's owner, public ID and authentication time are the session's, as read under the lock. A
+/// ceremony that names another user, or a session that was replaced, does not match. Pure.
+pub(super) fn ceremony_session_matches(
+    ceremony: &DeviceConfirmation,
+    owner: &str,
+    public_id: Uuid,
+    auth_time: OffsetDateTime,
+) -> bool {
+    owner == ceremony.user_id.0.to_string()
+        && public_id == ceremony.session_public_id
+        && auth_time == ceremony.auth_time
+}
+
+/// Whether the request's current session is the session the ceremony was bound to. Another live session of the same
+/// user is not enough: the decision must come from the exact session the page was shown to. Pure.
+pub(super) fn ceremony_session_is_bound(
+    ceremony: &DeviceConfirmation,
+    current: &SecretHash,
+) -> bool {
+    ceremony.session == *current
+}
+
+/// Whether a choice is one the ceremony displayed. A denial is always allowed; an approval must be the displayed
+/// variant. Pure.
+pub(super) fn ceremony_choice_matches(ceremony: &DeviceConfirmation, choice: Choice) -> bool {
+    match choice {
+        Choice::Deny => true,
+        Choice::Approve(variant) => variant == ceremony.displayed,
+    }
+}
+
+/// Whether an approval may be recorded: the variant is offered for the request, the recomputed grant equals the
+/// displayed scope exactly and is not empty, and every requested scope is still registered for the client (including
+/// `hatid:admin`). Pure. The caller recomputes `granted` under the user and client locks.
+pub(super) fn approval_matches(
+    requested: &str,
+    variant: ApprovalVariant,
+    registered: impl Fn(&str) -> bool,
+    granted: &str,
+) -> bool {
+    let Some(displayed) = displayed_scope(requested, variant) else {
+        return false;
+    };
+    !granted.is_empty() && granted == displayed && requested.split_whitespace().all(registered)
 }
 
 /// The outcome of [`super::Store::decide_device_grant`]. Every refusal leaves the row unchanged.
