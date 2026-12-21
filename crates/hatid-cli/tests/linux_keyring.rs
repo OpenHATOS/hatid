@@ -382,6 +382,77 @@ async fn login(iso: &Isolation, server: &TestServer, browser: &reqwest::Client) 
     }
 }
 
+/// Logout removes the keyring item, and the backend confirms it is gone.
+async fn logout_removes_the_sign_in(iso: &Isolation, tokens: &TokenSet) {
+    // Normal logout: the CLI removes the keyring item, and the backend confirms it is gone.
+    let logout = run_hatid(iso, &["logout"]).await;
+    assert_eq!(logout.status.code(), Some(0), "hatid logout failed");
+    assert!(
+        String::from_utf8_lossy(&logout.stdout).starts_with("Signed out."),
+        "hatid logout output"
+    );
+    assert_no_tokens("logout", &logout.stdout, &logout.stderr, tokens);
+    assert!(
+        hatid_item_count(iso) == 0,
+        "logout left a hatid item in the Secret Service"
+    );
+    assert!(
+        backend_value(iso).is_none(),
+        "the logged-out sign-in still answers"
+    );
+    assert!(
+        config(iso)
+            .get("profiles")
+            .and_then(|profiles| profiles.get("default"))
+            .and_then(|profile| profile.get("slot"))
+            .is_none(),
+        "logout cleared the slot"
+    );
+    assert_eq!(
+        run_hatid(iso, &["whoami"]).await.status.code(),
+        Some(2),
+        "after logout there is no sign-in"
+    );
+}
+
+/// `KeyringStore` saves, loads and deletes through the same backend.
+fn direct_store_round_trip(iso: &Isolation, tokens: &TokenSet) {
+    // Client save, load and delete on the same backend.
+    let direct = KeyringStore;
+    let profile = "linux-keyring-direct";
+    direct
+        .save(profile, tokens)
+        .expect("save through KeyringStore");
+    assert_eq!(hatid_item_count(iso), 1);
+    assert_eq!(
+        direct.load(profile).expect("load through KeyringStore"),
+        Some(tokens.clone())
+    );
+    direct.delete(profile).expect("delete through KeyringStore");
+    assert_eq!(hatid_item_count(iso), 0);
+    assert!(direct.load(profile).expect("load after delete").is_none());
+}
+
+/// The `default_store()` policy chooses the keyring and writes no file.
+fn policy_store_round_trip(iso: &Isolation, tokens: &TokenSet) {
+    // The policy store: it chooses the keyring, and writes no file.
+    let policy = default_store();
+    let profile = "linux-keyring-policy";
+    policy
+        .save(profile, tokens)
+        .expect("save through default_store");
+    assert_eq!(hatid_item_count(iso), 1, "the policy store is the keyring");
+    assert_eq!(token_file_count(iso), 0, "the policy store wrote a file");
+    assert_eq!(
+        policy.load(profile).expect("load through default_store"),
+        Some(tokens.clone())
+    );
+    policy
+        .delete(profile)
+        .expect("delete through default_store");
+    assert!(hatid_item_count(iso) == 0, "the policy delete left an item");
+}
+
 // Each CLI run is a blocking child process, so it goes through `spawn_blocking`: the in-process
 // server, on this same runtime, keeps answering it meanwhile.
 #[tokio::test]
@@ -461,68 +532,7 @@ async fn linux_secret_service_round_trip() {
     let body: serde_json::Value = serde_json::from_slice(&who.stdout).expect("whoami prints JSON");
     assert_eq!(body["user"]["username"].as_str(), Some("alice"));
 
-    // Normal logout: the CLI removes the keyring item, and the backend confirms it is gone.
-    let logout = run_hatid(&iso, &["logout"]).await;
-    assert_eq!(logout.status.code(), Some(0), "hatid logout failed");
-    assert!(
-        String::from_utf8_lossy(&logout.stdout).starts_with("Signed out."),
-        "hatid logout output"
-    );
-    assert_no_tokens("logout", &logout.stdout, &logout.stderr, &tokens);
-    assert!(
-        hatid_item_count(&iso) == 0,
-        "logout left a hatid item in the Secret Service"
-    );
-    assert!(
-        backend_value(&iso).is_none(),
-        "the logged-out sign-in still answers"
-    );
-    assert!(
-        config(&iso)
-            .get("profiles")
-            .and_then(|profiles| profiles.get("default"))
-            .and_then(|profile| profile.get("slot"))
-            .is_none(),
-        "logout cleared the slot"
-    );
-    assert_eq!(
-        run_hatid(&iso, &["whoami"]).await.status.code(),
-        Some(2),
-        "after logout there is no sign-in"
-    );
-
-    // Client save, load and delete on the same backend.
-    let direct = KeyringStore;
-    let profile = "linux-keyring-direct";
-    direct
-        .save(profile, &tokens)
-        .expect("save through KeyringStore");
-    assert_eq!(hatid_item_count(&iso), 1);
-    assert_eq!(
-        direct.load(profile).expect("load through KeyringStore"),
-        Some(tokens.clone())
-    );
-    direct.delete(profile).expect("delete through KeyringStore");
-    assert_eq!(hatid_item_count(&iso), 0);
-    assert!(direct.load(profile).expect("load after delete").is_none());
-
-    // The policy store: it chooses the keyring, and writes no file.
-    let policy = default_store();
-    let profile = "linux-keyring-policy";
-    policy
-        .save(profile, &tokens)
-        .expect("save through default_store");
-    assert_eq!(hatid_item_count(&iso), 1, "the policy store is the keyring");
-    assert_eq!(token_file_count(&iso), 0, "the policy store wrote a file");
-    assert_eq!(
-        policy.load(profile).expect("load through default_store"),
-        Some(tokens.clone())
-    );
-    policy
-        .delete(profile)
-        .expect("delete through default_store");
-    assert!(
-        hatid_item_count(&iso) == 0,
-        "the policy delete left an item"
-    );
+    logout_removes_the_sign_in(&iso, &tokens).await;
+    direct_store_round_trip(&iso, &tokens);
+    policy_store_round_trip(&iso, &tokens);
 }
