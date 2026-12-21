@@ -359,3 +359,101 @@ async fn m02_postgres_external_modified_confidential_and_empty_clients_keep_thei
     };
     assert_m02(&before, &after);
 }
+
+#[tokio::test]
+async fn sqlite_0014_preserves_populated_0013_and_legacy_writer() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let url = format!("sqlite://{}/hatid.db?mode=rwc", dir.path().display());
+    let pool = sqlite_pool(&url).await;
+    sqlx::migrate!("migrations/sqlite")
+        .run_to(10, &pool)
+        .await
+        .expect("0010");
+    sqlite_0010_population(&pool, &TenantId(Uuid::new_v4()), &UserId(Uuid::new_v4())).await;
+    for statement in POPULATE {
+        sqlx::query(statement)
+            .execute(&pool)
+            .await
+            .expect("fixture");
+    }
+    sqlx::migrate!("migrations/sqlite")
+        .run_to(13, &pool)
+        .await
+        .expect("0013");
+    let before = sqlite_snapshot(&url).await;
+    assert_populated(&before);
+    sqlx::migrate!("migrations/sqlite")
+        .run(&pool)
+        .await
+        .expect("0014");
+    let mut after = sqlite_snapshot(&url).await;
+    assert!(
+        matches!(after.tables.remove("service_token_revocations"), Some(rows) if rows.is_empty())
+    );
+    assert!(before == after, "all existing rows are preserved");
+    sqlx::query("INSERT INTO clients (tenant_id, id, name, client_type, secret_hash, redirect_uris_json, grant_types_json, scopes_json, skip_consent) VALUES (?1, 'legacy-writer', 'Legacy', 'public', NULL, '[]', '[]', '[]', FALSE)")
+        .bind(TENANT_EXACT).execute(&pool).await.expect("legacy writer");
+    sqlx::query("INSERT INTO tenants (id, slug, issuer, issuer_locked, created_at) VALUES ('55555555-5555-4555-8555-555555555555', 'legacy-writer', 'https://legacy.example', FALSE, CURRENT_TIMESTAMP)").execute(&pool).await.expect("legacy tenant");
+    sqlx::query("INSERT INTO clients (tenant_id, id, name, client_type, secret_hash, redirect_uris_json, grant_types_json, scopes_json, skip_consent) VALUES ('55555555-5555-4555-8555-555555555555', 'hatid-cli', 'CLI', 'public', NULL, '[]', '[]', '[]', FALSE)").execute(&pool).await.expect("legacy built-in writer");
+    let count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM clients WHERE target_client_id IS NOT NULL")
+            .fetch_one(&pool)
+            .await
+            .expect("null targets");
+    assert_eq!(count, 0);
+    let index: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'service_token_revocations_expiry'").fetch_one(&pool).await.expect("expiry index");
+    assert_eq!(index, 1);
+    let invalid = sqlx::query("INSERT INTO service_token_revocations (tenant_id, client_id, jti_hash, expires_at, revoked_at) VALUES (?1, 'fixture', 'short', '2030-01-01', '2029-01-01')").bind(TENANT_EXACT).execute(&pool).await;
+    assert!(invalid.is_err());
+}
+
+#[tokio::test]
+async fn postgres_0014_preserves_populated_0013_and_legacy_writer() {
+    let Ok(url) = std::env::var("HATID_TEST_POSTGRES_URL") else {
+        eprintln!("skipping PostgreSQL migration tests: HATID_TEST_POSTGRES_URL is not set");
+        return;
+    };
+    let schema = create_postgres_schema(&url).await;
+    let options = pg_options(&url, &schema);
+    let pool = pg_pool(options.clone()).await;
+    sqlx::migrate!("migrations/postgres")
+        .run_to(10, &pool)
+        .await
+        .expect("0010");
+    postgres_0010_population(&pool, &TenantId(Uuid::new_v4()), &UserId(Uuid::new_v4())).await;
+    for statement in POPULATE {
+        sqlx::query(statement)
+            .execute(&pool)
+            .await
+            .expect("fixture");
+    }
+    sqlx::migrate!("migrations/postgres")
+        .run_to(13, &pool)
+        .await
+        .expect("0013");
+    let before = pg_snapshot(&options).await;
+    assert_populated(&before);
+    sqlx::migrate!("migrations/postgres")
+        .run(&pool)
+        .await
+        .expect("0014");
+    let mut after = pg_snapshot(&options).await;
+    assert!(
+        matches!(after.tables.remove("service_token_revocations"), Some(rows) if rows.is_empty())
+    );
+    assert!(before == after, "all existing rows are preserved");
+    sqlx::query("INSERT INTO clients (tenant_id, id, name, client_type, secret_hash, redirect_uris_json, grant_types_json, scopes_json, skip_consent) VALUES ($1, 'legacy-writer', 'Legacy', 'public', NULL, '[]', '[]', '[]', FALSE)")
+        .bind(Uuid::parse_str(TENANT_EXACT).expect("tenant fixture")).execute(&pool).await.expect("legacy writer");
+    sqlx::query("INSERT INTO tenants (id, slug, issuer, issuer_locked, created_at) VALUES ('55555555-5555-4555-8555-555555555555', 'legacy-writer', 'https://legacy.example', FALSE, CURRENT_TIMESTAMP)").execute(&pool).await.expect("legacy tenant");
+    sqlx::query("INSERT INTO clients (tenant_id, id, name, client_type, secret_hash, redirect_uris_json, grant_types_json, scopes_json, skip_consent) VALUES ('55555555-5555-4555-8555-555555555555', 'hatid-cli', 'CLI', 'public', NULL, '[]', '[]', '[]', FALSE)").execute(&pool).await.expect("legacy built-in writer");
+    let count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM clients WHERE target_client_id IS NOT NULL")
+            .fetch_one(&pool)
+            .await
+            .expect("null targets");
+    assert_eq!(count, 0);
+    let index: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pg_indexes WHERE schemaname = current_schema() AND indexname = 'service_token_revocations_expiry'").fetch_one(&pool).await.expect("expiry index");
+    assert_eq!(index, 1);
+    let invalid = sqlx::query("INSERT INTO service_token_revocations (tenant_id, client_id, jti_hash, expires_at, revoked_at) VALUES ($1, 'fixture', 'short', '2030-01-01', '2029-01-01')").bind(Uuid::parse_str(TENANT_EXACT).expect("tenant fixture")).execute(&pool).await;
+    assert!(invalid.is_err());
+}

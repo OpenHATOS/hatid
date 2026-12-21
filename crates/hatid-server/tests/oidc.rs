@@ -372,6 +372,7 @@ async fn code_reuse_and_bad_verifier(backend: Backend) {
 /// test can store malformed JSON on purpose.
 fn public_client(id: &str, grants_json: &str, scopes_json: &str) -> ClientRow {
     ClientRow {
+        target_client_id: None,
         id: id.to_owned(),
         name: id.to_owned(),
         client_type: "public".to_owned(),
@@ -699,6 +700,7 @@ async fn register_grafana(server: &TestServer) {
         .upsert_client(
             &tenant,
             ClientRow {
+                target_client_id: None,
                 id: "grafana".to_owned(),
                 name: "Grafana".to_owned(),
                 client_type: "confidential".to_owned(),

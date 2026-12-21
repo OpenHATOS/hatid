@@ -31,6 +31,7 @@ const SCOPE: &str = "openid offline_access";
 /// The client `APP`, with consent skipped or required.
 fn app(skip_consent: bool) -> ClientRow {
     ClientRow {
+        target_client_id: None,
         id: APP.to_owned(),
         name: "Consent App".to_owned(),
         client_type: "public".to_owned(),

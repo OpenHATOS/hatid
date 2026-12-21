@@ -173,6 +173,7 @@ fn client_row(
     scopes_json: &str,
 ) -> ClientRow {
     ClientRow {
+        target_client_id: None,
         id: id.to_owned(),
         name: format!("Device {id}"),
         client_type: client_type.to_owned(),
