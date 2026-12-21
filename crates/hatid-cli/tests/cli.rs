@@ -3803,11 +3803,11 @@ async fn session_lifecycle_on(backend: Backend) {
     let flag_text = stdout_text(&flag_form);
     assert!(
         flag_text.starts_with("Revoked session") && flag_text.contains(second.as_str()),
-        "the flag form reports the revoke of the named session: {flag_text}"
+        "the flag form reports the revoke of the named session"
     );
     assert!(
         !flag_text.contains(bob_id.as_str()) && !flag_text.contains("bobby"),
-        "the human output names no user, by username or by ID: {flag_text}"
+        "the human output names no user, by username or by ID"
     );
 
     // The effect proves which user was selected: bobby holds no live session once both were ended.
@@ -3826,14 +3826,19 @@ async fn session_lifecycle_on(backend: Backend) {
     assert_eq!(again_body["auth_codes"], 0);
     assert_eq!(again_body["refresh_tokens"], 0);
     let again_text = run(sandbox.command(&["session", "revoke", "bobby", first.as_str()])).await;
+    assert_eq!(
+        again_text.status.code(),
+        Some(0),
+        "a repeated revoke exits 0"
+    );
     let again_line = stdout_text(&again_text);
     assert!(
         again_line.contains("had already ended") && again_line.contains(first.as_str()),
-        "a repeated revoke says it had already ended: {again_line}"
+        "a repeated revoke says it had already ended"
     );
     assert!(
         !again_line.contains(bob_id.as_str()) && !again_line.contains("bobby"),
-        "the repeated revoke names no user: {again_line}"
+        "the repeated revoke names no user"
     );
 
     // An unknown session, and a session of another user (the administrator's own), are both not found.
@@ -3887,11 +3892,11 @@ async fn session_lifecycle_on(backend: Backend) {
     let empty_all_line = stdout_text(&empty_all_human);
     assert!(
         empty_all_line.starts_with("Ended 0 session(s). Spent "),
-        "the human revoke-all carries the counts: {empty_all_line}"
+        "the human revoke-all carries the counts"
     );
     assert!(
         !empty_all_line.contains(bob_id.as_str()) && !empty_all_line.contains("bobby"),
-        "the human revoke-all names no user: {empty_all_line}"
+        "the human revoke-all names no user"
     );
     let _third = signin(&server, &mut bob_passkey).await;
     let all = run(sandbox.command(&["--json", "session", "revoke-all", "bobby"])).await;
