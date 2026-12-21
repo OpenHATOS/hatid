@@ -12,6 +12,8 @@ mod sqlite;
 mod sqlite_file;
 
 #[cfg(test)]
+mod audit_tests;
+#[cfg(test)]
 mod contract_tests;
 
 use std::fmt::{self, Write as _};

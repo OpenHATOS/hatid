@@ -11296,6 +11296,7 @@ macro_rules! contract_cases {
             disabled_user_enrollment_link_cannot_peek_or_finish,
             disabled_user_passkey_changes_need_a_live_session,
             delete_user_removes_links_and_ceremonies_and_keeps_the_audit_actor,
+            user_deletion_keeps_every_earlier_audit_event_unchanged,
             reenable_does_not_revive_a_refresh_token_or_enrollment_link,
             membership_roundtrip,
             passkey_update_sets_last_used,
@@ -11803,7 +11804,7 @@ async fn postgres_rate_limit_purge_skips_a_row_a_charge_holds() {
 
 /// Every existing table's rows as text, sorted per table, for the upgrade tests. `rate_limits` is new
 /// in 0011 and the migration ledger is checked separately, so both are left out.
-async fn sqlite_table_snapshot(
+pub(super) async fn sqlite_table_snapshot(
     conn: &mut sqlx::SqliteConnection,
 ) -> std::collections::BTreeMap<String, Vec<String>> {
     use sqlx::Row;
@@ -11844,7 +11845,7 @@ async fn sqlite_table_snapshot(
 }
 
 /// The PostgreSQL counterpart of [`sqlite_table_snapshot`], each row as its JSON text.
-async fn postgres_table_snapshot(
+pub(super) async fn postgres_table_snapshot(
     conn: &mut PgConnection,
 ) -> std::collections::BTreeMap<String, Vec<String>> {
     let names: Vec<String> = sqlx::query_scalar(
@@ -11870,7 +11871,11 @@ async fn postgres_table_snapshot(
 }
 
 /// Populates a 0010 SQLite database with one representative row in each table the upgrade must keep.
-async fn sqlite_0010_population(pool: &sqlx::SqlitePool, tenant: &TenantId, alice: &UserId) {
+pub(super) async fn sqlite_0010_population(
+    pool: &sqlx::SqlitePool,
+    tenant: &TenantId,
+    alice: &UserId,
+) {
     let (t, u) = (tenant.0.to_string(), alice.0.to_string());
     let (created, later) = (
         "2026-12-20T00:00:00.000000000Z",
@@ -11916,7 +11921,11 @@ async fn sqlite_0010_population(pool: &sqlx::SqlitePool, tenant: &TenantId, alic
 }
 
 /// Populates a 0010 PostgreSQL database with the same representative rows as the SQLite fixture.
-async fn postgres_0010_population(pool: &sqlx::PgPool, tenant: &TenantId, alice: &UserId) {
+pub(super) async fn postgres_0010_population(
+    pool: &sqlx::PgPool,
+    tenant: &TenantId,
+    alice: &UserId,
+) {
     let t = tenant.0;
     let u = alice.0;
     sqlx::query("INSERT INTO tenants (id, slug, issuer, created_at) VALUES ($1, 'default', 'https://issuer.example.test', now())")
@@ -11954,7 +11963,7 @@ async fn postgres_0010_population(pool: &sqlx::PgPool, tenant: &TenantId, alice:
 }
 
 /// The tables that the 0010 population must have filled, so an empty snapshot cannot pass by accident.
-const UPGRADE_FIXTURE_TABLES: [&str; 9] = [
+pub(super) const UPGRADE_FIXTURE_TABLES: [&str; 9] = [
     "tenants",
     "principals",
     "users",
@@ -16218,6 +16227,66 @@ async fn sqlite_revoke_pinned_behind_the_write_lock_refuses_a_secret_rotated_whi
             .iter()
             .any(|action| action == "token.access_revoked"),
         "a refused revoke audits nothing"
+    );
+}
+
+/// Deleting a user is an ordinary administrative write, and the audit log is append-only. Every event recorded
+/// before the deletion stays exactly as it was, including events the user is the actor of, and the deletion adds
+/// its own event.
+async fn user_deletion_keeps_every_earlier_audit_event_unchanged(store: DynStore) {
+    let (tenant, root, alice) = admin_and_enrolled_user(&store, "alice").await;
+    // The administrator authorizes the update of alice's profile. Alice is not an administrator here.
+    updated(
+        patch_user(
+            &store,
+            &tenant,
+            &root,
+            &alice,
+            UserPatch {
+                display_name: Some(Some("Alice".to_owned())),
+                ..UserPatch::default()
+            },
+        )
+        .await,
+    );
+    // Alice is the actor of an event of her own, which must survive her deletion.
+    store
+        .append_audit(&tenant, Some(alice.clone()), "user.update", json!({}))
+        .await
+        .expect("an event naming alice as actor");
+    let before = store.list_audit(&tenant).await.expect("audit before");
+    assert!(
+        before.iter().any(|row| row.actor.as_ref() == Some(&alice)),
+        "the user is the actor of an earlier event"
+    );
+    let outcome = store
+        .delete_user_audited(
+            &tenant,
+            &alice,
+            &authority(&root),
+            lifecycle_audit(&root, "user.delete", json!({})),
+        )
+        .await
+        .expect("delete");
+    assert_eq!(outcome, UserDelete::Deleted);
+    let after = store.list_audit(&tenant).await.expect("audit after");
+    for row in &before {
+        assert!(
+            after.contains(row),
+            "the earlier event {} keeps its exact values",
+            row.action
+        );
+    }
+    assert_eq!(
+        after.len(),
+        before.len() + 1,
+        "the deletion adds exactly one event"
+    );
+    assert!(
+        after
+            .iter()
+            .any(|row| row.action == "user.delete" && row.actor.as_ref() == Some(&root)),
+        "the deletion is recorded by the administrator"
     );
 }
 
