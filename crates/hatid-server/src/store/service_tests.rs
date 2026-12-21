@@ -2348,3 +2348,101 @@ async fn postgres_service_revoke_waits_for_locked_caller_rotation() {
         "the refused revocation writes no event"
     );
 }
+
+// Exercise actual DELETE failures, including the first and last statements in the purge.
+macro_rules! purge_failure_case {
+    ($name:ident, $pool:ty, $id:expr, $timestamp:expr, $pg:expr) => {
+        async fn $name(store: DynStore, pool: &$pool) {
+            let tenant = new_tenant(&store, "purge-failure").await;
+            let user = new_user_in(&store, &tenant.id, "purge-user").await;
+            let tenant_id = $id(tenant.id.0);
+            let user_id = $id(user.id.0);
+            let at = now();
+            let expired = $timestamp(at - Duration::minutes(1));
+            let live = $timestamp(at + Duration::minutes(1));
+            let tables = [
+                ("access_token_revocations", "INSERT INTO access_token_revocations (tenant_id, user_id, client_id, jti_hash, expires_at, revoked_at) VALUES ($1, $2, $3, $4, $5, $5)", "SELECT COUNT(*) FROM access_token_revocations WHERE client_id = $1", "DELETE FROM access_token_revocations"),
+                ("grant_revocations", "INSERT INTO grant_revocations (tenant_id, user_id, client_id, grant_ref, expires_at, revoked_at) VALUES ($1, $2, $3, $4, $5, $5)", "SELECT COUNT(*) FROM grant_revocations WHERE client_id = $1", "DELETE FROM grant_revocations"),
+                ("service_token_revocations", "INSERT INTO service_token_revocations (tenant_id, client_id, jti_hash, expires_at, revoked_at) VALUES ($1, $2, $3, $4, $4)", "SELECT COUNT(*) FROM service_token_revocations WHERE client_id = $1", "DELETE FROM service_token_revocations"),
+            ];
+            let failures = [
+                ("access_token_revocations", "CREATE TRIGGER fail_purge BEFORE DELETE ON access_token_revocations BEGIN SELECT RAISE(ABORT, 'injected purge failure'); END", "CREATE TRIGGER fail_purge BEFORE DELETE ON access_token_revocations FOR EACH ROW EXECUTE FUNCTION fail_purge_delete()", "DROP TRIGGER fail_purge ON access_token_revocations"),
+                ("service_token_revocations", "CREATE TRIGGER fail_purge BEFORE DELETE ON service_token_revocations BEGIN SELECT RAISE(ABORT, 'injected purge failure'); END", "CREATE TRIGGER fail_purge BEFORE DELETE ON service_token_revocations FOR EACH ROW EXECUTE FUNCTION fail_purge_delete()", "DROP TRIGGER fail_purge ON service_token_revocations"),
+            ];
+            for (failed, sqlite_trigger, pg_trigger, pg_drop) in failures {
+                for (table, insert, _, _) in tables {
+                    for (client, expiry) in [("expired", &expired), ("live", &live)] {
+                        let query = sqlx::query(insert).bind(&tenant_id);
+                        let result = if table == "service_token_revocations" {
+                            query.bind(client).bind("a".repeat(64)).bind(expiry).execute(pool).await
+                        } else {
+                            query.bind(&user_id).bind(client).bind("a".repeat(64)).bind(expiry).execute(pool).await
+                        };
+                        assert!(result.is_ok(), "insert fixture");
+                    }
+                }
+                let install = if $pg { pg_trigger } else { sqlite_trigger };
+                assert!(sqlx::query(install).execute(pool).await.is_ok(), "install failure");
+                assert!(store.purge_revocation_tombstones(at, 10).await.is_err(), "purge reports failure");
+                for (table, _, count_sql, _) in tables {
+                    for (client, expected) in [("expired", i64::from(table == failed)), ("live", 1)] {
+                        let count: i64 = sqlx::query_scalar(count_sql).bind(client).fetch_one(pool).await.expect("count fixture rows");
+                        assert_eq!(count, expected, "purge preserves live rows and cleans unaffected expired rows");
+                    }
+                }
+                let drop_trigger = if $pg { pg_drop } else { "DROP TRIGGER fail_purge" };
+                assert!(sqlx::query(drop_trigger).execute(pool).await.is_ok(), "remove failure");
+                assert!(matches!(store.purge_revocation_tombstones(at, 10).await, Ok(1)), "retry deletes remaining expired row");
+                for (_, _, _, delete_sql) in tables {
+                    assert!(sqlx::query(delete_sql).execute(pool).await.is_ok(), "clear fixture");
+                }
+            }
+        }
+    };
+}
+
+purge_failure_case!(
+    sqlite_purge_failure_case,
+    sqlx::SqlitePool,
+    |id: Uuid| id.to_string(),
+    super::sqlite::encode_ts,
+    false
+);
+purge_failure_case!(
+    postgres_purge_failure_case,
+    sqlx::PgPool,
+    |id: Uuid| id,
+    |at| at,
+    true
+);
+
+#[tokio::test]
+async fn sqlite_purge_failure_independent_commits() {
+    let concrete = Arc::new(
+        super::sqlite::SqliteStore::in_memory()
+            .await
+            .expect("open SQLite"),
+    );
+    let store: DynStore = concrete.clone();
+    sqlite_purge_failure_case(store, concrete.pool_for_tests()).await;
+}
+
+#[tokio::test]
+async fn postgres_purge_failure_independent_commits() {
+    let Ok(url) = std::env::var("HATID_TEST_POSTGRES_URL") else {
+        eprintln!("skipping PostgreSQL purge failure test: HATID_TEST_POSTGRES_URL is not set");
+        return;
+    };
+    let schema = create_postgres_schema(&url).await;
+    let options = PgConnectOptions::from_str(&url)
+        .expect("valid PostgreSQL configuration")
+        .options([("search_path", schema.as_str())]);
+    let concrete = Arc::new(
+        super::postgres::PgStore::connect_with(options)
+            .await
+            .expect("open PostgreSQL"),
+    );
+    assert!(sqlx::query("CREATE FUNCTION fail_purge_delete() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected purge failure'; END $$").execute(concrete.pool_for_tests()).await.is_ok(), "install failure function");
+    let store: DynStore = concrete.clone();
+    postgres_purge_failure_case(store, concrete.pool_for_tests()).await;
+}

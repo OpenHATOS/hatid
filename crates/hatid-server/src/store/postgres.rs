@@ -5477,42 +5477,37 @@ impl Store for PgStore {
         now_at: OffsetDateTime,
         limit: u32,
     ) -> Result<u64, StoreError> {
-        // The bounded deletes run in one transaction. Each removes at most `limit` expired rows of its own table,
-        // walking the expiry index in order.
-        let mut tx = self.pool.begin().await?;
+        // Each statement autocommits independently; retain the first failure and attempt the rest.
+        let mut conn = self.pool.acquire().await?;
         let mut deleted = 0_u64;
-        deleted += sqlx::query(
+        let mut first_error = None;
+        for statement in [
             "DELETE FROM access_token_revocations WHERE (tenant_id, user_id, client_id, jti_hash) IN ( \
              SELECT tenant_id, user_id, client_id, jti_hash FROM access_token_revocations \
              WHERE expires_at <= $1 ORDER BY expires_at LIMIT $2)",
-        )
-        .bind(now_at)
-        .bind(i64::from(limit))
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
-        deleted += sqlx::query(
             "DELETE FROM grant_revocations WHERE (tenant_id, user_id, client_id, grant_ref) IN ( \
              SELECT tenant_id, user_id, client_id, grant_ref FROM grant_revocations \
              WHERE expires_at <= $1 ORDER BY expires_at LIMIT $2)",
-        )
-        .bind(now_at)
-        .bind(i64::from(limit))
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
-        deleted += sqlx::query(
             "DELETE FROM service_token_revocations WHERE (tenant_id, client_id, jti_hash) IN ( \
              SELECT tenant_id, client_id, jti_hash FROM service_token_revocations \
              WHERE expires_at <= $1 ORDER BY expires_at LIMIT $2)",
-        )
-        .bind(now_at)
-        .bind(i64::from(limit))
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
-        tx.commit().await?;
-        Ok(deleted)
+        ] {
+            match sqlx::query(statement)
+                .bind(now_at)
+                .bind(i64::from(limit))
+                .execute(&mut *conn)
+                .await
+            {
+                Ok(result) => deleted += result.rows_affected(),
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        match first_error {
+            Some(error) => Err(error.into()),
+            None => Ok(deleted),
+        }
     }
 
     async fn add_signing_key(&self, key: SigningKeyRow) -> Result<(), StoreError> {
