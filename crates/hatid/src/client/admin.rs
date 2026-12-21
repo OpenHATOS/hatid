@@ -5,13 +5,16 @@ use std::sync::OnceLock;
 
 use reqwest::Method;
 use serde::de::DeserializeOwned;
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 use url::Url;
 
 use crate::admin::{
-    AdminSession, ApiError, Client, CreateClientRequest, CreateClientResponse, CreateGroupRequest,
-    CreateUserRequest, CreateUserResponse, EnrollmentLink, Group, MembershipChange,
-    RenameGroupRequest, ResetLink, RevokeAllSessionsResponse, RevokeSessionResponse,
-    RotateSecretResponse, UpdateClientRequest, UpdateUserRequest, User, WhoAmI,
+    AdminSession, ApiError, AuditPage, AuditQuery, Client, CreateClientRequest,
+    CreateClientResponse, CreateGroupRequest, CreateUserRequest, CreateUserResponse,
+    EnrollmentLink, Group, MembershipChange, RenameGroupRequest, ResetLink,
+    RevokeAllSessionsResponse, RevokeSessionResponse, RotateSecretResponse, UpdateClientRequest,
+    UpdateUserRequest, User, WhoAmI,
 };
 use crate::{ClientId, GroupId, SessionId, UserId};
 
@@ -474,6 +477,30 @@ impl AdminClient {
         ensure_success(response).await
     }
 
+    /// A page of the tenant's audit events, oldest first by time and then by event ID. Only an
+    /// administrator can read it. Each filter in `query` is sent as a query parameter, percent-encoded,
+    /// and an omitted filter is not sent. The page's `next_cursor` is `None` when no further event matches.
+    ///
+    /// # Errors
+    /// Returns [`ClientError::UnsafeUrl`] if the server URL breaks the transport rules,
+    /// [`ClientError::InvalidQueryTime`] if a time cannot be written as RFC 3339 (no request is sent),
+    /// [`ClientError::Api`] for a query the server refuses (400) or a refused token (401 or 403), and
+    /// transport errors otherwise.
+    pub async fn list_audit(&self, query: &AuditQuery) -> Result<AuditPage, ClientError> {
+        let mut url = join_path(&self.server, "server URL", &["api", "v1", "audit"])?;
+        let params = audit_parameters(query)?;
+        if !params.is_empty() {
+            url.query_pairs_mut().extend_pairs(params);
+        }
+        // The query carries actor IDs, cursors and actions, so a transport error here drops its URL.
+        let response = self
+            .request_to(Method::GET, url)?
+            .send()
+            .await
+            .map_err(|err| ClientError::Http(err.without_url()))?;
+        decode_without_url(response).await
+    }
+
     /// The HTTP clients, built on first use. A failure to build them is an error from the request.
     fn clients(&self) -> Result<&HttpClients, ClientError> {
         if let Some(clients) = self.http.get() {
@@ -520,6 +547,12 @@ impl AdminClient {
         segments: &[&str],
     ) -> Result<reqwest::RequestBuilder, ClientError> {
         let url = join_path(&self.server, "server URL", segments)?;
+        self.request_to(method, url)
+    }
+
+    /// A request to the built `url`, under the same transport rules and with the same bearer token as
+    /// [`Self::request`].
+    fn request_to(&self, method: Method, url: Url) -> Result<reqwest::RequestBuilder, ClientError> {
         if url.scheme() != "https" && !(url.scheme() == "http" && is_loopback(&url)) {
             return Err(unsafe_url(
                 "server URL",
@@ -540,11 +573,57 @@ impl std::fmt::Debug for AdminClient {
     }
 }
 
+/// The query parameters of an audit read, in the order the server documents. An omitted filter has no
+/// entry, so the server applies no such filter.
+fn audit_parameters(query: &AuditQuery) -> Result<Vec<(&'static str, String)>, ClientError> {
+    let mut params = Vec::new();
+    if let Some(from) = query.from {
+        params.push(("from", rfc3339_time(from, "from")?));
+    }
+    if let Some(to) = query.to {
+        params.push(("to", rfc3339_time(to, "to")?));
+    }
+    if let Some(action) = &query.action {
+        params.push(("action", action.clone()));
+    }
+    if let Some(actor) = &query.actor_id {
+        params.push(("actor_id", actor.to_string()));
+    }
+    if let Some(limit) = query.limit {
+        params.push(("limit", limit.to_string()));
+    }
+    if let Some(cursor) = &query.cursor {
+        params.push(("cursor", cursor.clone()));
+    }
+    Ok(params)
+}
+
+/// The RFC 3339 text of a filter time, which keeps every digit of its microseconds.
+fn rfc3339_time(time: OffsetDateTime, name: &'static str) -> Result<String, ClientError> {
+    time.format(&Rfc3339)
+        .map_err(|_| ClientError::InvalidQueryTime(name))
+}
+
 /// Decodes a successful admin response. Any other status becomes [`ClientError::Api`], from the
 /// error body when it has one.
 async fn decode<T: DeserializeOwned>(response: reqwest::Response) -> Result<T, ClientError> {
     let status = response.status();
     let body = response.text().await?;
+    if status.is_success() {
+        return Ok(serde_json::from_str(&body)?);
+    }
+    Err(api_error(status, &body))
+}
+
+/// [`decode`] for a response whose request carried a query: a body read error drops its URL.
+async fn decode_without_url<T: DeserializeOwned>(
+    response: reqwest::Response,
+) -> Result<T, ClientError> {
+    let status = response.status();
+    let body = response
+        .text()
+        .await
+        .map_err(|err| ClientError::Http(err.without_url()))?;
     if status.is_success() {
         return Ok(serde_json::from_str(&body)?);
     }

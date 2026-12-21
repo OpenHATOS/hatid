@@ -253,6 +253,35 @@ impl std::fmt::Debug for AuditPage {
     }
 }
 
+/// The filters and paging of an audit read. Every field is optional, and an omitted field sends no
+/// parameter. The filters combine with AND. `from` is inclusive and `to` is exclusive. `actor_id` is a
+/// user's immutable ID, never a username. `cursor` is the `next_cursor` of an earlier page, passed back
+/// unchanged; it is a position in the time order, so the filters are still sent with it. The server
+/// refuses a limit outside 1 to 200, and every value it cannot read.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct AuditQuery {
+    pub from: Option<OffsetDateTime>,
+    pub to: Option<OffsetDateTime>,
+    pub action: Option<String>,
+    pub actor_id: Option<UserId>,
+    pub limit: Option<u16>,
+    pub cursor: Option<String>,
+}
+
+/// `Debug` shows the times and the limit, and only whether the action, actor and cursor are set.
+impl std::fmt::Debug for AuditQuery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuditQuery")
+            .field("from", &self.from)
+            .field("to", &self.to)
+            .field("action", &self.action.as_ref().map(|_| "[set]"))
+            .field("actor_id", &self.actor_id.as_ref().map(|_| "[set]"))
+            .field("limit", &self.limit)
+            .field("cursor", &self.cursor.as_ref().map(|_| "[redacted]"))
+            .finish()
+    }
+}
+
 /// Identity of the caller, with the issuer that minted the token.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WhoAmI {

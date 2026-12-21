@@ -372,6 +372,79 @@ The `hatid` command keeps its state in one directory: `hatid/` under the platfor
   `hatid --json logout` prints `profile`, `signed_out` and `remote_revocation`, whose value is `confirmed`, `unconfirmed` or `not_applicable`. The exit code is 0 when the local sign-in is removed, whatever the remote status. A local failure is reported as before. A command that runs at the same moment as a logout can fail with `admin API error 401`, because the server has ended the access tokens of that refresh token's family.
 - **Recovery and safety.** A sign-in change writes the new sign-in first, then names it in `config.toml` (the commit point), then removes the old one. If the process stops in between, the next `hatid` command finishes the cleanup. `switch.journal` holds profile names, store names and slot keys, never tokens. On Unix, `hatid` uses a configuration directory only when you own it and no other user can write to it (`chmod go-w` fixes the mode), and it refuses a journal that is a link or is readable by others. On Windows these owner checks are not made. Each command syncs the configuration directory and its parents to disk before it changes a sign-in, so a power loss does not lose the directory that holds it. A configuration directory that does not exist yet is made only inside a parent you can read; otherwise the command stops before it makes anything. A parent you can search but not read is skipped by that sync, because `hatid` never makes anything in it, and it is never changed. Your configuration directory itself must always sync. Windows has no directory sync, so that guarantee does not hold there.
 
+## Audit log
+
+Each recorded mutation in the table below writes its audit event in the same database transaction as the change. If the event cannot be stored, the change is rolled back, so the log never records a change that did not happen. Operations that the table does not list are not audited. A failed sign-in is the exception: its event is written after the refusal is decided, and a failure to store it does not change the response.
+
+### Recorded events
+
+| Action | When | Actor | Detail |
+|---|---|---|---|
+| `admin.bootstrap` | the first administrator is created during setup | the new administrator | `{"username"}` for the setup flow |
+| `key.create` | the first signing key is stored at start | none (`-` in the table) | `{"kid", "alg"}` only, never key material |
+| `user.create`, `user.update`, `user.enable`, `user.disable`, `user.delete` | an administrator changes a user | the administrator | `user.create`: `{"user_id", "username"}`; `user.update`: `{"user_id", "fields"}`, where `fields` names the changed fields and never holds their values; the others: `{"user_id"}`. A deletion keeps the user's principal row, so earlier events still name the user |
+| `user.enrollment.reissue`, `user.enrollment.complete` | an enrollment link is issued, or a passkey is enrolled through it | the administrator, or the user | `{"user_id"}` |
+| `user.reset.issue`, `user.reset.complete` | a recovery link is issued, or a reset completes | the administrator, or the user | `{"user_id"}` |
+| `user.passkey.add`, `user.passkey.remove` | a user changes their own passkeys | the user | `{"user_id", "passkey_id"}`; `passkey_id` is the internal row ID, not the WebAuthn credential ID |
+| `user.session.revoke`, `user.sessions.revoke_all` | a browser session or all of a user's sessions are ended | the administrator, or the user | `{"user_id", "session_id"}` for one session; `{"user_id"}` for all of them |
+| `group.create`, `group.rename`, `group.delete`, `group.member.add`, `group.member.remove` | groups or their members change | the administrator | group ID, name, and user ID |
+| `client.create`, `client.update`, `client.secret.rotate`, `client.delete` | an application changes | the administrator | `client.create`: `{"client_id", "name", "client_type"}`; `client.update`: `{"client_id", "fields"}`, where `fields` names the changed fields; the others: `{"client_id"}`. No secret is recorded |
+| `token.issued` | a token is issued | the user | `client_id` |
+| `token.reuse_detected`, `token.family_revoked`, `token.access_revoked` | a refresh token is reused, or a token family or access is revoked | the user | `client_id`, and the revocation's safe fields |
+| `user.signin` | a passkey sign-in succeeds | the signed-in user | `{"method": "passkey"}`, written with the new session |
+| `user.signin.failure` | an admitted sign-in attempt is refused | the owner of the presented passkey, or none if it matches no passkey | `{"reason": ...}` (see below) |
+
+Signing-key rotation and retirement are not implemented yet (issue #25), so no event records them.
+
+### Sign-in failures
+
+A `user.signin.failure` is written only for a finish request that the rate limiter admitted and that the server then refused. Its reason is one of these fixed labels:
+
+- `ceremony_expired`: the sign-in ceremony is unknown, expired, already used, or of the wrong kind.
+- `unknown_credential`: the presented passkey matches no account.
+- `invalid_assertion`: the assertion does not verify, or the user handle cannot be read.
+- `user_handle_mismatch`: the assertion names someone other than the passkey's owner.
+- `rejected`: the account is disabled, or the passkey state changed before the session was stored.
+- `user_unavailable`: the matched account could not be read. This is rare.
+
+Nothing else is recorded. Refusals that the rate limiter makes before a sign-in is checked write no event, so the rate-limit behavior is unchanged (see Rate limits). A malformed request and the start of a sign-in write no event. A server error writes no failure event. A successful sign-in is stored with its session, so a server error after the session is stored can leave a `user.signin` event for a request that returned 500. A failure event holds no username, credential ID, cookie, token, IP address, return target or query string. Known and unknown accounts get the same response, so the sign-in response does not reveal whether an account exists. The audit log is an administrator's record, and a failure event names the owner that the presented passkey resolved to.
+
+### Reading the log with `hatid audit`
+
+```
+hatid audit [--from <TIME>] [--to <TIME>] [--action <NAME>] [--actor-id <USER ID>] [--limit <N>] [--cursor <CURSOR>] [--json]
+```
+
+- It needs an administrator's sign-in. Without one it exits 2, as the other commands do.
+- `--from` is inclusive and `--to` is exclusive. Both are RFC 3339 times with any offset, such as `2026-12-01T00:00:00Z` or `2026-12-01T01:00:00+01:00`, with whole microseconds at most. Both are UTC years 0000 to 9999. `--from` must not be after `--to`.
+- `--action` matches the action name exactly, such as `user.signin`.
+- `--actor-id` takes a user's ID. A username is not accepted, so the command cannot pick the wrong account. An event whose actor was deleted still matches by that ID.
+- `--limit` is the events per page, from 1 to 200. The default is 50.
+- Filters combine with AND. Results are oldest first, ordered by time and then by event ID, so events with the same time keep a fixed order.
+- The text output is a table with the columns `at`, `action`, `actor` and `detail`. An event with no actor shows `-`. The detail is its compact JSON. Every field is escaped, so a control character cannot change the layout.
+- When more events match, the output ends with `Next cursor: <CURSOR>`. Run the same command with `--cursor <CURSOR>` to read the next page. Keep the same filters, because the cursor marks a position in the time order and does not carry the filters. The last page has no next cursor.
+- `--json` prints the page as `{"events": [...], "next_cursor": ...}`. Each event has exactly `id`, `at`, `actor_id`, `action` and `detail`. `actor_id` is `null` for an event with no user. `next_cursor` is `null` on the last page.
+
+Exit codes: 0 when the page is read; 1 for an API refusal, such as a bad cursor (400), a non-administrator (403), or a failed request; 2 for a sign-in that is missing or a flag that is refused before anything is sent. A refused request prints the server's fixed error message, never the whole response body. Nothing printed contains a token, and a usage error never repeats the value it refused.
+
+### Reading the log over the API
+
+`GET /api/v1/audit` takes the same parameters, with the same names: `from`, `to`, `action`, `actor_id` (a user ID), `limit` and `cursor`. It answers `{"events": [...], "next_cursor": ...}`, with the same event fields as the JSON output. It needs a current administrator's access token. A missing or stale token gets 401, and a signed-in user who is not an administrator gets 403. A query the server cannot read gets 400, with a fixed message that never repeats the value. Every response is `Cache-Control: no-store`. The API takes no other parameter: an unknown or repeated name is a 400.
+
+### Pagination and concurrent writes
+
+- Pages are bounded. A page holds at most 200 events, and the server never returns an unbounded list.
+- The cursor is an opaque, unsigned position: the time and event ID of the last event on the page. It is not signed, so any caller can submit any cursor, including one copied from another tenant. The tenant always comes from the server's configuration, so a cursor only selects a position among the current tenant's events and never reads another tenant's rows.
+- Each page is read when it is requested. An event added after a page is read is returned by a later page if its position is after the cursor. This can happen when an event is written with a time that is later than the events already read. An event whose position is at or before the cursor is not returned by the rest of that walk. The log is not a snapshot, so a walk of several pages can miss an event that was written during the walk.
+
+### Retention and the database boundary
+
+- **There is no online deletion or edit.** The application has no API, command or background job that updates, deletes or truncates audit rows. The events a user sees are the ones kept.
+- **The database blocks changes made through the application.** On SQLite, a trigger aborts any `UPDATE` or `DELETE` of an audit row, and any `INSERT` that would replace an existing row. On PostgreSQL, triggers abort `UPDATE` and `DELETE` of each row, and `TRUNCATE` of the table. A failed change leaves the rows as they were. Migration `0012` installs these guards, and the migration tests show that the existing rows survive the upgrade.
+- **Whoever administers the database can change the log.** The database owner can drop or disable these triggers, and can change or remove rows directly. That is a deliberate boundary, so that retention, archival and correction are explicit actions by a database operator. hatid never runs such an action on its own.
+- **Backups and archives hold the same events.** A backup keeps the events the database held when it was taken. Keep backups and any archive under the same access control as the database, because they contain every audit event.
+- **This is not a tamper-evident log.** Events are not hashed, chained or signed, so a change made by someone with database administrator rights would not be detected by hatid. Protect the database and its backups accordingly.
+
 ## Rate limits
 
 hatid limits the browser passkey routes and the token endpoints so that repeated guesses are refused. The counters live in the database, so every replica of the same database shares them.
