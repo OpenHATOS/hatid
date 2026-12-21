@@ -10,13 +10,13 @@
     <dt>Identifier</dt>
     <dd>{{ client_id }}</dd>
   </dl>
-  {% if !has_openid %}
-  <p>The app receives a stable account identifier for access. It receives no ID token or profile, email or group data through UserInfo.</p>
+  {% if can_allow && !has_openid %}
+  <p>The app receives a stable account identifier for access. It gets no ID token and cannot use UserInfo to read your profile, email or groups.</p>
   {% endif %}
-  <p>Permissions:</p>
+  {% if can_allow %}<p>Permissions:</p>{% else %}<p>Requested permissions:</p>{% endif %}
   <ul>
     {% for scope in permissions %}
-    <li>{{ scope }}{% include "scope_description.html" %}</li>
+    <li>{{ scope }}{% if can_allow %}{% include "scope_description.html" %}{% endif %}</li>
     {% endfor %}
   </ul>
   {% if omitted_admin %}

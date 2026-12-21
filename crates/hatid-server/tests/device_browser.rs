@@ -859,6 +859,14 @@ async fn deny_only_prompt_cannot_be_allowed_by_form_data(backend: Backend) {
         shown.body.contains("the only choice is Deny"),
         "deny-only reason is shown"
     );
+    assert!(shown.body.contains("Requested permissions:"));
+    assert!(!shown.body.contains("The app learns"));
+    assert!(!shown.body.contains("The app can"));
+    assert!(
+        !shown
+            .body
+            .contains("The app receives a stable account identifier")
+    );
     let ceremony = shown
         .confirmation()
         .expect("the prompt still carries its ceremony");
@@ -1285,13 +1293,18 @@ async fn scope_descriptions_follow_the_device_grant(backend: Backend) {
             "username and optional display name",
         ),
         (
+            "openid offline_access",
+            "The app can refresh its access without asking you to sign in again.",
+            "current group names",
+        ),
+        (
             "openid email groups",
             "current group names",
             "username and optional display name",
         ),
         (
             "profile",
-            "no ID token or profile, email or group data through UserInfo",
+            "It gets no ID token and cannot use UserInfo to read your profile, email or groups.",
             "username and optional display name",
         ),
         (

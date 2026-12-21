@@ -2,7 +2,7 @@
 {% block title %}Allow access{% endblock %}
 {% block content %}
   <h1>Allow {{ client_name }} to use your account?</h1>
-  <p>This app requested the permissions listed below.</p>
+  <p>If you allow access, this app gets only the permissions listed below.</p>
   <dl>
     <dt>App</dt>
     <dd>{{ client_name }}</dd>
@@ -10,7 +10,7 @@
     <dd>{{ client_id }}</dd>
   </dl>
   {% if !has_openid %}
-  <p>The app receives a stable account identifier for access. It receives no ID token or profile, email or group data through UserInfo.</p>
+  <p>The app receives a stable account identifier for access. It gets no ID token and cannot use UserInfo to read your profile, email or groups.</p>
   {% endif %}
   <p>Permissions:</p>
   <ul>

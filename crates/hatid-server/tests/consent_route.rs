@@ -813,7 +813,7 @@ async fn scope_descriptions_follow_the_grant(backend: Backend) {
         ),
         (
             "profile",
-            "no ID token or profile, email or group data through UserInfo",
+            "It gets no ID token and cannot use UserInfo to read your profile, email or groups.",
             "username and optional display name",
         ),
     ] {
@@ -824,6 +824,9 @@ async fn scope_descriptions_follow_the_grant(backend: Backend) {
         assert!(
             scope.split_whitespace().all(|item| body.contains(item)),
             "exact granted scope names are shown"
+        );
+        assert!(
+            body.contains("If you allow access, this app gets only the permissions listed below.")
         );
         assert!(body.contains(present), "granted scope is explained");
         assert!(!body.contains(absent), "ungranted scope is not described");
