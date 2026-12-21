@@ -13,6 +13,7 @@ pub mod admin_api;
 pub mod bootstrap;
 #[cfg(feature = "test-support-client")]
 pub mod cli_support;
+pub mod client_ip;
 pub mod config;
 pub mod crypto;
 pub mod data_dir;

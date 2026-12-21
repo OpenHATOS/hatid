@@ -112,7 +112,8 @@ impl TestServer {
                 .expect("bootstrap the test server");
 
         let task = tokio::spawn(async move {
-            if let Err(err) = axum::serve(listener, router).await {
+            let service = router.into_make_service_with_connect_info::<std::net::SocketAddr>();
+            if let Err(err) = axum::serve(listener, service).await {
                 eprintln!("test server stopped: {err}");
             }
         });
