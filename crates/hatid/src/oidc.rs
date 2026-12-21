@@ -29,6 +29,10 @@ pub struct Discovery {
     /// server published before it existed, and then the relying party cannot start a logout.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end_session_endpoint: Option<String>,
+    /// The OAuth 2.0 device authorization endpoint (RFC 8628 §3.1). Absent from a document a server
+    /// published before device sign-in existed, and then the device grant is not offered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_authorization_endpoint: Option<String>,
 }
 
 /// Successful response from the token endpoint.

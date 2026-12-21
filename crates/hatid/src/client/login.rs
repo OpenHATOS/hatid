@@ -29,7 +29,7 @@ const CONNECTION_TIMEOUT: StdDuration = StdDuration::from_secs(10);
 const REQUEST_LIMIT: usize = 8 * 1024;
 
 const CALLBACK_PATH: &str = "/callback";
-const FORM: &str = "application/x-www-form-urlencoded";
+pub(super) const FORM: &str = "application/x-www-form-urlencoded";
 
 /// The policy on every loopback page. It is the server's global policy, so the pages use no inline
 /// script or style, and `frame-ancestors` and `base-uri` are set explicitly.
@@ -164,7 +164,7 @@ async fn revoke_once(
     refresh_token: &str,
 ) -> Result<(), ClientError> {
     let http = http_client()?;
-    let document = fetch_discovery(&http, issuer).await?;
+    let document = fetch_discovery(&http, issuer, HTTP_TIMEOUT).await?;
     // The same checks as a sign-in or a refresh, then the revocation endpoint alone.
     validate_discovery(issuer, &document)?;
     if document.revocation_endpoint.is_empty() {
@@ -261,20 +261,24 @@ async fn sign_in(
 }
 
 /// The endpoints a sign-in uses, after the discovery document has been checked.
-struct Endpoints {
-    authorization: Url,
-    token: Url,
+pub(super) struct Endpoints {
+    pub(super) authorization: Url,
+    pub(super) token: Url,
 }
 
 /// Fetches the discovery document and validates it. Nothing is sent to an advertised endpoint
 /// until this returns.
 async fn discover(http: &HttpClients, issuer: &Url) -> Result<Endpoints, ClientError> {
-    let document = fetch_discovery(http, issuer).await?;
+    let document = fetch_discovery(http, issuer, HTTP_TIMEOUT).await?;
     validate_discovery(issuer, &document)
 }
 
 /// Fetches the discovery document for `issuer`, unvalidated. Only the transport rules apply here.
-async fn fetch_discovery(http: &HttpClients, issuer: &Url) -> Result<Discovery, ClientError> {
+pub(super) async fn fetch_discovery(
+    http: &HttpClients,
+    issuer: &Url,
+    timeout: std::time::Duration,
+) -> Result<Discovery, ClientError> {
     let url = join_path(
         issuer,
         "issuer URL",
@@ -288,7 +292,7 @@ async fn fetch_discovery(http: &HttpClients, issuer: &Url) -> Result<Discovery, 
             "the scheme must be https, or http on a loopback host",
         ));
     }
-    let response = http.for_url(&url).get(url).send().await?;
+    let response = http.for_url(&url).get(url).timeout(timeout).send().await?;
     let status = response.status();
     if !status.is_success() {
         return Err(ClientError::Discovery(format!("HTTP {status}")));
@@ -299,7 +303,10 @@ async fn fetch_discovery(http: &HttpClients, issuer: &Url) -> Result<Discovery, 
 /// Checks a discovery document against the configured issuer: the issuer must match exactly, and
 /// each endpoint must pass the transport rules, share the issuer's origin, sit under its path, and
 /// carry no query.
-fn validate_discovery(issuer: &Url, document: &Discovery) -> Result<Endpoints, ClientError> {
+pub(super) fn validate_discovery(
+    issuer: &Url,
+    document: &Discovery,
+) -> Result<Endpoints, ClientError> {
     let advertised = document
         .issuer
         .strip_suffix('/')
@@ -320,7 +327,7 @@ fn validate_discovery(issuer: &Url, document: &Discovery) -> Result<Endpoints, C
 }
 
 /// Parses one advertised endpoint and checks it against the issuer.
-fn endpoint(text: &str, issuer: &Url, what: &'static str) -> Result<Url, ClientError> {
+pub(super) fn endpoint(text: &str, issuer: &Url, what: &'static str) -> Result<Url, ClientError> {
     let url = Url::parse(text)?;
     check_base(&url, what)?;
     if url.origin() != issuer.origin() {
@@ -527,7 +534,7 @@ fn token_set_from(
 
 /// The `application/x-www-form-urlencoded` body for `pairs`. Built in its own scope: the serializer
 /// is not `Send`, so it must not live across an await.
-fn form_body(pairs: &[(&str, &str)]) -> String {
+pub(super) fn form_body(pairs: &[(&str, &str)]) -> String {
     let mut form = url::form_urlencoded::Serializer::new(String::new());
     form.extend_pairs(pairs);
     form.finish()
@@ -630,6 +637,7 @@ mod tests {
             revocation_endpoint: format!("{issuer}/revoke"),
             revocation_endpoint_auth_methods_supported: Vec::new(),
             end_session_endpoint: None,
+            device_authorization_endpoint: None,
         }
     }
 
