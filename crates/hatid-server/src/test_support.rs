@@ -332,6 +332,54 @@ impl TestServer {
         }
     }
 
+    /// Moves a device grant's next poll time and its expiry, as a fixture, so no test waits for an interval or an
+    /// expiry. Only those two columns change. The SQLite text uses the store's own timestamp layout.
+    pub async fn set_device_grant_times_for_tests(
+        &self,
+        device_code_hash: &crate::store::SecretHash,
+        next_poll_at: OffsetDateTime,
+        expires_at: OffsetDateTime,
+    ) {
+        const LAYOUT: &[time::format_description::FormatItem<'static>] = time::macros::format_description!(
+            "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:9]Z"
+        );
+        match self.backend {
+            Backend::Sqlite => {
+                let text = |at: OffsetDateTime| {
+                    at.to_offset(time::UtcOffset::UTC)
+                        .format(LAYOUT)
+                        .expect("a UTC timestamp always formats")
+                };
+                let mut conn = sqlx::SqliteConnection::connect(&self.database_url)
+                    .await
+                    .expect("open the test database");
+                sqlx::query(
+                    "UPDATE device_grants SET next_poll_at = ?1, expires_at = ?2 WHERE device_code_hash = ?3",
+                )
+                .bind(text(next_poll_at))
+                .bind(text(expires_at))
+                .bind(device_code_hash.as_str())
+                .execute(&mut conn)
+                .await
+                .expect("move the device grant");
+            }
+            Backend::Postgres => {
+                let mut conn = sqlx::PgConnection::connect(&self.database_url)
+                    .await
+                    .expect("open the test database");
+                sqlx::query(
+                    "UPDATE device_grants SET next_poll_at = $1, expires_at = $2 WHERE device_code_hash = $3",
+                )
+                .bind(next_poll_at)
+                .bind(expires_at)
+                .bind(device_code_hash.as_str())
+                .execute(&mut conn)
+                .await
+                .expect("move the device grant");
+            }
+        }
+    }
+
     /// Every device grant row, read straight from the database. Only the stored columns a test may check are
     /// read: the two hashes, the client, the requested scope, the state and the interval. No raw code is stored,
     /// so a test can assert that none of these texts is a raw device or user code.
