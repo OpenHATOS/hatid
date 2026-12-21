@@ -5,8 +5,9 @@
 //! store failure fails closed; a hostile `Origin` charges no account; a different user's live session is refused; an
 //! admin gain or loss after a displayed offer is refused; and a confirmation's expiry is bounded by five minutes and
 //! by the grant. Rate windows run on a [`ManualClock`]; the grant and ceremony lifetimes are set by fixture, so no
-//! test sleeps. Every assertion has a fixed message and no body, code, session id or row is printed. PostgreSQL is
-//! required: a missing `HATID_TEST_POSTGRES_URL` fails the PostgreSQL cases instead of letting them pass unrun.
+//! test sleeps. Every assertion has a fixed message and no body, code, session id or row is printed. Every case runs
+//! on SQLite, and on PostgreSQL when `HATID_TEST_POSTGRES_URL` is set. When it is unset, each PostgreSQL case returns
+//! early after a fixed notice, as `device_browser.rs` does. A configured URL that cannot be reached still fails.
 
 #[expect(
     dead_code,
@@ -164,10 +165,11 @@ async fn register_client(server: &TestServer) {
         .expect("register the device client");
 }
 
-/// A server with `limits` on `clock`, and the device client registered. PostgreSQL must be configured: a missing
-/// `HATID_TEST_POSTGRES_URL` fails the case rather than skipping it.
-async fn start(backend: Backend, limits: RateLimits, clock: &ManualClock) -> TestServer {
-    let server = TestServer::try_start_with(
+/// A server with `limits` on `clock`, and the device client registered. `None` for PostgreSQL when
+/// `HATID_TEST_POSTGRES_URL` is unset, after a notice. The harness returns `None` only for that absence; a configured
+/// URL that cannot be reached panics inside the harness, so the case fails.
+async fn start(backend: Backend, limits: RateLimits, clock: &ManualClock) -> Option<TestServer> {
+    let Some(server) = TestServer::try_start_with(
         backend,
         TestOptions {
             rate_limits: Some(limits),
@@ -176,9 +178,12 @@ async fn start(backend: Backend, limits: RateLimits, clock: &ManualClock) -> Tes
         },
     )
     .await
-    .expect("start the test server; PostgreSQL needs HATID_TEST_POSTGRES_URL");
+    else {
+        eprintln!("skipping {backend:?}: HATID_TEST_POSTGRES_URL is not set");
+        return None;
+    };
     register_client(&server).await;
-    server
+    Some(server)
 }
 
 /// Limits with `ip` and `account` set. The token limits keep their production defaults.
@@ -429,7 +434,9 @@ async fn device_post_ip_gate_refuses_before_the_body_and_the_lookup_postgres() {
 
 async fn device_post_ip_gate_refuses_before_the_body_and_the_lookup(backend: Backend) {
     let clock = ManualClock::starting_at(OffsetDateTime::now_utc());
-    let server = start(backend, limits(16, 1000), &clock).await;
+    let Some(server) = start(backend, limits(16, 1000), &clock).await else {
+        return;
+    };
     let (admin, _passkey) = register_admin_with_passkey(&server, "gate-ip-device").await;
     let (device, user_code) = initiate(&server, "openid").await;
     let origin = origin_of(&server);
@@ -529,7 +536,9 @@ async fn decision_post_ip_gate_refuses_before_the_body_and_the_ceremony_postgres
 
 async fn decision_post_ip_gate_refuses_before_the_body_and_the_ceremony(backend: Backend) {
     let clock = ManualClock::starting_at(OffsetDateTime::now_utc());
-    let server = start(backend, limits(16, 1000), &clock).await;
+    let Some(server) = start(backend, limits(16, 1000), &clock).await else {
+        return;
+    };
     let (admin, _passkey) = register_admin_with_passkey(&server, "gate-ip-decision").await;
     let (device, user_code) = initiate(&server, "openid").await;
     let origin = origin_of(&server);
@@ -599,7 +608,9 @@ async fn code_post_account_gate_refuses_before_the_body_and_the_lookup_postgres(
 
 async fn code_post_account_gate_refuses_before_the_body_and_the_lookup(backend: Backend) {
     let clock = ManualClock::starting_at(OffsetDateTime::now_utc());
-    let server = start(backend, limits(1000, 6), &clock).await;
+    let Some(server) = start(backend, limits(1000, 6), &clock).await else {
+        return;
+    };
     let (admin, _passkey) = register_admin_with_passkey(&server, "gate-account-code").await;
     let (device, user_code) = initiate(&server, "openid").await;
     let origin = origin_of(&server);
@@ -684,7 +695,9 @@ async fn decision_account_gate_refuses_before_the_body_and_the_take_postgres() {
 
 async fn decision_account_gate_refuses_before_the_body_and_the_take(backend: Backend) {
     let clock = ManualClock::starting_at(OffsetDateTime::now_utc());
-    let server = start(backend, limits(1000, 6), &clock).await;
+    let Some(server) = start(backend, limits(1000, 6), &clock).await else {
+        return;
+    };
     let (admin, _passkey) = register_admin_with_passkey(&server, "gate-account-take").await;
     let (device, user_code) = initiate(&server, "openid").await;
     let origin = origin_of(&server);
@@ -781,7 +794,9 @@ async fn hostile_origins_charge_no_account_and_admit_nothing_postgres() {
 
 async fn hostile_origins_charge_no_account_and_admit_nothing(backend: Backend) {
     let clock = ManualClock::starting_at(OffsetDateTime::now_utc());
-    let server = start(backend, limits(1000, 1000), &clock).await;
+    let Some(server) = start(backend, limits(1000, 1000), &clock).await else {
+        return;
+    };
     let (admin, _passkey) = register_admin_with_passkey(&server, "gate-origin").await;
     let (device, user_code) = initiate(&server, "openid").await;
     let ceremony = prompt(&server, &admin, &user_code)
@@ -858,7 +873,9 @@ async fn ip_fault_fails_closed_on_both_posts_postgres() {
 
 async fn ip_fault_fails_closed_on_both_posts(backend: Backend) {
     let clock = ManualClock::starting_at(OffsetDateTime::now_utc());
-    let server = start(backend, limits(1000, 1000), &clock).await;
+    let Some(server) = start(backend, limits(1000, 1000), &clock).await else {
+        return;
+    };
     let (admin, _passkey) = register_admin_with_passkey(&server, "gate-ip-fault").await;
     let (device, user_code) = initiate(&server, "openid").await;
     let origin = origin_of(&server);
@@ -947,7 +964,9 @@ async fn account_fault_fails_closed_on_both_posts_postgres() {
 
 async fn account_fault_fails_closed_on_both_posts(backend: Backend) {
     let clock = ManualClock::starting_at(OffsetDateTime::now_utc());
-    let server = start(backend, limits(1000, 1000), &clock).await;
+    let Some(server) = start(backend, limits(1000, 1000), &clock).await else {
+        return;
+    };
     let (admin, _passkey) = register_admin_with_passkey(&server, "gate-account-fault").await;
     let (device, user_code) = initiate(&server, "openid").await;
     let origin = origin_of(&server);
@@ -1037,7 +1056,9 @@ async fn a_different_users_live_session_cannot_decide_the_prompt_postgres() {
 
 async fn a_different_users_live_session_cannot_decide_the_prompt(backend: Backend) {
     let clock = ManualClock::starting_at(OffsetDateTime::now_utc());
-    let server = start(backend, limits(1000, 1000), &clock).await;
+    let Some(server) = start(backend, limits(1000, 1000), &clock).await else {
+        return;
+    };
     let (admin, _passkey) = register_admin_with_passkey(&server, "gate-owner").await;
     let (device, user_code) = initiate(&server, "openid profile").await;
     let ceremony = prompt(&server, &admin, &user_code)
@@ -1103,7 +1124,9 @@ async fn admin_loss_after_a_displayed_offer_is_refused_postgres() {
 
 async fn admin_loss_after_a_displayed_offer_is_refused(backend: Backend) {
     let clock = ManualClock::starting_at(OffsetDateTime::now_utc());
-    let server = start(backend, limits(1000, 1000), &clock).await;
+    let Some(server) = start(backend, limits(1000, 1000), &clock).await else {
+        return;
+    };
     let (admin, _passkey) = register_admin_with_passkey(&server, "gate-loss-a").await;
     let admin_id = id_of(&server, "gate-loss-a").await;
     let (co_admin, _co_passkey) = ordinary_member(&server, "gate-loss-c").await;
@@ -1178,7 +1201,9 @@ async fn admin_gain_after_a_displayed_offer_is_refused_postgres() {
 
 async fn admin_gain_after_a_displayed_offer_is_refused(backend: Backend) {
     let clock = ManualClock::starting_at(OffsetDateTime::now_utc());
-    let server = start(backend, limits(1000, 1000), &clock).await;
+    let Some(server) = start(backend, limits(1000, 1000), &clock).await else {
+        return;
+    };
     let (_admin, _passkey) = register_admin_with_passkey(&server, "gate-gain-a").await;
     let admin_id = id_of(&server, "gate-gain-a").await;
     let (member, mut member_passkey) = ordinary_member(&server, "gate-gain-m").await;
@@ -1249,7 +1274,9 @@ async fn confirmation_expiry_is_bounded_by_five_minutes_and_the_grant_postgres()
 
 async fn confirmation_expiry_is_bounded_by_five_minutes_and_the_grant(backend: Backend) {
     let clock = ManualClock::starting_at(OffsetDateTime::now_utc());
-    let server = start(backend, limits(1000, 1000), &clock).await;
+    let Some(server) = start(backend, limits(1000, 1000), &clock).await else {
+        return;
+    };
     let (admin, _passkey) = register_admin_with_passkey(&server, "gate-ttl").await;
 
     let (long_device, long_code) = initiate(&server, "openid profile").await;
