@@ -4241,7 +4241,24 @@ fn audit_usage_errors_exit_2_and_echo_no_value() {
     let sandbox = Sandbox::new();
     let long_action = format!("marker-action-{}", "a".repeat(52));
     let long_cursor = format!("marker-cursor-{}", "c".repeat(60));
-    let cases: [(&[&str], &str); 14] = [
+    let hyphen_action = format!("-marker-action-{}", "a".repeat(51));
+    let cases: [(&[&str], &str); 21] = [
+        (
+            &["audit", "--from", "2026-01-01T00:00:00.1234560001Z"],
+            "1234560001",
+        ),
+        (
+            &["audit", "--to", "2026-01-01T00:00:00.1234560001Z"],
+            "1234560001",
+        ),
+        (&["audit", "--limit", "-1"], "-1"),
+        (&["audit", "--from", "-marker-from"], "marker-from"),
+        (&["audit", "--to", "-marker-to"], "marker-to"),
+        (&["audit", "--actor-id", "-marker-actor"], "marker-actor"),
+        (
+            &["audit", "--action", hyphen_action.as_str()],
+            "marker-action",
+        ),
         (&["audit", "--limit", "999999"], "999999"),
         (&["audit", "--limit", "marker-limit"], "marker-limit"),
         (&["audit", "--from", "marker-from"], "marker-from"),

@@ -6,6 +6,49 @@ use uuid::Uuid;
 
 use crate::ids::{ClientId, GroupId, SessionId, UserId};
 
+/// Whether the fractional seconds of an RFC 3339 time have no nonzero digit past the sixth. `time` keeps only
+/// nanoseconds and drops the rest without an error, so this must be checked on the text before parsing. Trailing
+/// zeros past the sixth digit name the same microsecond and are accepted. A time with no fraction is accepted.
+#[must_use]
+pub fn fraction_is_whole_microseconds(text: &str) -> bool {
+    let Some((_, fraction)) = text.split_once('.') else {
+        return true;
+    };
+    fraction
+        .bytes()
+        .take_while(u8::is_ascii_digit)
+        .skip(6)
+        .all(|digit| digit == b'0')
+}
+
+#[cfg(test)]
+mod fraction_tests {
+    use super::fraction_is_whole_microseconds;
+
+    #[test]
+    fn only_nonzero_digits_past_the_sixth_are_refused() {
+        assert!(fraction_is_whole_microseconds("2026-01-01T00:00:00Z"));
+        assert!(fraction_is_whole_microseconds(
+            "2026-01-01T00:00:00.123456Z"
+        ));
+        assert!(fraction_is_whole_microseconds(
+            "2026-01-01T00:00:00.1234560000Z"
+        ));
+        assert!(fraction_is_whole_microseconds(
+            "2026-01-01T00:00:00.123456000+01:00"
+        ));
+        assert!(!fraction_is_whole_microseconds(
+            "2026-01-01T00:00:00.1234560001Z"
+        ));
+        assert!(!fraction_is_whole_microseconds(
+            "2026-01-01T00:00:00.1234567Z"
+        ));
+        assert!(!fraction_is_whole_microseconds(
+            "2026-01-01T00:00:00.123456789012Z"
+        ));
+    }
+}
+
 /// Request body for creating a user.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateUserRequest {

@@ -17,19 +17,19 @@ use crate::{Context, Failure};
 #[derive(clap::Args)]
 pub struct Args {
     /// Events at or after this time, in RFC 3339, such as `2026-12-01T00:00:00Z`
-    #[arg(long, value_name = "TIME")]
+    #[arg(long, value_name = "TIME", allow_hyphen_values = true)]
     pub from: Option<String>,
     /// Events before this time, in RFC 3339
-    #[arg(long, value_name = "TIME")]
+    #[arg(long, value_name = "TIME", allow_hyphen_values = true)]
     pub to: Option<String>,
     /// Only events with this exact action name, such as `user.signin`
-    #[arg(long, value_name = "ACTION")]
+    #[arg(long, value_name = "ACTION", allow_hyphen_values = true)]
     pub action: Option<String>,
     /// Only events of this user, by user ID. A username is not accepted.
-    #[arg(long = "actor-id", value_name = "USER_ID")]
+    #[arg(long = "actor-id", value_name = "USER_ID", allow_hyphen_values = true)]
     pub actor_id: Option<String>,
     /// Events per page, from 1 to 200. The default is 50.
-    #[arg(long, value_name = "N")]
+    #[arg(long, value_name = "N", allow_hyphen_values = true)]
     pub limit: Option<String>,
     /// The next cursor of an earlier page, to read the page after it, with the same filters
     #[arg(long, value_name = "CURSOR", allow_hyphen_values = true)]
@@ -127,6 +127,9 @@ fn parse_limit(text: &str) -> Result<u16, Failure> {
 /// A filter time in RFC 3339, with whole microseconds only, whose UTC form lies in years 0000 to 9999.
 /// The UTC conversion is checked, so an extreme offset is refused instead of panicking.
 fn parse_time(text: &str, usage: &'static str) -> Result<OffsetDateTime, Failure> {
+    if !hatid::admin::fraction_is_whole_microseconds(text) {
+        return Err(Failure::Usage("times must have whole microseconds"));
+    }
     let time = OffsetDateTime::parse(text, &Rfc3339).map_err(|_| Failure::Usage(usage))?;
     if time.nanosecond() % 1000 != 0 {
         return Err(Failure::Usage("times must have whole microseconds"));
@@ -294,6 +297,34 @@ mod tests {
             ..args()
         };
         assert!(parse_query(longest).is_ok());
+    }
+
+    #[test]
+    fn trailing_zeros_past_the_sixth_digit_are_accepted_and_hyphen_values_reach_the_checks() {
+        let zeros = Args {
+            from: Some("2026-01-01T00:00:00.1234560000Z".to_owned()),
+            ..args()
+        };
+        assert!(
+            parse_query(zeros).is_ok(),
+            "zeros name the same microsecond"
+        );
+        let cursor = Args {
+            cursor: Some("-abc".to_owned()),
+            ..args()
+        };
+        assert!(
+            parse_query(cursor).is_ok(),
+            "a hyphen-prefixed cursor is a value"
+        );
+        let negative = Args {
+            limit: Some("-1".to_owned()),
+            ..args()
+        };
+        assert_eq!(
+            usage_message(&parse_query(negative)),
+            "--limit must be a whole number from 1 to 200"
+        );
     }
 
     #[test]

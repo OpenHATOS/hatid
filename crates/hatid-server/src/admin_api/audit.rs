@@ -15,7 +15,7 @@ use axum::response::Response;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use hatid::UserId;
-use hatid::admin::{AuditEvent, AuditPage};
+use hatid::admin::{AuditEvent, AuditPage, fraction_is_whole_microseconds};
 use serde::Deserialize;
 use time::format_description::well_known::Rfc3339;
 use time::{Duration, OffsetDateTime};
@@ -121,7 +121,7 @@ fn time_param(
     let Some(text) = value else {
         return Ok(None);
     };
-    if text.len() > TIME_MAX_BYTES {
+    if text.len() > TIME_MAX_BYTES || !fraction_is_whole_microseconds(text) {
         return Err(Failure::invalid_request(message));
     }
     OffsetDateTime::parse(text, &Rfc3339)

@@ -452,6 +452,8 @@ async fn invalid_audit_queries_are_refused_generically_and_never_echoed(backend:
         ("?from=not-a-time".into(), "not-a-time"),
         ("?from=2026-01-01T00:00:00".into(), "2026-01-01T00:00:00"),
         ("?from=2026-01-01T00:00:00.1234567Z".into(), "1234567"),
+        ("?from=2026-01-01T00:00:00.1234560001Z".into(), "1234560001"),
+        ("?to=2026-01-01T00:00:00.1234560001Z".into(), "1234560001"),
         (
             "?from=0000-01-01T00:00:00%2B01:00".into(),
             "0000-01-01T00:00:00",
@@ -493,6 +495,17 @@ async fn invalid_audit_queries_are_refused_generically_and_never_echoed(backend:
             "a refusal for {query} does not echo its value"
         );
     }
+    let trailing_zeros = audit(
+        &server,
+        Some(&alice_auth),
+        "?from=2026-01-01T00:00:00.1234560000Z",
+    )
+    .await;
+    assert_eq!(
+        trailing_zeros.status,
+        StatusCode::OK,
+        "zeros past the sixth digit name the same microsecond and are accepted"
+    );
 }
 
 /// `from` is inclusive and `to` is exclusive, checked at an event time in the middle of the tenant's events.

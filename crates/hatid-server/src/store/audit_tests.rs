@@ -343,10 +343,157 @@ async fn sqlite_0012_keeps_populated_tables_and_refuses_update_delete_and_overwr
         ],
     )
     .await;
-    assert_eq!(
-        sqlite_audit_images(&mut inspect).await,
-        appended,
+    assert!(
+        sqlite_audit_images(&mut inspect).await == appended,
         "refused statements change no audit row"
+    );
+}
+
+/// An event with a fresh ID written at the rowid of an existing event must not replace that event. The ID guard
+/// sees only the fresh ID, and SQLite's `INSERT OR REPLACE` removes a rowid conflict without firing the DELETE
+/// guard, so `audit_events` has no rowid for a caller to name (it is `WITHOUT ROWID`). An ordinary append with no
+/// rowid still succeeds, and the earlier rows keep their exact values.
+#[tokio::test]
+async fn sqlite_0012_refuses_rowid_replacement_and_keeps_fresh_appends() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let url = format!("sqlite://{}/hatid.db?mode=rwc", dir.path().display());
+    let (tenant, alice) = (TenantId(Uuid::new_v4()), UserId(Uuid::new_v4()));
+    let before = sqlite_legacy(&url, &tenant, &alice).await;
+    let store: DynStore = Arc::new(
+        super::sqlite::SqliteStore::open(&url)
+            .await
+            .expect("upgrade to 0012"),
+    );
+    let mut inspect = SqliteConnection::connect(&url)
+        .await
+        .expect("inspection connection");
+
+    let attempt = sqlx::query(
+        "INSERT OR REPLACE INTO audit_events (rowid, id, tenant_id, at, actor_principal_id, action, detail_json) \
+         SELECT rowid, 'audit-fresh', tenant_id, at, actor_principal_id, 'user.delete', detail_json \
+         FROM audit_events WHERE id = 'audit-legacy'",
+    )
+    .execute(&mut inspect)
+    .await;
+    assert!(
+        attempt.is_err(),
+        "a fresh ID cannot be written at an existing event's rowid"
+    );
+    assert!(
+        sqlite_audit_images(&mut inspect).await == before.audit,
+        "the refused rowid write changes no existing event"
+    );
+
+    store
+        .append_audit(&tenant, Some(alice), "user.update", json!({ "n": 4 }))
+        .await
+        .expect("an ordinary append with no rowid still succeeds");
+    let appended = sqlite_audit_images(&mut inspect).await;
+    assert_eq!(
+        appended.len(),
+        before.audit.len() + 1,
+        "the ordinary append adds one event"
+    );
+    assert!(
+        before.audit.iter().all(|row| appended.contains(row)),
+        "the append leaves every earlier event unchanged"
+    );
+}
+
+/// After 0012, SQLite's `audit_events` is `WITHOUT ROWID`, keeps the ID as its only primary key, and carries exactly
+/// the three guards and the page index. The rowid bypass above depends on the table having no rowid to name.
+#[tokio::test]
+async fn sqlite_0012_schema_is_without_rowid_with_id_key_and_guards() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let url = format!("sqlite://{}/hatid.db?mode=rwc", dir.path().display());
+    let _store = super::sqlite::SqliteStore::open(&url)
+        .await
+        .expect("open a fresh SQLite store at 0012");
+    let mut inspect = SqliteConnection::connect(&url)
+        .await
+        .expect("inspection connection");
+
+    let without_rowid: i64 =
+        sqlx::query_scalar("SELECT wr FROM pragma_table_list WHERE name = 'audit_events'")
+            .fetch_one(&mut inspect)
+            .await
+            .expect("read the table list");
+    assert_eq!(without_rowid, 1, "audit_events is WITHOUT ROWID");
+    let key: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM pragma_table_info('audit_events') WHERE pk > 0")
+            .fetch_all(&mut inspect)
+            .await
+            .expect("read the primary key");
+    assert_eq!(key, ["id"], "the ID is the only primary key column");
+    let triggers: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'audit_events' ORDER BY name",
+    )
+    .fetch_all(&mut inspect)
+    .await
+    .expect("read the triggers");
+    assert_eq!(
+        triggers,
+        [
+            "audit_events_no_delete",
+            "audit_events_no_overwrite",
+            "audit_events_no_update"
+        ],
+        "the three append-only guards are the only triggers"
+    );
+    assert_eq!(
+        sqlite_index_columns(&mut inspect).await,
+        ["tenant_id", "at", "id"],
+        "the page index covers tenant, time and ID in order"
+    );
+}
+
+/// After 0012, PostgreSQL's `audit_events` keeps the ID as its primary key, and carries exactly the row guard and
+/// the TRUNCATE guard.
+#[tokio::test]
+async fn postgres_0012_schema_has_id_key_and_guards() {
+    let Ok(url) = std::env::var("HATID_TEST_POSTGRES_URL") else {
+        eprintln!("skipping PostgreSQL audit tests: HATID_TEST_POSTGRES_URL is not set");
+        return;
+    };
+    let schema = create_schema(&url).await;
+    let options = PgConnectOptions::from_str(&url)
+        .expect("valid test PostgreSQL URL")
+        .options([("search_path", schema.as_str())]);
+    let _store = super::postgres::PgStore::connect_with(options.clone())
+        .await
+        .expect("open a fresh PostgreSQL store at 0012");
+    let mut inspect = PgConnection::connect_with(&options)
+        .await
+        .expect("inspection connection");
+
+    let key: Vec<String> = sqlx::query_scalar(
+        "SELECT a.attname::text FROM pg_constraint c \
+         JOIN pg_class t ON t.oid = c.conrelid \
+         JOIN pg_namespace n ON n.oid = t.relnamespace \
+         JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = ANY (c.conkey) \
+         WHERE c.contype = 'p' AND t.relname = 'audit_events' AND n.nspname = current_schema()",
+    )
+    .fetch_all(&mut inspect)
+    .await
+    .expect("read the primary key");
+    assert_eq!(key, ["id"], "the ID is the only primary key column");
+    let triggers: Vec<String> = sqlx::query_scalar(
+        "SELECT tg.tgname::text FROM pg_trigger tg \
+         JOIN pg_class t ON t.oid = tg.tgrelid \
+         JOIN pg_namespace n ON n.oid = t.relnamespace \
+         WHERE NOT tg.tgisinternal AND t.relname = 'audit_events' AND n.nspname = current_schema() \
+         ORDER BY tg.tgname",
+    )
+    .fetch_all(&mut inspect)
+    .await
+    .expect("read the triggers");
+    assert_eq!(
+        triggers,
+        [
+            "audit_events_no_truncate",
+            "audit_events_no_update_or_delete"
+        ],
+        "the row guard and the TRUNCATE guard are the only triggers"
     );
 }
 
