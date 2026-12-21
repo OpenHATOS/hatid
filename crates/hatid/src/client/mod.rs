@@ -256,6 +256,9 @@ pub enum ClientError {
         "the file system at {path} does not keep token files owner-only, so the token was not saved"
     )]
     OwnerOnlyNotEnforced { path: String },
+    /// A filter time of an audit query cannot be written as RFC 3339, so no request was sent.
+    #[error("the audit query's {0} time cannot be written as RFC 3339")]
+    InvalidQueryTime(&'static str),
     /// No native credential store exists on this platform, so the keyring is not used.
     #[error("no OS credential store is available on this platform")]
     KeyringUnsupported,
@@ -283,6 +286,9 @@ pub enum ClientError {
     #[error("credential store error: {0}")]
     Keyring(#[from] keyring::Error),
 }
+
+#[cfg(test)]
+mod audit_tests;
 
 #[cfg(test)]
 mod proxy_tests;

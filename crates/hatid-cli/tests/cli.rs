@@ -16,6 +16,7 @@ use hatid_server::test_support::{
     Backend, TestServer, enroll_user_passkey, register_admin_with_passkey, signin,
 };
 use serde_json::{Value, json};
+use time::format_description::well_known::Rfc3339;
 use time::{Duration as TimeDuration, OffsetDateTime};
 
 /// Creates `dir` owner-only. A plain `create_dir_all` takes the process umask, and the CLI refuses a
@@ -4192,4 +4193,383 @@ async fn post_logout_redirects() {
 #[tokio::test]
 async fn post_logout_redirects_postgres() {
     post_logout_redirects_on(Backend::Postgres).await;
+}
+
+/// The events of an audit page, as JSON values.
+fn events_of(page: &Value) -> Vec<Value> {
+    page["events"]
+        .as_array()
+        .expect("the page has an events array")
+        .clone()
+}
+
+fn event_ids(events: &[Value]) -> Vec<String> {
+    events
+        .iter()
+        .map(|event| event["id"].as_str().unwrap_or_default().to_owned())
+        .collect()
+}
+
+/// A usage error from `audit` exits 2, names the problem on stderr, and prints nothing on stdout.
+/// The bad value stays out of the message, so the check is on the value itself.
+fn assert_audit_usage_error(output: &Output, value: &str) {
+    assert_eq!(output.status.code(), Some(2), "a usage error exits 2");
+    let stderr = stderr_text(output);
+    assert!(stderr.starts_with("error: "), "the usage error is printed");
+    assert!(
+        value.is_empty() || !stderr.contains(value),
+        "the usage error does not echo the value"
+    );
+    assert_eq!(stdout_text(output), "", "a usage error prints nothing");
+}
+
+#[test]
+fn audit_without_a_sign_in_exits_2() {
+    let sandbox = Sandbox::new();
+
+    let output = sandbox.command(&["audit"]).output().expect("run hatid");
+
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(stderr_text(&output), NOT_SIGNED_IN);
+    assert_eq!(stdout_text(&output), "");
+}
+
+/// Usage is checked before the sign-in is read, so a bad flag exits 2 even with no sign-in, and never
+/// echoes the value it refused.
+#[test]
+fn audit_usage_errors_exit_2_and_echo_no_value() {
+    let sandbox = Sandbox::new();
+    let long_action = format!("marker-action-{}", "a".repeat(52));
+    let long_cursor = format!("marker-cursor-{}", "c".repeat(60));
+    let hyphen_action = format!("-marker-action-{}", "a".repeat(51));
+    let cases: [(&[&str], &str); 21] = [
+        (
+            &["audit", "--from", "2026-01-01T00:00:00.1234560001Z"],
+            "1234560001",
+        ),
+        (
+            &["audit", "--to", "2026-01-01T00:00:00.1234560001Z"],
+            "1234560001",
+        ),
+        (&["audit", "--limit", "-1"], "-1"),
+        (&["audit", "--from", "-marker-from"], "marker-from"),
+        (&["audit", "--to", "-marker-to"], "marker-to"),
+        (&["audit", "--actor-id", "-marker-actor"], "marker-actor"),
+        (
+            &["audit", "--action", hyphen_action.as_str()],
+            "marker-action",
+        ),
+        (&["audit", "--limit", "999999"], "999999"),
+        (&["audit", "--limit", "marker-limit"], "marker-limit"),
+        (&["audit", "--from", "marker-from"], "marker-from"),
+        (&["audit", "--to", "marker-to"], "marker-to"),
+        (
+            &["audit", "--from", "2026-01-01T00:00:00.000000001Z"],
+            "000000001",
+        ),
+        (
+            &[
+                "audit",
+                "--from",
+                "2026-12-02T00:00:00Z",
+                "--to",
+                "2026-12-01T00:00:00Z",
+            ],
+            "2026-12-02",
+        ),
+        (&["audit", "--actor-id", "marker-actor"], "marker-actor"),
+        (
+            &["audit", "--action", long_action.as_str()],
+            "marker-action",
+        ),
+        (&["audit", "--action", ""], ""),
+        (&["audit", "--cursor", ""], ""),
+        (&["audit", "--limit", "+5"], "+5"),
+        (&["audit", "--from", "0000-01-01T00:00:00+01:00"], "+01:00"),
+        (&["audit", "--to", "9999-12-31T23:59:59-01:00"], "-01:00"),
+        (
+            &["audit", "--cursor", long_cursor.as_str()],
+            "marker-cursor",
+        ),
+    ];
+    for (args, value) in cases {
+        let output = sandbox.command(args).output().expect("run hatid");
+        assert_audit_usage_error(&output, value);
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "one ordered walk of the audit API, kept in one place"
+)]
+async fn audit_on(backend: Backend) {
+    let Some(server) = start(backend).await else {
+        return;
+    };
+    let (browser, _admin_passkey) = register_admin_with_passkey(&server, "alice").await;
+    let admin_tokens = cli_login(&server, &browser).await;
+    let sandbox = Sandbox::new();
+    sandbox.write_config(server.base.as_str());
+    sandbox
+        .token_store()
+        .save("default", &admin_tokens)
+        .expect("store the sign-in");
+
+    // Carol signs in with her passkey, so she is the actor of a sign-in event.
+    let added = run(sandbox.command(&["--json", "user", "add", "carol"])).await;
+    assert_eq!(added.status.code(), Some(0), "adding carol exits 0");
+    let carol_id = stdout_json(&added)["user"]["id"]
+        .as_str()
+        .expect("carol's user ID")
+        .to_owned();
+    let carol_uuid: uuid::Uuid = carol_id.parse().expect("carol's ID is a UUID");
+    let mut carol_passkey = enroll_user_passkey(&server, UserId(carol_uuid)).await;
+    let carol_browser = signin(&server, &mut carol_passkey).await;
+    let carol_tokens = cli_login(&server, &carol_browser).await;
+
+    // A signed-in user who is not an administrator is refused.
+    let carol_sandbox = Sandbox::new();
+    carol_sandbox.write_config(server.base.as_str());
+    carol_sandbox
+        .token_store()
+        .save("default", &carol_tokens)
+        .expect("store carol's sign-in");
+    let refused = run(carol_sandbox.command(&["audit"])).await;
+    assert_eq!(
+        refused.status.code(),
+        Some(1),
+        "a non-administrator exits 1"
+    );
+    assert!(
+        stderr_text(&refused).starts_with("error: admin API error 403"),
+        "the refusal is a 403"
+    );
+    assert_no_secrets(&refused, &carol_tokens);
+
+    // The full log, oldest first, in the public JSON shape.
+    let all = run(sandbox.command(&["--json", "audit"])).await;
+    assert_eq!(all.status.code(), Some(0), "the audit read exits 0");
+    assert_no_secrets(&all, &admin_tokens);
+    let everything = events_of(&stdout_json(&all));
+    assert!(
+        everything.len() >= 4,
+        "the bootstrap, the key, carol's add and her sign-in are in the log"
+    );
+    let times: Vec<OffsetDateTime> = everything
+        .iter()
+        .map(|event| {
+            OffsetDateTime::parse(event["at"].as_str().unwrap_or_default(), &Rfc3339)
+                .expect("an RFC 3339 time")
+        })
+        .collect();
+    assert!(
+        times.windows(2).all(|pair| pair[0] <= pair[1]),
+        "the events are oldest first"
+    );
+    for event in &everything {
+        let mut keys: Vec<&str> = event
+            .as_object()
+            .expect("an event is an object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert!(
+            keys == ["action", "actor_id", "at", "detail", "id"],
+            "an event has exactly the public fields"
+        );
+    }
+    let key = everything
+        .iter()
+        .find(|event| event["action"] == "key.create")
+        .expect("the bootstrap key is audited");
+    assert!(key["actor_id"].is_null(), "the system event has no actor");
+    assert!(
+        everything
+            .iter()
+            .any(|event| event["action"] == "user.signin" && event["actor_id"] == carol_id.as_str()),
+        "carol's sign-in names carol"
+    );
+
+    // Human output: the columns, and the same events.
+    let table = run(sandbox.command(&["audit"])).await;
+    assert_eq!(table.status.code(), Some(0), "the table exits 0");
+    assert_no_secrets(&table, &admin_tokens);
+    let text = stdout_text(&table);
+    let header = text
+        .lines()
+        .find(|line| line.contains("action"))
+        .unwrap_or_default();
+    let (at, action, actor, detail) = (
+        header.find("at"),
+        header.find("action"),
+        header.find("actor"),
+        header.find("detail"),
+    );
+    assert!(
+        at.is_some() && action.is_some() && actor.is_some() && detail.is_some(),
+        "the table has the at, action, actor and detail columns"
+    );
+    assert!(
+        at < action && action < actor && actor < detail,
+        "the columns come in that order"
+    );
+    assert!(text.contains("user.signin") && text.contains(&carol_id));
+
+    // Filters: action, actor, and both together.
+    let signins = run(sandbox.command(&["--json", "audit", "--action", "user.signin"])).await;
+    assert_eq!(signins.status.code(), Some(0), "the action filter exits 0");
+    let signin_events = events_of(&stdout_json(&signins));
+    assert!(
+        !signin_events.is_empty() && signin_events.iter().all(|e| e["action"] == "user.signin"),
+        "only sign-ins match the action"
+    );
+    let carol_events = run(sandbox.command(&["--json", "audit", "--actor-id", &carol_id])).await;
+    assert_eq!(
+        carol_events.status.code(),
+        Some(0),
+        "the actor filter exits 0"
+    );
+    let carol_before = events_of(&stdout_json(&carol_events));
+    assert!(
+        !carol_before.is_empty()
+            && carol_before
+                .iter()
+                .all(|e| e["actor_id"] == carol_id.as_str()),
+        "only carol's events match the actor"
+    );
+    let both = run(sandbox.command(&[
+        "--json",
+        "audit",
+        "--action",
+        "user.signin",
+        "--actor-id",
+        &carol_id,
+    ]))
+    .await;
+    assert_eq!(both.status.code(), Some(0), "the combined filters exit 0");
+    let both_events = events_of(&stdout_json(&both));
+    assert!(
+        !both_events.is_empty()
+            && both_events
+                .iter()
+                .all(|e| e["action"] == "user.signin" && e["actor_id"] == carol_id.as_str()),
+        "the filters combine with AND"
+    );
+
+    // Time: `from` is inclusive, and `to` is exclusive.
+    let first_at = everything[0]["at"]
+        .as_str()
+        .expect("an event time")
+        .to_owned();
+    let from_first = run(sandbox.command(&["--json", "audit", "--from", &first_at])).await;
+    assert_eq!(from_first.status.code(), Some(0), "the from filter exits 0");
+    assert_eq!(
+        event_ids(&events_of(&stdout_json(&from_first))),
+        event_ids(&everything),
+        "a from equal to the first event time includes it"
+    );
+    let to_first = run(sandbox.command(&["--json", "audit", "--to", &first_at])).await;
+    assert_eq!(to_first.status.code(), Some(0), "the to filter exits 0");
+    let to_page = stdout_json(&to_first);
+    assert!(
+        events_of(&to_page).is_empty() && to_page["next_cursor"].is_null(),
+        "a to equal to the first event time excludes it"
+    );
+    let empty = run(sandbox.command(&["audit"])).await;
+    assert_eq!(empty.status.code(), Some(0), "the table exits 0");
+    let empty_window = run(sandbox.command(&[
+        "audit",
+        "--from",
+        "2000-01-01T00:00:00Z",
+        "--to",
+        "2000-01-02T00:00:00Z",
+    ]))
+    .await;
+    assert_eq!(
+        empty_window.status.code(),
+        Some(0),
+        "an empty window exits 0"
+    );
+    assert_eq!(stdout_text(&empty_window).trim(), "No audit events.");
+
+    // Pagination: every page of size 2 visits every event once, in the full order.
+    let mut collected: Vec<String> = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut pages = 0_u32;
+    loop {
+        let mut args: Vec<String> = vec![
+            "--json".into(),
+            "audit".into(),
+            "--limit".into(),
+            "2".into(),
+        ];
+        if let Some(next) = &cursor {
+            args.push("--cursor".into());
+            args.push(next.clone());
+        }
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let out = run(sandbox.command(&refs)).await;
+        assert_eq!(out.status.code(), Some(0), "a page read exits 0");
+        let page = stdout_json(&out);
+        let ids = event_ids(&events_of(&page));
+        assert!(ids.len() <= 2, "the limit caps the page");
+        collected.extend(ids);
+        pages += 1;
+        match page["next_cursor"].as_str() {
+            Some(next) => cursor = Some(next.to_owned()),
+            None => break,
+        }
+        assert!(pages < 50, "the pages end");
+    }
+    assert!(pages >= 2, "the walk used more than one page");
+    assert!(
+        collected == event_ids(&everything),
+        "the pages visit every event once, in the full order"
+    );
+
+    // The server's refusal of a cursor it cannot read. Times outside the years are refused locally, exit 2.
+    let bad_cursor = run(sandbox.command(&["audit", "--cursor", "not-a-cursor"])).await;
+    assert_eq!(
+        bad_cursor.status.code(),
+        Some(1),
+        "a refused cursor exits 1"
+    );
+    assert!(
+        stderr_text(&bad_cursor).starts_with("error: admin API error 400"),
+        "the refusal is a 400"
+    );
+    assert!(!stderr_text(&bad_cursor).contains("not-a-cursor"));
+
+    // Tombstone: carol's events stay under her ID after she is deleted.
+    let deleted = run(sandbox.command(&["user", "delete", "carol"])).await;
+    assert_eq!(deleted.status.code(), Some(0), "deleting carol exits 0");
+    let carol_after = run(sandbox.command(&["--json", "audit", "--actor-id", &carol_id])).await;
+    assert_eq!(
+        carol_after.status.code(),
+        Some(0),
+        "the actor filter exits 0"
+    );
+    assert!(
+        event_ids(&events_of(&stdout_json(&carol_after))) == event_ids(&carol_before),
+        "carol's events survive her deletion under her ID"
+    );
+    let removed = run(sandbox.command(&["--json", "audit", "--action", "user.delete"])).await;
+    let removal = events_of(&stdout_json(&removed));
+    assert_eq!(removal.len(), 1, "one deletion is audited");
+    assert!(
+        removal[0]["actor_id"].is_string() && removal[0]["actor_id"] != carol_id.as_str(),
+        "the deletion is the administrator's"
+    );
+    assert_no_secrets(&removed, &admin_tokens);
+}
+
+#[tokio::test]
+async fn audit_sqlite() {
+    audit_on(Backend::Sqlite).await;
+}
+
+#[tokio::test]
+async fn audit_postgres() {
+    audit_on(Backend::Postgres).await;
 }

@@ -1,6 +1,7 @@
 //! Command-line client for hatid.
 //!
-//! Exit codes: 0 on success, 1 for any error, 2 when the profile has no stored sign-in.
+//! Exit codes: 0 on success, 1 for any error, 2 when the profile has no stored sign-in or a flag is
+//! refused as a usage error.
 
 mod binding;
 mod commands;
@@ -66,6 +67,8 @@ enum Command {
         #[command(subcommand)]
         command: SessionCommand,
     },
+    /// Read the audit log, oldest first, one page at a time. Requires an administrator's sign-in.
+    Audit(commands::audit::Args),
 }
 
 /// Names a group: its name or group ID as a positional argument, or with `--group-name` or `--group-id`.
@@ -442,6 +445,8 @@ enum UserCommand {
 #[derive(Debug)]
 pub enum Failure {
     NotSignedIn,
+    /// A flag or argument was refused before anything was sent. Exits 2, as a usage error does.
+    Usage(&'static str),
     Error(String),
 }
 
@@ -657,6 +662,7 @@ async fn run(cli: Cli) -> Result<(), Failure> {
         Command::App { command } => run_app(&ctx, command).await,
         Command::Group { command } => run_group(&ctx, command).await,
         Command::Session { command } => run_session(&ctx, command).await,
+        Command::Audit(args) => commands::audit::list(&ctx, args).await,
     }
 }
 
@@ -803,6 +809,10 @@ async fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(Failure::NotSignedIn) => {
             eprintln!("Not signed in. Run: hatid login --server <url>");
+            ExitCode::from(2)
+        }
+        Err(Failure::Usage(message)) => {
+            eprintln!("error: {message}");
             ExitCode::from(2)
         }
         Err(Failure::Error(message)) => {

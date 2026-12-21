@@ -2,8 +2,52 @@
 
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
+use uuid::Uuid;
 
 use crate::ids::{ClientId, GroupId, SessionId, UserId};
+
+/// Whether the fractional seconds of an RFC 3339 time have no nonzero digit past the sixth. `time` keeps only
+/// nanoseconds and drops the rest without an error, so this must be checked on the text before parsing. Trailing
+/// zeros past the sixth digit name the same microsecond and are accepted. A time with no fraction is accepted.
+#[must_use]
+pub fn fraction_is_whole_microseconds(text: &str) -> bool {
+    let Some((_, fraction)) = text.split_once('.') else {
+        return true;
+    };
+    fraction
+        .bytes()
+        .take_while(u8::is_ascii_digit)
+        .skip(6)
+        .all(|digit| digit == b'0')
+}
+
+#[cfg(test)]
+mod fraction_tests {
+    use super::fraction_is_whole_microseconds;
+
+    #[test]
+    fn only_nonzero_digits_past_the_sixth_are_refused() {
+        assert!(fraction_is_whole_microseconds("2026-01-01T00:00:00Z"));
+        assert!(fraction_is_whole_microseconds(
+            "2026-01-01T00:00:00.123456Z"
+        ));
+        assert!(fraction_is_whole_microseconds(
+            "2026-01-01T00:00:00.1234560000Z"
+        ));
+        assert!(fraction_is_whole_microseconds(
+            "2026-01-01T00:00:00.123456000+01:00"
+        ));
+        assert!(!fraction_is_whole_microseconds(
+            "2026-01-01T00:00:00.1234560001Z"
+        ));
+        assert!(!fraction_is_whole_microseconds(
+            "2026-01-01T00:00:00.1234567Z"
+        ));
+        assert!(!fraction_is_whole_microseconds(
+            "2026-01-01T00:00:00.123456789012Z"
+        ));
+    }
+}
 
 /// Request body for creating a user.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -206,6 +250,81 @@ pub struct RevokeAllSessionsResponse {
     pub access_generation_bumped: bool,
 }
 
+/// One audit event, as an administrator reads it. `actor_id` is the acting user's ID, `null` for an event with
+/// no user (such as key creation at bootstrap). The tenant is the caller's own, so it is not repeated. The
+/// detail holds only the safe public IDs and fixed labels the writer recorded.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditEvent {
+    pub id: Uuid,
+    #[serde(with = "time::serde::rfc3339")]
+    pub at: OffsetDateTime,
+    pub actor_id: Option<UserId>,
+    pub action: String,
+    pub detail: serde_json::Value,
+}
+
+/// `Debug` shows only the event's ID, time and action. The actor and the detail stay out of logs and
+/// diagnostics.
+impl std::fmt::Debug for AuditEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuditEvent")
+            .field("id", &self.id)
+            .field("at", &self.at)
+            .field("action", &self.action)
+            .finish_non_exhaustive()
+    }
+}
+
+/// One page of audit events, oldest first by time and then ID. `next_cursor` is `null` when no further
+/// matching event exists; otherwise it is passed back unchanged to read the next page.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditPage {
+    pub events: Vec<AuditEvent>,
+    pub next_cursor: Option<String>,
+}
+
+/// `Debug` shows the event count and whether a next cursor exists. The cursor itself is redacted.
+impl std::fmt::Debug for AuditPage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuditPage")
+            .field("events", &self.events.len())
+            .field(
+                "next_cursor",
+                &self.next_cursor.as_ref().map(|_| "[redacted]"),
+            )
+            .finish()
+    }
+}
+
+/// The filters and paging of an audit read. Every field is optional, and an omitted field sends no
+/// parameter. The filters combine with AND. `from` is inclusive and `to` is exclusive. `actor_id` is a
+/// user's immutable ID, never a username. `cursor` is the `next_cursor` of an earlier page, passed back
+/// unchanged; it is a position in the time order, so the filters are still sent with it. The server
+/// refuses a limit outside 1 to 200, and every value it cannot read.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct AuditQuery {
+    pub from: Option<OffsetDateTime>,
+    pub to: Option<OffsetDateTime>,
+    pub action: Option<String>,
+    pub actor_id: Option<UserId>,
+    pub limit: Option<u16>,
+    pub cursor: Option<String>,
+}
+
+/// `Debug` shows the times and the limit, and only whether the action, actor and cursor are set.
+impl std::fmt::Debug for AuditQuery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuditQuery")
+            .field("from", &self.from)
+            .field("to", &self.to)
+            .field("action", &self.action.as_ref().map(|_| "[set]"))
+            .field("actor_id", &self.actor_id.as_ref().map(|_| "[set]"))
+            .field("limit", &self.limit)
+            .field("cursor", &self.cursor.as_ref().map(|_| "[redacted]"))
+            .finish()
+    }
+}
+
 /// Identity of the caller, with the issuer that minted the token.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WhoAmI {
@@ -373,6 +492,34 @@ fn redacted(secret: Option<&str>) -> &'static str {
         "Some([redacted])"
     } else {
         "None"
+    }
+}
+
+#[cfg(test)]
+mod audit_debug_tests {
+    use super::*;
+
+    #[test]
+    fn audit_debug_shows_no_actor_detail_or_cursor() {
+        let event = AuditEvent {
+            id: Uuid::from_u128(1),
+            at: OffsetDateTime::UNIX_EPOCH,
+            actor_id: Some(UserId(Uuid::from_u128(2))),
+            action: "user.signin".to_owned(),
+            detail: serde_json::json!({ "marker": "detail-marker" }),
+        };
+        let page = AuditPage {
+            events: vec![event.clone()],
+            next_cursor: Some("cursor-marker".to_owned()),
+        };
+        let shown = format!("{event:?} {page:?}");
+        assert!(shown.contains("user.signin"));
+        assert!(!shown.contains("detail-marker"), "detail is not in Debug");
+        assert!(
+            !shown.contains(&Uuid::from_u128(2).to_string()),
+            "actor is not in Debug"
+        );
+        assert!(!shown.contains("cursor-marker"), "cursor is redacted");
     }
 }
 

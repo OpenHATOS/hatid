@@ -223,6 +223,7 @@ pub fn failure_text(failure: &Failure) -> String {
     match failure {
         Failure::Error(text) => text.clone(),
         Failure::NotSignedIn => "not signed in".to_owned(),
+        Failure::Usage(text) => (*text).to_owned(),
     }
 }
 

@@ -1,6 +1,7 @@
 //! The commands, one module each, and the sign-in that every server command starts from.
 
 pub mod app;
+pub mod audit;
 pub mod group;
 pub mod login;
 pub mod logout;

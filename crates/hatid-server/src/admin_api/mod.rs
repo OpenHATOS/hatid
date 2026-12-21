@@ -8,6 +8,7 @@
 //! Every failure is an [`ApiError`] JSON body. A store failure is logged and reported as a generic
 //! 500, so its cause never reaches the client.
 
+pub mod audit;
 pub mod auth;
 pub mod client_validation;
 pub mod clients;
@@ -43,6 +44,7 @@ pub fn router() -> Router<AppState> {
         )
         .route("/api/v1/users/{id}/reset", post(users::issue_reset))
         .merge(session_routes())
+        .merge(audit_routes())
         .route("/api/v1/clients", get(clients::list).post(clients::create))
         .route(
             "/api/v1/clients/{id}",
@@ -81,6 +83,14 @@ fn session_routes() -> Router<AppState> {
             "/api/v1/users/{id}/sessions/{session}",
             delete(sessions::revoke),
         )
+        .route_layer(axum::middleware::from_fn(sessions::no_store))
+}
+
+/// The audit route. Its responses and refusals are marked `Cache-Control: no-store`, including the extractor's
+/// 401 and 403, through the same layer the session routes use.
+fn audit_routes() -> Router<AppState> {
+    Router::new()
+        .route("/api/v1/audit", get(audit::list))
         .route_layer(axum::middleware::from_fn(sessions::no_store))
 }
 

@@ -202,6 +202,11 @@ pub enum RateFault {
     Cleanup,
 }
 
+/// The trigger name for an audit fault on `action`. Action names contain dots, which trigger names may not.
+fn audit_fault_trigger(action: &str) -> String {
+    format!("hatid_test_audit_fault_{}", action.replace('.', "_"))
+}
+
 /// The PostgreSQL function every fault trigger calls. It raises, so the statement fails.
 const FAULT_FUNCTION: &str = "CREATE OR REPLACE FUNCTION hatid_test_fault() RETURNS trigger \
     LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'test fault'; END $$";
@@ -260,6 +265,43 @@ impl TestServer {
                 "DROP TRIGGER IF EXISTS hatid_test_fault_charge ON rate_limits".to_owned(),
                 "DROP TRIGGER IF EXISTS hatid_test_fault_cleanup ON rate_limits".to_owned(),
             ],
+        };
+        self.run_statements(&statements).await;
+    }
+
+    /// Makes every audit insert whose action is `action` fail, so the write that records it, and the
+    /// transaction it belongs to, roll back. Other events are unaffected. Removed by
+    /// [`TestServer::clear_audit_fault`]. `action` is a literal in a test, so it is checked, not escaped.
+    pub async fn inject_audit_fault(&self, action: &'static str) {
+        assert!(
+            action
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte == b'.'),
+            "an audit fault names a lowercase action: {action}"
+        );
+        let trigger = audit_fault_trigger(action);
+        let statements = match self.backend {
+            Backend::Sqlite => vec![format!(
+                "CREATE TRIGGER {trigger} BEFORE INSERT ON audit_events \
+                 WHEN NEW.action = '{action}' BEGIN SELECT RAISE(ABORT, 'test fault'); END"
+            )],
+            Backend::Postgres => vec![
+                FAULT_FUNCTION.to_owned(),
+                format!(
+                    "CREATE TRIGGER {trigger} BEFORE INSERT ON audit_events FOR EACH ROW \
+                     WHEN (NEW.action = '{action}') EXECUTE FUNCTION hatid_test_fault()"
+                ),
+            ],
+        };
+        self.run_statements(&statements).await;
+    }
+
+    /// Removes the fault [`TestServer::inject_audit_fault`] installed for `action`.
+    pub async fn clear_audit_fault(&self, action: &'static str) {
+        let trigger = audit_fault_trigger(action);
+        let statements = match self.backend {
+            Backend::Sqlite => vec![format!("DROP TRIGGER IF EXISTS {trigger}")],
+            Backend::Postgres => vec![format!("DROP TRIGGER IF EXISTS {trigger} ON audit_events")],
         };
         self.run_statements(&statements).await;
     }

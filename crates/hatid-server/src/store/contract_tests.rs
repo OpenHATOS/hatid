@@ -35,7 +35,7 @@ fn future() -> OffsetDateTime {
 
 const ISSUER: &str = "https://issuer.example";
 
-async fn new_tenant(store: &DynStore, slug: &str) -> TenantRow {
+pub(super) async fn new_tenant(store: &DynStore, slug: &str) -> TenantRow {
     store
         .create_tenant(slug, ISSUER)
         .await
@@ -51,7 +51,7 @@ fn new_user(username: &str) -> NewUser {
     }
 }
 
-async fn new_user_in(store: &DynStore, tenant: &TenantId, username: &str) -> UserRow {
+pub(super) async fn new_user_in(store: &DynStore, tenant: &TenantId, username: &str) -> UserRow {
     store
         .create_user(tenant, new_user(username))
         .await
@@ -169,6 +169,15 @@ async fn duplicate_username_is_conflict(store: DynStore) {
 }
 
 /// The `user.create` event the admin API writes when `actor` creates `username` as `user`.
+/// The event a passkey sign-in records for `user`. Its detail is the fixed method, never request data.
+fn passkey_sign_in_audit(user: &UserId) -> AuditEvent {
+    AuditEvent {
+        actor: Some(user.clone()),
+        action: "user.signin".to_owned(),
+        detail: json!({ "method": "passkey" }),
+    }
+}
+
 fn user_create_audit(actor: UserId, user: &UserId, username: &str) -> AuditEvent {
     AuditEvent {
         actor: Some(actor),
@@ -214,7 +223,7 @@ async fn create_user_audited_writes_user_and_event(store: DynStore) {
     );
 
     let events = user_create_events(&store, &tenant.id).await;
-    assert_eq!(events.len(), 1, "one user.create event: {events:?}");
+    assert_eq!(events.len(), 1, "one user.create event");
     assert_eq!(
         events[0].actor,
         Some(admin.id.clone()),
@@ -317,11 +326,7 @@ async fn create_user_audited_duplicate_writes_no_event(store: DynStore) {
     );
 
     let events = user_create_events(&store, &tenant.id).await;
-    assert_eq!(
-        events.len(),
-        1,
-        "only the first create is audited: {events:?}"
-    );
+    assert_eq!(events.len(), 1, "only the first create is audited");
     assert_eq!(events[0].detail["user_id"], json!(first.to_string()));
     assert!(
         store
@@ -885,7 +890,7 @@ async fn sqlite_store() -> Option<DynStore> {
 }
 
 /// Creates a fresh PostgreSQL schema for one test and returns its name.
-async fn create_postgres_schema(url: &str) -> String {
+pub(super) async fn create_postgres_schema(url: &str) -> String {
     let schema = format!("t_{}", Uuid::new_v4().simple());
     let mut admin = PgConnection::connect(url)
         .await
@@ -936,17 +941,38 @@ fn signing_key(tenant: &TenantId, kid: &str) -> SigningKeyRow {
     }
 }
 
+/// The `key.create` event a bootstrap writes for a key it stored. Its detail is the public `kid` and
+/// `alg`, never key material.
+fn key_create_audit(kid: &str) -> AuditEvent {
+    AuditEvent {
+        actor: None,
+        action: "key.create".to_owned(),
+        detail: json!({ "kid": kid, "alg": "ES256" }),
+    }
+}
+
+/// The `key.create` events the store holds for `tenant`, oldest first.
+async fn key_create_events(store: &DynStore, tenant: &TenantId) -> Vec<AuditRow> {
+    store
+        .list_audit(tenant)
+        .await
+        .expect("list audit events")
+        .into_iter()
+        .filter(|event| event.action == "key.create")
+        .collect()
+}
+
 async fn add_signing_key_if_none_inserts_once(store: DynStore) {
     let tenant = new_tenant(&store, "default").await;
     assert!(
         store
-            .add_signing_key_if_none(signing_key(&tenant.id, "kid-a"))
+            .add_signing_key_if_none(signing_key(&tenant.id, "kid-a"), key_create_audit("kid-a"))
             .await
             .expect("first insert")
     );
     assert!(
         !store
-            .add_signing_key_if_none(signing_key(&tenant.id, "kid-b"))
+            .add_signing_key_if_none(signing_key(&tenant.id, "kid-b"), key_create_audit("kid-b"))
             .await
             .expect("second insert")
     );
@@ -956,6 +982,12 @@ async fn add_signing_key_if_none_inserts_once(store: DynStore) {
         .expect("list keys");
     assert_eq!(keys.len(), 1);
     assert_eq!(keys[0].kid, "kid-a");
+
+    // Only the stored key is audited: the refused second insert writes no event.
+    let events = key_create_events(&store, &tenant.id).await;
+    assert_eq!(events.len(), 1, "one event for the one stored key");
+    assert_eq!(events[0].actor, None, "the bootstrap has no actor");
+    assert_eq!(events[0].detail, json!({ "kid": "kid-a", "alg": "ES256" }));
 
     // Rotation still adds a key next to the active one.
     store
@@ -970,6 +1002,102 @@ async fn add_signing_key_if_none_inserts_once(store: DynStore) {
             .len(),
         2
     );
+}
+
+/// The first key's audit event cannot be stored, so the start fails and the key is not stored. The
+/// fault is installed by the backend before this runs. Nothing is stored and no event is written.
+async fn add_signing_key_refuses_when_its_audit_fails(store: &DynStore, tenant: &TenantId) {
+    let failed = store
+        .add_signing_key_if_none(
+            signing_key(tenant, "kid-doomed"),
+            key_create_audit("kid-doomed"),
+        )
+        .await;
+    assert!(
+        matches!(failed, Err(StoreError::Db(_))),
+        "the injected audit fault is a database error"
+    );
+    assert!(
+        store
+            .active_signing_keys(tenant)
+            .await
+            .expect("list keys")
+            .is_empty(),
+        "the key rolled back with its audit event"
+    );
+    assert_eq!(
+        key_create_events(store, tenant).await.len(),
+        0,
+        "a refused key writes no event"
+    );
+}
+
+/// Once the fault is cleared, the same first key is stored, with its one event.
+async fn add_signing_key_stores_after_the_fault_clears(store: &DynStore, tenant: &TenantId) {
+    assert!(
+        store
+            .add_signing_key_if_none(
+                signing_key(tenant, "kid-doomed"),
+                key_create_audit("kid-doomed")
+            )
+            .await
+            .expect("retry after the fault")
+    );
+    assert_eq!(
+        store
+            .active_signing_keys(tenant)
+            .await
+            .expect("list keys")
+            .len(),
+        1
+    );
+    assert_eq!(key_create_events(store, tenant).await.len(), 1);
+}
+
+/// SQLite: the fault is a trigger on the in-memory database the store uses, removed before the retry.
+#[tokio::test]
+async fn sqlite_key_audit_failure_rolls_back_the_key() {
+    let concrete = super::sqlite::SqliteStore::in_memory()
+        .await
+        .expect("open in-memory SQLite");
+    let pool = concrete.pool_for_tests().clone();
+    sqlx::query(SQLITE_KEY_AUDIT_FAILURE)
+        .execute(&pool)
+        .await
+        .expect("install the key audit fault");
+    let store: DynStore = Arc::new(concrete);
+    let tenant = new_tenant(&store, "default").await;
+    add_signing_key_refuses_when_its_audit_fails(&store, &tenant.id).await;
+    sqlx::query("DROP TRIGGER fail_injected_key_audit")
+        .execute(&pool)
+        .await
+        .expect("remove the key audit fault");
+    add_signing_key_stores_after_the_fault_clears(&store, &tenant.id).await;
+}
+
+/// PostgreSQL: the fault is a trigger in the test's own schema, removed before the retry.
+#[tokio::test]
+async fn postgres_key_audit_failure_rolls_back_the_key() {
+    let app = format!("hatid-key-audit-{}", Uuid::new_v4().simple());
+    let Some((store, options)) = pg_lock_fixture(&app).await else {
+        return;
+    };
+    let mut conn = PgConnection::connect_with(&options)
+        .await
+        .expect("connection for the key audit fault");
+    for statement in [POSTGRES_AUDIT_FAILURE_FUNCTION, POSTGRES_KEY_AUDIT_FAILURE] {
+        sqlx::query(statement)
+            .execute(&mut conn)
+            .await
+            .expect("install the key audit fault");
+    }
+    let tenant = new_tenant(&store, "default").await;
+    add_signing_key_refuses_when_its_audit_fails(&store, &tenant.id).await;
+    sqlx::query("DROP TRIGGER fail_injected_key_audit ON audit_events")
+        .execute(&mut conn)
+        .await
+        .expect("remove the key audit fault");
+    add_signing_key_stores_after_the_fault_clears(&store, &tenant.id).await;
 }
 
 /// Expands the contract case list as `#[tokio::test]` functions in the calling module. The list
@@ -4791,7 +4919,8 @@ async fn session_bound_sign_in_refuses_a_credential_a_reset_removed(store: DynSt
                     passkey_json: old.passkey_json.clone(),
                 },
                 "{}",
-                now()
+                now(),
+                passkey_sign_in_audit(&carol.id)
             )
             .await
             .expect("sign-in after a reset"),
@@ -4816,11 +4945,152 @@ async fn session_bound_sign_in_refuses_a_credential_a_reset_removed(store: DynSt
                     passkey_json: replacement.passkey_json.clone(),
                 },
                 "{}",
-                now()
+                now(),
+                passkey_sign_in_audit(&carol.id)
             )
             .await
             .expect("sign-in with the new passkey"),
         "the replacement passkey signs in"
+    );
+}
+
+/// A passkey sign-in records `user.signin` only together with the session and passkey state it stores. Two
+/// sign-ins that race on one verified state store exactly one session, and only that one records an event.
+/// A sign-in against a state that has since moved, and a sign-in for a disabled account, store nothing and
+/// record nothing.
+#[expect(
+    clippy::too_many_lines,
+    reason = "a race case states each sign-in and its audit event in order"
+)]
+async fn sign_in_audit_follows_the_session_it_stores(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let (carol, admin) = reset_fixture(&store, &tenant.id).await;
+    make_enrolled_admin(&store, &tenant.id, &admin, "cred-admin-signin").await;
+    let verified = {
+        let row = store
+            .passkeys_for_user(&tenant.id, &carol.id)
+            .await
+            .expect("passkeys")
+            .remove(0);
+        VerifiedPasskey {
+            id: row.id,
+            passkey_json: row.passkey_json,
+        }
+    };
+    let before = store.list_audit(&tenant.id).await.expect("audit").len();
+    let session = |hash: &str| SessionRow {
+        id_hash: hash_secret(hash),
+        tenant_id: tenant.id.clone(),
+        user_id: carol.id.clone(),
+        created_at: now(),
+        expires_at: future(),
+    };
+
+    let (first, second) = tokio::join!(
+        store.create_session_with_passkey(
+            session("race-a"),
+            &verified,
+            "{\"counter\":3}",
+            now(),
+            passkey_sign_in_audit(&carol.id)
+        ),
+        store.create_session_with_passkey(
+            session("race-b"),
+            &verified,
+            "{\"counter\":4}",
+            now(),
+            passkey_sign_in_audit(&carol.id)
+        ),
+    );
+    let stored = [
+        first.expect("first sign-in"),
+        second.expect("second sign-in"),
+    ];
+    assert_eq!(
+        stored.iter().filter(|stored| **stored).count(),
+        1,
+        "exactly one sign-in verified against this state stores"
+    );
+    let events = store.list_audit(&tenant.id).await.expect("audit");
+    assert_eq!(
+        events.len(),
+        before + 1,
+        "only the stored sign-in records an event"
+    );
+    let event = &events[before];
+    assert!(
+        event.action == "user.signin",
+        "the stored sign-in records the wrong action"
+    );
+    assert!(
+        event.actor == Some(carol.id.clone()),
+        "the stored sign-in records the wrong actor"
+    );
+    assert!(
+        event.detail == json!({"method": "passkey"}),
+        "the stored sign-in records a detail other than the fixed method"
+    );
+
+    // The state has moved on, so an assertion verified against the old state is refused and records nothing.
+    assert!(
+        !store
+            .create_session_with_passkey(
+                session("stale"),
+                &verified,
+                "{\"counter\":9}",
+                now(),
+                passkey_sign_in_audit(&carol.id)
+            )
+            .await
+            .expect("stale sign-in"),
+        "a stale assertion stores no session"
+    );
+    assert_eq!(
+        store.list_audit(&tenant.id).await.expect("audit").len(),
+        before + 1,
+        "the refused sign-in records no event"
+    );
+
+    // A disabled account gets no session, and records no event, whatever its passkey state.
+    store
+        .set_user_enabled_audited(
+            &tenant.id,
+            &carol.id,
+            false,
+            &authority(&admin),
+            lifecycle_audit(&admin, "user.disable", json!({})),
+        )
+        .await
+        .expect("disable carol");
+    let current = {
+        let row = store
+            .passkeys_for_user(&tenant.id, &carol.id)
+            .await
+            .expect("passkeys")
+            .remove(0);
+        VerifiedPasskey {
+            id: row.id,
+            passkey_json: row.passkey_json,
+        }
+    };
+    let audits = store.list_audit(&tenant.id).await.expect("audit").len();
+    assert!(
+        !store
+            .create_session_with_passkey(
+                session("disabled"),
+                &current,
+                "{\"counter\":10}",
+                now(),
+                passkey_sign_in_audit(&carol.id)
+            )
+            .await
+            .expect("disabled sign-in"),
+        "a disabled account stores no session"
+    );
+    assert_eq!(
+        store.list_audit(&tenant.id).await.expect("audit").len(),
+        audits,
+        "the refused sign-in records no event"
     );
 }
 
@@ -4870,7 +5140,8 @@ async fn sign_in_verified_before_a_same_id_reset_writes_nothing(store: DynStore)
                     passkey_json: before.passkey_json.clone(),
                 },
                 "{\"counter\":2}",
-                now()
+                now(),
+                passkey_sign_in_audit(&carol.id)
             )
             .await
             .expect("stale sign-in"),
@@ -4927,7 +5198,13 @@ async fn overlapping_sign_ins_cannot_regress_a_passkey_state(store: DynStore) {
     };
     assert!(
         store
-            .create_session_with_passkey(first, &verified, "{\"counter\":3}", first_at)
+            .create_session_with_passkey(
+                first,
+                &verified,
+                "{\"counter\":3}",
+                first_at,
+                passkey_sign_in_audit(&carol.id)
+            )
             .await
             .expect("first sign-in"),
         "the first sign-in stores its state"
@@ -4941,7 +5218,13 @@ async fn overlapping_sign_ins_cannot_regress_a_passkey_state(store: DynStore) {
     };
     assert!(
         !store
-            .create_session_with_passkey(second.clone(), &verified, "{\"counter\":2}", now())
+            .create_session_with_passkey(
+                second.clone(),
+                &verified,
+                "{\"counter\":2}",
+                now(),
+                passkey_sign_in_audit(&carol.id)
+            )
             .await
             .expect("second sign-in"),
         "a sign-in verified against the superseded state is refused"
@@ -4997,6 +5280,7 @@ async fn setup_session_keeps_a_newer_passkey_state(store: DynStore) {
                 },
                 "{\"counter\":2}",
                 signed_in_at,
+                passkey_sign_in_audit(&user.id),
             )
             .await
             .expect("sign-in"),
@@ -11296,6 +11580,7 @@ macro_rules! contract_cases {
             disabled_user_enrollment_link_cannot_peek_or_finish,
             disabled_user_passkey_changes_need_a_live_session,
             delete_user_removes_links_and_ceremonies_and_keeps_the_audit_actor,
+            user_deletion_keeps_every_earlier_audit_event_unchanged,
             reenable_does_not_revive_a_refresh_token_or_enrollment_link,
             membership_roundtrip,
             passkey_update_sets_last_used,
@@ -11362,6 +11647,7 @@ macro_rules! contract_cases {
             session_bound_sign_in_refuses_a_credential_a_reset_removed,
             sign_in_verified_before_a_same_id_reset_writes_nothing,
             overlapping_sign_ins_cannot_regress_a_passkey_state,
+            sign_in_audit_follows_the_session_it_stores,
             setup_session_keeps_a_newer_passkey_state,
             auth_code_needs_a_live_session_of_its_user,
         );
@@ -11803,7 +12089,7 @@ async fn postgres_rate_limit_purge_skips_a_row_a_charge_holds() {
 
 /// Every existing table's rows as text, sorted per table, for the upgrade tests. `rate_limits` is new
 /// in 0011 and the migration ledger is checked separately, so both are left out.
-async fn sqlite_table_snapshot(
+pub(super) async fn sqlite_table_snapshot(
     conn: &mut sqlx::SqliteConnection,
 ) -> std::collections::BTreeMap<String, Vec<String>> {
     use sqlx::Row;
@@ -11844,7 +12130,7 @@ async fn sqlite_table_snapshot(
 }
 
 /// The PostgreSQL counterpart of [`sqlite_table_snapshot`], each row as its JSON text.
-async fn postgres_table_snapshot(
+pub(super) async fn postgres_table_snapshot(
     conn: &mut PgConnection,
 ) -> std::collections::BTreeMap<String, Vec<String>> {
     let names: Vec<String> = sqlx::query_scalar(
@@ -11870,7 +12156,11 @@ async fn postgres_table_snapshot(
 }
 
 /// Populates a 0010 SQLite database with one representative row in each table the upgrade must keep.
-async fn sqlite_0010_population(pool: &sqlx::SqlitePool, tenant: &TenantId, alice: &UserId) {
+pub(super) async fn sqlite_0010_population(
+    pool: &sqlx::SqlitePool,
+    tenant: &TenantId,
+    alice: &UserId,
+) {
     let (t, u) = (tenant.0.to_string(), alice.0.to_string());
     let (created, later) = (
         "2026-12-20T00:00:00.000000000Z",
@@ -11916,7 +12206,11 @@ async fn sqlite_0010_population(pool: &sqlx::SqlitePool, tenant: &TenantId, alic
 }
 
 /// Populates a 0010 PostgreSQL database with the same representative rows as the SQLite fixture.
-async fn postgres_0010_population(pool: &sqlx::PgPool, tenant: &TenantId, alice: &UserId) {
+pub(super) async fn postgres_0010_population(
+    pool: &sqlx::PgPool,
+    tenant: &TenantId,
+    alice: &UserId,
+) {
     let t = tenant.0;
     let u = alice.0;
     sqlx::query("INSERT INTO tenants (id, slug, issuer, created_at) VALUES ($1, 'default', 'https://issuer.example.test', now())")
@@ -11954,7 +12248,7 @@ async fn postgres_0010_population(pool: &sqlx::PgPool, tenant: &TenantId, alice:
 }
 
 /// The tables that the 0010 population must have filled, so an empty snapshot cannot pass by accident.
-const UPGRADE_FIXTURE_TABLES: [&str; 9] = [
+pub(super) const UPGRADE_FIXTURE_TABLES: [&str; 9] = [
     "tenants",
     "principals",
     "users",
@@ -12171,7 +12465,8 @@ async fn postgres_first_key_insert_ignores_a_repeatable_read_default() {
     let racer = {
         let store = store.clone();
         let ours = signing_key(&tenant.id, "kid-ours");
-        tokio::spawn(async move { store.add_signing_key_if_none(ours).await })
+        let audit = key_create_audit("kid-ours");
+        tokio::spawn(async move { store.add_signing_key_if_none(ours, audit).await })
     };
     // Commit only once the racing insert's backend is blocked by the rival's backend.
     let mut queued = false;
@@ -12203,6 +12498,10 @@ async fn postgres_first_key_insert_ignores_a_repeatable_read_default() {
         .expect("list keys");
     let kids: Vec<&str> = keys.iter().map(|key| key.kid.as_str()).collect();
     assert_eq!(kids, ["kid-rival"]);
+    assert!(
+        key_create_events(&store, &tenant.id).await.is_empty(),
+        "the loser of the race writes no event"
+    );
 }
 
 /// Polls until at least `count` of the racing connections in `app` wait on a lock, so the test can
@@ -13148,6 +13447,7 @@ async fn disabled_user_cannot_sign_in_enroll_reset_or_redeem(store: DynStore) {
             &verified,
             &passkey.passkey_json,
             now(),
+            passkey_sign_in_audit(&alice.id),
         )
         .await
         .expect("sign-in");
@@ -13329,6 +13629,7 @@ async fn reenable_restores_sign_in_but_no_ended_credential(store: DynStore) {
                 &verified,
                 &verified.passkey_json,
                 now(),
+                passkey_sign_in_audit(&alice.id),
             )
             .await
             .expect("sign in again"),
@@ -13922,6 +14223,12 @@ const POSTGRES_AUDIT_FAILURE_FUNCTION: &str = "CREATE OR REPLACE FUNCTION fail_i
      RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected audit failure'; END $$";
 const POSTGRES_AUDIT_FAILURE: &str = "CREATE TRIGGER fail_injected_audit BEFORE INSERT ON audit_events \
      FOR EACH ROW WHEN (NEW.action = 'audit.inject_failure') EXECUTE FUNCTION fail_injected_audit()";
+/// The fault for the first key's `key.create` event, on each backend. It reuses the PostgreSQL fault
+/// function above.
+const SQLITE_KEY_AUDIT_FAILURE: &str = "CREATE TRIGGER fail_injected_key_audit BEFORE INSERT ON audit_events \
+     WHEN NEW.action = 'key.create' BEGIN SELECT RAISE(ABORT, 'injected audit failure'); END";
+const POSTGRES_KEY_AUDIT_FAILURE: &str = "CREATE TRIGGER fail_injected_key_audit BEFORE INSERT ON audit_events \
+     FOR EACH ROW WHEN (NEW.action = 'key.create') EXECUTE FUNCTION fail_injected_audit()";
 
 /// Every audited lifecycle and group write rolls back all of its changes when its audit event cannot be
 /// stored. The administrator is valid, so the refusal comes from the database after the change, not from
@@ -16221,6 +16528,66 @@ async fn sqlite_revoke_pinned_behind_the_write_lock_refuses_a_secret_rotated_whi
     );
 }
 
+/// Deleting a user is an ordinary administrative write, and the audit log is append-only. Every event recorded
+/// before the deletion stays exactly as it was, including events the user is the actor of, and the deletion adds
+/// its own event.
+async fn user_deletion_keeps_every_earlier_audit_event_unchanged(store: DynStore) {
+    let (tenant, root, alice) = admin_and_enrolled_user(&store, "alice").await;
+    // The administrator authorizes the update of alice's profile. Alice is not an administrator here.
+    updated(
+        patch_user(
+            &store,
+            &tenant,
+            &root,
+            &alice,
+            UserPatch {
+                display_name: Some(Some("Alice".to_owned())),
+                ..UserPatch::default()
+            },
+        )
+        .await,
+    );
+    // Alice is the actor of an event of her own, which must survive her deletion.
+    store
+        .append_audit(&tenant, Some(alice.clone()), "user.update", json!({}))
+        .await
+        .expect("an event naming alice as actor");
+    let before = store.list_audit(&tenant).await.expect("audit before");
+    assert!(
+        before.iter().any(|row| row.actor.as_ref() == Some(&alice)),
+        "the user is the actor of an earlier event"
+    );
+    let outcome = store
+        .delete_user_audited(
+            &tenant,
+            &alice,
+            &authority(&root),
+            lifecycle_audit(&root, "user.delete", json!({})),
+        )
+        .await
+        .expect("delete");
+    assert_eq!(outcome, UserDelete::Deleted);
+    let after = store.list_audit(&tenant).await.expect("audit after");
+    for row in &before {
+        assert!(
+            after.contains(row),
+            "the earlier event {} keeps its exact values",
+            row.action
+        );
+    }
+    assert_eq!(
+        after.len(),
+        before.len() + 1,
+        "the deletion adds exactly one event"
+    );
+    assert!(
+        after
+            .iter()
+            .any(|row| row.action == "user.delete" && row.actor.as_ref() == Some(&root)),
+        "the deletion is recorded by the administrator"
+    );
+}
+
 mod sqlite {
     use super::*;
 
@@ -18056,7 +18423,13 @@ async fn sign_in_refuses_a_credential_outside_the_session_user(store: DynStore) 
         };
         assert!(
             !store
-                .create_session_with_passkey(session, &verified, "{}", now())
+                .create_session_with_passkey(
+                    session.clone(),
+                    &verified,
+                    "{}",
+                    now(),
+                    passkey_sign_in_audit(&session.user_id)
+                )
                 .await
                 .expect("sign-in"),
             "a credential of {label} signs no one in"
@@ -18337,6 +18710,7 @@ async fn reset_racing_sign_in_leaves_no_session_of_the_replaced_passkey(store: D
         let store = store.clone();
         let tenant_id = tenant.id.clone();
         let user = carol.id.clone();
+        let audit = passkey_sign_in_audit(&user);
         let hash = hash.clone();
         let verified = VerifiedPasskey {
             id: old.id,
@@ -18355,6 +18729,7 @@ async fn reset_racing_sign_in_leaves_no_session_of_the_replaced_passkey(store: D
                     &verified,
                     "{}",
                     now(),
+                    audit,
                 )
                 .await
                 .expect("sign in")
