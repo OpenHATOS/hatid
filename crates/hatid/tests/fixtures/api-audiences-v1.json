@@ -136,6 +136,17 @@
       "iat": 1000,
       "exp": 1600,
       "jti": "synthetic-access"
+    },
+    "human_openid": {
+      "iss": "synthetic-issuer",
+      "sub": "88888888-8888-4888-8888-888888888888",
+      "client_id": "22222222-2222-4222-8222-222222222222",
+      "aud": "22222222-2222-4222-8222-222222222222",
+      "scope": "openid",
+      "iat": 1000,
+      "exp": 1600,
+      "jti": "synthetic-human",
+      "access_generation": 1
     }
   },
   "introspection": [
@@ -297,6 +308,15 @@
       "name": "rotated_token",
       "claim": "rotated",
       "caller": "B",
+      "credential": "current",
+      "issuer_state": "enabled",
+      "target_state": "enabled",
+      "result": "active"
+    },
+    {
+      "name": "new_credential",
+      "claim": "rotated",
+      "caller": "rotated",
       "credential": "current",
       "issuer_state": "enabled",
       "target_state": "enabled",
@@ -477,7 +497,8 @@
       "issuer_state": "enabled",
       "user": "none",
       "member": false,
-      "result": "allow"
+      "result": "allow",
+      "required_scope": "api:read"
     },
     {
       "name": "api_c",
@@ -581,7 +602,7 @@
     },
     {
       "name": "deleted_client_userinfo",
-      "claim": "human_admin",
+      "claim": "human_openid",
       "endpoint": "userinfo",
       "audience": "B",
       "issuer_state": "deleted",
@@ -638,6 +659,107 @@
       "user": "none",
       "member": false,
       "result": "allow"
+    },
+    {
+      "name": "deleted_client_userinfo_no_openid",
+      "claim": "human_admin",
+      "endpoint": "userinfo",
+      "audience": "B",
+      "issuer_state": "deleted",
+      "user": "enabled",
+      "member": true,
+      "result": "deny"
+    },
+    {
+      "name": "refresh_api",
+      "claim": "refresh",
+      "endpoint": "api",
+      "audience": "B",
+      "issuer_state": "enabled",
+      "user": "enabled",
+      "member": true,
+      "result": "deny"
+    },
+    {
+      "name": "refresh_userinfo",
+      "claim": "refresh",
+      "endpoint": "userinfo",
+      "audience": "B",
+      "issuer_state": "enabled",
+      "user": "enabled",
+      "member": true,
+      "result": "deny"
+    },
+    {
+      "name": "id_userinfo",
+      "claim": "id",
+      "endpoint": "userinfo",
+      "audience": "B",
+      "issuer_state": "enabled",
+      "user": "enabled",
+      "member": true,
+      "result": "deny"
+    },
+    {
+      "name": "refresh_admin",
+      "claim": "refresh",
+      "endpoint": "admin",
+      "audience": "B",
+      "issuer_state": "enabled",
+      "user": "enabled",
+      "member": true,
+      "result": "deny"
+    },
+    {
+      "name": "id_admin",
+      "claim": "id",
+      "endpoint": "admin",
+      "audience": "B",
+      "issuer_state": "enabled",
+      "user": "enabled",
+      "member": true,
+      "result": "deny"
+    },
+    {
+      "name": "human_api_c",
+      "claim": "human_admin",
+      "endpoint": "api",
+      "audience": "C",
+      "issuer_state": "enabled",
+      "user": "enabled",
+      "member": true,
+      "result": "deny"
+    },
+    {
+      "name": "api_missing_scope",
+      "claim": "machine",
+      "endpoint": "api",
+      "audience": "B",
+      "issuer_state": "enabled",
+      "user": "none",
+      "member": false,
+      "result": "deny",
+      "required_scope": "api:write"
+    }
+  ],
+  "issuance": [
+    {
+      "name": "confidential",
+      "caller": "A",
+      "state": "enabled",
+      "result": "ok"
+    },
+    {
+      "name": "public",
+      "caller": "public",
+      "state": "enabled",
+      "result": "invalid_client"
+    },
+    {
+      "name": "deleted",
+      "caller": "A",
+      "state": "deleted",
+      "result": "invalid_client"
     }
   ]
 }

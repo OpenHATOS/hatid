@@ -33,6 +33,33 @@ fn access(token: &Value) -> bool {
         && !text(token, "jti").is_empty()
 }
 
+fn valid_access(data: &Value, token: &Value) -> bool {
+    let client = text(token, "client_id");
+    let sub = text(token, "sub");
+    let human = Uuid::parse_str(sub).is_ok()
+        && text(token, "aud") == client
+        && data["registrations"].as_object().is_some_and(|regs| {
+            regs.values()
+                .any(|r| text(r, "id") == client && text(r, "target").is_empty())
+        });
+    let machine = Uuid::parse_str(client).is_ok()
+        && sub == format!("client:{client}")
+        && data["registrations"].as_object().is_some_and(|regs| {
+            regs.values().any(|r| {
+                text(r, "id") == client
+                    && !text(r, "target").is_empty()
+                    && text(&regs[text(r, "target")], "id") == text(token, "aud")
+            })
+        });
+    access(token)
+        && text(token, "iss") == text(data, "issuer")
+        && !text(token, "iss").is_empty()
+        && !text(token, "aud").is_empty()
+        && token["iat"].as_i64().is_some()
+        && token["exp"].as_i64().is_some()
+        && (human || machine)
+}
+
 fn introspection(data: &Value, case: &Value) -> &'static str {
     let caller = &data["registrations"][text(case, "caller")];
     let token = &data["claims"][text(case, "claim")];
@@ -49,7 +76,9 @@ fn introspection(data: &Value, case: &Value) -> &'static str {
         .as_i64()
         .is_some_and(|exp| exp > data["now"].as_i64().unwrap());
     if state
-        && ((access(token) && live && (owner || text(caller, "id") == text(token, "aud")))
+        && ((valid_access(data, token)
+            && live
+            && (owner || text(caller, "id") == text(token, "aud")))
             || (!text(token, "opaque").is_empty() && owner))
     {
         "active"
@@ -60,8 +89,7 @@ fn introspection(data: &Value, case: &Value) -> &'static str {
 
 fn consumer(data: &Value, case: &Value) -> &'static str {
     let token = &data["claims"][text(case, "claim")];
-    let valid = access(token)
-        && text(token, "iss") == text(data, "issuer")
+    let valid = valid_access(data, token)
         && token["exp"]
             .as_i64()
             .is_some_and(|exp| exp > data["now"].as_i64().unwrap());
@@ -71,9 +99,20 @@ fn consumer(data: &Value, case: &Value) -> &'static str {
         "api" => {
             valid
                 && (human || machine)
+                && (text(case, "required_scope").is_empty()
+                    || text(token, "scope")
+                        .split_whitespace()
+                        .any(|s| s == text(case, "required_scope")))
                 && text(token, "aud") == text(&data["registrations"][text(case, "audience")], "id")
         }
-        "userinfo" => valid && human && text(case, "user") == "enabled",
+        "userinfo" => {
+            valid
+                && human
+                && text(case, "user") == "enabled"
+                && text(token, "scope")
+                    .split_whitespace()
+                    .any(|s| s == "openid")
+        }
         "admin" => {
             valid
                 && human
@@ -143,6 +182,8 @@ fn catalog_and_claims() {
         "audience tamper must be detected"
     );
     let claims = &data["claims"];
+    assert!(valid_access(&data, &claims["human_user"]));
+    assert!(valid_access(&data, &claims["human_openid"]));
     assert!(Uuid::parse_str(text(&claims["human_admin"], "sub")).is_ok());
     assert!(Uuid::parse_str(text(&claims["forged_admin"], "sub")).is_err());
     assert!(
@@ -191,6 +232,7 @@ fn decision_examples() {
             "refresh_owner",
             "refresh_other",
             "rotated_token",
+            "new_credential",
         ],
     );
     for (name, caller, claim, result) in [
@@ -217,6 +259,52 @@ fn decision_examples() {
             introspection(&data, case) == text(case, "result") && !text(case, "name").is_empty()
         );
     }
+    for (claim, field) in [
+        ("rotated", "iss"),
+        ("rotated", "sub"),
+        ("human_admin", "iat"),
+        ("human_admin", "aud"),
+    ] {
+        let mut changed = data.clone();
+        changed["claims"][claim][field] = Value::Null;
+        assert!(!valid_access(&changed, &changed["claims"][claim]));
+    }
+    let mut changed = data.clone();
+    changed["claims"]["machine"]["sub"] = data["claims"]["human_admin"]["sub"].clone();
+    changed["claims"]["machine"]["aud"] = data["claims"]["machine"]["client_id"].clone();
+    assert!(!valid_access(&changed, &changed["claims"]["machine"]));
+    changed = data.clone();
+    changed["claims"]["human_admin"]["sub"] = Value::String(format!(
+        "client:{}",
+        text(&data["claims"]["human_admin"], "client_id")
+    ));
+    assert!(!valid_access(&changed, &changed["claims"]["human_admin"]));
+    let rotated = cases
+        .iter()
+        .find(|c| text(c, "name") == "rotated_token")
+        .unwrap();
+    let mut changed = data.clone();
+    changed["claims"]["rotated"]["iss"] = Value::String("other".into());
+    assert_eq!(introspection(&changed, rotated), "inactive");
+    let issuance = data["issuance"].as_array().unwrap();
+    require_names(issuance, &["confidential", "public", "deleted"]);
+    for case in issuance {
+        let caller = &data["registrations"][text(case, "caller")];
+        let result = if text(caller, "type") == "confidential"
+            && text(case, "state") == "enabled"
+            && !text(caller, "target").is_empty()
+        {
+            "ok"
+        } else {
+            "invalid_client"
+        };
+        assert_eq!(result, text(case, "result"));
+    }
+}
+
+#[test]
+fn consumer_examples() {
+    let data: Value = serde_json::from_str(FIXTURE).unwrap();
     let consumers = data["consumers"].as_array().unwrap();
     require_names(
         consumers,
@@ -238,6 +326,14 @@ fn decision_examples() {
             "offline_deleted",
             "offline_revoked",
             "offline_disabled",
+            "deleted_client_userinfo_no_openid",
+            "refresh_api",
+            "refresh_userinfo",
+            "refresh_admin",
+            "id_userinfo",
+            "id_admin",
+            "human_api_c",
+            "api_missing_scope",
         ],
     );
     for case in consumers {
