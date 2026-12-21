@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Portable Compose recovery smoke for hatid (#20 CP4a, minimal).
+// Portable Compose recovery smoke for hatid (#20 CP4a, CP4b).
 //
 // For each store (sqlite, postgres) it runs the production image through the real Compose file in
 // its own random project, with random ports and a private temp directory:
@@ -12,14 +12,23 @@
 //      sign-in with the preexisting credential and identical /jwks.
 // Then both projects are removed by their exact compose label, and the temp directory is deleted.
 //
-// Output is stage markers and timings only. Setup links, tokens, codes, passwords, keys and
-// response bodies are never printed. Compose logs are kept in memory only.
-// HTTPS with a local CA is not in this script yet (CP4b).
+// Transport (--transport, default http):
+//   http   the issuer is http://localhost:<published port>, as in the local quick start.
+//   https  (CP4b) the issuer is https://localhost:<proxy port>. A Node TLS reverse proxy on a random
+//          loopback port terminates TLS with a leaf certificate (SAN localhost) signed by an
+//          ephemeral CA, and forwards to the app's loopback port. The CA is generated per run and
+//          trusted only by the browser's isolated NSS database under a temporary HOME. Node clients
+//          verify the chain with that CA. No certificate error is ignored, and nothing is disabled.
+//          The proxy strips every incoming forwarding header and sets X-Forwarded-For from the
+//          socket peer and X-Forwarded-Proto to https. It writes no request log.
+//
+// Output is stage markers and timings only. Setup links, tokens, codes, passwords, keys, cookie
+// values and response bodies are never printed. Compose logs are kept in memory only.
 //
 // Usage (see README.md in this directory):
 //   HATID_IMAGE=localhost/hatid:dev HATID_SMOKE_CHROME=/usr/sbin/google-chrome \
 //   NODE_PATH=<dir containing playwright@1.62.1> node recovery-smoke.cjs [--engine podman-compose]
-//                                                                     [--store sqlite,postgres]
+//                                     [--store sqlite,postgres] [--transport http|https]
 
 'use strict';
 
@@ -27,6 +36,7 @@ const { chromium } = require('playwright');
 const crypto = require('node:crypto');
 const fsp = require('node:fs/promises');
 const http = require('node:http');
+const https = require('node:https');
 const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
@@ -39,11 +49,17 @@ const STORES = {
   sqlite: { file: 'docker-compose.yml', volumes: ['hatid-data'], services: ['hatid'] },
   postgres: { file: 'docker-compose.postgres.yml', volumes: ['pgdata', 'hatid-data'], services: ['postgres', 'hatid'] },
 };
+const TRANSPORTS = ['http', 'https'];
 const PROJECT_LABEL = 'com.docker.compose.project';
 const SERVICE_LABEL = 'com.docker.compose.service';
 const CLIENT_ID = 'hatid-cli';
 const ADMIN_SCOPE = 'openid profile groups offline_access hatid:admin';
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const SESSION_COOKIE = '__Host-hatid_session';
+const APP_PORT_KEY = '8080/tcp';
+// Hop-by-hop headers, and forwarding headers that the proxy never passes on from a client.
+const HOP_HEADERS = new Set(['connection', 'keep-alive', 'proxy-connection', 'proxy-authenticate', 'proxy-authorization', 'te', 'trailer', 'transfer-encoding', 'upgrade']);
+const FORWARD_HEADERS = new Set(['forwarded', 'x-real-ip', 'x-forwarded-for', 'x-forwarded-proto', 'x-forwarded-host', 'x-forwarded-port', 'x-forwarded-prefix']);
 
 let stage = 'init';
 const cleanupFailures = [];
@@ -65,7 +81,8 @@ function redact(text) {
 }
 
 // Spawns a command with a hard deadline (default 5 minutes). stdin/stdout may be 'pipe', 'ignore',
-// or an open file descriptor number. On timeout the child is killed and the call rejects.
+// or an open file descriptor number. On timeout the child is killed and the call rejects. Output
+// of the child is captured or discarded here, never printed.
 function run(cmd, args, { env, stdin = 'ignore', stdout = 'pipe', timeoutMs = 300000 } = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(cmd, args, { env, stdio: [stdin, stdout, 'pipe'] });
@@ -115,18 +132,21 @@ function freePort() {
   });
 }
 
-// Plain HTTP request. Returns {status, text}.
-function get(url, { method = 'GET', headers = {}, body = null } = {}) {
+// Request to the issuer or to the app. An https URL needs the run's CA; the server name is
+// localhost, which the leaf certificate covers, and certificate verification stays on.
+function get(url, { method = 'GET', headers = {}, body = null, ca = null } = {}) {
   return new Promise((resolve, reject) => {
     const u = new URL(url);
-    const req = http.request(
-      { method, host: '127.0.0.1', port: u.port, path: u.pathname + u.search, headers: { host: u.host, ...headers } },
-      res => {
-        const chunks = [];
-        res.on('data', c => chunks.push(c));
-        res.on('end', () => resolve({ status: res.statusCode, text: Buffer.concat(chunks).toString('utf8') }));
-      },
-    );
+    const secure = u.protocol === 'https:';
+    if (secure && !ca) return reject(new Error('https request without the smoke CA'));
+    const opts = { method, host: '127.0.0.1', port: u.port, path: u.pathname + u.search, headers: { host: u.host, ...headers } };
+    // rejectUnauthorized is explicit, so an inherited NODE_TLS_REJECT_UNAUTHORIZED cannot turn it off.
+    if (secure) Object.assign(opts, { servername: 'localhost', ca, rejectUnauthorized: true });
+    const req = (secure ? https : http).request(opts, res => {
+      const chunks = [];
+      res.on('data', c => chunks.push(c));
+      res.on('end', () => resolve({ status: res.statusCode, text: Buffer.concat(chunks).toString('utf8') }));
+    });
     req.setTimeout(20000, () => req.destroy(new Error('request timed out')));
     req.on('error', reject);
     if (body) req.write(body);
@@ -271,6 +291,15 @@ async function createAdmin(S, page, username) {
   await page.waitForURL(u => u.origin === S.issuer && u.pathname === '/', { timeout: 30000 });
 }
 
+// HTTPS only: the page is on the https issuer and the session cookie has the __Host- attributes.
+// Only the flags are checked; the cookie value is never read into the output.
+async function assertSecureSession(S, context) {
+  if (!S.issuer.startsWith('https://')) throw new Error('https check run without an https issuer');
+  const cookie = (await context.cookies(S.issuer)).find(c => c.name === SESSION_COOKIE);
+  if (!cookie) throw new Error('no __Host- session cookie after setup');
+  if (!cookie.secure || !cookie.httpOnly || cookie.path !== '/') throw new Error('session cookie lacks Secure, HttpOnly or Path=/');
+}
+
 // Authorization code + PKCE with max_age=0, real loopback callback, token redeem, ID token check.
 async function passkeySignIn(S, who, scope = ADMIN_SCOPE) {
   const page = who.page;
@@ -294,16 +323,16 @@ async function passkeySignIn(S, who, scope = ADMIN_SCOPE) {
   const code = back.searchParams.get('code');
   if (!code) throw new Error('no authorization code returned');
   const form = new URLSearchParams({ grant_type: 'authorization_code', client_id: CLIENT_ID, redirect_uri: S.callback, code, code_verifier: verifier });
-  const tok = await get(`${S.issuer}/token`, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: form.toString() });
+  const tok = await get(`${S.issuer}/token`, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: form.toString(), ca: S.ca });
   if (tok.status !== 200) throw new Error(`token redeem returned ${tok.status}`);
   const body = JSON.parse(tok.text);
-  const jwks = JSON.parse((await get(`${S.issuer}/jwks`)).text);
+  const jwks = JSON.parse((await get(`${S.issuer}/jwks`, { ca: S.ca })).text);
   const id = parseIdToken(body.id_token, jwks, S.issuer, nonce);
   return { access: body.access_token, sub: id.sub, kid: id.kid };
 }
 
 async function whoami(S, access) {
-  const r = await get(`${S.issuer}/api/v1/whoami`, { headers: { authorization: `Bearer ${access}` } });
+  const r = await get(`${S.issuer}/api/v1/whoami`, { headers: { authorization: `Bearer ${access}` }, ca: S.ca });
   if (r.status !== 200) throw new Error(`whoami returned ${r.status}`);
   const body = JSON.parse(r.text);
   if (body.issuer !== S.issuer) throw new Error('whoami issuer mismatch');
@@ -311,47 +340,65 @@ async function whoami(S, access) {
   return body.user.id;
 }
 
+// Readiness is checked on the app's loopback port, and in HTTPS mode also through the proxy.
 async function readiness(S, label) {
   const ready = await get(`http://127.0.0.1:${S.port}/readyz`);
   if (ready.status !== 200) throw new Error(`/readyz returned ${ready.status}`);
   const live = await get(`http://127.0.0.1:${S.port}/healthz`);
   if (live.status !== 200) throw new Error(`/healthz returned ${live.status}`);
-  mark(label, 'readyz=200 healthz=200');
+  if (S.ca) {
+    const viaProxy = await get(`${S.issuer}/readyz`, { ca: S.ca });
+    if (viaProxy.status !== 200) throw new Error(`/readyz through the https proxy returned ${viaProxy.status}`);
+  }
+  mark(label, `readyz=200 healthz=200 transport=${S.transport}`);
 }
 
 async function jwksText(S) {
-  const r = await get(`${S.issuer}/jwks`);
+  const r = await get(`${S.issuer}/jwks`, { ca: S.ca });
   if (r.status !== 200) throw new Error(`/jwks returned ${r.status}`);
   return r.text;
 }
 
-// Container facts that the smoke records: user, root filesystem, capabilities, published ports.
+// Container facts that the smoke checks. Docker reports the requested drop list, which must name
+// ALL. Podman may report an expanded list, so its effective and bounding sets are the evidence and
+// must both be empty. No-new-privileges and the published ports come from the portable inspect
+// fields HostConfig.SecurityOpt and NetworkSettings.Ports.
 async function securityFacts(S, service) {
   const id = await containerId(S, service);
   const info = JSON.parse(await engineOk(S, ['inspect', id, '--format', '{{json .}}'], 'inspect'));
-  // Engine-neutral: the requested config must add nothing, be unprivileged and drop all capabilities.
-  // Podman additionally reports the effective and bounding sets, which must both be empty.
-  const dropped = info.HostConfig.CapDrop || [];
-  const configDropsAll = dropped.includes('ALL') || ['CAP_CHOWN', 'CAP_SYS_CHROOT', 'CAP_SETUID'].every(c => dropped.includes(c));
-  const configOk = configDropsAll && (info.HostConfig.CapAdd || []).length === 0 && info.HostConfig.Privileged === false;
-  let effectiveNone = true;
+  const hc = info.HostConfig;
+  let capsNone = false;
   if (S.runtime === 'podman') {
     const top = lines(await engineOk(S, ['top', id, 'capeff', 'capbnd'], 'top'));
-    effectiveNone = /^none\s+none$/.test(top[1] || '');
+    capsNone = /^none\s+none$/.test(top[1] || '');
   }
-  const caps = configOk && effectiveNone ? 'none none' : 'not-none';
+  const dropped = hc.CapDrop || [];
+  const dropOk = S.runtime === 'podman' ? capsNone : dropped.includes('ALL');
+  const capsOk = dropOk && (hc.CapAdd || []).length === 0 && hc.Privileged === false;
+  const secOpts = hc.SecurityOpt || [];
+  const noNewPrivileges = secOpts.some(o => o === 'no-new-privileges' || o === 'no-new-privileges:true');
   const ports = info.NetworkSettings.Ports || {};
-  const hostIps = Object.values(ports).flat().filter(Boolean).map(p => p.HostIp);
+  const published = [];
+  for (const [key, bindings] of Object.entries(ports)) {
+    for (const b of bindings || []) published.push({ key, ip: b.HostIp, port: String(b.HostPort) });
+  }
   const socketReadOnly = (info.Mounts || []).some(m => m.Destination === '/var/run/postgresql' && m.RW === false);
   return {
     service,
     user: info.Config.User,
-    readonly: info.HostConfig.ReadonlyRootfs,
-    capsNone: /^none\s+none$/.test(caps),
-    networkMode: info.HostConfig.NetworkMode,
-    hostIps,
+    readonly: hc.ReadonlyRootfs === true,
+    capsOk,
+    noNewPrivileges,
+    networkMode: hc.NetworkMode,
+    published,
     socketReadOnly,
   };
+}
+
+// Exact match: the same single binding, nothing more.
+function sameBindings(actual, expected) {
+  if (actual.length !== expected.length) return false;
+  return expected.every(e => actual.some(a => a.key === e.key && a.ip === e.ip && a.port === e.port));
 }
 
 async function listVolumes(S, project, names) {
@@ -422,10 +469,100 @@ async function teardown(S, project) {
   mark(`cleanup ${project}`, 'no owned resources left');
 }
 
+// ---- HTTPS (CP4b) -----------------------------------------------------------------------------
+
+// Ephemeral CA and a leaf certificate with SAN localhost, generated per run in a private directory.
+// Keys are created with mode 0600. Nothing here is a system or user trust store.
+async function makeTls(tmp, env) {
+  const dir = path.join(tmp, 'tls');
+  await fsp.mkdir(dir, { mode: 0o700 });
+  const f = name => path.join(dir, name);
+  const ossl = async args => {
+    const r = await run('openssl', args, { env });
+    if (r.code !== 0) throw new Error(`openssl ${args[0]} failed (exit ${r.code})`);
+  };
+  const ec = ['-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1', '-nodes'];
+  await ossl(['req', '-x509', ...ec, '-keyout', f('ca.key'), '-out', f('ca.pem'), '-days', '2', '-subj', '/CN=hatid smoke test CA',
+    '-addext', 'basicConstraints=critical,CA:TRUE', '-addext', 'keyUsage=critical,keyCertSign,cRLSign']);
+  await fsp.writeFile(f('leaf.ext'), 'subjectAltName=DNS:localhost\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\n', { mode: 0o600 });
+  await ossl(['req', '-new', ...ec, '-keyout', f('leaf.key'), '-out', f('leaf.csr'), '-subj', '/CN=localhost']);
+  await ossl(['x509', '-req', '-in', f('leaf.csr'), '-CA', f('ca.pem'), '-CAkey', f('ca.key'), '-set_serial', `0x${rand()}`,
+    '-days', '2', '-extfile', f('leaf.ext'), '-out', f('leaf.pem')]);
+  for (const name of ['ca.key', 'leaf.key']) await fsp.chmod(f(name), 0o600);
+  return {
+    caPem: await fsp.readFile(f('ca.pem')),
+    caPath: f('ca.pem'),
+    leafCert: await fsp.readFile(f('leaf.pem')),
+    leafKey: await fsp.readFile(f('leaf.key')),
+  };
+}
+
+// Isolated browser HOME with an NSS database that trusts only this run's CA for TLS servers.
+// Chromium on Linux reads $HOME/.pki/nssdb, so the real user's trust store is never touched.
+async function isolatedBrowserHome(tmp, env, caPath) {
+  const home = path.join(tmp, 'home');
+  const nss = path.join(home, '.pki', 'nssdb');
+  await fsp.mkdir(nss, { recursive: true, mode: 0o700 });
+  const db = `sql:${nss}`;
+  const create = await run('certutil', ['-d', db, '-N', '--empty-password'], { env });
+  if (create.code !== 0) throw new Error(`certutil -N failed (exit ${create.code})`);
+  const add = await run('certutil', ['-d', db, '-A', '-t', 'C,,', '-n', 'hatid-smoke-ca', '-i', caPath], { env });
+  if (add.code !== 0) throw new Error(`certutil -A failed (exit ${add.code})`);
+  return {
+    ...env,
+    HOME: home,
+    XDG_CONFIG_HOME: path.join(home, '.config'),
+    XDG_DATA_HOME: path.join(home, '.local', 'share'),
+  };
+}
+
+function peerAddress(socket) {
+  const a = socket.remoteAddress || '';
+  return a.startsWith('::ffff:') ? a.slice(7) : a;
+}
+
+// TLS reverse proxy on a loopback port, in front of the app's loopback port. Incoming forwarding
+// headers are dropped and replaced from the socket peer. Nothing is logged.
+function startProxy({ cert, key, listenPort, upstreamPort }) {
+  const server = https.createServer({ cert, key }, (req, res) => {
+    const headers = {};
+    for (const [name, value] of Object.entries(req.headers)) {
+      if (name === 'host' || HOP_HEADERS.has(name) || FORWARD_HEADERS.has(name)) continue;
+      headers[name] = value;
+    }
+    headers.host = `localhost:${listenPort}`;
+    headers['x-forwarded-for'] = peerAddress(req.socket);
+    headers['x-forwarded-proto'] = 'https';
+    const up = http.request({ host: '127.0.0.1', port: upstreamPort, method: req.method, path: req.url, headers }, upRes => {
+      const outHeaders = {};
+      for (const [name, value] of Object.entries(upRes.headers)) {
+        if (!HOP_HEADERS.has(name)) outHeaders[name] = value;
+      }
+      res.writeHead(upRes.statusCode, outHeaders);
+      upRes.pipe(res);
+    });
+    up.on('error', () => {
+      if (!res.headersSent) res.writeHead(502);
+      res.end();
+    });
+    req.pipe(up);
+  });
+  server.listen(listenPort, '127.0.0.1');
+  return once(server, 'listening').then(() => ({
+    close: () => new Promise((resolve, reject) => {
+      server.close(err => (err ? reject(new Error('proxy did not close')) : resolve()));
+      server.closeAllConnections();
+    }),
+  }));
+}
+
+// ---- lifecycle --------------------------------------------------------------------------------
+
 async function runStore(store, ctx, browser) {
   const cfg = STORES[store];
   const S = {
     store,
+    transport: ctx.transport,
     runtime: ctx.runtime,
     engineName: ctx.engine,
     env: ctx.env,
@@ -436,10 +573,20 @@ async function runStore(store, ctx, browser) {
     port: await freePort(),
     logs: [],
     claimed: false,
+    ca: null,
+    proxy: null,
   };
-  // The issuer is the URL users type, so it carries the published port. The restored project
-  // publishes the same port, which keeps the issuer identical.
-  S.issuer = `http://localhost:${S.port}`;
+  // The app publishes its port on loopback. The issuer is the URL users type. Over HTTP that is the
+  // published port. Over HTTPS it is the proxy port, which must differ from the app port.
+  if (ctx.transport === 'https') {
+    do {
+      S.proxyPort = await freePort();
+    } while (S.proxyPort === S.port);
+    S.issuer = `https://localhost:${S.proxyPort}`;
+    S.ca = ctx.tls.caPem;
+  } else {
+    S.issuer = `http://localhost:${S.port}`;
+  }
   S.callback = `http://127.0.0.1:${ctx.callbackPort}/callback`;
   S.tmp = ctx.tmp;
   S.pgPasswordFile = path.join(ctx.tmp, `${store}-pgpw`);
@@ -448,11 +595,19 @@ async function runStore(store, ctx, browser) {
   }
   const archives = path.join(ctx.tmp, `${store}-archives`);
   await fsp.mkdir(archives, { mode: 0o700 });
+  // The restored project publishes the same app port, and the proxy keeps forwarding to it, so the
+  // issuer is identical across the restore.
   const second = { ...S, project: `hatid-smoke-${store}-${rand()}`, logs: [] };
   let page = null;
   let adminContext = null;
 
   try {
+    if (ctx.transport === 'https') {
+      S.proxy = await startProxy({ cert: ctx.tls.leafCert, key: ctx.tls.leafKey, listenPort: S.proxyPort, upstreamPort: S.port });
+      second.proxy = S.proxy;
+      mark(`${store} https proxy`, 'TLS on loopback, local CA, forwarding to the app port');
+    }
+
     // Stage 1: first start, admin passkey, sign-in.
     stage = `${store}:first-start`;
     await assertAbsent(S, S.project);
@@ -469,6 +624,11 @@ async function runStore(store, ctx, browser) {
     stage = `${store}:admin-setup`;
     await createAdmin(S, page, 'smoke-admin');
     mark(`${store} admin passkey created`);
+    if (ctx.transport === 'https') {
+      stage = `${store}:secure-session`;
+      await assertSecureSession(S, admin.context);
+      mark(`${store} https page and __Host session cookie (Secure, HttpOnly, Path=/) before fresh sign-in`);
+    }
 
     stage = `${store}:sign-in-1`;
     const first = await passkeySignIn(S, admin);
@@ -538,17 +698,22 @@ async function runStore(store, ctx, browser) {
     mark(`${store} fresh passkey sign-in after restore, same admin subject, /jwks byte-identical`);
 
     // Hardening: hatid checks apply to the app container only. PostgreSQL has its own checks.
+    // The app must publish exactly one binding: 127.0.0.1 on the port this run chose.
+    stage = `${store}:hardening`;
     const app = await securityFacts(second, 'hatid');
-    if (app.user !== '65532:65532' || !app.readonly || !app.capsNone) throw new Error('hatid hardening check failed');
-    if (!app.hostIps.length || !app.hostIps.every(ip => ip === '127.0.0.1')) throw new Error('hatid not published on loopback only');
+    if (app.user !== '65532:65532' || !app.readonly || !app.capsOk || !app.noNewPrivileges) {
+      throw new Error('hatid hardening check failed (user, read-only rootfs, capabilities or no-new-privileges)');
+    }
+    const expectedApp = [{ key: APP_PORT_KEY, ip: '127.0.0.1', port: String(second.port) }];
+    if (!sameBindings(app.published, expectedApp)) throw new Error('hatid is not published exactly once on 127.0.0.1');
     if (store === 'postgres') {
       const pg = await securityFacts(second, 'postgres');
       if (pg.networkMode !== 'none') throw new Error('postgres has a network');
-      if (pg.hostIps.length) throw new Error('postgres publishes a host port');
+      if (pg.published.length) throw new Error('postgres publishes a host port');
       if (!app.socketReadOnly) throw new Error('pgsocket is not mounted read-only on hatid');
       mark(`${store} postgres isolation`, 'network=none no-host-port socket=ro-on-hatid');
     }
-    mark(`${store} hatid hardening`, 'user=65532 read-only-rootfs caps=none loopback-only');
+    mark(`${store} hatid hardening`, 'user=65532 read-only-rootfs caps=dropped no-new-privileges loopback-only-exact');
     stage = `${store}:done`;
   } finally {
     if (adminContext) await adminContext.close().catch(() => {});
@@ -562,6 +727,10 @@ async function runStore(store, ctx, browser) {
         cleanupFailures.push(`${source.project}: ${redact(e.message)}`);
       }
     }
+    // The proxy is closed on every path. A close failure fails the run.
+    if (S.proxy) {
+      await S.proxy.close().catch(e => cleanupFailures.push(`proxy: ${redact(e.message)}`));
+    }
   }
 }
 
@@ -569,14 +738,20 @@ async function main() {
   const args = process.argv.slice(2);
   let engineName = 'podman-compose';
   let stores = ['sqlite', 'postgres'];
+  let transport = 'http';
   for (let i = 0; i < args.length; i++) {
     if (args[i] === '--engine') engineName = args[++i];
     else if (args[i] === '--store') stores = args[++i].split(',');
+    else if (args[i] === '--transport') transport = args[++i];
     else throw new Error(`unknown argument ${args[i]}`);
   }
   if (!RUNTIMES[engineName]) throw new Error('engine must be podman-compose or docker-compose');
   if (stores.some(s => !STORES[s])) throw new Error('store must be sqlite or postgres');
+  if (!TRANSPORTS.includes(transport)) throw new Error('transport must be http or https');
 
+  // Refuse to run with TLS verification disabled by the environment, rather than rely on the
+  // explicit option alone.
+  if (process.env.NODE_TLS_REJECT_UNAUTHORIZED === '0') throw new Error('NODE_TLS_REJECT_UNAUTHORIZED=0 is refused; TLS verification must stay on');
   const image = need('HATID_IMAGE');
   const chrome = need('HATID_SMOKE_CHROME');
   const runtime = RUNTIMES[engineName];
@@ -598,10 +773,9 @@ async function main() {
   const base = process.env.HATID_SMOKE_TMPDIR || os.tmpdir();
   const tmp = await fsp.mkdtemp(path.join(base, 'hatid-smoke-'));
   await fsp.chmod(tmp, 0o700);
-  const ctx = { runtime, engine: engineName, env, image, pgImage, tmp, callbackPort: 0 };
+  const ctx = { runtime, engine: engineName, env, image, pgImage, tmp, transport, callbackPort: 0, tls: null };
 
-  const { createServer } = http;
-  const callback = createServer((req, res) => {
+  const callback = http.createServer((req, res) => {
     res.writeHead(200, { 'content-type': 'text/plain' });
     res.end('OIDC callback received');
   });
@@ -612,10 +786,17 @@ async function main() {
   let browser = null;
   let failed = false;
   try {
-    browser = await chromium.launch({ headless: true, executablePath: chrome, env });
+    let browserEnv = env;
+    if (transport === 'https') {
+      stage = 'tls-setup';
+      ctx.tls = await makeTls(tmp, env);
+      browserEnv = await isolatedBrowserHome(tmp, env, path.join(tmp, 'tls', 'ca.pem'));
+      mark('local CA and leaf certificate generated', 'isolated browser trust store');
+    }
+    browser = await chromium.launch({ headless: true, executablePath: chrome, env: browserEnv });
     for (const store of stores) {
       await runStore(store, ctx, browser);
-      mark(`${store} lifecycle complete`);
+      mark(`${store} lifecycle complete`, `transport=${transport}`);
     }
   } catch (err) {
     failed = true;
@@ -631,7 +812,7 @@ async function main() {
     console.error(`FAIL stage=cleanup error=${redact(cleanupFailures.join('; '))}`);
   }
   if (failed) process.exitCode = 1;
-  else console.log(`PASS stores=${stores.join(',')} engine=${engineName} elapsed=${elapsed()}s`);
+  else console.log(`PASS stores=${stores.join(',')} transport=${transport} engine=${engineName} elapsed=${elapsed()}s`);
 }
 
 main().catch(err => {

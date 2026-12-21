@@ -5,6 +5,8 @@ An SSO system: a self-hosted OpenID Connect identity provider.
 
 Prerequisite: the `hatid` command-line client. Install it once from this repository with `cargo install --path crates/hatid-cli`.
 
+No hatid image is published yet. The quick start builds the image locally. For deployment, pinning, HTTPS in front of hatid, PostgreSQL over TLS, upgrades, backup and restore, read the [operator guide](deploy/compose/README.md). Its published-image examples are the planned form and do not resolve until the publish workflow has run.
+
 Run the server in a container (podman or docker), from the repository root:
 
 ```sh
@@ -622,7 +624,7 @@ The key count is bounded in part only:
 
 `GET /readyz` runs one trivial query on the live database, bounded to 2 seconds. It answers `200` with `ready`, or `503` with `not ready`, and never caches the answer. It writes nothing and charges no rate limit. A probe that fails once does not change any state, so retrying is safe.
 
-`hatid-server healthcheck` is the probe for container health checks. It reads the same configuration as the server, connects directly to the listening address (an unspecified address such as `0.0.0.0` probes loopback), and requests `/readyz` with no proxy and no redirect. It exits 0 only for an exact `200` within 5 seconds. On any other outcome it exits 1 and prints the single line `readiness probe failed`. It creates no files and opens no database.
+`hatid-server healthcheck` is the probe for container health checks. It reads the same configuration as the server, connects directly to the listening address (an unspecified address such as `0.0.0.0` probes loopback), and requests `/readyz` with no proxy and no redirect. It exits 0 only for an exact `200` within 5 seconds. On any other outcome it exits 1 and prints the single line `hatid-server: readiness probe failed` to stderr. It creates no files and opens no database.
 
 Logs go to stderr. The following settings choose what is logged. An environment variable overrides the TOML file.
 
