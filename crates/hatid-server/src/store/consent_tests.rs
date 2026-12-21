@@ -916,7 +916,7 @@ async fn wrong_session_or_user_is_not_found_and_the_request_survives(backend: Ba
         let approved = decide_approve(&store, &tenant, request_id, cookie, "code-wrong").await;
         assert!(
             matches!(approved, Err(StoreError::NotFound)),
-            "{cookie}: unexpected result"
+            "a wrong session is not found"
         );
         let denied = store
             .decide_consent(
@@ -928,7 +928,7 @@ async fn wrong_session_or_user_is_not_found_and_the_request_survives(backend: Ba
             .await;
         assert!(
             matches!(denied, Err(StoreError::NotFound)),
-            "{cookie}: unexpected result"
+            "a wrong session cannot deny"
         );
     }
     assert!(
