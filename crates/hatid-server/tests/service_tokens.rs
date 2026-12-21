@@ -1970,17 +1970,7 @@ async fn target_deletion_lifecycle(m: &mut Matrix, old_token: &IssuedToken) {
         audit_count(&m.server, SERVICE_ISSUED).await == before,
         "deleted target issuance writes no service audit event"
     );
-    let invalid_scope = issue_basic(&m.server, &m.caller, "invalid scope!").await;
-    assert_oauth_refusal(
-        &invalid_scope,
-        StatusCode::BAD_REQUEST,
-        "unauthorized_client",
-        "deleted target takes precedence over invalid scope",
-    );
-    assert!(
-        audit_count(&m.server, SERVICE_ISSUED).await == before,
-        "refusal writes no service audit event"
-    );
+    assert_deleted_target_precedence(m, before).await;
 
     let exp = old_token.claims["exp"]
         .as_i64()
@@ -1996,6 +1986,20 @@ async fn target_deletion_lifecycle(m: &mut Matrix, old_token: &IssuedToken) {
         )
         .is_ok(),
         "offline verifier accepts a token after its target is deleted"
+    );
+}
+
+async fn assert_deleted_target_precedence(m: &Matrix, before: usize) {
+    let invalid_scope = issue_basic(&m.server, &m.caller, "invalid scope!").await;
+    assert_oauth_refusal(
+        &invalid_scope,
+        StatusCode::BAD_REQUEST,
+        "unauthorized_client",
+        "deleted target takes precedence over invalid scope",
+    );
+    assert!(
+        audit_count(&m.server, SERVICE_ISSUED).await == before,
+        "refusal writes no service audit event"
     );
 }
 
