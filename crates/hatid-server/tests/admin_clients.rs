@@ -1578,6 +1578,14 @@ async fn service_target_conflicts(backend: Backend) {
     );
     assert_eq!(
         create(&server, &auth, body(CLI_CLIENT_ID)).await.status,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let resource = create(&server, &auth, json!({"name":"Resource", "client_type":"confidential", "redirect_uris":[], "grant_types":[], "scopes":[]})).await;
+    let resource_id = id_of_created(&resource);
+    let caller = create(&server, &auth, body(&resource_id)).await;
+    let caller_id = id_of_created(&caller);
+    assert_eq!(
+        create(&server, &auth, body(&caller_id)).await.status,
         StatusCode::CONFLICT
     );
 }

@@ -25,6 +25,7 @@ pub async fn configuration(State(state): State<AppState>) -> Json<Discovery> {
             "authorization_code".to_owned(),
             "refresh_token".to_owned(),
             DEVICE_CODE_GRANT.to_owned(),
+            "client_credentials".to_owned(),
         ],
         code_challenge_methods_supported: vec!["S256".to_owned()],
         id_token_signing_alg_values_supported: vec!["ES256".to_owned()],

@@ -1630,6 +1630,20 @@ async fn forged_revocation_attempts(m: &Matrix, token_a: &IssuedToken) {
     .await;
     assert_uniform_revoke_success(&wrong_audience_reply, "wrong target audience");
 
+    for field in ["jti", "scope"] {
+        let mut empty = token_a.claims.clone();
+        empty[field] = json!("");
+        let signed = sign_claims(&m.server, &empty);
+        let response = post_form(
+            &m.server,
+            "/revoke",
+            Some(&owner_basic),
+            &[("token", signed.as_str())],
+        )
+        .await;
+        assert_uniform_revoke_success(&response, "empty machine claim");
+    }
+
     let mut wrong_issuer = token_a.claims.clone();
     wrong_issuer["iss"] = json!(
         m.fixture["claims"]["wrong_issuer"]["iss"]
@@ -1682,6 +1696,21 @@ async fn revocation_negative_controls(m: &Matrix, token_a: &IssuedToken, token_a
     let before = audit_count(&m.server, ACCESS_REVOKED).await;
     unrelated_revocation_attempts(m, token_a, token_a2).await;
     forged_revocation_attempts(m, token_a).await;
+    let jti = token_a.claims["jti"].as_str().expect("machine token JTI");
+    assert!(
+        !m.server
+            .app_state
+            .store
+            .service_token_revoked(
+                &m.server.app_state.tenant.id,
+                &m.caller.id,
+                jti,
+                time::OffsetDateTime::now_utc()
+            )
+            .await
+            .expect("read revocation state"),
+        "unrelated callers cannot revoke token"
+    );
     assert!(
         audit_count(&m.server, ACCESS_REVOKED).await == before,
         "negative revocation controls write no access revocation event"
@@ -1703,6 +1732,19 @@ async fn revocation_negative_controls(m: &Matrix, token_a: &IssuedToken, token_a
 
 async fn owner_revocation_controls(m: &Matrix, token_a: &IssuedToken, token_form: &IssuedToken) {
     let owner_basic = basic(&m.caller.id, &m.caller.secret);
+    let jti = token_a.claims["jti"].as_str().expect("machine token JTI");
+    let is_revoked = || {
+        m.server.app_state.store.service_token_revoked(
+            &m.server.app_state.tenant.id,
+            &m.caller.id,
+            jti,
+            time::OffsetDateTime::now_utc(),
+        )
+    };
+    assert!(
+        !is_revoked().await.expect("read revocation state"),
+        "token initially active"
+    );
     let before_basic = audit_snapshot(&m.server, ACCESS_REVOKED).await;
     let basic_revoke = post_form(
         &m.server,
@@ -1712,6 +1754,10 @@ async fn owner_revocation_controls(m: &Matrix, token_a: &IssuedToken, token_form
     )
     .await;
     assert_uniform_revoke_success(&basic_revoke, "Basic owner revocation");
+    assert!(
+        is_revoked().await.expect("read revocation state"),
+        "owner revocation records tombstone"
+    );
     let basic_events = new_audit_rows(&m.server, ACCESS_REVOKED, &before_basic).await;
     assert!(
         basic_events.len() == 1,
@@ -1923,6 +1969,17 @@ async fn target_deletion_lifecycle(m: &mut Matrix, old_token: &IssuedToken) {
     assert!(
         audit_count(&m.server, SERVICE_ISSUED).await == before,
         "deleted target issuance writes no service audit event"
+    );
+    let invalid_scope = issue_basic(&m.server, &m.caller, "invalid scope!").await;
+    assert_oauth_refusal(
+        &invalid_scope,
+        StatusCode::BAD_REQUEST,
+        "unauthorized_client",
+        "deleted target takes precedence over invalid scope",
+    );
+    assert!(
+        audit_count(&m.server, SERVICE_ISSUED).await == before,
+        "refusal writes no service audit event"
     );
 
     let exp = old_token.claims["exp"]

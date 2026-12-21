@@ -231,9 +231,10 @@ async fn discovery_matches_issuer(backend: Backend) {
         [
             "authorization_code",
             "refresh_token",
-            "urn:ietf:params:oauth:grant-type:device_code"
+            "urn:ietf:params:oauth:grant-type:device_code",
+            "client_credentials"
         ],
-        "exactly the three grants, in order, with the device grant once"
+        "exactly the four grants, in order, with the device grant once"
     );
     assert_eq!(
         doc.device_authorization_endpoint.as_deref(),
@@ -298,7 +299,7 @@ async fn discovery_adds_only_the_device_metadata(backend: Backend) {
         .filter(|grant| *grant == "urn:ietf:params:oauth:grant-type:device_code")
         .count();
     assert_eq!(device_grants, 1, "the device grant is listed once");
-    assert_eq!(grants.len(), 3, "three grants and no other");
+    assert_eq!(grants.len(), 4, "four grants and no other");
 
     raw.as_object_mut()
         .expect("an object")
