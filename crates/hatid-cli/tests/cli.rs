@@ -491,24 +491,22 @@ fn expired(tokens: &TokenSet) -> TokenSet {
     }
 }
 
-/// Checks that no output stream contains a token from `tokens`. A failure names the stream and
-/// the kind of token only: the output and the token itself stay out of the test log.
+/// Checks that neither output stream contains a token from `tokens`. A failure uses one fixed
+/// message: it names neither the stream nor the kind of token, and the output and the token
+/// itself stay out of the test log.
 fn assert_no_secrets(output: &Output, tokens: &TokenSet) {
-    let streams = [("stdout", &output.stdout), ("stderr", &output.stderr)];
     let secrets = [
-        ("access token", Some(tokens.access_token.as_str())),
-        ("refresh token", tokens.refresh_token.as_deref()),
-        ("ID token", tokens.id_token.as_deref()),
+        Some(tokens.access_token.as_str()),
+        tokens.refresh_token.as_deref(),
+        tokens.id_token.as_deref(),
     ];
-    for (stream, bytes) in streams {
+    for bytes in [&output.stdout, &output.stderr] {
         let text = String::from_utf8_lossy(bytes);
-        for (kind, secret) in secrets {
-            if let Some(secret) = secret {
-                assert!(
-                    !text.contains(secret),
-                    "the {stream} of hatid contains the {kind}; output withheld"
-                );
-            }
+        for secret in secrets.into_iter().flatten() {
+            assert!(
+                !text.contains(secret),
+                "CLI output contains a token; output withheld"
+            );
         }
     }
 }

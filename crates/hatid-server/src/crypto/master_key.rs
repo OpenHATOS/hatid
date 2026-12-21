@@ -146,8 +146,9 @@ impl MasterKey {
         // The key goes to a private temporary file first, is synced, and is then published with
         // a hard link. The link fails if the final path already exists, so a reader never sees a
         // partial key, and a racing creator loads the key that won.
-        let mut key = [0u8; KEY_LEN];
-        rand::fill(&mut key[..]);
+        // Drawn from the same thread-local CSPRNG as `rand::fill`, as `KEY_LEN` random bytes. No
+        // zero-filled intermediate exists to be mistaken for key material.
+        let key: [u8; KEY_LEN] = rand::random();
         let mut suffix = [0u8; 9];
         rand::fill(&mut suffix[..]);
         let temp =

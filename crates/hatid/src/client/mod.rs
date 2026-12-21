@@ -72,7 +72,9 @@ fn http_client() -> Result<HttpClients, reqwest::Error> {
             .timeout(HTTP_TIMEOUT)
     };
     Ok(HttpClients {
-        proxied: builder().build()?,
+        // Remote credentials only ever leave through this client, so it refuses plain http itself.
+        // Loopback http goes to `direct`, which keeps the approved RFC 8252 exception.
+        proxied: builder().https_only(true).build()?,
         direct: builder().no_proxy().build()?,
     })
 }
@@ -313,11 +315,21 @@ mod tests {
     #[test]
     fn token_set_debug_redacts_tokens() {
         let debug = format!("{:?}", token_set(OffsetDateTime::now_utc()));
+        // Fixed messages only: a failure must not print a token or the Debug text that holds them.
         for secret in ["at-secret-value", "rt-secret-value", "id-secret-value"] {
-            assert!(!debug.contains(secret), "{secret} leaked: {debug}");
+            assert!(
+                !debug.contains(secret),
+                "a token set's Debug output contains a token; output withheld"
+            );
         }
-        assert!(debug.contains("[redacted]"), "{debug}");
-        assert!(debug.contains("hatid:admin"), "{debug}");
+        assert!(
+            debug.contains("[redacted]"),
+            "a token set's Debug output does not mark the tokens as redacted"
+        );
+        assert!(
+            debug.contains("hatid:admin"),
+            "a token set's Debug output omits the scope"
+        );
     }
 
     #[test]
@@ -443,6 +455,23 @@ mod tests {
                 "{refused}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn the_proxied_client_never_sends_plain_http_to_a_remote_host() {
+        // The forward-proxy client is the one that carries credentials to remote hosts. It refuses
+        // plain http itself, so a future caller that bypasses the request guard fails closed. No
+        // connection is attempted: the scheme is refused while the request is built.
+        let clients = http_client().expect("the HTTP clients");
+        let remote = url("http://id.example.test/");
+        assert!(!is_loopback(&remote));
+        let error = clients
+            .for_url(&remote)
+            .get(remote)
+            .send()
+            .await
+            .expect_err("plain http to a remote host must not be sent");
+        assert!(error.is_builder(), "{error:?}");
     }
 
     #[test]
