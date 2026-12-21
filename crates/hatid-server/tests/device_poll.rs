@@ -17,7 +17,7 @@ use hatid::UserId;
 use hatid_server::config::RateLimits;
 use hatid_server::store::{
     AdminAuthority, AuditEvent, ClientRow, DeviceDecision, DeviceDecisionOutcome, NewUser,
-    SecretHash, SessionActor, SessionRow, Store, device_code_hash,
+    SecretHash, SessionActor, SessionRow, device_code_hash,
 };
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 use reqwest::StatusCode;
@@ -544,14 +544,14 @@ async fn public_client_polls_an_approval_once_and_gets_verified_tokens(backend: 
     assert_id_claims(&id, &user, PUBLIC, &sid);
     assert_state(&server, &device, "consumed", "the approved poll").await;
 
-    let replay = poll(&server, PUBLIC, &device).await;
+    let again = poll(&server, PUBLIC, &device).await;
     assert_refusal(
-        &replay,
+        &again,
         StatusCode::BAD_REQUEST,
         "invalid_grant",
         "a second poll",
     );
-    assert!(!replay.is_tokens(), "a second poll issues nothing");
+    assert!(!again.is_tokens(), "a second poll issues nothing");
 }
 
 /// `offline_access` gives a refresh token that refreshes. A second grant for the same user has its own family: its
@@ -617,6 +617,10 @@ async fn pending_then_slow_down_then_expiry(backend: Backend) {
         "slow_down",
         "a poll before the interval",
     );
+    assert!(
+        row_of(&server, &device).await.interval_secs == 15,
+        "slow_down persists the interval raised by 5 seconds"
+    );
     make_due(&server, &device).await;
 
     let pending = poll(&server, PUBLIC, &device).await;
@@ -627,6 +631,10 @@ async fn pending_then_slow_down_then_expiry(backend: Backend) {
         "a due poll before approval",
     );
     assert_state(&server, &device, "pending", "the pending poll").await;
+    assert!(
+        row_of(&server, &device).await.interval_secs == 15,
+        "a pending answer leaves the persisted interval unchanged"
+    );
 
     expire(&server, &device).await;
     let expired = poll(&server, PUBLIC, &device).await;
@@ -1022,6 +1030,120 @@ async fn malformed_and_oversize_polls_are_refused(backend: Backend) {
     );
 }
 
+/// Malformed requests are refused with safe OAuth errors and spend nothing: a duplicated parameter, a wrong content
+/// type, a bad secret that comes before any grant check, and a device code longer than the endpoint reads. The
+/// approved grant then still issues.
+async fn malformed_polls_are_refused_and_spend_nothing(backend: Backend) {
+    let Some(server) = start(backend).await else {
+        return;
+    };
+    let user = live_user(&server, "wren").await;
+    let (device, _session) = approved(&server, PUBLIC, "openid", &user).await;
+
+    let duplicated = form(
+        &server,
+        "token",
+        None,
+        &[
+            ("grant_type", DEVICE_GRANT),
+            ("device_code", device.as_str()),
+            ("device_code", device.as_str()),
+            ("client_id", PUBLIC),
+        ],
+    )
+    .await;
+    assert_refusal(
+        &duplicated,
+        StatusCode::BAD_REQUEST,
+        "invalid_request",
+        "a duplicated parameter",
+    );
+
+    let text_plain = plain_client()
+        .post(server.base.join("token").expect("token path"))
+        .header(CONTENT_TYPE, "text/plain")
+        .body(encode(&[
+            ("grant_type", DEVICE_GRANT),
+            ("device_code", device.as_str()),
+            ("client_id", PUBLIC),
+        ]))
+        .send()
+        .await
+        .expect("send the request");
+    assert_refusal(
+        &reply(text_plain).await,
+        StatusCode::BAD_REQUEST,
+        "invalid_request",
+        "a form body sent as text/plain",
+    );
+
+    let bad_secret_no_code = form(
+        &server,
+        "token",
+        None,
+        &[
+            ("grant_type", DEVICE_GRANT),
+            ("client_id", CONFIDENTIAL),
+            ("client_secret", "wrong-secret"),
+        ],
+    )
+    .await;
+    assert_refusal(
+        &bad_secret_no_code,
+        StatusCode::UNAUTHORIZED,
+        "invalid_client",
+        "a bad secret with no device code is refused before the grant",
+    );
+
+    // A device code no endpoint reads: longer than the default form limit. The shared body limit and its mapping
+    // are unchanged, so the answer is the existing `invalid_request`, with no echo.
+    let excessive = "a".repeat(3 * 1024 * 1024);
+    let too_long = poll(&server, PUBLIC, &excessive).await;
+    assert_refusal(
+        &too_long,
+        StatusCode::BAD_REQUEST,
+        "invalid_request",
+        "a device code longer than the body limit",
+    );
+    assert!(
+        !too_long.body.to_string().contains(&"a".repeat(40)),
+        "the refusal does not echo the code"
+    );
+
+    assert_state(&server, &device, "approved", "the malformed polls").await;
+    let issued = poll(&server, PUBLIC, &device).await;
+    assert!(
+        issued.is_tokens(),
+        "the approved grant still issues after the refusals"
+    );
+}
+
+/// A throttled poll is refused before any grant is read, and spends nothing: the approved grant stays approved and
+/// issues once the client's window has passed. The clock is moved by the test, so nothing waits.
+async fn throttled_polls_spend_nothing_and_the_grant_still_issues(backend: Backend) {
+    let clock = ManualClock::starting_at(OffsetDateTime::now_utc());
+    // A budget of one: the initiation uses it, so the first poll is throttled.
+    let Some(server) = start_limited(backend, 1, &clock).await else {
+        return;
+    };
+    let user = live_user(&server, "xan").await;
+    let (device, _session) = approved(&server, PUBLIC, "openid", &user).await;
+
+    let throttled = poll(&server, PUBLIC, &device).await;
+    assert!(
+        throttled.status == StatusCode::TOO_MANY_REQUESTS,
+        "the poll over the client budget is throttled"
+    );
+    assert_state(&server, &device, "approved", "the throttled poll").await;
+
+    clock.advance(Duration::minutes(16));
+    let issued = poll(&server, PUBLIC, &device).await;
+    assert!(
+        issued.is_tokens(),
+        "the approved grant issues after the window passes"
+    );
+}
+
 macro_rules! on_both_backends {
     ($($case:ident),+ $(,)?) => {
         mod sqlite {
@@ -1059,4 +1181,6 @@ on_both_backends!(
     revoking_the_approving_session_ends_its_refresh_token,
     each_request_is_charged_once_against_the_client_budget,
     malformed_and_oversize_polls_are_refused,
+    malformed_polls_are_refused_and_spend_nothing,
+    throttled_polls_spend_nothing_and_the_grant_still_issues,
 );

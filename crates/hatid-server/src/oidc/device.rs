@@ -22,14 +22,22 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::Serialize;
 
-use super::token::{Failure, authenticate_client, basic_credentials};
+use hatid::oidc::TokenResponse;
+use uuid::Uuid;
+
+use super::token::{Failure, Issued, authenticate_client, basic_credentials, build_tokens};
 use super::{SCOPES_SUPPORTED, no_store};
 use crate::AppState;
 use crate::session::random_value;
 use crate::store::{
     CLIENT_CHANGED, ClientCheck, ClientRow, DEVICE_CODE_GRANT, DEVICE_CODE_TTL,
-    DEVICE_INTERVAL_SECS, NewDeviceGrant, StoreError, USER_CODE_COLLISION, device_code_hash,
+    DEVICE_INTERVAL_SECS, DEVICE_PROOF_MISMATCH, DEVICE_SUCCESSOR_MISMATCH, DeviceIssue,
+    DevicePoll, NewDeviceGrant, StoreError, USER_CODE_COLLISION, UserRow, device_code_hash,
 };
+
+/// The attempts one device-token request may make: each is one peek and at most one poll (policy, reviewer §19).
+/// A request spends one rate unit however many attempts it makes.
+const POLL_ATTEMPTS: usize = 2;
 
 /// The largest body the endpoint reads. An initiation form carries the client's credentials and one scope, so this
 /// is far above any real request and far below what a body could cost to hold.
@@ -246,6 +254,135 @@ fn invalid_scope() -> Failure {
         "invalid_scope",
         "the requested scope is not one this client may request",
     )
+}
+
+/// Polls a device grant at `/token` for the authenticated `client` (RFC 8628 sections 3.4 and 3.5).
+///
+/// Each attempt reads the approval with a peek, builds the tokens from that proof only, and spends the grant with a
+/// poll that takes the same proof. The tokens are sent only when the poll commits as `Issued`; any other outcome
+/// discards them. A poll with no proof can never issue. Client authentication and the device-grant check came first.
+pub(super) async fn poll(
+    state: &AppState,
+    client: &ClientRow,
+    device_code: Option<&str>,
+) -> Result<TokenResponse, Failure> {
+    let code = device_code
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| Failure::invalid_request("device_code is required"))?;
+    let hash = device_code_hash(code);
+    let check = ClientCheck {
+        client_id: &client.id,
+        grant: DEVICE_CODE_GRANT,
+        secret_hash: client.secret_hash.as_deref(),
+    };
+    let tenant = &state.tenant.id;
+    for attempt in 1..=POLL_ATTEMPTS {
+        let last = attempt == POLL_ATTEMPTS;
+        let outcome = match state
+            .store
+            .peek_approved_device_grant(tenant, &hash, check)
+            .await
+            .map_err(Failure::server)?
+        {
+            Some(proof) => match fresh_user(state, &proof).await? {
+                Some(user) => {
+                    let Issued {
+                        response,
+                        successor,
+                    } = build_tokens(
+                        state,
+                        client,
+                        &user,
+                        &proof.scope,
+                        None,
+                        proof.auth_time,
+                        &Uuid::new_v4().to_string(),
+                        Some(proof.session_public_id),
+                    )
+                    .await?;
+                    match state
+                        .store
+                        .poll_device_grant(tenant, &hash, check, Some(proof), successor)
+                        .await
+                    {
+                        Ok(DevicePoll::Issued(_)) => return Ok(response),
+                        other => other,
+                    }
+                }
+                // The approver is no longer valid for this proof. A poll with no proof cannot issue.
+                None => {
+                    state
+                        .store
+                        .poll_device_grant(tenant, &hash, check, None, None)
+                        .await
+                }
+            },
+            None => {
+                state
+                    .store
+                    .poll_device_grant(tenant, &hash, check, None, None)
+                    .await
+            }
+        };
+        match outcome {
+            Ok(DevicePoll::Retry) if !last => {}
+            Ok(DevicePoll::Retry) => return Err(refusal(&DevicePoll::Retry)),
+            // The proof was stale or not built from this approval. Retry once, and fail closed after that.
+            Err(StoreError::Conflict(reason)) if is_proof_conflict(&reason) => {
+                if last {
+                    return Err(Failure::server(reason));
+                }
+            }
+            Ok(other) => return Err(refusal(&other)),
+            Err(err) => return Err(Failure::server(err)),
+        }
+    }
+    Err(Failure::server("the device poll ended without an answer"))
+}
+
+/// Whether a conflict is one of the two proof and successor contract conflicts.
+fn is_proof_conflict(reason: &str) -> bool {
+    reason == DEVICE_PROOF_MISMATCH || reason == DEVICE_SUCCESSOR_MISMATCH
+}
+
+/// The approving user, read before any token is built. A user who is missing, disabled, or at another generation
+/// than the proof is not a usable proof, so the attempt polls with none.
+async fn fresh_user(state: &AppState, proof: &DeviceIssue) -> Result<Option<UserRow>, Failure> {
+    let user = state
+        .store
+        .get_user(&state.tenant.id, &proof.user_id)
+        .await
+        .map_err(Failure::server)?;
+    Ok(user.filter(|user| user.enabled && user.access_generation == proof.generation))
+}
+
+/// The RFC answer for a poll outcome that ends the request. `authorization_pending` carries no interval, as RFC 8628
+/// defines it; the interval a client waits is the one it was given, raised by each `slow_down`.
+fn refusal(outcome: &DevicePoll) -> Failure {
+    match outcome {
+        DevicePoll::Pending { .. } | DevicePoll::Retry => Failure::bad_request(
+            "authorization_pending",
+            "the user has not yet approved this request",
+        ),
+        DevicePoll::SlowDown { interval_secs } => Failure::bad_request(
+            "slow_down",
+            &format!("poll no more often than every {interval_secs} seconds"),
+        ),
+        DevicePoll::AccessDenied => Failure::bad_request(
+            "access_denied",
+            "the user denied the request, or the approval is no longer valid",
+        ),
+        DevicePoll::ExpiredToken => {
+            Failure::bad_request("expired_token", "the device code has expired")
+        }
+        DevicePoll::InvalidScope => Failure::bad_request(
+            "invalid_scope",
+            "the approved scope is no longer available to this client",
+        ),
+        // A client whose registration changed under the lock is refused as a bad grant, as `/token` refuses it.
+        DevicePoll::InvalidGrant | DevicePoll::ClientRefused => Failure::invalid_grant(),
+        DevicePoll::Issued(_) => Failure::server("a device poll issued outside its own attempt"),
+    }
 }
 
 /// Reads the form. The content type and the size are checked before the body is parsed, and a repeated parameter is

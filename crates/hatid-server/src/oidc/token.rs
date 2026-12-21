@@ -28,6 +28,7 @@ use subtle::ConstantTimeEq as _;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use super::device;
 use super::{
     ACCESS_TOKEN_TTL, AccessClaims, ID_TOKEN_TTL, REFRESH_TOKEN_TTL, has_scope, is_pkce_verifier,
     no_store, s256, s256_digest, user_claims,
@@ -40,8 +41,8 @@ use crate::rate_limit::{
 };
 use crate::session::random_value;
 use crate::store::{
-    AuditEvent, ClientCheck, ClientRow, CodeBinding, RefreshTokenRow, SecretHash, UserRow,
-    grant_ref, now,
+    AuditEvent, ClientCheck, ClientRow, CodeBinding, DEVICE_CODE_GRANT, RefreshTokenRow,
+    SecretHash, UserRow, grant_ref, now,
 };
 
 /// The form fields the token endpoint reads. Unknown fields are ignored. The struct has no `Debug`,
@@ -49,6 +50,7 @@ use crate::store::{
 #[derive(Deserialize)]
 pub struct TokenForm {
     grant_type: Option<String>,
+    device_code: Option<String>,
     code: Option<String>,
     redirect_uri: Option<String>,
     code_verifier: Option<String>,
@@ -173,7 +175,7 @@ impl Failure {
 
     /// The one error for every way a code or refresh token can be unusable, so the response does not
     /// say which check failed.
-    fn invalid_grant() -> Self {
+    pub(super) fn invalid_grant() -> Self {
         Self::bad_request(
             "invalid_grant",
             "the grant is invalid, expired, already used, or does not match this client",
@@ -245,7 +247,7 @@ async fn exchange(
         .grant_type
         .as_deref()
         .ok_or_else(|| Failure::invalid_request("grant_type is required"))?;
-    if grant != "authorization_code" && grant != "refresh_token" {
+    if grant != "authorization_code" && grant != "refresh_token" && grant != DEVICE_CODE_GRANT {
         return Err(Failure::bad_request(
             "unsupported_grant_type",
             "the grant type is not supported",
@@ -260,7 +262,9 @@ async fn exchange(
         ));
     }
 
-    if grant == "authorization_code" {
+    if grant == DEVICE_CODE_GRANT {
+        device::poll(state, &client, form.device_code.as_deref()).await
+    } else if grant == "authorization_code" {
         authorization_code(state, &client, form).await
     } else {
         refresh_token(state, &client, form).await
@@ -600,16 +604,16 @@ fn issued_event(user: &UserRow, client: &ClientRow) -> AuditEvent {
 ///
 /// The access token always comes with the scope. The ID token comes only with `openid`, and always
 /// carries `preferred_username`. The refresh token comes only with `offline_access`.
-struct Issued {
-    response: TokenResponse,
-    successor: Option<RefreshTokenRow>,
+pub(super) struct Issued {
+    pub(super) response: TokenResponse,
+    pub(super) successor: Option<RefreshTokenRow>,
 }
 
 #[expect(
     clippy::too_many_arguments,
     reason = "the grant's own fields plus the session link, passed separately so the link can never be built from the request"
 )]
-async fn build_tokens(
+pub(super) async fn build_tokens(
     state: &AppState,
     client: &ClientRow,
     user: &UserRow,
