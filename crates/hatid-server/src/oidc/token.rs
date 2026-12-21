@@ -57,6 +57,9 @@ pub struct TokenForm {
     refresh_token: Option<String>,
     client_id: Option<String>,
     client_secret: Option<String>,
+    scope: Option<String>,
+    resource: Option<String>,
+    audience: Option<String>,
 }
 
 /// Handles `POST /token`.
@@ -247,10 +250,19 @@ async fn exchange(
         .grant_type
         .as_deref()
         .ok_or_else(|| Failure::invalid_request("grant_type is required"))?;
-    if grant != "authorization_code" && grant != "refresh_token" && grant != DEVICE_CODE_GRANT {
+    if grant != "authorization_code"
+        && grant != "refresh_token"
+        && grant != DEVICE_CODE_GRANT
+        && grant != "client_credentials"
+    {
         return Err(Failure::bad_request(
             "unsupported_grant_type",
             "the grant type is not supported",
+        ));
+    }
+    if grant == "client_credentials" && client.client_type != "confidential" {
+        return Err(Failure::invalid_client(
+            basic_credentials(headers).is_ok_and(|b| b.is_some()),
         ));
     }
     let allowed: Vec<String> =
@@ -262,7 +274,18 @@ async fn exchange(
         ));
     }
 
-    if grant == DEVICE_CODE_GRANT {
+    if grant == "client_credentials" {
+        if form.resource.is_some() || form.audience.is_some() {
+            return Err(Failure::invalid_request("retargeting is not supported"));
+        }
+        super::service::issue(
+            state,
+            &client,
+            form.scope.as_deref().unwrap_or(""),
+            basic_credentials(headers).is_ok_and(|b| b.is_some()),
+        )
+        .await
+    } else if grant == DEVICE_CODE_GRANT {
         device::poll(state, &client, form.device_code.as_deref()).await
     } else if grant == "authorization_code" {
         authorization_code(state, &client, form).await
