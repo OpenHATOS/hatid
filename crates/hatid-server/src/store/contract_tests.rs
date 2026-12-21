@@ -35,7 +35,7 @@ fn future() -> OffsetDateTime {
 
 const ISSUER: &str = "https://issuer.example";
 
-async fn new_tenant(store: &DynStore, slug: &str) -> TenantRow {
+pub(super) async fn new_tenant(store: &DynStore, slug: &str) -> TenantRow {
     store
         .create_tenant(slug, ISSUER)
         .await
@@ -51,7 +51,7 @@ fn new_user(username: &str) -> NewUser {
     }
 }
 
-async fn new_user_in(store: &DynStore, tenant: &TenantId, username: &str) -> UserRow {
+pub(super) async fn new_user_in(store: &DynStore, tenant: &TenantId, username: &str) -> UserRow {
     store
         .create_user(tenant, new_user(username))
         .await
@@ -223,7 +223,7 @@ async fn create_user_audited_writes_user_and_event(store: DynStore) {
     );
 
     let events = user_create_events(&store, &tenant.id).await;
-    assert_eq!(events.len(), 1, "one user.create event: {events:?}");
+    assert_eq!(events.len(), 1, "one user.create event");
     assert_eq!(
         events[0].actor,
         Some(admin.id.clone()),
@@ -326,11 +326,7 @@ async fn create_user_audited_duplicate_writes_no_event(store: DynStore) {
     );
 
     let events = user_create_events(&store, &tenant.id).await;
-    assert_eq!(
-        events.len(),
-        1,
-        "only the first create is audited: {events:?}"
-    );
+    assert_eq!(events.len(), 1, "only the first create is audited");
     assert_eq!(events[0].detail["user_id"], json!(first.to_string()));
     assert!(
         store
@@ -894,7 +890,7 @@ async fn sqlite_store() -> Option<DynStore> {
 }
 
 /// Creates a fresh PostgreSQL schema for one test and returns its name.
-async fn create_postgres_schema(url: &str) -> String {
+pub(super) async fn create_postgres_schema(url: &str) -> String {
     let schema = format!("t_{}", Uuid::new_v4().simple());
     let mut admin = PgConnection::connect(url)
         .await

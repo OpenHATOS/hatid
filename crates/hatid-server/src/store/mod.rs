@@ -12,6 +12,8 @@ mod sqlite;
 mod sqlite_file;
 
 #[cfg(test)]
+mod audit_page_tests;
+#[cfg(test)]
 mod audit_tests;
 #[cfg(test)]
 mod contract_tests;
@@ -781,8 +783,18 @@ pub trait Store: Send + Sync {
     ) -> Result<Option<UserRow>, StoreError>;
     /// Lists the tenant's users, ordered by username.
     async fn list_users(&self, tenant: &TenantId) -> Result<Vec<UserRow>, StoreError>;
-    /// Lists the tenant's audit events, oldest first.
+    /// Lists every audit event of the tenant, oldest first. Unbounded: production reads use
+    /// [`Store::list_audit_page`]. This stays for tests and fixtures.
     async fn list_audit(&self, tenant: &TenantId) -> Result<Vec<AuditRow>, StoreError>;
+    /// Reads one bounded page of the tenant's audit events, ordered by `(at, id)`, after the query's
+    /// cursor when it has one. The page holds at most the query's limit, and carries a next cursor only
+    /// when another matching event exists. There is no snapshot across pages: an event committed with an
+    /// `(at, id)` position at or before the cursor is not returned by later pages of that traversal.
+    async fn list_audit_page(
+        &self,
+        tenant: &TenantId,
+        query: &AuditQuery,
+    ) -> Result<AuditPage, StoreError>;
     /// Counts the tenant's users.
     async fn count_users(&self, tenant: &TenantId) -> Result<u64, StoreError>;
 
@@ -1888,6 +1900,229 @@ pub struct AuditEvent {
     pub action: String,
     /// The event's details.
     pub detail: serde_json::Value,
+}
+
+/// The largest page [`Store::list_audit_page`] returns.
+pub const AUDIT_PAGE_MAX: u32 = 200;
+/// The page size a read uses when the caller names none.
+pub const AUDIT_PAGE_DEFAULT: u32 = 50;
+/// The longest action name a filter may name, in bytes.
+pub const AUDIT_ACTION_MAX_BYTES: usize = 64;
+
+/// Why an audit read was refused before it reached the database.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum AuditQueryError {
+    /// The page size is outside 1 to 200.
+    #[error("the page size must be from 1 to 200")]
+    Limit,
+    /// A time has finer than microsecond precision, which the stored times cannot hold.
+    #[error("audit times have microsecond precision")]
+    Precision,
+    /// `from` is after `to`.
+    #[error("from must not be after to")]
+    Range,
+    /// The action filter is empty or longer than 64 bytes.
+    #[error("the action filter must be from 1 to 64 bytes")]
+    Action,
+}
+
+/// A page size, from 1 to [`AUDIT_PAGE_MAX`]. Only [`AuditLimit::new`] builds one, so no read can ask
+/// for an unbounded or empty page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AuditLimit(u32);
+
+impl AuditLimit {
+    /// Accepts a page size from 1 to [`AUDIT_PAGE_MAX`].
+    ///
+    /// # Errors
+    ///
+    /// [`AuditQueryError::Limit`] when `rows` is 0 or above [`AUDIT_PAGE_MAX`].
+    pub fn new(rows: u32) -> Result<Self, AuditQueryError> {
+        if (1..=AUDIT_PAGE_MAX).contains(&rows) {
+            Ok(Self(rows))
+        } else {
+            Err(AuditQueryError::Limit)
+        }
+    }
+
+    /// The page size.
+    #[must_use]
+    pub fn get(self) -> u32 {
+        self.0
+    }
+}
+
+impl Default for AuditLimit {
+    fn default() -> Self {
+        Self(AUDIT_PAGE_DEFAULT)
+    }
+}
+
+/// A position in the chronological order: the `(at, id)` of the last event a page returned. The position is the
+/// pair, not the time alone: an event at the same time with a larger ID comes after it, and one with a smaller
+/// ID does not. It names no tenant; the read that uses it is always scoped to the tenant it is given.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditCursor {
+    at: OffsetDateTime,
+    id: Uuid,
+}
+
+impl AuditCursor {
+    /// A position at `at` and `id`. The time is kept in UTC and must have whole microseconds.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditQueryError::Precision`] when `at` has finer than microsecond precision.
+    pub fn new(at: OffsetDateTime, id: Uuid) -> Result<Self, AuditQueryError> {
+        Ok(Self {
+            at: whole_micros(at)?,
+            id,
+        })
+    }
+
+    /// The position of a stored event.
+    pub(super) fn of(row: &AuditRow) -> Self {
+        Self {
+            at: row.at,
+            id: row.id,
+        }
+    }
+
+    /// The time of the position, in UTC.
+    #[must_use]
+    pub fn at(&self) -> OffsetDateTime {
+        self.at
+    }
+
+    /// The event ID of the position.
+    #[must_use]
+    pub fn id(&self) -> Uuid {
+        self.id
+    }
+}
+
+/// The filters an audit read applies. Every filter that is set must match (AND).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AuditFilter {
+    /// Earliest time, inclusive.
+    pub from: Option<OffsetDateTime>,
+    /// Latest time, exclusive.
+    pub to: Option<OffsetDateTime>,
+    /// Exact action name, such as `user.signin`.
+    pub action: Option<String>,
+    /// Only events whose actor is this user ID. Events with no actor never match.
+    pub actor: Option<UserId>,
+}
+
+/// A validated audit read: the filters, the cursor, and the page size. Its fields are private, so a
+/// caller cannot skip the checks [`AuditQuery::new`] makes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditQuery {
+    filter: AuditFilter,
+    after: Option<AuditCursor>,
+    limit: AuditLimit,
+}
+
+impl AuditQuery {
+    /// Validates the filters: times must have whole microseconds, `from` must not be after `to`, and the
+    /// action must be 1 to 64 bytes. Times are kept in UTC.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditQueryError::Precision`] for a time with finer than microsecond precision,
+    /// [`AuditQueryError::Range`] when `from` is after `to`, and [`AuditQueryError::Action`] for an
+    /// action that is empty or longer than 64 bytes.
+    pub fn new(
+        filter: AuditFilter,
+        after: Option<AuditCursor>,
+        limit: AuditLimit,
+    ) -> Result<Self, AuditQueryError> {
+        let from = filter.from.map(whole_micros).transpose()?;
+        let to = filter.to.map(whole_micros).transpose()?;
+        if let (Some(from), Some(to)) = (from, to)
+            && from > to
+        {
+            return Err(AuditQueryError::Range);
+        }
+        if let Some(action) = &filter.action
+            && (action.is_empty() || action.len() > AUDIT_ACTION_MAX_BYTES)
+        {
+            return Err(AuditQueryError::Action);
+        }
+        Ok(Self {
+            filter: AuditFilter {
+                from,
+                to,
+                action: filter.action,
+                actor: filter.actor,
+            },
+            after,
+            limit,
+        })
+    }
+
+    /// The filters.
+    #[must_use]
+    pub fn filter(&self) -> &AuditFilter {
+        &self.filter
+    }
+
+    /// The position the page starts after, if any.
+    #[must_use]
+    pub fn after(&self) -> Option<&AuditCursor> {
+        self.after.as_ref()
+    }
+
+    /// The lower time bound a read applies as its own predicate. A cursor at or after `from` already implies
+    /// `at >= from` through the `(at, id)` position, so the bound is left out and the index seeks past the
+    /// cursor. The results are the same either way.
+    pub(super) fn lower_bound(&self) -> Option<OffsetDateTime> {
+        match (self.filter.from, self.after.as_ref()) {
+            (Some(from), Some(after)) if after.at >= from => None,
+            (from, _) => from,
+        }
+    }
+
+    /// The page size.
+    #[must_use]
+    pub fn limit(&self) -> AuditLimit {
+        self.limit
+    }
+}
+
+/// One page of audit events. `next` is set only when another matching event exists after the last one
+/// returned, so a read never reports an empty page of more results.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AuditPage {
+    /// The events, oldest first.
+    pub events: Vec<AuditRow>,
+    /// The position to continue from, if more events match.
+    pub next: Option<AuditCursor>,
+}
+
+/// Converts `at` to UTC, refusing finer precision than a microsecond.
+fn whole_micros(at: OffsetDateTime) -> Result<OffsetDateTime, AuditQueryError> {
+    let utc = at.to_offset(time::UtcOffset::UTC);
+    if utc.nanosecond().is_multiple_of(1_000) {
+        Ok(utc)
+    } else {
+        Err(AuditQueryError::Precision)
+    }
+}
+
+/// Builds a page from rows fetched with `limit + 1`. A row beyond the limit proves another event exists:
+/// it is dropped, and the cursor is the last row kept.
+pub(super) fn audit_page_from(mut rows: Vec<AuditRow>, limit: AuditLimit) -> AuditPage {
+    let limit = limit.get() as usize;
+    if rows.len() <= limit {
+        return AuditPage {
+            events: rows,
+            next: None,
+        };
+    }
+    rows.truncate(limit);
+    let next = rows.last().map(AuditCursor::of);
+    AuditPage { events: rows, next }
 }
 
 /// A stored audit event, as [`Store::list_audit`] returns it.

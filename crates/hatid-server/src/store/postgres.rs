@@ -9,11 +9,12 @@ use uuid::Uuid;
 
 use super::postgres_tls;
 use super::{
-    AuditEvent, AuditRow, AuthCodeRow, BootstrapCompletion, CREDENTIAL_REGISTERED, CeremonyRow,
-    ClientCheck, ClientCredentialCheck, ClientPatch, ClientRow, CodeBinding, NewUser, PasskeyRow,
-    RateBucket, RateCharge, RateClock, RefreshTokenRow, Revocation, SecretHash, SessionRow,
-    SigningKeyRow, Store, StoreError, TenantRow, USERNAME_TAKEN, UserRow, VerifiedPasskey,
-    continues, continues_code, new_user_row, now, unique_violation,
+    AuditEvent, AuditPage, AuditQuery, AuditRow, AuthCodeRow, BootstrapCompletion,
+    CREDENTIAL_REGISTERED, CeremonyRow, ClientCheck, ClientCredentialCheck, ClientPatch, ClientRow,
+    CodeBinding, NewUser, PasskeyRow, RateBucket, RateCharge, RateClock, RefreshTokenRow,
+    Revocation, SecretHash, SessionRow, SigningKeyRow, Store, StoreError, TenantRow,
+    USERNAME_TAKEN, UserRow, VerifiedPasskey, continues, continues_code, new_user_row, now,
+    unique_violation,
 };
 use super::{
     CLIENT_CHANGED, CLIENT_TAKEN, PUBLIC_CLIENT_HAS_NO_SECRET, USER_DISABLED, admits_client,
@@ -970,6 +971,47 @@ async fn insert_user_tx(
     .await
     .map_err(|err| unique_violation(err, USERNAME_TAKEN))?;
     Ok(())
+}
+
+/// The page read, in the fixed column order [`audit_from_row`] decodes. Every value is a bound parameter. Only
+/// fixed SQL text is pushed. Times are `timestamptz` values, bound as whole microseconds (see
+/// [`AuditQuery::new`]). `prefix` is empty for a read and `EXPLAIN ` for the index check.
+fn audit_page_select(
+    prefix: &str,
+    tenant: &TenantId,
+    query: &AuditQuery,
+) -> sqlx::QueryBuilder<sqlx::Postgres> {
+    let filter = query.filter();
+    let mut select = sqlx::QueryBuilder::new(prefix);
+    select
+        .push("SELECT id, tenant_id, at, actor_principal_id, action, detail_json FROM audit_events WHERE tenant_id = ")
+        .push_bind(tenant.0);
+    if let Some(from) = query.lower_bound() {
+        select.push(" AND at >= ").push_bind(from);
+    }
+    if let Some(to) = filter.to {
+        select.push(" AND at < ").push_bind(to);
+    }
+    if let Some(action) = &filter.action {
+        select.push(" AND action = ").push_bind(action.clone());
+    }
+    if let Some(actor) = &filter.actor {
+        select.push(" AND actor_principal_id = ").push_bind(actor.0);
+    }
+    if let Some(after) = query.after() {
+        // The row-value comparison is the keyset position: it seeks the index past the cursor.
+        select
+            .push(" AND (at, id) > (")
+            .push_bind(after.at())
+            .push(", ")
+            .push_bind(after.id())
+            .push(")");
+    }
+    // One row past the page proves another event exists; the page drops it.
+    select
+        .push(" ORDER BY at, id LIMIT ")
+        .push_bind(i64::from(query.limit().get()) + 1);
+    select
 }
 
 /// Reads an audit event row.
@@ -2537,6 +2579,20 @@ impl Store for PgStore {
         audit_tx(&mut tx, tenant.0, &audit, now()).await?;
         tx.commit().await?;
         Ok(super::Membership::Changed)
+    }
+
+    async fn list_audit_page(
+        &self,
+        tenant: &TenantId,
+        query: &AuditQuery,
+    ) -> Result<AuditPage, StoreError> {
+        let mut select = audit_page_select("", tenant, query);
+        let rows = select.build().fetch_all(&self.pool).await?;
+        let events = rows
+            .iter()
+            .map(audit_from_row)
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(super::audit_page_from(events, query.limit()))
     }
 
     async fn list_audit(&self, tenant: &TenantId) -> Result<Vec<AuditRow>, StoreError> {
