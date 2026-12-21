@@ -13,9 +13,10 @@
 //!   for any host. Cleartext `http` is allowed only on the loopback spellings `127.0.0.1` and `[::1]`, so a
 //!   host alias such as `localhost` is refused. A registration with no port accepts any port in a request
 //!   (see [`crate::oidc::redirect`]). Other schemes, such as `javascript:` or a custom app scheme, are refused.
-//! - **Grant types**: at least one, from the grants this server implements, `authorization_code` and
-//!   `refresh_token`. A grant that is named later (client credentials, device code) is refused until its
-//!   issue lands. Each name appears once. When the field is omitted, the defaults are both grants.
+//! - **Grant types**: at least one, from the grants this server implements: `authorization_code`,
+//!   `refresh_token`, and the device grant, which a client may register only when it names it. A grant that is
+//!   named later (client credentials) is refused until its issue lands. Each name appears once. When the field is
+//!   omitted, the defaults are the first two grants only.
 //! - **Scopes**: at least one, from the scopes the discovery document advertises, each once. The defaults are
 //!   the standard scopes. `hatid:admin` is never a default: it is accepted only when an administrator names it
 //!   explicitly, and a user still gets it only while a member of `hatid-admins`.
@@ -42,7 +43,11 @@ pub const MAX_REDIRECT_URI_BYTES: usize = 2048;
 /// The client types an administrator may register.
 pub const CLIENT_TYPES: [&str; 2] = ["public", "confidential"];
 /// The grant types this server implements.
-pub const SUPPORTED_GRANTS: [&str; 2] = ["authorization_code", "refresh_token"];
+pub const SUPPORTED_GRANTS: [&str; 3] = [
+    "authorization_code",
+    "refresh_token",
+    "urn:ietf:params:oauth:grant-type:device_code",
+];
 /// The grant types a new client receives when none are named.
 pub const DEFAULT_GRANTS: [&str; 2] = ["authorization_code", "refresh_token"];
 /// The scopes a new client receives when none are named. `hatid:admin` is deliberately absent.
@@ -648,12 +653,44 @@ mod tests {
     }
 
     #[test]
+    fn the_device_grant_is_accepted_only_when_named() {
+        let redirects = uris(&["https://app.example/cb"]);
+        let grants = strings(&[
+            "authorization_code",
+            "refresh_token",
+            "urn:ietf:params:oauth:grant-type:device_code",
+        ]);
+        let input = NewClient {
+            grant_types: Some(&grants),
+            ..new_app(&redirects)
+        };
+        let valid = validate_new(&input).expect("an admin may register the device grant");
+        assert!(
+            valid
+                .grant_types_json
+                .contains("urn:ietf:params:oauth:grant-type:device_code"),
+            "the named device grant is stored"
+        );
+        let defaults = validate_new(&NewClient {
+            grant_types: None,
+            ..new_app(&redirects)
+        })
+        .expect("the defaults are valid");
+        assert!(
+            !defaults
+                .grant_types_json
+                .contains("urn:ietf:params:oauth:grant-type:device_code"),
+            "registration defaults are unchanged: the device grant is never a default"
+        );
+    }
+
+    #[test]
     fn grants_must_be_implemented_non_empty_and_unique() {
         let redirects = uris(&["https://app.example/cb"]);
         for bad in [
             vec![],
             strings(&["client_credentials"]),
-            strings(&["urn:ietf:params:oauth:grant-type:device_code"]),
+            strings(&["urn:ietf:params:oauth:grant-type:saml2-bearer"]),
             strings(&["implicit"]),
             strings(&["authorization_code", "authorization_code"]),
             strings(&[""]),

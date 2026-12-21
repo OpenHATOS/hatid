@@ -17,7 +17,7 @@ hatid login --server http://localhost:8080
 
 1. `up` builds the image and starts hatid on <http://localhost:8080>, with SQLite in the `hatid-data` volume. The port is published on `127.0.0.1` only.
 2. `logs` shows the first-run setup banner once the server is ready. If it is not there yet, run the command again. Open the setup link in the banner to register the first administrator with a passkey. The link is valid for one hour; for a new one, run `docker compose -f deploy/compose/docker-compose.yml exec hatid /usr/local/bin/hatid-server setup-link`.
-3. `hatid login` signs in through the browser and saves the server for later commands. Run it after the administrator exists.
+3. `hatid login --server http://localhost:8080` signs in through the browser and saves the server for later commands. Run it after the administrator exists. On a machine without a browser, use `hatid login --device --server http://localhost:8080`. See [Signing in without a browser](#signing-in-without-a-browser).
 
 To use PostgreSQL 17 instead of SQLite, create the bootstrap password file, then start `deploy/compose/docker-compose.postgres.yml` in place of the file above:
 
@@ -282,7 +282,7 @@ When `update` names `--post-logout-redirect`, the list replaces the whole list, 
 
 ### Grants and scopes
 
-- `--grant` takes `authorization_code` or `refresh_token`. Omitted, the application gets both. Only these two grants exist today. Device and client-credentials grants are planned (#22 and #23), and until they land the server refuses other values.
+- `--grant` takes `authorization_code`, `refresh_token`, or the device grant `urn:ietf:params:oauth:grant-type:device_code`. Omitted, the application gets the first two. The device grant is never a default: name it to allow it, and see [Signing in without a browser](#signing-in-without-a-browser). Client credentials is planned (#23), and until it lands the server refuses it.
 - `--scope` takes one scope name. Omitted, the application gets the standard scopes `openid`, `profile`, `email`, `groups` and `offline_access`.
 - `hatid:admin` is never granted by default. Name it with `--scope hatid:admin` to allow it. Even then, a user receives the scope only when that user is an administrator.
 - An empty, duplicate or unknown value is refused with 422. The refusal lists every problem at once.
@@ -361,6 +361,7 @@ Token policy, by command:
 - `revoke-all`: every access token of the user is refused by the admin API and by the user info endpoint, at once, because the generation advances. This includes the stored sign-in of an administrator who revokes their own sessions, whose next command exits 1 with the 401 refusal. Sign in again to continue.
 - Under both commands, an access token or ID token that a relying party verifies offline by signature and expiry stays valid until it expires.
 - A fresh sign-in works after a revoke, so the user can sign in again at once.
+- A token from a [device sign-in](#signing-in-without-a-browser) is linked to the browser session that approved it. `revoke` of that session, or `revoke-all`, ends that token under the rules above.
 
 Every session command accepts `--json` before `session`. The JSON for `list` is the session list, with keys `id`, `created_at`, `expires_at`, `active` and `current`. No cookie value, token or hash is printed. The human line for `revoke` names the session by its public ID and gives the counts; the human line for `revoke-all` gives the counts and the offline caveat. Neither names the user, by username or by user ID.
 
@@ -406,7 +407,7 @@ docker compose -f deploy/compose/docker-compose.yml exec hatid /usr/local/bin/ha
 
 Open the printed link in a browser. It creates a new administrator account, with the username you choose and a new passkey. The existing administrator account is not changed.
 
-To replace the passkeys of an existing administrator instead, sign in as another administrator with `hatid login` and run `hatid user reset <username>`. The reset replaces that account's passkeys and keeps the account, its administrator membership and its data.
+To replace the passkeys of an existing administrator instead, sign in as another administrator with `hatid login --server https://id.example.test` and run `hatid user reset <username>`. The reset replaces that account's passkeys and keeps the account, its administrator membership and its data.
 
 Run `hatid-server setup-link` only where you control the server's data. Anyone who can run it can create an administrator.
 
@@ -440,6 +441,93 @@ Precedence and overrides:
 - An unparseable `PGSSLMODE` falls back to `prefer` in sqlx, but it still counts as an explicit setting. Against a remote server it is refused.
 
 Custom CA: put `sslrootcert=/path/to/ca.pem` in the URL, or set `PGSSLROOTCERT`. The certificate is checked against the bundled public roots plus this CA. A host name that the certificate does not cover fails with `not valid for name`. A certificate from an unknown CA fails with `invalid peer certificate: UnknownIssuer`. A refused connection reports `insecure database connection refused` and the rule. It never shows the URL, the host or a password.
+
+## Signing in without a browser
+
+`hatid login --device` signs in on a machine without a browser, such as a headless server or an SSH session. It uses the device grant of RFC 8628. The command prints a link and a code. You approve the sign-in in a browser on any other device, and the command then saves it. It opens no browser on the machine and starts no local listener.
+
+```sh
+hatid --profile work login --device --server https://id.example.test
+```
+
+```text
+To sign in, open this link on any device:
+https://id.example.test/device
+and enter this code: ABCD-EFGH
+The code expires in 600 seconds.
+```
+
+The prompt goes to stderr. Stdout carries `Signed in.` once the sign-in is approved and saved. With `--json` before the command, stdout carries one JSON object with `profile` and `server`, and the prompt still goes to stderr, so a script can read stdout alone. The sign-in is saved under the profile named by `--profile`, and other profiles are not changed. `--server` is required. It must be `https://`, or `http://` on `localhost`, `127.0.0.1`, or `[::1]`.
+
+### Approving the sign-in
+
+Open the link in a browser, then:
+
+1. If you are not signed in, sign in with your passkey. The page then returns to the code form. It acts only on a code you type there, never on one in a link, and hatid never puts a code in a link.
+2. Enter the code as the command printed it. Hyphens and spaces are ignored, and lower case is read as upper case. The look-alike letters are read as the code's alphabet reads them: `I` and `L` as `1`, and `O` as `0`. After that, the code must have eight characters.
+3. Check the page. It names the application and your account, and lists the permissions the sign-in will get. Choose **Allow** to approve or **Deny** to refuse. If nothing can be approved, the page offers only **Deny**.
+
+**Approve only a code that you started yourself, on the device you are signing into.** An approved code gives the device waiting for it a sign-in to your account. If someone else gave you the code, or you did not start a sign-in, choose Deny or close the page.
+
+- **Administrator access.** The command line asks for administrator access, as the browser sign-in does. If your account is not an administrator, the page leaves that permission out and says so. Nothing else is left out or added: the sign-in gets exactly the permissions the page lists. Administrator commands then refuse it.
+- **Timing.** Once you submit a code, the confirmation page is valid for at most five minutes, and never past the code's own expiry. If it lapses, submit the code again while the command is still waiting.
+- **Results.** Allow and Deny keep the browser on a local page, and neither sends it anywhere else. The command learns the result from its next poll.
+- **Other codes.** An unknown, expired or already used code gets the same page, which says the code cannot be used.
+
+A denied code cannot be approved later. The command stops with a denial, and a new sign-in needs a new `hatid login --device --server https://id.example.test`.
+
+### How the command waits
+
+The command reads the server's discovery document at `/.well-known/openid-configuration`, as RFC 8628 §4 describes, and takes the device authorization endpoint from its `device_authorization_endpoint`. The document must also list `urn:ietf:params:oauth:grant-type:device_code` in `grant_types_supported`. The device endpoint and the verification address must lie under the server's origin and path, as the browser sign-in requires. If the document does not publish them, the command stops before it shows any code, with `the discovery document is invalid`.
+
+The command then requests a code from `POST /device_authorization`. The answer carries the device code and the user code. The command shows only the user code and the link. It sends the device code only to `POST /token`, with `grant_type` set to the device grant, on each poll. The first poll comes one interval after the code is issued.
+
+- **Interval.** The server sets 10 seconds. The first poll comes one interval after the code is issued, and the command waits one interval after each answer. A poll that arrives early while the grant is pending receives `slow_down` (RFC 8628 §3.5). An approved grant can be redeemed immediately, but clients must still wait the prescribed interval in all cases. Each `slow_down` adds 5 seconds, and the server never asks for more than 120 seconds.
+- **Lifetime.** A code lasts 600 seconds. The command stops at that deadline, even if the server has not answered.
+- **Network.** A request with no answer within 30 seconds is a timeout. Each timeout doubles the wait. The fourth timeout in a row stops the command.
+- **Stopping answers.** `access_denied` and `expired_token` stop the command at once, and so does a `429` answer. The command does not retry.
+- **Budget.** Each request is charged as described under [Rate limits](#rate-limits). The shared limit is intentional. The CLI spends one request to obtain a code, then one for each poll. Discovery is a `GET` and does not spend this budget. An approval before the first poll costs two requests. A sign-in that waits the full ten minutes makes at most 60 requests: the code request and up to 59 polls at 10-second intervals. The built-in `hatid-cli` is one OAuth client, so every command-line sign-in, and every other token request of that client, shares one `rate_limit_client` budget, 120 per 15 minutes by default. Two sign-ins that both wait the full ten minutes can consume the entire default budget, and other command-line token requests in that window are then refused with `429` until it ends. On a server where several people sign in at the same time, a higher `rate_limit_client` gives more room.
+
+### Scopes and changes during the sign-in
+
+The command asks for `openid`, `profile`, `email`, `groups`, `offline_access` and `hatid:admin`, which the built-in client registers. The token carries exactly the scopes that were approved, and the token response names them.
+
+- **Session.** The approval is tied to the browser session that approved it, and to that account's access generation at approval. If the session ends, the account is disabled, or its generation changes before the command polls, the poll is refused with `access_denied`, and no token is issued.
+- **Membership and registration.** The approval records the scopes the page showed. If, at poll time, the client's registered scopes and the account's administrator membership no longer produce exactly those scopes, the poll is refused with `invalid_scope`, and no token is issued. This covers an administrator who left `hatid-admins` after approving, and a non-administrator who joined it after approving. Start the sign-in again.
+- **Later.** A token from a device sign-in is linked to the approving browser session, so `hatid session revoke` on that session, or `revoke-all`, ends it as it ends other tokens of that session.
+- **Audit.** Approving and denying write no audit event in this release. A token issued to a poll is recorded as `token.issued`, as any other token is.
+
+### Applications and the device grant
+
+The built-in `hatid-cli` has the device grant on a new install. No new application has it by default. To allow it for an application, name it with each `--grant` the application keeps, and register each scope it requests with `--scope`. `hatid app update` replaces the whole list, so repeat every grant the application keeps. Replace `example-client-id` with the client ID that `hatid app list` shows for the application:
+
+```sh
+hatid app update example-client-id --grant authorization_code --grant refresh_token --grant urn:ietf:params:oauth:grant-type:device_code
+```
+
+Another application can call `login_device` in the `hatid` crate, behind its `client` feature, or implement RFC 8628 against the same endpoints.
+
+### Upgrading
+
+Migration `0013` adds the device grant table at start, with the other migrations. Upgrade as the [operator guide](deploy/compose/README.md#upgrades) describes. A reverse proxy in front of hatid must forward `/device_authorization`, `/device` and `/device/decision` as it forwards `/token`.
+
+On upgrade, the built-in `hatid-cli` gains the device grant only if its grants are still the old default, `authorization_code` and `refresh_token`. Other applications keep their grants. If the built-in client's grants were changed earlier, device sign-in is refused with `unauthorized_client`. `hatid app` cannot change the built-in client, so hatid has no command for that case.
+
+### Output and secrets
+
+- Failure messages are fixed text. The command never prints a server response body, an error description, a token, or a code other than the one it shows at the start. Control characters in the link and the code are escaped.
+- The device code is never displayed or saved by the command. It arrives once, in the answer to the code request, and goes only to `POST /token` on each poll. The user code is shown once, on stderr. Neither code is written to `config.toml` or `tokens/`. The server stores only hashes of both codes. Only `POST /device_authorization` returns both codes to the client. In a device sign-in, `POST /token` returns tokens only in the answer to a poll that finds the sign-in approved. No other answer or error carries a code, a token or a response body, and the browser confirmation page never shows a code that was submitted to it.
+- If the prompt cannot be written to stderr, the command stops before it polls, and nothing is saved.
+
+Each outcome exits 0 when signed in and 1 otherwise. The failure is printed on stderr as `error: …`:
+
+| Outcome | Message | Saved sign-in |
+| --- | --- | --- |
+| Approved | `Signed in.` on stdout | replaced for the profile |
+| Denied, or the approval ended before polling | `device sign-in failed: the sign-in was denied` | kept |
+| Code expired | `device sign-in failed: the device sign-in expired before it was approved` | kept |
+| Refused by the server, such as `invalid_scope` | `device sign-in failed: the server refused the request (invalid_scope)` | kept |
+| Rate limited | `device sign-in failed: the server is limiting requests; try again later` | kept |
 
 ## Command-line sign-in storage
 
@@ -543,10 +631,10 @@ Set the limits in the optional TOML file, passed as `hatid-server --config <path
 
 | TOML key | Environment variable | Default | Charged by |
 | --- | --- | --- | --- |
-| `rate_limit_ip` | `HATID_RATE_LIMIT_IP` | 100 | Each browser passkey POST, per client address |
-| `rate_limit_account` | `HATID_RATE_LIMIT_ACCOUNT` | 20 | Each browser passkey POST that names an account, per account |
-| `rate_limit_token_ip` | `HATID_RATE_LIMIT_TOKEN_IP` | 300 | Each `POST /token` and `POST /revoke`, per client address |
-| `rate_limit_client` | `HATID_RATE_LIMIT_CLIENT` | 120 | Each `POST /token` and `POST /revoke`, per OAuth client ID |
+| `rate_limit_ip` | `HATID_RATE_LIMIT_IP` | 100 | Each browser passkey POST, and each `POST /device` and `POST /device/decision`, per client address |
+| `rate_limit_account` | `HATID_RATE_LIMIT_ACCOUNT` | 20 | Each browser passkey POST that names an account, and each `POST /device` and `POST /device/decision` from a signed-in session, per account |
+| `rate_limit_token_ip` | `HATID_RATE_LIMIT_TOKEN_IP` | 300 | Each `POST /token`, `POST /revoke` and `POST /device_authorization`, per client address |
+| `rate_limit_client` | `HATID_RATE_LIMIT_CLIENT` | 120 | Each `POST /token`, `POST /revoke` and `POST /device_authorization`, per OAuth client ID |
 
 The TOML file can also set `trusted_proxies`, a list of IP addresses or CIDR ranges. The environment variable `HATID_TRUSTED_PROXIES` takes the same entries as a comma-separated list. Whitespace around an entry is ignored. A blank value trusts nothing and replaces the file list. An empty entry, or an entry that is not an address or range, stops the server at start with a fixed message that does not repeat the entry. The default is no trusted proxy.
 
@@ -561,7 +649,7 @@ trusted_proxies = ["10.0.0.1"]
 ### How windows count
 
 - Each limit uses a fixed window of 15 minutes. The first charge in a window starts it, and the window ends 15 minutes later. A charge at or after the window end starts a new window, and its count begins again at 1.
-- The client address is charged for every browser passkey POST and every token-endpoint request, including malformed and refused ones. The account and client charges apply only after the presented identity is parsed: the account once the credential, link or session user is known, the OAuth client once its ID is read. A request that fails before that point counts only against the address limit. A success does not reset a count.
+- The client address is charged for each browser passkey ceremony POST, each device page POST and each OAuth token, revocation or device authorization POST, including malformed and refused ones. The account and client charges apply only after the presented identity is parsed: the account once the credential, link or session user is known, the OAuth client once its ID is read. A request that fails before that point counts only against the address limit. If a device authorization form cannot be parsed, only the client address is charged, even when HTTP Basic credentials are present. A success does not reset a count.
 - With matching limits, each count stops at one more than its limit, so a refused attempt does not raise it further. Replicas with different configurations, for example during a staggered configuration change, can charge a bucket under different caps. A live count is never lowered by a charge: a charge under a lower cap keeps a count that is already above it, and only raises a count that is below its cap. Counts therefore only rise within a window.
 - Requests that run at the same moment are counted one at a time, so exactly the limit's worth is admitted in a window.
 - Replicas that share a database need synchronized clocks, because the window end is set from each replica's clock.
@@ -572,17 +660,18 @@ trusted_proxies = ["10.0.0.1"]
 
 - **Browser passkey routes.** The ceremony `start` and `finish` POST requests for sign-in, setup, enrollment, reset and passkey registration from the account page are charged to the client address before their bodies are read, so a malformed request counts too. Setup is charged to the address only, because no account exists yet.
 - **Account charge.** Sign-in finish is charged to the account that owns the presented credential, not to the user handle the client claims. Enrollment and reset, start and finish, are charged to the owner of the presented link. Account passkey registration, start and finish, is charged to the signed-in account. An unknown credential or link is charged to one of 256 shards, `unknown.000` to `unknown.255`, under the same threshold as a known account. A shard is chosen from the first two bytes of a SHA-256 over a fixed domain label, the flow name, a zero byte and the presented value, taken modulo 256. One value always lands in the same shard. Different values can share a shard, and each shard has its own count.
-- **Token endpoints.** `POST /token` and `POST /revoke` are charged to the client address first, on every request, successful or not. The OAuth client is charged next, after its ID is read from the request and before its secret is compared or any grant, refresh token or family is changed. A missing or unregistered client is charged to one of the same 256 shards. A registered and an unregistered client therefore face the same threshold.
+- **Token endpoints.** `POST /token`, `POST /revoke` and `POST /device_authorization` are charged to the client address first, on every request, successful or not. The OAuth client is charged next, after its ID is read from the request and before its secret is compared or any grant, refresh token, family or device code is changed. A missing or unregistered client is charged to one of the same 256 shards. A registered and an unregistered client therefore face the same threshold. Each poll of a device sign-in is a `POST /token`, so it is charged too.
+- **Browser device pages.** `POST /device` and `POST /device/decision` are charged to the client address before their bodies are read, on every request, successful or not. A request that fails the same-origin check, or comes from a browser with no live session, is charged to the client address only, and never reaches the code lookup or the confirmation. A signed-in request is then charged to its account after the same-origin check and before its form is read, so before any code is looked up or any confirmation is consumed. `GET /device` is not charged.
 - **Not charged.** Page renders, including GET reads and setup, enrollment and reset form-fallback requests. Passkey removal, the admin API, health checks, discovery, sign-out and session revocation are also uncharged.
 - **`/authorize` and consent are not charged.** The built-in limiter does not count `/authorize` requests, the consent page, or its decision POST. Each valid interactive authorization that requires consent and has a live session stores one pending consent request. Requests without a live session, and requests with `prompt=none`, store no pending consent. A pending request stops being usable after five minutes. Expired rows remain until a later successful bounded cleanup, which imposes no hard cap on the number of rows. This release adds no admission limit for these routes. A deployment that needs one should apply it at the reverse proxy or edge.
 
 ### What a refusal does
 
-A refused request gets status 429, a `Retry-After` header with the seconds to the window end, rounded up to a whole second and never below 1, and `Cache-Control: no-store`. The browser routes return `{"error":"Too many attempts. Wait before trying again."}`. The token endpoints return `{"error":"temporarily_unavailable","error_description":"Too many attempts. Wait before trying again."}`. The body never names the account, the client, the limit or the scope. A refusal sets no cookie.
+A refused request gets status 429, a `Retry-After` header with the seconds to the window end, rounded up to a whole second and never below 1, and `Cache-Control: no-store`. The browser routes return `{"error":"Too many attempts. Wait before trying again."}`, including the client-address check on `POST /device` and `POST /device/decision`. After a person has signed in, a refusal of the account charge on those two device routes returns a fixed HTML page with the same status, the same `Retry-After` header and `Cache-Control: no-store`. The page names no code, account or limit. The token endpoints return `{"error":"temporarily_unavailable","error_description":"Too many attempts. Wait before trying again."}`. The body never names the account, the client, the limit or the scope. A refusal sets no cookie.
 
-A refusal spends nothing. A sign-in ceremony, enrollment or reset link, setup token, authorization code or refresh token is left unspent. If it is still valid when the window ends, it works then. If it has expired in the meantime, request a new one. A refusal does not extend or renew any of them. A valid session cookie is not changed. A refused revoke leaves the token family usable on the server. `hatid logout` still removes the local sign-in when the server refuses or cannot be reached, so the remote token stays valid until it expires. If remote confirmation is needed, an administrator revokes the session.
+A refusal spends nothing. A sign-in ceremony, enrollment or reset link, setup token, authorization code or refresh token is left unspent. If it is still valid when the window ends, it works then. If it has expired in the meantime, request a new one. A refusal does not extend or renew any of them. A refused device request spends no device code or confirmation, and does not renew the expiry of the device grant. A valid session cookie is not changed. A refused revoke leaves the token family usable on the server. `hatid logout` still removes the local sign-in when the server refuses or cannot be reached, so the remote token stays valid until it expires. If remote confirmation is needed, an administrator revokes the session.
 
-If a charge cannot be written, the request fails closed, and nothing is spent or changed. A browser route returns status 500 with `{"error":"The server could not finish this request. Try again."}`. A token endpoint returns status 500 with `{"error":"server_error"}`. Both carry `Cache-Control: no-store`. A protected route that gets no peer address, which a correctly started server never does, fails before any key is made. Browser routes return plain text (`The request could not be processed.`) with status 500, and token endpoints return the `server_error` JSON response. Both carry `Cache-Control: no-store`.
+If a charge cannot be written, the request fails closed, and nothing is spent or changed. A browser route returns status 500 with `{"error":"The server could not finish this request. Try again."}`. For the client-address check on the device routes, this is the same JSON. After sign-in, a device account charge that cannot be written returns a fixed HTML page with status 500 and `Cache-Control: no-store`. A token endpoint returns status 500 with `{"error":"server_error"}`. Both carry `Cache-Control: no-store`. A protected route that gets no peer address, which a correctly started server never does, fails before any key is made. Browser routes return plain text (`The request could not be processed.`) with status 500, and token endpoints return the `server_error` JSON response. Both carry `Cache-Control: no-store`.
 
 ### Client address and trusted proxies
 

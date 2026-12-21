@@ -7,6 +7,7 @@ use serde_json::Value;
 
 use super::SCOPES_SUPPORTED;
 use crate::AppState;
+use crate::store::DEVICE_CODE_GRANT;
 
 /// The provider metadata. Every endpoint is built from the configured issuer, without a trailing
 /// slash, so a relying party can compare the `issuer` string exactly.
@@ -20,7 +21,11 @@ pub async fn configuration(State(state): State<AppState>) -> Json<Discovery> {
         jwks_uri: format!("{issuer}/jwks"),
         scopes_supported: SCOPES_SUPPORTED.iter().map(|&s| s.to_owned()).collect(),
         response_types_supported: vec!["code".to_owned()],
-        grant_types_supported: vec!["authorization_code".to_owned(), "refresh_token".to_owned()],
+        grant_types_supported: vec![
+            "authorization_code".to_owned(),
+            "refresh_token".to_owned(),
+            DEVICE_CODE_GRANT.to_owned(),
+        ],
         code_challenge_methods_supported: vec!["S256".to_owned()],
         id_token_signing_alg_values_supported: vec!["ES256".to_owned()],
         token_endpoint_auth_methods_supported: vec![
@@ -36,6 +41,7 @@ pub async fn configuration(State(state): State<AppState>) -> Json<Discovery> {
             "client_secret_post".to_owned(),
         ],
         end_session_endpoint: Some(format!("{issuer}/end_session")),
+        device_authorization_endpoint: Some(format!("{issuer}/device_authorization")),
     })
 }
 

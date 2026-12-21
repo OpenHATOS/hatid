@@ -228,13 +228,84 @@ async fn discovery_matches_issuer(backend: Backend) {
     assert_eq!(doc.code_challenge_methods_supported, ["S256"]);
     assert_eq!(
         doc.grant_types_supported,
-        ["authorization_code", "refresh_token"]
+        [
+            "authorization_code",
+            "refresh_token",
+            "urn:ietf:params:oauth:grant-type:device_code"
+        ],
+        "exactly the three grants, in order, with the device grant once"
+    );
+    assert_eq!(
+        doc.device_authorization_endpoint.as_deref(),
+        Some(format!("{issuer}/device_authorization").as_str()),
+        "the device endpoint is the issuer plus /device_authorization"
     );
     assert_eq!(doc.id_token_signing_alg_values_supported, ["ES256"]);
     assert_eq!(
         doc.token_endpoint_auth_methods_supported,
         ["none", "client_secret_basic", "client_secret_post"]
     );
+}
+
+/// The published document gains `device_authorization_endpoint` and the device grant, and nothing else changes.
+/// A document without the new field, as an older server wrote it, still parses and has no device endpoint.
+async fn discovery_adds_only_the_device_metadata(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let response = plain_client()
+        .get(
+            server
+                .base
+                .join("/.well-known/openid-configuration")
+                .expect("discovery path"),
+        )
+        .send()
+        .await
+        .expect("request discovery");
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut raw: serde_json::Value = response.json().await.expect("a JSON document");
+    let object = raw.as_object().expect("an object");
+    let mut keys: Vec<&str> = object.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        [
+            "authorization_endpoint",
+            "code_challenge_methods_supported",
+            "device_authorization_endpoint",
+            "end_session_endpoint",
+            "grant_types_supported",
+            "id_token_signing_alg_values_supported",
+            "issuer",
+            "jwks_uri",
+            "response_types_supported",
+            "revocation_endpoint",
+            "revocation_endpoint_auth_methods_supported",
+            "scopes_supported",
+            "subject_types_supported",
+            "token_endpoint",
+            "token_endpoint_auth_methods_supported",
+            "userinfo_endpoint",
+        ],
+        "the document has the old fields and the one new field only"
+    );
+    let grants = object["grant_types_supported"]
+        .as_array()
+        .expect("a grant list");
+    let device_grants = grants
+        .iter()
+        .filter(|grant| *grant == "urn:ietf:params:oauth:grant-type:device_code")
+        .count();
+    assert_eq!(device_grants, 1, "the device grant is listed once");
+    assert_eq!(grants.len(), 3, "three grants and no other");
+
+    raw.as_object_mut()
+        .expect("an object")
+        .remove("device_authorization_endpoint");
+    let older: Discovery =
+        serde_json::from_value(raw).expect("a document from before the field still parses");
+    assert!(older.device_authorization_endpoint.is_none());
 }
 
 async fn auth_code_pkce_flow(backend: Backend) {
@@ -2256,6 +2327,7 @@ on_both_backends!(
     an_access_token_naming_no_live_session_is_refused,
     id_token_auth_time_is_session_time,
     discovery_matches_issuer,
+    discovery_adds_only_the_device_metadata,
     auth_code_pkce_flow,
     code_reuse_and_bad_verifier,
     public_client_requires_pkce,

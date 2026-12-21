@@ -7,6 +7,7 @@
 pub mod account;
 pub mod assets;
 pub mod csp;
+pub mod device;
 pub mod enroll;
 pub mod reset;
 pub mod setup;
@@ -127,6 +128,25 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/reset/passkey/finish",
             post(reset::finish).route_layer(gate()),
+        )
+        .route(
+            "/device",
+            get(device::page)
+                .post(device::submit_code)
+                .fallback(device::code_not_allowed)
+                .route_layer(middleware::from_fn_with_state(
+                    state.clone(),
+                    device::gate_posts,
+                )),
+        )
+        .route(
+            "/device/decision",
+            post(device::decide)
+                .fallback(device::decision_not_allowed)
+                .route_layer(middleware::from_fn_with_state(
+                    state.clone(),
+                    device::gate_posts,
+                )),
         )
         .route("/account", get(account::page))
         .route(

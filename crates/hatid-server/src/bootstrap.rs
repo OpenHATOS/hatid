@@ -20,13 +20,16 @@ use url::Url;
 use crate::config::Config;
 use crate::crypto::master_key::MasterKey;
 use crate::crypto::signing::{Keyring, SigningError, generate_es256};
-use crate::store::{AuditEvent, ClientRow, DynStore, SecretHash, StoreError, TenantRow};
+use crate::store::{
+    AuditEvent, ClientRow, DEVICE_CODE_GRANT, DynStore, SecretHash, StoreError, TenantRow,
+};
 
 const DEFAULT_TENANT_SLUG: &str = "default";
 const SETUP_TOKEN_TTL: Duration = Duration::HOUR;
 const CLI_CLIENT_NAME: &str = "hatid CLI";
 const CLI_REDIRECT_URIS: [&str; 2] = ["http://127.0.0.1/callback", "http://[::1]/callback"];
-const CLI_GRANT_TYPES: [&str; 2] = ["authorization_code", "refresh_token"];
+/// Only the built-in CLI client admits the device grant. External clients keep the grants an operator sets.
+const CLI_GRANT_TYPES: [&str; 3] = ["authorization_code", "refresh_token", DEVICE_CODE_GRANT];
 const CLI_SCOPES: [&str; 6] = [
     "openid",
     "profile",
@@ -338,7 +341,7 @@ mod tests {
         );
         assert_eq!(
             client.grant_types_json,
-            r#"["authorization_code","refresh_token"]"#
+            r#"["authorization_code","refresh_token","urn:ietf:params:oauth:grant-type:device_code"]"#
         );
         assert_eq!(
             client.scopes_json,

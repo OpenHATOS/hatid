@@ -22,6 +22,7 @@ todo = "warn"
 undocumented_unsafe_blocks = "warn"
 
 [workspace.dependencies]
+tower = { version = "0.5", features = ["util"] }
 # CLI
 clap = { version = "4", features = ["derive", "env"] }
 comfy-table = "8"
@@ -46,6 +47,8 @@ url = { version = "2", features = ["serde"] }
 # Database and store
 async-trait = "0.1"
 sha2 = "0.10"
+hmac = "0.12"
+hkdf = "0.12"
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite", "postgres", "migrate", "uuid", "time", "tls-rustls-aws-lc-rs"] }
 # Keys, sealing and tokens
 subtle = "2"

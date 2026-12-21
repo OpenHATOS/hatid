@@ -49,6 +49,9 @@ pub struct AppState {
     /// The clock that rate-limit windows are judged against. Production reads the real time; tests
     /// pass a controlled clock so window expiry is exact without sleeping.
     pub rate_clock: RateClock,
+    /// The purpose-limited key that keys device user-code hashes. Derived from the master key, so it is
+    /// the same after a restart and on every replica that shares the master key.
+    pub(crate) user_code_key: Arc<crypto::user_code_key::UserCodeKey>,
 }
 
 /// Why the server could not be built.
@@ -123,6 +126,7 @@ pub async fn build_state_with_clock(
         webauthn: Arc::new(webauthn),
         config: Arc::new(config),
         rate_clock,
+        user_code_key: Arc::new(crypto::user_code_key::UserCodeKey::derive(&master)),
     };
     Ok((state, boot))
 }

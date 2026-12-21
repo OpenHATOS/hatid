@@ -306,6 +306,15 @@ impl TestServer {
         self.run_statements(&statements).await;
     }
 
+    /// The stored digest of a canonical user code under the server's user-code key. A fixture uses it to create a
+    /// grant directly with a human code it chose; no test prints the digest.
+    pub fn user_code_digest_for_tests(&self, canonical_code: &str) -> crate::store::SecretHash {
+        self.app_state
+            .user_code_key
+            .hash(canonical_code)
+            .expect("the canonical user code hashes")
+    }
+
     /// Every `(scope, bucket)` pair stored in `rate_limits`, read straight from the database. The
     /// count and window are left out, so a test asserts only what the key table holds.
     pub async fn rate_limit_keys(&self) -> Vec<(String, String)> {
@@ -330,6 +339,210 @@ impl TestServer {
                     .expect("read the rate-limit keys")
             }
         }
+    }
+
+    /// The attempt count summed over every bucket in `scope`, read straight from the database. A stored count is
+    /// capped one above its limit, so a test compares counts only while they stay below that cap. No key or window
+    /// is returned.
+    pub async fn rate_limit_charges_for_tests(&self, scope: &str) -> i64 {
+        match self.backend {
+            Backend::Sqlite => {
+                const SQL: &str = "SELECT CAST(COALESCE(SUM(count), 0) AS BIGINT) FROM rate_limits WHERE scope = ?1";
+                let mut conn = sqlx::SqliteConnection::connect(&self.database_url)
+                    .await
+                    .expect("open the test database");
+                sqlx::query_scalar::<_, i64>(SQL)
+                    .bind(scope)
+                    .fetch_one(&mut conn)
+                    .await
+                    .expect("read the rate-limit charges")
+            }
+            Backend::Postgres => {
+                const SQL: &str = "SELECT CAST(COALESCE(SUM(count), 0) AS BIGINT) FROM rate_limits WHERE scope = $1";
+                let mut conn = sqlx::PgConnection::connect(&self.database_url)
+                    .await
+                    .expect("open the test database");
+                sqlx::query_scalar::<_, i64>(SQL)
+                    .bind(scope)
+                    .fetch_one(&mut conn)
+                    .await
+                    .expect("read the rate-limit charges")
+            }
+        }
+    }
+
+    /// The stored expiry of the one-use device confirmation `id`, or `None` when no such ceremony is stored. Only
+    /// the expiry is read, so a test can assert the time bound without the state or the binding.
+    pub async fn device_confirmation_expiry_for_tests(&self, id: Uuid) -> Option<OffsetDateTime> {
+        match self.backend {
+            Backend::Sqlite => {
+                const SQL: &str = "SELECT expires_at FROM webauthn_ceremonies WHERE id = ?1 AND kind = 'device_confirm'";
+                let mut conn = sqlx::SqliteConnection::connect(&self.database_url)
+                    .await
+                    .expect("open the test database");
+                let text: Option<String> = sqlx::query_scalar(SQL)
+                    .bind(id.to_string())
+                    .fetch_optional(&mut conn)
+                    .await
+                    .expect("read the device confirmation");
+                text.map(|text| {
+                    OffsetDateTime::parse(&text, &time::format_description::well_known::Rfc3339)
+                        .expect("a stored expiry is RFC 3339")
+                })
+            }
+            Backend::Postgres => {
+                const SQL: &str = "SELECT expires_at FROM webauthn_ceremonies WHERE id = $1 AND kind = 'device_confirm'";
+                let mut conn = sqlx::PgConnection::connect(&self.database_url)
+                    .await
+                    .expect("open the test database");
+                sqlx::query_scalar::<_, OffsetDateTime>(SQL)
+                    .bind(id)
+                    .fetch_optional(&mut conn)
+                    .await
+                    .expect("read the device confirmation")
+            }
+        }
+    }
+
+    /// Moves a device confirmation's expiry, as a fixture, so a test refuses an expired one without waiting. Only that
+    /// column changes, and the value is written in the store's own timestamp layout.
+    pub async fn set_device_confirmation_expiry_for_tests(
+        &self,
+        id: Uuid,
+        expires_at: OffsetDateTime,
+    ) {
+        const LAYOUT: &[time::format_description::FormatItem<'static>] = time::macros::format_description!(
+            "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:9]Z"
+        );
+        match self.backend {
+            Backend::Sqlite => {
+                let text = expires_at
+                    .to_offset(time::UtcOffset::UTC)
+                    .format(LAYOUT)
+                    .expect("a UTC timestamp always formats");
+                let mut conn = sqlx::SqliteConnection::connect(&self.database_url)
+                    .await
+                    .expect("open the test database");
+                sqlx::query(
+                    "UPDATE webauthn_ceremonies SET expires_at = ?1 WHERE id = ?2 AND kind = 'device_confirm'",
+                )
+                .bind(text)
+                .bind(id.to_string())
+                .execute(&mut conn)
+                .await
+                .expect("move the device confirmation");
+            }
+            Backend::Postgres => {
+                let mut conn = sqlx::PgConnection::connect(&self.database_url)
+                    .await
+                    .expect("open the test database");
+                sqlx::query(
+                    "UPDATE webauthn_ceremonies SET expires_at = $1 WHERE id = $2 AND kind = 'device_confirm'",
+                )
+                .bind(expires_at)
+                .bind(id)
+                .execute(&mut conn)
+                .await
+                .expect("move the device confirmation");
+            }
+        }
+    }
+
+    /// Moves a device grant's next poll time and its expiry, as a fixture, so no test waits for an interval or an
+    /// expiry. Only those two columns change. The SQLite text uses the store's own timestamp layout.
+    pub async fn set_device_grant_times_for_tests(
+        &self,
+        device_code_hash: &crate::store::SecretHash,
+        next_poll_at: OffsetDateTime,
+        expires_at: OffsetDateTime,
+    ) {
+        const LAYOUT: &[time::format_description::FormatItem<'static>] = time::macros::format_description!(
+            "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:9]Z"
+        );
+        match self.backend {
+            Backend::Sqlite => {
+                let text = |at: OffsetDateTime| {
+                    at.to_offset(time::UtcOffset::UTC)
+                        .format(LAYOUT)
+                        .expect("a UTC timestamp always formats")
+                };
+                let mut conn = sqlx::SqliteConnection::connect(&self.database_url)
+                    .await
+                    .expect("open the test database");
+                sqlx::query(
+                    "UPDATE device_grants SET next_poll_at = ?1, expires_at = ?2 WHERE device_code_hash = ?3",
+                )
+                .bind(text(next_poll_at))
+                .bind(text(expires_at))
+                .bind(device_code_hash.as_str())
+                .execute(&mut conn)
+                .await
+                .expect("move the device grant");
+            }
+            Backend::Postgres => {
+                let mut conn = sqlx::PgConnection::connect(&self.database_url)
+                    .await
+                    .expect("open the test database");
+                sqlx::query(
+                    "UPDATE device_grants SET next_poll_at = $1, expires_at = $2 WHERE device_code_hash = $3",
+                )
+                .bind(next_poll_at)
+                .bind(expires_at)
+                .bind(device_code_hash.as_str())
+                .execute(&mut conn)
+                .await
+                .expect("move the device grant");
+            }
+        }
+    }
+
+    /// Every device grant row, read straight from the database. Only the stored columns a test may check are
+    /// read: the two hashes, the client, the requested scope, the state and the interval. No raw code is stored,
+    /// so a test can assert that none of these texts is a raw device or user code.
+    pub async fn device_grant_rows(&self) -> Vec<DeviceGrantRecord> {
+        const SELECT: &str = "SELECT device_code_hash, user_code_hash, client_id, requested_scope, state, \
+             CAST(interval_secs AS BIGINT) FROM device_grants ORDER BY device_code_hash";
+        let rows = match self.backend {
+            Backend::Sqlite => {
+                let mut conn = sqlx::SqliteConnection::connect(&self.database_url)
+                    .await
+                    .expect("open the test database");
+                sqlx::query_as::<_, (String, String, String, String, String, i64)>(SELECT)
+                    .fetch_all(&mut conn)
+                    .await
+                    .expect("read the device grants")
+            }
+            Backend::Postgres => {
+                let mut conn = sqlx::PgConnection::connect(&self.database_url)
+                    .await
+                    .expect("open the test database");
+                sqlx::query_as::<_, (String, String, String, String, String, i64)>(SELECT)
+                    .fetch_all(&mut conn)
+                    .await
+                    .expect("read the device grants")
+            }
+        };
+        rows.into_iter()
+            .map(
+                |(
+                    device_code_hash,
+                    user_code_hash,
+                    client_id,
+                    requested_scope,
+                    state,
+                    interval,
+                )| {
+                    DeviceGrantRecord {
+                        device_code_hash,
+                        user_code_hash,
+                        client_id,
+                        requested_scope,
+                        state,
+                        interval_secs: interval,
+                    }
+                },
+            )
+            .collect()
     }
 
     /// Runs `statements` one at a time, each on a fresh connection to this server's database.
@@ -441,6 +654,23 @@ impl Drop for TestDatabase {
             schema.drop_best_effort();
         }
     }
+}
+
+/// One stored device grant, as the database holds it. The codes appear only as hashes.
+#[derive(Clone, PartialEq, Eq)]
+pub struct DeviceGrantRecord {
+    /// Hex digest of the device code under its domain.
+    pub device_code_hash: String,
+    /// Hex digest of the canonical user code under the user-code key.
+    pub user_code_hash: String,
+    /// The client the grant was made for.
+    pub client_id: String,
+    /// The requested scope, as stored.
+    pub requested_scope: String,
+    /// `pending`, `approved`, `denied` or `consumed`.
+    pub state: String,
+    /// The polling interval the row carries.
+    pub interval_secs: i64,
 }
 
 /// A fresh database on `backend`: a SQLite file under `data_dir`, or a new PostgreSQL schema.

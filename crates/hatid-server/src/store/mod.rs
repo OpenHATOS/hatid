@@ -5,6 +5,8 @@
 //! it works within. Secrets (codes, refresh tokens, session IDs, setup tokens) are stored only
 //! as [`hash_secret`] output.
 
+mod device;
+pub use device::*;
 mod postgres;
 mod postgres_tls;
 mod sqlite;
@@ -19,6 +21,12 @@ mod audit_tests;
 mod consent_tests;
 #[cfg(test)]
 mod contract_tests;
+#[cfg(test)]
+mod device_confirm_tests;
+#[cfg(test)]
+mod device_migration_tests;
+#[cfg(test)]
+mod device_tests;
 
 use std::fmt::{self, Write as _};
 use std::sync::Arc;
@@ -1432,6 +1440,76 @@ pub trait Store: Send + Sync {
         limit: u32,
     ) -> Result<u64, StoreError>;
 
+    /// Stores a pending device grant (RFC 8628) under the client's row lock, after re-checking the client
+    /// with [`DEVICE_CODE_GRANT`]. Refused with `Conflict(CLIENT_CHANGED)` when the client no longer admits it,
+    /// or `Conflict(USER_CODE_COLLISION)` when the user code is taken. Writes nothing on error.
+    async fn create_device_grant(
+        &self,
+        tenant: &TenantId,
+        grant: NewDeviceGrant<'_>,
+    ) -> Result<(), StoreError>;
+    /// Read-only view of a live pending grant for the confirmation page. `None` for every other case.
+    async fn device_grant_view(
+        &self,
+        tenant: &TenantId,
+        user_code_hash: &SecretHash,
+    ) -> Result<Option<DeviceGrantView>, StoreError>;
+    /// Approves or denies a pending grant. The actor is the live session whose ID hash is `session`: its
+    /// user is read from that session under the write lock, never supplied by the caller (R2 amendment). An
+    /// approval also needs the user's access generation to equal `generation`, the one the confirmation page
+    /// showed. Every refusal leaves the row unchanged and writes no audit row, and approval writes none either
+    /// (policy A4, C5). [`DeviceDecision::ApproveWithoutAdmin`] is refused with
+    /// `Conflict(DEVICE_CONFIRMATION_REQUIRED)` here: only the confirmation ceremony can bind that display.
+    async fn decide_device_grant(
+        &self,
+        tenant: &TenantId,
+        user_code_hash: &SecretHash,
+        session: &SecretHash,
+        generation: i64,
+        decision: DeviceDecision,
+    ) -> Result<DeviceDecisionOutcome, StoreError>;
+    /// Confirms a pending grant from its one-use confirmation ceremony (issue #22 CP3). `current_session` is the
+    /// request's own live session (hash of the current cookie); it must equal the ceremony's bound session for both
+    /// allow and deny. The row is found by the
+    /// ceremony's device-code hash, never by user code, so a reissued human code cannot receive a stale decision.
+    /// Under the lock it must match the ceremony's client, owner, session public ID and authentication time,
+    /// generation and expiry, and the decision must be the displayed variant (or a denial). Every refusal leaves the
+    /// row unchanged and writes no audit row. Deny binds the same identity and session, but not the client's
+    /// registration (see [`Store::decide_device_grant`]).
+    async fn confirm_device_grant(
+        &self,
+        tenant: &TenantId,
+        confirmation: &DeviceConfirmation,
+        current_session: &SecretHash,
+        decision: DeviceDecision,
+    ) -> Result<DeviceDecisionOutcome, StoreError>;
+    /// Read-only peek at an approved grant, so the caller can build the tokens and the successor before it
+    /// spends the grant (reviewer P1, §15–16). `Some` only when the client, read under its lock, still admits
+    /// the device grant and credential, and the approval is still live: the same checks the poll makes. Every
+    /// other case is `None`, and nothing is written.
+    async fn peek_approved_device_grant(
+        &self,
+        tenant: &TenantId,
+        device_code_hash: &SecretHash,
+        client: ClientCheck<'_>,
+    ) -> Result<Option<DeviceIssue>, StoreError>;
+    /// One poll at `device_code_hash` by `client`. Consumes an approved grant and stores `successor` (when
+    /// the granted scope has `offline_access`) in the same transaction, with a `token.issued` audit row.
+    /// `expected` is the proof from [`Store::peek_approved_device_grant`]. With `None`, an approved grant
+    /// answers [`DevicePoll::Retry`] and writes nothing, whatever its scope (reviewer §17). With `Some`, it
+    /// must equal the approval snapshot exactly, or the poll refuses with `Conflict(DEVICE_PROOF_MISMATCH)` and
+    /// writes nothing. Uses the store's own clock after each lock wait. See [`DevicePoll`].
+    async fn poll_device_grant(
+        &self,
+        tenant: &TenantId,
+        device_code_hash: &SecretHash,
+        client: ClientCheck<'_>,
+        expected: Option<DeviceIssue>,
+        successor: Option<RefreshTokenRow>,
+    ) -> Result<DevicePoll, StoreError>;
+    /// Deletes device grants whose expiry is at least [`DEVICE_RETENTION`] past (inclusive), oldest first, at most `limit` per call. A zero limit deletes nothing.
+    async fn purge_device_grants(&self, limit: u32) -> Result<u64, StoreError>;
+
     /// Stores a signing key with no audit event. Only test fixtures call it. Production code must not:
     /// key rotation (issue #25) needs an audited form of this insert before it is wired to any route.
     async fn add_signing_key(&self, key: SigningKeyRow) -> Result<(), StoreError>;
@@ -2214,6 +2292,17 @@ pub struct AuditEvent {
     pub detail: serde_json::Value,
 }
 
+/// The `token.issued` audit event for a token issue to `client_id` for `user_id`. The single constructor for
+/// that event: the authorization-code path and the device-grant poll both call it, so the two cannot drift.
+#[must_use]
+pub fn issued_audit_event(user_id: &UserId, client_id: &str) -> AuditEvent {
+    AuditEvent {
+        actor: Some(user_id.clone()),
+        action: "token.issued".to_owned(),
+        detail: serde_json::json!({ "client_id": client_id }),
+    }
+}
+
 /// The largest page [`Store::list_audit_page`] returns.
 pub const AUDIT_PAGE_MAX: u32 = 200;
 /// The page size a read uses when the caller names none.
@@ -2542,6 +2631,36 @@ pub(super) fn now() -> OffsetDateTime {
     current
         .replace_nanosecond(current.microsecond() * 1_000)
         .expect("a whole microsecond is a valid nanosecond")
+}
+
+#[cfg(test)]
+thread_local! {
+    /// An expiry boundary a device-grant test pinned for its own thread. The pin lives and dies with the
+    /// calling test's thread, so concurrent tests never see one another's boundary.
+    static PINNED_DEVICE_JUDGMENT: std::cell::Cell<Option<OffsetDateTime>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The instant the post-await device-grant expiry judgment compares against. Production never pins, so this
+/// is always a fresh clock reading taken after the awaited database work and the PostgreSQL commit. A test may
+/// pin the judgment on its own thread to make the exact boundary deterministic, with no wait on the wall clock.
+pub(super) fn device_judgment_at() -> OffsetDateTime {
+    #[cfg(test)]
+    {
+        if let Some(at) = PINNED_DEVICE_JUDGMENT.get() {
+            return at;
+        }
+    }
+    now()
+}
+
+/// Pins (or clears, with `None`) the post-await device-grant expiry judgment for the calling test thread. The
+/// database queries keep their own fresh bound, so a pinned boundary exercises exactly the re-check that follows
+/// every awaited read. Tests always clear the pin; a panicked test leaves nothing behind, because the pin dies
+/// with its thread.
+#[cfg(test)]
+pub(crate) fn pin_device_judgment(at: Option<OffsetDateTime>) {
+    PINNED_DEVICE_JUDGMENT.set(at);
 }
 
 /// Whether a database error is a unique-constraint violation.

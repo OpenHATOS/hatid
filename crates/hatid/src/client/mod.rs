@@ -1,4 +1,5 @@
-//! Client library: OIDC sign-in over a loopback redirect, token storage, and the admin API client.
+//! Client library: OIDC sign-in over a loopback redirect or the device grant (RFC 8628), token
+//! storage, and the admin API client.
 //!
 //! Compiled only with the `client` feature. Nothing here reads process environment; callers pass
 //! the issuer, the client ID and the storage they choose.
@@ -16,6 +17,8 @@ pub mod login;
 pub mod pkce;
 pub mod store;
 
+mod device;
+
 use std::fmt;
 
 use base64::Engine as _;
@@ -25,6 +28,7 @@ use time::{Duration, OffsetDateTime};
 use url::Url;
 
 pub use admin::AdminClient;
+pub use device::{DeviceFailure, DevicePrompt, login_device};
 pub use login::{LoginOptions, login_loopback, refresh, revoke_refresh_token};
 pub use store::{
     FileStore, KeyringStore, ScopedKeyringStore, TokenStore, default_store, keyring_available,
@@ -234,6 +238,12 @@ pub enum ClientError {
         error: String,
         message: String,
     },
+    /// The device sign-in stopped. The text is fixed, so it never carries server text or a code.
+    #[error("device sign-in failed: {0}")]
+    DeviceSignIn(DeviceFailure),
+    /// A scope request cannot be sent: it is empty, or an entry is not a valid scope token.
+    #[error("the scope request is invalid: {0}")]
+    InvalidScope(&'static str),
     /// The token set has no refresh token to exchange.
     #[error("the token set has no refresh token")]
     NoRefreshToken,
@@ -291,6 +301,9 @@ pub enum ClientError {
 
 #[cfg(test)]
 mod audit_tests;
+
+#[cfg(test)]
+mod device_tests;
 
 #[cfg(test)]
 mod proxy_tests;

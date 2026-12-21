@@ -44,6 +44,10 @@ enum Command {
         /// The hatid server, such as `https://id.example.test`
         #[arg(long)]
         server: String,
+        /// Sign in with a code instead of the browser: the link and the code are printed on stderr,
+        /// and no browser is opened.
+        #[arg(long)]
+        device: bool,
     },
     /// Delete the stored sign-in for the profile. The saved server is kept.
     Logout,
@@ -222,8 +226,9 @@ enum AppCommand {
         /// An exact redirect URI. Repeat the flag for each one. At least one is required.
         #[arg(long = "redirect", value_name = "URI", required = true)]
         redirect_uris: Vec<String>,
-        /// A grant type, `authorization_code` or `refresh_token`. Repeat the flag for each one. Omitted
-        /// means both.
+        /// A grant type: `authorization_code`, `refresh_token`, or `urn:ietf:params:oauth:grant-type:device_code`
+        /// for the device grant, which a client has only when it names it. Repeat the flag for each one. Omitted
+        /// means `authorization_code` and `refresh_token`.
         #[arg(long = "grant", value_name = "GRANT")]
         grant_types: Vec<String>,
         /// A scope the application may request. Repeat the flag for each one. Omitted means the standard
@@ -572,7 +577,7 @@ impl Context {
 async fn run(cli: Cli) -> Result<(), Failure> {
     let ctx = Context::new(&cli)?;
     match cli.command {
-        Command::Login { server } => commands::login::run(&ctx, &server).await,
+        Command::Login { server, device } => commands::login::run(&ctx, &server, device).await,
         Command::Logout => commands::logout::run(&ctx).await,
         Command::Whoami => commands::whoami::run(&ctx).await,
         Command::User {
