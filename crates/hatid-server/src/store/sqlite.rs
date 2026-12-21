@@ -25,21 +25,26 @@ use time::macros::format_description;
 use time::{Duration, OffsetDateTime, UtcOffset};
 use uuid::Uuid;
 
+use super::service::{
+    service_audit_detail, service_create_caller_guard, service_issue_caller_guard,
+    service_issue_scope_valid, service_revoke_guard, service_target_eligible, service_update_guard,
+    service_update_patch_guard,
+};
 #[cfg(unix)]
 use super::sqlite_file;
 use super::{
     AuditEvent, AuditPage, AuditQuery, AuditRow, AuthCodeRow, BootstrapCompletion,
     CREDENTIAL_REGISTERED, CeremonyRow, ClientCheck, ClientCredentialCheck, ClientPatch, ClientRow,
     CodeBinding, GroupRow, NewUser, PasskeyRow, RateBucket, RateCharge, RateClock, RefreshTokenRow,
-    Revocation, SecretHash, SessionRow, SigningKeyRow, Store, StoreError, TenantRow,
-    USERNAME_TAKEN, UserRow, VerifiedPasskey, continues, continues_code, device_judgment_at,
-    issued_audit_event, new_user_row, now, unique_violation,
+    Revocation, SecretHash, ServiceIssuance, SessionRow, SigningKeyRow, Store, StoreError,
+    TenantRow, USERNAME_TAKEN, UserRow, VerifiedPasskey, continues, continues_code,
+    device_judgment_at, issued_audit_event, new_user_row, now, unique_violation,
 };
 use super::{
     CLIENT_CHANGED, CLIENT_TAKEN, CONSENT_CHANGED, CONSENT_KIND, CONSENT_REAP_BATCH,
     CONSENT_REQUEST_TTL, CodeAdmission, ConsentSnapshot, PUBLIC_CLIENT_HAS_NO_SECRET,
-    USER_DISABLED, admits_client, admits_code_issue, admits_credential, client_allows_grant,
-    client_allows_redirect, client_allows_scope, consent_client_admits,
+    SERVICE_TARGET_CONFLICT, USER_DISABLED, admits_client, admits_code_issue, admits_credential,
+    client_allows_grant, client_allows_redirect, client_allows_scope, consent_client_admits,
     consent_redirect_admissible, fresh_for_max_age, granted_scopes, json_list, jti_hash,
     refuse_built_in, refuse_inconsistent, requests_admin,
 };
@@ -281,6 +286,9 @@ impl SqliteStore {
             refuse_built_in(&client.id)?;
             refuse_inconsistent(&client)?;
         }
+        // A service caller and its target are judged under this transaction's write lock, so the
+        // registration is checked against the current rows.
+        service_create_guard_tx(&mut tx, &tenant_text, &client).await?;
         // The timestamp is read under the write lock, as every other write in this file reads it.
         let at = encode_ts(now());
         // A plain INSERT: a clash with an existing ID is refused, never written over.
@@ -331,19 +339,29 @@ impl SqliteStore {
         let current = client_in_tx(&mut tx, &tenant_text, client_id)
             .await?
             .ok_or(StoreError::NotFound)?;
-        let updated = ClientRow {
-            name: patch.name.unwrap_or(current.name),
-            redirect_uris_json: patch
-                .redirect_uris_json
-                .unwrap_or(current.redirect_uris_json),
-            grant_types_json: patch.grant_types_json.unwrap_or(current.grant_types_json),
-            scopes_json: patch.scopes_json.unwrap_or(current.scopes_json),
-            skip_consent: patch.skip_consent.unwrap_or(current.skip_consent),
-            post_logout_redirect_uris_json: patch
-                .post_logout_redirect_uris_json
-                .unwrap_or(current.post_logout_redirect_uris_json),
-            ..current
-        };
+        service_update_patch_guard(&current, &patch)?;
+        let mut updated = current.clone();
+        if let Some(name) = patch.name {
+            updated.name = name;
+        }
+        if let Some(redirect_uris_json) = patch.redirect_uris_json {
+            updated.redirect_uris_json = redirect_uris_json;
+        }
+        if let Some(grant_types_json) = patch.grant_types_json {
+            updated.grant_types_json = grant_types_json;
+        }
+        if let Some(scopes_json) = patch.scopes_json {
+            updated.scopes_json = scopes_json;
+        }
+        if let Some(skip_consent) = patch.skip_consent {
+            updated.skip_consent = skip_consent;
+        }
+        if let Some(post_logout_redirect_uris_json) = patch.post_logout_redirect_uris_json {
+            updated.post_logout_redirect_uris_json = post_logout_redirect_uris_json;
+        }
+        // A service caller keeps its machine shape and a resource keeps its name under the lock: no
+        // patch can change either registration's kind.
+        service_update_guard(&current, &updated)?;
         sqlx::query(
             "UPDATE clients SET name = ?1, redirect_uris_json = ?2, grant_types_json = ?3, \
              scopes_json = ?4, skip_consent = ?5, post_logout_redirect_uris_json = ?8 WHERE tenant_id = ?6 AND id = ?7",
@@ -2145,6 +2163,55 @@ async fn insert_grant_revocation_tx(
     .await?
     .rows_affected();
     Ok(inserted == 1)
+}
+
+/// Writes one service-token tombstone inside the caller's transaction. `true` only when a new row was
+/// recorded, so a repeated revocation is idempotent.
+async fn insert_service_revocation_tx(
+    conn: &mut SqliteConnection,
+    tenant: &str,
+    client_id: &str,
+    jti_hash: &str,
+    expires_at: &str,
+    at: &str,
+) -> Result<bool, StoreError> {
+    let inserted = sqlx::query(
+        "INSERT INTO service_token_revocations (tenant_id, client_id, jti_hash, expires_at, \
+         revoked_at) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT DO NOTHING",
+    )
+    .bind(tenant)
+    .bind(client_id)
+    .bind(jti_hash)
+    .bind(expires_at)
+    .bind(at)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    Ok(inserted == 1)
+}
+
+/// Under the create transaction's write lock, refuses a client that names itself a service caller
+/// without a machine caller's shape, and one whose target is missing or not eligible. A client without
+/// a target is not a service caller and is never touched.
+/// Under the create transaction's row locks, refuses a targetless client that claims the machine
+/// grant, a client that names a target without a machine caller's shape, a noncanonical or self
+/// target, and a target that is missing or not eligible. Shared policy lives in `service.rs`.
+async fn service_create_guard_tx(
+    conn: &mut SqliteConnection,
+    tenant: &str,
+    client: &ClientRow,
+) -> Result<(), StoreError> {
+    let Some(target_id) = service_create_caller_guard(client)? else {
+        return Ok(());
+    };
+    let eligible = client_in_tx(conn, tenant, target_id)
+        .await?
+        .is_some_and(|target| service_target_eligible(&target, &client.id));
+    if eligible {
+        Ok(())
+    } else {
+        Err(StoreError::Conflict(SERVICE_TARGET_CONFLICT.to_owned()))
+    }
 }
 
 /// Whether the user row exists in the tenant, inside the caller's write transaction.
@@ -5053,12 +5120,140 @@ impl Store for SqliteStore {
         Ok(deleted)
     }
 
+    async fn issue_service_token_audited(
+        &self,
+        tenant: &TenantId,
+        client: ClientCredentialCheck<'_>,
+        target_client_id: &str,
+        scope: &str,
+        expires_at: OffsetDateTime,
+    ) -> Result<ServiceIssuance, StoreError> {
+        let tenant_text = tenant.0.to_string();
+        let mut conn = self.pool.acquire().await?;
+        // BEGIN IMMEDIATE holds the write lock first, so the caller and the target are read and judged
+        // under the lock, and the audit event commits with the decision or not at all.
+        let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
+        let caller = client_in_tx(&mut tx, &tenant_text, client.client_id).await?;
+        let outcome = match service_issue_caller_guard(caller.as_ref(), client, target_client_id) {
+            Err(outcome) => outcome,
+            Ok(caller) => {
+                let eligible = client_in_tx(&mut tx, &tenant_text, target_client_id)
+                    .await?
+                    .is_some_and(|target| service_target_eligible(&target, client.client_id));
+                if eligible {
+                    if service_issue_scope_valid(caller, scope) {
+                        // A fresh clock under the locks: a window that has already closed issues nothing.
+                        let at = now();
+                        if expires_at <= at {
+                            ServiceIssuance::Expired
+                        } else {
+                            let audit = AuditEvent {
+                                actor: None,
+                                action: "token.service_issued".to_owned(),
+                                detail: service_audit_detail(client.client_id, target_client_id),
+                            };
+                            audit_tx(&mut tx, &tenant_text, &audit, &encode_ts(at)).await?;
+                            ServiceIssuance::Issued
+                        }
+                    } else {
+                        ServiceIssuance::InvalidScope
+                    }
+                } else {
+                    ServiceIssuance::Unauthorized
+                }
+            }
+        };
+        if outcome == ServiceIssuance::Issued {
+            tx.commit().await?;
+        } else {
+            tx.rollback().await?;
+        }
+        Ok(outcome)
+    }
+
+    async fn revoke_service_token(
+        &self,
+        tenant: &TenantId,
+        client: ClientCredentialCheck<'_>,
+        target_client_id: &str,
+        jti: &str,
+        token_expires_at: OffsetDateTime,
+    ) -> Result<Revocation, StoreError> {
+        let tenant_text = tenant.0.to_string();
+        let mut conn = self.pool.acquire().await?;
+        // The write lock comes first, so the caller's credential is the current one and the tombstone
+        // and its audit event commit together or not at all.
+        let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
+        let caller = client_in_tx(&mut tx, &tenant_text, client.client_id).await?;
+        let at = now();
+        let outcome = if let Err(outcome) = service_revoke_guard(
+            caller.as_ref(),
+            client,
+            target_client_id,
+            token_expires_at,
+            at,
+        ) {
+            outcome
+        } else {
+            let expires_at = (at + ACCESS_TOKEN_TTL).min(token_expires_at);
+            let inserted = insert_service_revocation_tx(
+                &mut tx,
+                &tenant_text,
+                client.client_id,
+                &jti_hash(jti),
+                &encode_ts(expires_at),
+                &encode_ts(at),
+            )
+            .await?;
+            if inserted {
+                let audit = AuditEvent {
+                    actor: None,
+                    action: "token.access_revoked".to_owned(),
+                    detail: service_audit_detail(client.client_id, target_client_id),
+                };
+                audit_tx(&mut tx, &tenant_text, &audit, &encode_ts(at)).await?;
+                Revocation::Revoked
+            } else {
+                Revocation::Unchanged
+            }
+        };
+        if outcome == Revocation::Revoked {
+            tx.commit().await?;
+        } else {
+            tx.rollback().await?;
+        }
+        Ok(outcome)
+    }
+
+    async fn service_token_revoked(
+        &self,
+        tenant: &TenantId,
+        client_id: &str,
+        jti: &str,
+        at: OffsetDateTime,
+    ) -> Result<bool, StoreError> {
+        // A plain read of live rows: no lock and no transaction, so it is safe on the pool. An expired
+        // tombstone is not a revocation, so expiry is compared here.
+        let revoked: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM service_token_revocations WHERE tenant_id = ?1 \
+             AND client_id = ?2 AND jti_hash = ?3 \
+             AND expires_at > ?4)",
+        )
+        .bind(tenant.0.to_string())
+        .bind(client_id)
+        .bind(jti_hash(jti))
+        .bind(encode_ts(at))
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(revoked)
+    }
+
     async fn purge_revocation_tombstones(
         &self,
         now_at: OffsetDateTime,
         limit: u32,
     ) -> Result<u64, StoreError> {
-        // Both bounded deletes run in one immediate transaction, so a cleanup sees one consistent write lock.
+        // The bounded deletes run in one immediate transaction, so a cleanup sees one consistent write lock.
         // Each statement walks the expiry index and deletes at most `limit` expired rows of its table.
         let at = encode_ts(now_at);
         let mut conn = self.pool.acquire().await?;
@@ -5069,6 +5264,8 @@ impl Store for SqliteStore {
              access_token_revocations WHERE expires_at <= ?1 ORDER BY expires_at LIMIT ?2)",
             "DELETE FROM grant_revocations WHERE rowid IN (SELECT rowid FROM grant_revocations \
              WHERE expires_at <= ?1 ORDER BY expires_at LIMIT ?2)",
+            "DELETE FROM service_token_revocations WHERE rowid IN (SELECT rowid FROM \
+             service_token_revocations WHERE expires_at <= ?1 ORDER BY expires_at LIMIT ?2)",
         ] {
             deleted += sqlx::query(statement)
                 .bind(&at)

@@ -6904,31 +6904,60 @@ async fn client_list_is_ordered_and_tenant_scoped(store: DynStore) {
 async fn client_target_roundtrip_keeps_binding(store: DynStore) {
     let tenant = new_tenant(&store, "default").await;
     let admin = new_user_in(&store, &tenant.id, "admin").await;
-    let target = "synthetic-target";
-    let mut row = confidential_client("target-fixture", "synthetic-secret");
-    row.target_client_id = Some(target.to_owned());
+    let target = "22222222-2222-4222-8222-222222222222";
+    let caller = "11111111-1111-4111-8111-111111111111";
+    store
+        .upsert_client(
+            &tenant.id,
+            ClientRow {
+                target_client_id: None,
+                id: target.to_owned(),
+                name: "Target resource".to_owned(),
+                client_type: "confidential".to_owned(),
+                secret_hash: Some(hash_secret("synthetic-target-secret").as_str().to_owned()),
+                redirect_uris_json: "[]".to_owned(),
+                grant_types_json: "[]".to_owned(),
+                scopes_json: "[]".to_owned(),
+                skip_consent: false,
+                post_logout_redirect_uris_json: "[]".to_owned(),
+            },
+        )
+        .await
+        .expect("insert target fixture");
+    let row = ClientRow {
+        target_client_id: Some(target.to_owned()),
+        id: caller.to_owned(),
+        name: "Target fixture".to_owned(),
+        client_type: "confidential".to_owned(),
+        secret_hash: Some(hash_secret("synthetic-secret").as_str().to_owned()),
+        redirect_uris_json: "[]".to_owned(),
+        grant_types_json: json!(["client_credentials"]).to_string(),
+        scopes_json: json!(["api:read"]).to_string(),
+        skip_consent: false,
+        post_logout_redirect_uris_json: "[]".to_owned(),
+    };
     store
         .upsert_client(&tenant.id, row)
         .await
         .expect("insert fixture");
     assert!(
-        matches!(client_of(&store, &tenant.id, "target-fixture").await.target_client_id.as_deref(), Some(value) if value == target)
+        matches!(client_of(&store, &tenant.id, caller).await.target_client_id.as_deref(), Some(value) if value == target)
     );
     let listed = store.list_clients(&tenant.id).await.expect("list");
     assert!(
-        listed.iter().any(
-            |row| row.id == "target-fixture" && row.target_client_id.as_deref() == Some(target)
-        )
+        listed
+            .iter()
+            .any(|row| row.id == caller && row.target_client_id.as_deref() == Some(target))
     );
     let patched = store
         .update_client_audited(
             &tenant.id,
-            "target-fixture",
+            caller,
             ClientPatch {
                 name: Some("Renamed".into()),
                 ..ClientPatch::default()
             },
-            client_audit(&admin.id, "client.update", "target-fixture"),
+            client_audit(&admin.id, "client.update", caller),
         )
         .await
         .expect("patch");
@@ -6936,15 +6965,15 @@ async fn client_target_roundtrip_keeps_binding(store: DynStore) {
     let rotated = store
         .rotate_client_secret_audited(
             &tenant.id,
-            "target-fixture",
+            caller,
             &hash_secret("synthetic-new-secret"),
-            client_audit(&admin.id, "client.secret.rotate", "target-fixture"),
+            client_audit(&admin.id, "client.secret.rotate", caller),
         )
         .await
         .expect("rotate");
     assert!(matches!(rotated.target_client_id.as_deref(), Some(value) if value == target));
     assert!(
-        matches!(client_of(&store, &tenant.id, "target-fixture").await.target_client_id.as_deref(), Some(value) if value == target)
+        matches!(client_of(&store, &tenant.id, caller).await.target_client_id.as_deref(), Some(value) if value == target)
     );
 }
 
