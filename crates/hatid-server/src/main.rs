@@ -79,7 +79,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         // The probe prints only its fixed line. A configuration error can echo the raw setting it
         // rejected, so that text is replaced here.
         Err(_) if matches!(command, Command::Healthcheck) => {
-            return Err(Box::new(probe::ProbeError));
+            return Err(Box::new(probe::ProbeError::Config));
         }
         Err(err) => return Err(Box::new(err)),
     };

@@ -234,7 +234,9 @@ serves. Setup links are printed to the container logs, so restrict who can read 
   and for your own checks, and test real sign-ins as well.
 - The container health check runs `hatid-server healthcheck`. It requests `/readyz` on the listening
   address, with no proxy and no redirect, and it exits 0 only for an exact `200` within 5 seconds.
-  On failure it prints the single line `hatid-server: readiness probe failed` to stderr and exits 1.
+  On failure it prints the single line `hatid-server: readiness probe failed: <category>` to stderr
+  and exits 1. The category is one fixed word: `config`, `client`, `timeout`, `connect`, `redirect`,
+  `status` or `request`. It never contains an address, status body, or setting value.
   `docker compose ps` shows `healthy` once it passes.
 
 The example proxy above serves `/readyz` and `/healthz` only to the addresses on its allow list. Check

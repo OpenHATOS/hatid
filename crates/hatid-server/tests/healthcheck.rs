@@ -47,6 +47,7 @@ async fn run_probe(listen: &str, extra_env: &[(&'static str, String)]) -> ProbeR
         let mut cmd = Command::new(BIN);
         cmd.arg("healthcheck")
             .env_clear()
+            .envs(child_base_env())
             .env("PATH", std::env::var("PATH").unwrap_or_default())
             .env("HATID_DATA_DIR", data_dir.path())
             .env("HATID_LISTEN", listen);
