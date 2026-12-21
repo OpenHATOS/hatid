@@ -2538,6 +2538,76 @@ impl Store for SqliteStore {
         }
     }
 
+    async fn view_consent(
+        &self,
+        tenant: &TenantId,
+        pending: Uuid,
+        session: &SecretHash,
+    ) -> Result<super::ConsentView, StoreError> {
+        let tenant_text = tenant.0.to_string();
+        // A read-only transaction: no write lock is taken, and nothing is written, consumed or reaped. The
+        // decision, under its own lock, stays the authority on approval and denial.
+        let mut tx = self.pool.begin().await?;
+        let at = now();
+        // The pending row must be live and of the consent kind. Missing, expired or another kind is unavailable.
+        let ceremony = consent_ceremony_tx(&mut tx, &tenant_text, pending)
+            .await?
+            .filter(|ceremony| ceremony.expires_at > at)
+            .ok_or(StoreError::NotFound)?;
+        let user = ceremony.user_id.ok_or(StoreError::NotFound)?;
+        let user_text = user.0.to_string();
+        let snapshot: ConsentSnapshot =
+            serde_json::from_str(&ceremony.state_json).map_err(|_| StoreError::NotFound)?;
+        // The session must be live for the request's user, and must be the one the request was made in. A revoked
+        // or reset session (its tombstone) is not live, so it is unavailable here as it is for a decision.
+        let (public_id, auth_time) =
+            session_identity_tx(&mut tx, &tenant_text, session, &user_text, at, None)
+                .await?
+                .ok_or(StoreError::NotFound)?;
+        if public_id != snapshot.session_public_id
+            || auth_time.unix_timestamp_nanos() != snapshot.auth_time_nanos
+        {
+            return Err(StoreError::NotFound);
+        }
+        // A registration, grant, scope, consent flag, membership or freshness that no longer matches is refused
+        // locally, so a stale page is not rendered. Approval judges the same things again under its locks.
+        let consent_changed = || StoreError::Conflict(CONSENT_CHANGED.to_owned());
+        let client = client_in_tx(&mut tx, &tenant_text, &snapshot.client_id)
+            .await?
+            .ok_or_else(consent_changed)?;
+        if !client_allows_redirect(&client, &snapshot.redirect_uri)
+            || !client_allows_grant(&client, "authorization_code")
+            || client.skip_consent != snapshot.expected_skip_consent
+        {
+            return Err(consent_changed());
+        }
+        let granted = consent_granted_tx(
+            &mut tx,
+            &tenant_text,
+            &user_text,
+            &client,
+            &snapshot.requested_scope,
+        )
+        .await?;
+        if granted.is_empty() || granted.join(" ") != snapshot.granted_scope {
+            return Err(consent_changed());
+        }
+        let fresh = match snapshot.max_age {
+            Some(0) => snapshot.fresh_login,
+            limit => fresh_for_max_age(auth_time, limit, at),
+        };
+        if !fresh {
+            return Err(consent_changed());
+        }
+        tx.commit().await?;
+        Ok(super::ConsentView {
+            client_id: snapshot.client_id,
+            client_name: client.name,
+            redirect_uri: snapshot.redirect_uri,
+            granted_scope: snapshot.granted_scope,
+        })
+    }
+
     async fn update_user_audited(
         &self,
         tenant: &TenantId,

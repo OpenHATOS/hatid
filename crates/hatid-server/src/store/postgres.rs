@@ -1461,6 +1461,42 @@ async fn consent_ceremony_locked_tx(
     Ok(row.as_ref().map(ceremony_from_row).transpose()?)
 }
 
+/// The pending consent request `id` of the tenant, read without a row lock. Used only by the read-only view, which
+/// takes no lock: a decision re-reads and locks the row under the user's lock before it acts.
+async fn consent_ceremony_read_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tenant: Uuid,
+    id: Uuid,
+) -> Result<Option<CeremonyRow>, StoreError> {
+    let row = sqlx::query(
+        "SELECT id, tenant_id, kind, state_json, user_id, expires_at FROM webauthn_ceremonies \
+         WHERE tenant_id = $1 AND id = $2 AND kind = $3",
+    )
+    .bind(tenant)
+    .bind(id)
+    .bind(CONSENT_KIND)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(row.as_ref().map(ceremony_from_row).transpose()?)
+}
+
+/// The client `client_id` of the tenant, read without a row lock. Used only by the read-only view.
+async fn client_read_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tenant: Uuid,
+    client_id: &str,
+) -> Result<Option<ClientRow>, StoreError> {
+    let row = sqlx::query(
+        "SELECT id, name, client_type, secret_hash, redirect_uris_json, grant_types_json, \
+         scopes_json, skip_consent, post_logout_redirect_uris_json FROM clients WHERE tenant_id = $1 AND id = $2",
+    )
+    .bind(tenant)
+    .bind(client_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(row.as_ref().map(client_from_row).transpose()?)
+}
+
 /// Deletes the pending consent request `id` inside the caller's transaction. Called only on a decision that is
 /// going to commit, so a refused decision leaves the request pending.
 async fn consume_consent_tx(
@@ -2527,6 +2563,71 @@ impl Store for PgStore {
                 Ok(super::ConsentOutcome::Approved(redirect))
             }
         }
+    }
+
+    async fn view_consent(
+        &self,
+        tenant: &TenantId,
+        pending: Uuid,
+        session: &SecretHash,
+    ) -> Result<super::ConsentView, StoreError> {
+        // A read-only transaction with no row locks: nothing is written, consumed or reaped, and the decision under
+        // its own locks stays the authority. READ COMMITTED, as the decision, so each read sees committed state.
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .execute(&mut *tx)
+            .await?;
+        let at = now();
+        let ceremony = consent_ceremony_read_tx(&mut tx, tenant.0, pending)
+            .await?
+            .filter(|ceremony| ceremony.expires_at > at)
+            .ok_or(StoreError::NotFound)?;
+        let owner = ceremony.user_id.as_ref().ok_or(StoreError::NotFound)?.0;
+        let snapshot: ConsentSnapshot =
+            serde_json::from_str(&ceremony.state_json).map_err(|_| StoreError::NotFound)?;
+        // The session must be live for the request's user, and must be the one the request was made in. A revoked
+        // or reset session (its tombstone) is not live, so it is unavailable here as it is for a decision.
+        let (public_id, auth_time) =
+            session_identity_tx(&mut tx, tenant.0, session, owner, at, None)
+                .await?
+                .ok_or(StoreError::NotFound)?;
+        if public_id != snapshot.session_public_id
+            || auth_time.unix_timestamp_nanos() != snapshot.auth_time_nanos
+        {
+            return Err(StoreError::NotFound);
+        }
+        // A registration, grant, scope, consent flag, membership or freshness that no longer matches is refused
+        // locally, so a stale page is not rendered. Approval judges the same things again under its locks.
+        let consent_changed = || StoreError::Conflict(CONSENT_CHANGED.to_owned());
+        let client = client_read_tx(&mut tx, tenant.0, &snapshot.client_id)
+            .await?
+            .ok_or_else(consent_changed)?;
+        if !client_allows_redirect(&client, &snapshot.redirect_uri)
+            || !client_allows_grant(&client, "authorization_code")
+            || client.skip_consent != snapshot.expected_skip_consent
+        {
+            return Err(consent_changed());
+        }
+        let granted =
+            consent_granted_tx(&mut tx, tenant.0, owner, &client, &snapshot.requested_scope)
+                .await?;
+        if granted.is_empty() || granted.join(" ") != snapshot.granted_scope {
+            return Err(consent_changed());
+        }
+        let fresh = match snapshot.max_age {
+            Some(0) => snapshot.fresh_login,
+            limit => fresh_for_max_age(auth_time, limit, at),
+        };
+        if !fresh {
+            return Err(consent_changed());
+        }
+        tx.commit().await?;
+        Ok(super::ConsentView {
+            client_id: snapshot.client_id,
+            client_name: client.name,
+            redirect_uri: snapshot.redirect_uri,
+            granted_scope: snapshot.granted_scope,
+        })
     }
 
     async fn update_user_audited(

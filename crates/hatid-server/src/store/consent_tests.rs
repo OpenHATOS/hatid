@@ -17,9 +17,9 @@ use super::contract_tests::{
 };
 use super::{
     AdminAuthority, AuditEvent, AuthCodeRow, CLIENT_CHANGED, CONSENT_CHANGED, CONSENT_KIND,
-    ClientRow, CodeBinding, ConsentDecision, ConsentOutcome, ConsentRedirect, DynStore,
-    NewConsentRequest, PasskeyRow, RefreshTokenRow, SessionActor, SessionRow, Store, StoreError,
-    TenantId, UserId, hash_secret, now,
+    ClientRow, CodeBinding, ConsentDecision, ConsentOutcome, ConsentRedirect, ConsentView,
+    DynStore, NewConsentRequest, PasskeyRow, RefreshTokenRow, SessionActor, SessionRow, Store,
+    StoreError, TenantId, UserId, hash_secret, now,
 };
 use crate::oidc::AUTH_CODE_TTL;
 use hatid::ADMINS_GROUP;
@@ -1006,6 +1006,11 @@ async fn revoked_session_loses_the_request_with_no_code(backend: Backend) {
         "unexpected result"
     );
     assert!(!code_stored(&store, &tenant, "code-revoked").await);
+    let viewed = view(&store, &tenant, request_id, "cookie-a").await;
+    assert!(
+        matches!(viewed, Err(StoreError::NotFound)),
+        "a view after the revoke is not found"
+    );
 }
 
 async fn deleted_user_loses_the_request_with_no_code(backend: Backend) {
@@ -1659,6 +1664,15 @@ backend_cases!(
     two_concurrent_approvals_issue_exactly_one_code,
     redeem_binds_the_code_and_links_one_successor,
     reset_success_refuses_the_pending_request_and_ends_the_session,
+    view_of_a_fresh_login_max_age_zero_request_is_shown,
+    view_shows_the_request_and_repeats_without_consuming,
+    view_then_denial_answers_with_the_exact_redirect,
+    view_shows_only_the_admin_scope_the_user_holds,
+    view_refuses_another_session_user_or_tenant_and_keeps_the_request,
+    view_of_an_expired_request_is_not_found,
+    view_refuses_each_registration_or_grant_change_and_keeps_the_request,
+    view_refuses_a_lost_admin_scope_and_keeps_the_request,
+    view_refuses_an_aged_max_age_and_denial_still_answers,
 );
 
 /// The number of connections of `app` queued on a lock now. A held-lock case checks this before it releases the rival,
@@ -2016,8 +2030,367 @@ async fn reset_success_refuses_the_pending_request_and_ends_the_session(backend:
         matches!(denied, Err(StoreError::NotFound)),
         "denial after the reset is not found"
     );
+    let viewed = view(&store, &tenant, request_id, "cookie-a").await;
+    assert!(
+        matches!(viewed, Err(StoreError::NotFound)),
+        "a view after the reset is not found"
+    );
     assert!(
         !code_stored(&store, &tenant, "code-reset").await,
         "no code is issued after the reset"
+    );
+}
+
+/// Reads the pending request for `cookie`, as the GET route will.
+async fn view(
+    store: &DynStore,
+    tenant: &TenantId,
+    pending: Uuid,
+    cookie: &str,
+) -> Result<ConsentView, StoreError> {
+    store
+        .view_consent(tenant, pending, &hash_secret(cookie))
+        .await
+}
+
+async fn view_shows_the_request_and_repeats_without_consuming(backend: Backend) {
+    let Backend { store, raw } = backend;
+    let (tenant, user) = fixture(&store, false).await;
+    let request_id = pending(&store, &tenant, &user, false).await;
+
+    let first = view(&store, &tenant, request_id, "cookie-a")
+        .await
+        .expect("view the live request");
+    assert_eq!(first.client_id, APP);
+    assert_eq!(first.client_name, "Consent App");
+    assert_eq!(first.redirect_uri, REDIRECT);
+    assert_eq!(first.granted_scope, SCOPE);
+    let shown = format!("{first:?}");
+    assert!(
+        !shown.contains("app.example")
+            && !shown.contains("Consent App")
+            && !shown.contains("state-1"),
+        "the view's Debug output redacts its values"
+    );
+
+    let second = view(&store, &tenant, request_id, "cookie-a")
+        .await
+        .expect("a repeated view answers the same");
+    assert_eq!(second, first);
+    // The row is still there: the views consumed nothing.
+    let _snapshot = raw.state_of(request_id).await;
+
+    let approved = decide_approve(&store, &tenant, request_id, "cookie-a", "code-view").await;
+    assert_eq!(
+        approved.expect("approval after the views"),
+        ConsentOutcome::Approved(redirect())
+    );
+    assert!(code_stored(&store, &tenant, "code-view").await);
+}
+
+async fn view_then_denial_answers_with_the_exact_redirect(backend: Backend) {
+    let Backend { store, raw: _ } = backend;
+    let (tenant, user) = fixture(&store, false).await;
+    let request_id = pending(&store, &tenant, &user, false).await;
+    view(&store, &tenant, request_id, "cookie-a")
+        .await
+        .expect("view the live request");
+
+    let denied = store
+        .decide_consent(
+            &tenant,
+            request_id,
+            &hash_secret("cookie-a"),
+            ConsentDecision::Deny,
+        )
+        .await
+        .expect("deny after the view");
+    assert_eq!(denied, ConsentOutcome::Denied(redirect()));
+    let after = view(&store, &tenant, request_id, "cookie-a").await;
+    assert!(
+        matches!(after, Err(StoreError::NotFound)),
+        "a view after the denial is not found"
+    );
+}
+
+async fn view_shows_only_the_admin_scope_the_user_holds(backend: Backend) {
+    let Backend { store, raw: _ } = backend;
+    let (tenant, user) = fixture(&store, false).await;
+    let requested = store
+        .create_consent_request(
+            &tenant,
+            &user,
+            &hash_secret("cookie-a"),
+            with_scope("openid hatid:admin"),
+        )
+        .await
+        .expect("create the request")
+        .expect("the session is live");
+    let shown = view(&store, &tenant, requested, "cookie-a")
+        .await
+        .expect("view a request for an admin scope it does not hold");
+    assert_eq!(
+        shown.granted_scope, "openid",
+        "a non-admin is shown no admin scope"
+    );
+
+    let admins = store
+        .ensure_group(&tenant, ADMINS_GROUP)
+        .await
+        .expect("admins");
+    store
+        .add_member(&admins, &user)
+        .await
+        .expect("make alice an admin");
+    let held = store
+        .create_consent_request(
+            &tenant,
+            &user,
+            &hash_secret("cookie-a"),
+            with_scope("openid hatid:admin"),
+        )
+        .await
+        .expect("create the admin request")
+        .expect("the session is live");
+    let shown = view(&store, &tenant, held, "cookie-a")
+        .await
+        .expect("view the admin request");
+    assert_eq!(shown.granted_scope, "openid hatid:admin");
+}
+
+async fn view_refuses_another_session_user_or_tenant_and_keeps_the_request(backend: Backend) {
+    let Backend { store, raw: _ } = backend;
+    let (tenant, user) = fixture(&store, false).await;
+    let request_id = pending(&store, &tenant, &user, false).await;
+    second_session(&store, &tenant, &user, "cookie-a2").await;
+    let bob = new_user_in(&store, &tenant, "bob").await;
+    second_session(&store, &tenant, &bob.id, "cookie-bob").await;
+    let other = new_tenant(&store, "other").await;
+
+    let refused = [
+        ("a second session of the same user", &tenant, "cookie-a2"),
+        ("another user of the tenant", &tenant, "cookie-bob"),
+        ("a foreign tenant", &other.id, "cookie-a"),
+    ];
+    for (name, scope_tenant, cookie) in refused {
+        let viewed = view(&store, scope_tenant, request_id, cookie).await;
+        assert!(
+            matches!(viewed, Err(StoreError::NotFound)),
+            "{name}: unexpected result"
+        );
+    }
+
+    view(&store, &tenant, request_id, "cookie-a")
+        .await
+        .expect("the bound session still views the request");
+    let approved = decide_approve(&store, &tenant, request_id, "cookie-a", "code-bound").await;
+    assert_eq!(
+        approved.expect("the bound session still approves"),
+        ConsentOutcome::Approved(redirect())
+    );
+}
+
+async fn view_of_an_expired_request_is_not_found(backend: Backend) {
+    let Backend { store, raw } = backend;
+    let (tenant, user) = fixture(&store, false).await;
+    let request_id = pending(&store, &tenant, &user, false).await;
+    raw.set_expiry(request_id, now() - Duration::minutes(1))
+        .await;
+
+    let viewed = view(&store, &tenant, request_id, "cookie-a").await;
+    assert!(
+        matches!(viewed, Err(StoreError::NotFound)),
+        "unexpected result"
+    );
+    let approved = decide_approve(&store, &tenant, request_id, "cookie-a", "code-old-view").await;
+    assert!(
+        matches!(approved, Err(StoreError::NotFound)),
+        "approval after an expired view is not found"
+    );
+    assert!(!code_stored(&store, &tenant, "code-old-view").await);
+}
+
+async fn view_refuses_each_registration_or_grant_change_and_keeps_the_request(backend: Backend) {
+    let Backend { store, raw: _ } = backend;
+    let (tenant, user) = fixture(&store, false).await;
+    let changes: [(&str, Mutate); 5] = [
+        ("grant removed", |c| ClientRow {
+            grant_types_json: json!(["refresh_token"]).to_string(),
+            ..c
+        }),
+        ("scope removed", |c| ClientRow {
+            scopes_json: json!(["openid"]).to_string(),
+            ..c
+        }),
+        ("redirect removed", |c| ClientRow {
+            redirect_uris_json: json!([]).to_string(),
+            ..c
+        }),
+        ("redirect replaced", |c| ClientRow {
+            redirect_uris_json: json!(["https://other.example/cb"]).to_string(),
+            ..c
+        }),
+        ("consent flag flipped to skip", |c| ClientRow {
+            skip_consent: true,
+            ..c
+        }),
+    ];
+    for (index, (name, change)) in changes.into_iter().enumerate() {
+        store
+            .upsert_client(&tenant, app(false))
+            .await
+            .expect("restore the registration");
+        let request_id = pending(&store, &tenant, &user, false).await;
+        store
+            .upsert_client(&tenant, change(app(false)))
+            .await
+            .expect("change the registration");
+
+        let viewed = view(&store, &tenant, request_id, "cookie-a").await;
+        assert!(
+            matches!(viewed, Err(StoreError::Conflict(ref m)) if m == CONSENT_CHANGED),
+            "{name}: a stale request is not shown"
+        );
+
+        store
+            .upsert_client(&tenant, app(false))
+            .await
+            .expect("restore the registration");
+        view(&store, &tenant, request_id, "cookie-a")
+            .await
+            .expect("the restored request is shown again");
+        let approved = decide_approve(
+            &store,
+            &tenant,
+            request_id,
+            "cookie-a",
+            &format!("code-view-r{index}"),
+        )
+        .await;
+        assert_eq!(
+            approved.expect("the restored request approves"),
+            ConsentOutcome::Approved(redirect()),
+            "{name}"
+        );
+    }
+}
+
+async fn view_refuses_a_lost_admin_scope_and_keeps_the_request(backend: Backend) {
+    let Backend { store, raw: _ } = backend;
+    let (tenant, user) = fixture(&store, false).await;
+    let (root, root_auth) = admin_in(&store, &tenant, "root").await;
+    let admins = store
+        .ensure_group(&tenant, ADMINS_GROUP)
+        .await
+        .expect("admins");
+    store
+        .add_member(&admins, &user)
+        .await
+        .expect("make alice an admin");
+    let request_id = store
+        .create_consent_request(
+            &tenant,
+            &user,
+            &hash_secret("cookie-a"),
+            with_scope("openid hatid:admin"),
+        )
+        .await
+        .expect("create the admin request")
+        .expect("the session is live");
+    store
+        .set_membership_audited(
+            &tenant,
+            &admins,
+            &user,
+            false,
+            &root_auth,
+            audit(&root, "group.membership"),
+        )
+        .await
+        .expect("remove alice from the admins");
+
+    let viewed = view(&store, &tenant, request_id, "cookie-a").await;
+    assert!(
+        matches!(viewed, Err(StoreError::Conflict(ref m)) if m == CONSENT_CHANGED),
+        "a view that would show a lost admin scope is refused"
+    );
+    let denied = store
+        .decide_consent(
+            &tenant,
+            request_id,
+            &hash_secret("cookie-a"),
+            ConsentDecision::Deny,
+        )
+        .await
+        .expect("a denial elevates nothing");
+    assert_eq!(denied, ConsentOutcome::Denied(redirect()));
+}
+
+async fn view_refuses_an_aged_max_age_and_denial_still_answers(backend: Backend) {
+    let Backend { store, raw } = backend;
+    let (tenant, user) = fixture(&store, false).await;
+    let request_id = store
+        .create_consent_request(
+            &tenant,
+            &user,
+            &hash_secret("cookie-a"),
+            NewConsentRequest {
+                max_age: Some(60),
+                ..request(false)
+            },
+        )
+        .await
+        .expect("create the request")
+        .expect("the session is live");
+    // Age the bound session and its snapshot together, as a view after the limit would see them.
+    let aged = micro(now() - Duration::minutes(10));
+    raw.age_session("cookie-a", aged).await;
+    let mut snapshot: serde_json::Value =
+        serde_json::from_str(&raw.state_of(request_id).await).expect("a snapshot");
+    snapshot["auth_time_nanos"] = json!(aged.unix_timestamp_nanos());
+    raw.set_state(request_id, &snapshot.to_string()).await;
+
+    let viewed = view(&store, &tenant, request_id, "cookie-a").await;
+    assert!(
+        matches!(viewed, Err(StoreError::Conflict(ref m)) if m == CONSENT_CHANGED),
+        "a view past the positive max_age is refused"
+    );
+    let denied = store
+        .decide_consent(
+            &tenant,
+            request_id,
+            &hash_secret("cookie-a"),
+            ConsentDecision::Deny,
+        )
+        .await
+        .expect("denial past max_age still answers");
+    assert_eq!(denied, ConsentOutcome::Denied(redirect()));
+}
+
+async fn view_of_a_fresh_login_max_age_zero_request_is_shown(backend: Backend) {
+    let Backend { store, raw: _ } = backend;
+    let (tenant, user) = fixture(&store, false).await;
+    let request_id = store
+        .create_consent_request(
+            &tenant,
+            &user,
+            &hash_secret("cookie-a"),
+            NewConsentRequest {
+                max_age: Some(0),
+                fresh_login: true,
+                ..request(false)
+            },
+        )
+        .await
+        .expect("create the request")
+        .expect("the session is live");
+    let shown = view(&store, &tenant, request_id, "cookie-a")
+        .await
+        .expect("a fresh-login max_age=0 request is shown: its fresh proof was recorded");
+    assert_eq!(shown.granted_scope, SCOPE);
+    let approved = decide_approve(&store, &tenant, request_id, "cookie-a", "code-zero").await;
+    assert_eq!(
+        approved.expect("the fresh-login request approves"),
+        ConsentOutcome::Approved(redirect())
     );
 }

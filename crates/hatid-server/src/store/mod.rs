@@ -1270,6 +1270,18 @@ pub trait Store: Send + Sync {
         session: &SecretHash,
         decision: ConsentDecision,
     ) -> Result<ConsentOutcome, StoreError>;
+    /// Reads the pending consent request `pending` for display, for the live session `session` only. Read-only:
+    /// nothing is written, consumed or reaped. [`StoreError::NotFound`] when the request is unavailable (missing,
+    /// expired, of another kind or tenant, its user missing or disabled, or its session not live or not the one it
+    /// was made in, including after a revoke or reset). [`StoreError::Conflict`] with [`CONSENT_CHANGED`] when the
+    /// current registration, granted scope or freshness no longer matches, so a stale page is not shown. A view is
+    /// advisory: approval and denial still decide under their own locks.
+    async fn view_consent(
+        &self,
+        tenant: &TenantId,
+        pending: Uuid,
+        session: &SecretHash,
+    ) -> Result<ConsentView, StoreError>;
     /// Marks the code used and returns it. Returns `None` if it is missing, used or expired.
     async fn consume_auth_code(
         &self,
@@ -1582,6 +1594,42 @@ pub enum ConsentOutcome {
     Approved(ConsentRedirect),
     /// Nothing was issued. The caller returns `access_denied` to the redirect.
     Denied(ConsentRedirect),
+}
+
+/// What a read-only view of a pending consent request shows. Built only from the server-side snapshot after the
+/// current registration, grant and session are checked. It holds no state, nonce, PKCE value, session hash or
+/// cookie. Never printed with its values: only presence is shown.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ConsentView {
+    /// The client's identifier.
+    pub client_id: String,
+    /// The client's display name, as registered. Untrusted text: a caller must escape it.
+    pub client_name: String,
+    /// The validated redirect URI, still registered for the client.
+    pub redirect_uri: String,
+    /// The granted scopes, space-separated, in request order.
+    pub granted_scope: String,
+}
+
+// Manual `Debug`: the identifier, name, redirect URI and scope are never printed.
+impl fmt::Debug for ConsentView {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConsentView")
+            .field("client_id", &redacted_option(Some(self.client_id.as_str())))
+            .field(
+                "client_name",
+                &redacted_option(Some(self.client_name.as_str())),
+            )
+            .field(
+                "redirect_uri",
+                &redacted_option(Some(self.redirect_uri.as_str())),
+            )
+            .field(
+                "granted_scope",
+                &redacted_option(Some(self.granted_scope.as_str())),
+            )
+            .finish()
+    }
 }
 
 /// How a code issue was admitted. The skip path and the approved-consent path are separate, so a caller can
