@@ -68,7 +68,12 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - run: cargo check --workspace --all-features --all-targets --locked
-      - run: cargo test --workspace --all-features --locked
+      - run: cargo test --workspace --all-features --locked --no-fail-fast
+      # Opt-in real Credential Manager round trip: a fresh random profile, removed by a guard.
+      - name: Windows Credential Manager round trip (opt-in)
+        run: cargo test -p hatid-cli --test windows_keyring --locked -- --nocapture
+        env:
+          HATID_TEST_WINDOWS_KEYRING: "1"
 
   # Builds the release image from this commit and runs the deployment smoke against it: the
   # Compose recovery path for SQLite and PostgreSQL over HTTP and HTTPS, and the remote PostgreSQL

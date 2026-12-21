@@ -151,9 +151,10 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Barrier, Mutex};
 
+    use crate::test_keyring::token_store;
     use base64::Engine as _;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    use hatid::client::{FileStore, TokenStore};
+    use hatid::client::TokenStore;
     use time::OffsetDateTime;
 
     use super::*;
@@ -193,8 +194,8 @@ mod tests {
     )]
     fn fake_open(kind: StoreKind, dir: &Path) -> Result<Box<dyn TokenStore>, Failure> {
         Ok(match kind {
-            StoreKind::Keyring => Box::new(FileStore::new(dir.join("fake-keyring"))),
-            StoreKind::File => Box::new(FileStore::new(dir.join("tokens"))),
+            StoreKind::Keyring => token_store(dir.join("fake-keyring")),
+            StoreKind::File => token_store(dir.join("tokens")),
         })
     }
 
@@ -702,7 +703,7 @@ mod tests {
             "r",
             time::Duration::hours(1),
         );
-        FileStore::new(hatid_dir.join("tokens"))
+        token_store(hatid_dir.join("tokens"))
             .save(&format!("default@{SLOT}"), &decoy)
             .expect("the decoy file");
 
@@ -717,11 +718,70 @@ mod tests {
             "the login-switch guidance: {text}"
         );
         assert_eq!(
-            FileStore::new(hatid_dir.join("tokens"))
+            token_store(hatid_dir.join("tokens"))
                 .load(&format!("default@{SLOT}"))
                 .expect("read"),
             Some(decoy),
             "the decoy file is untouched"
+        );
+    }
+
+    /// The real file opener, used only where owner-only files cannot be made.
+    #[cfg(not(unix))]
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "matches the StoreOpener signature; the real opener here never fails to open"
+    )]
+    fn real_file_open(_kind: StoreKind, dir: &Path) -> Result<Box<dyn TokenStore>, Failure> {
+        Ok(Box::new(hatid::client::FileStore::new(dir.join("tokens"))))
+    }
+
+    /// Off Unix the real file store refuses to save. A file sign-in is refused before any token is
+    /// written, and no configuration is committed for it.
+    #[cfg(not(unix))]
+    #[test]
+    fn a_file_sign_in_is_refused_where_owner_only_files_cannot_be_made() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let (ctx, hatid_dir) = fixture(root.path());
+        crate::lock::make_private_dir(&hatid_dir);
+        let tokens = sign_in_tokens(
+            token(SERVER.trim_end_matches('/'), "refused"),
+            "r",
+            time::Duration::hours(1),
+        );
+
+        let result = transaction::apply(
+            &hatid_dir,
+            real_file_open,
+            &ctx.profile,
+            &Change::SignedIn {
+                server: server(),
+                store: StoreKind::File,
+                tokens,
+            },
+            &no_faults,
+        );
+
+        let Err(failure) = result else {
+            panic!("a file sign-in must be refused where owner-only files cannot be made")
+        };
+        let text = format!("{failure:?}");
+        assert!(
+            text.contains("owner-only file permissions are not available"),
+            "{text}"
+        );
+        let tokens_dir = hatid_dir.join("tokens");
+        assert!(
+            !tokens_dir.exists()
+                || std::fs::read_dir(&tokens_dir)
+                    .expect("list the token directory")
+                    .next()
+                    .is_none(),
+            "no token file is written"
+        );
+        assert!(
+            !profile::config_file(&hatid_dir).exists(),
+            "no configuration is committed for the refused sign-in"
         );
     }
 
@@ -740,7 +800,7 @@ mod tests {
             "r",
             time::Duration::hours(1),
         );
-        FileStore::new(hatid_dir.join("tokens"))
+        token_store(hatid_dir.join("tokens"))
             .save(&format!("default@{SLOT}"), &stored)
             .expect("the file sign-in");
 

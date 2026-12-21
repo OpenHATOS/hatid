@@ -8,6 +8,8 @@ mod commands;
 mod display;
 mod lock;
 mod profile;
+#[cfg(test)]
+mod test_keyring;
 mod transaction;
 
 use std::path::{Path, PathBuf};
