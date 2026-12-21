@@ -13,7 +13,7 @@ use super::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServiceIssuance {
     /// The audit event was committed after the expiry check under lock. The caller checks remaining
-    /// lifetime before constructing a response; commit does not guarantee network delivery.
+    /// lifetime before constructing a response. Commit does not guarantee network delivery.
     Issued,
     /// The caller is missing, was rotated or deleted, or is not a confidential client. Nothing was
     /// written.
