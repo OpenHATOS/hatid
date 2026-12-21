@@ -322,19 +322,21 @@ async fn sqlite_create_stores_only_hashes() {
 #[test]
 fn normalisation_maps_typed_forms_and_refuses_the_rest() {
     for typed in ["abcd-2345", "ABCD 2345", "a b c d 2 3 4 5", "ABCD2345"] {
-        assert_eq!(
-            normalise_user_code(typed).as_deref(),
-            Some("ABCD2345"),
-            "{typed:?} is the canonical code"
+        assert!(
+            normalise_user_code(typed).as_deref() == Some("ABCD2345"),
+            "a typed form normalises to the canonical code"
         );
     }
     // I and L read as 1, O as 0.
-    assert_eq!(
-        normalise_user_code("I1L0-O1IO").as_deref(),
-        Some("11100110")
+    assert!(
+        normalise_user_code("I1L0-O1IO").as_deref() == Some("11100110"),
+        "I and L read as 1, O as 0"
     );
     for refused in ["ABCD234U", "ABCD*234", "ABCD234", "ABCD23456", ""] {
-        assert_eq!(normalise_user_code(refused), None, "{refused:?} is refused");
+        assert!(
+            normalise_user_code(refused).is_none(),
+            "a malformed user code is refused"
+        );
     }
     assert!(
         user_code_hash(TEST_KEY, "abcd2345").is_none(),
@@ -544,9 +546,8 @@ async fn sqlite_approve_stores_the_snapshot_once() {
             "a decided grant is not decided again"
         );
     }
-    assert_eq!(
-        whole_database(&url).await,
-        approved,
+    assert!(
+        whole_database(&url).await == approved,
         "the repeat decisions change no table"
     );
 }
@@ -594,9 +595,8 @@ async fn sqlite_deny_survives_a_client_change_and_is_terminal() {
         let outcome = decide(&store, &url, &tenant, &user, "ABCD2345", &session, again).await;
         assert_eq!(outcome, DeviceDecisionOutcome::NotPending);
     }
-    assert_eq!(
-        whole_database(&url).await,
-        denied,
+    assert!(
+        whole_database(&url).await == denied,
         "a denied grant stays denied"
     );
 }
@@ -623,7 +623,7 @@ async fn sqlite_decisions_after_expiry_change_nothing() {
             "{decision:?} after expiry"
         );
     }
-    assert_eq!(whole_database(&url).await, before, "no table changed");
+    assert!(whole_database(&url).await == before, "no table changed");
 }
 
 /// Unknown codes, and another tenant's code, are `Unknown` and change nothing.
@@ -654,7 +654,7 @@ async fn sqlite_unknown_and_foreign_codes_change_nothing() {
             "another tenant's code"
         );
     }
-    assert_eq!(whole_database(&url).await, before, "no table changed");
+    assert!(whole_database(&url).await == before, "no table changed");
 }
 
 /// S08 (session): a session that is unknown, foreign, stale, revoked, expired, or whose user is disabled refuses
@@ -707,9 +707,8 @@ async fn sqlite_stale_session_refuses_approval_and_changes_nothing() {
             .await
             .expect("an outcome, not an error");
         assert_eq!(outcome, DeviceDecisionOutcome::SessionChanged, "{label}");
-        assert_eq!(
-            grants_table(&url).await,
-            before,
+        assert!(
+            grants_table(&url).await == before,
             "{label}: no grant row changed"
         );
     }
@@ -730,9 +729,8 @@ async fn sqlite_stale_session_refuses_approval_and_changes_nothing() {
             "{decision:?} for a disabled user"
         );
     }
-    assert_eq!(
-        grants_table(&url).await,
-        before,
+    assert!(
+        grants_table(&url).await == before,
         "a disabled user changes no grant row"
     );
     raw(
@@ -785,9 +783,8 @@ async fn sqlite_approval_grants_exactly_the_displayed_scope() {
         DeviceDecisionOutcome::ScopeChanged,
         "a shrunk client scope"
     );
-    assert_eq!(
-        grants_table(&url).await,
-        before,
+    assert!(
+        grants_table(&url).await == before,
         "the refused approval changed nothing"
     );
     rescope(
@@ -843,9 +840,8 @@ async fn sqlite_approval_refused_without_the_device_grant() {
     )
     .await;
     assert_eq!(outcome, DeviceDecisionOutcome::ClientChanged);
-    assert_eq!(
-        grants_table(&url).await,
-        before,
+    assert!(
+        grants_table(&url).await == before,
         "the refused approval changed nothing"
     );
     rescope(
@@ -954,9 +950,8 @@ async fn sqlite_admin_scope_follows_current_membership_and_never_widens() {
         DeviceDecisionOutcome::ScopeChanged,
         "a lost membership refuses a request that names hatid:admin"
     );
-    assert_eq!(
-        grants_table(&url).await,
-        before,
+    assert!(
+        grants_table(&url).await == before,
         "the refused approval changed nothing"
     );
     store
@@ -1272,9 +1267,8 @@ async fn sqlite_another_clients_poll_is_invalid_grant_and_changes_nothing() {
             .expect("a poll is an outcome"),
         DevicePoll::InvalidGrant
     );
-    assert_eq!(
-        whole_database(&url).await,
-        before,
+    assert!(
+        whole_database(&url).await == before,
         "a foreign poll writes nothing"
     );
 }
@@ -1308,9 +1302,8 @@ async fn sqlite_denied_poll_is_access_denied_until_expiry_then_expired_token() {
             DevicePoll::AccessDenied
         );
     }
-    assert_eq!(
-        whole_database(&url).await,
-        denied,
+    assert!(
+        whole_database(&url).await == denied,
         "a denied poll writes nothing"
     );
     raw(
@@ -1352,9 +1345,9 @@ async fn sqlite_approved_poll_issues_once_with_the_successor_and_audit() {
     assert_eq!(issue.scope, granted);
     assert_eq!(issue.auth_time, created, "auth_time is the approval's");
     assert_eq!(issue.generation, generation_of(&url, &user).await);
-    assert_eq!(
-        issue.session_public_id.to_string(),
-        public_id_of(&url, &session).await
+    assert!(
+        issue.session_public_id.to_string() == public_id_of(&url, &session).await,
+        "the issue names the approving session"
     );
     assert_eq!(state_of(&url, code).await, "consumed");
     assert_eq!(refresh_count(&url).await, 1, "one successor is stored");
@@ -1365,9 +1358,8 @@ async fn sqlite_approved_poll_issues_once_with_the_successor_and_audit() {
             .fetch_one(&mut conn)
             .await
             .expect("the successor row");
-    assert_eq!(
-        link.as_deref(),
-        Some(public_id_of(&url, &session).await.as_str()),
+    assert!(
+        link.as_deref() == Some(public_id_of(&url, &session).await.as_str()),
         "the successor is linked to the approving session, not a caller's value"
     );
     assert_eq!(audit_count(&url, "token.issued").await, 1);
@@ -1393,9 +1385,8 @@ async fn sqlite_failed_successor_insert_rolls_back_and_leaves_the_grant_approved
         matches!(refused, StoreError::Db(_)),
         "the failure is the unique-hash insert itself, not a stub or a conflict: got {refused:?}"
     );
-    assert_eq!(
-        whole_database(&url).await,
-        before,
+    assert!(
+        whole_database(&url).await == before,
         "the whole issue rolled back"
     );
     assert_eq!(state_of(&url, code).await, "approved");
@@ -1425,9 +1416,8 @@ async fn sqlite_second_poll_after_issue_is_invalid_grant_and_mints_nothing() {
             .expect("a poll is an outcome"),
         DevicePoll::InvalidGrant
     );
-    assert_eq!(
-        whole_database(&url).await,
-        after,
+    assert!(
+        whole_database(&url).await == after,
         "a replayed poll writes nothing"
     );
     let mut conn = inspect(&url).await;
@@ -1504,7 +1494,10 @@ async fn sqlite_approved_offline_poll_without_successor_retries_and_writes_nothi
         DevicePoll::Retry,
         "the successor is not ready: retry, do not consume"
     );
-    assert_eq!(whole_database(&url).await, before, "a retry writes nothing");
+    assert!(
+        whole_database(&url).await == before,
+        "a retry writes nothing"
+    );
     assert_eq!(state_of(&url, code).await, "approved");
 }
 
@@ -1576,7 +1569,10 @@ async fn sqlite_peek_is_some_only_for_a_live_approval_and_never_writes() {
         .expect("the live approval has a proof");
     assert_eq!(live.user_id, user);
     assert_eq!(live.scope, REQUESTED);
-    assert_eq!(whole_database(&url).await, before, "a peek writes nothing");
+    assert!(
+        whole_database(&url).await == before,
+        "a peek writes nothing"
+    );
 }
 
 /// Reviewer §15–§17 race: a peek before approval is `None`. A blind poll (no proof) answers `Retry` and writes
@@ -1621,9 +1617,8 @@ async fn sqlite_peek_before_approval_then_blind_poll_retries_then_issues_with_pr
             DevicePoll::Retry,
             "{requested}: an approved grant polled without a proof is retried"
         );
-        assert_eq!(
-            whole_database(&url).await,
-            before,
+        assert!(
+            whole_database(&url).await == before,
             "{requested}: the blind poll writes nothing"
         );
         assert_eq!(state_of(&url, code).await, "approved");
@@ -1703,9 +1698,8 @@ async fn sqlite_future_start_refuses_peek_and_poll(requested: &str, code: &str) 
         matches!(refused, DevicePoll::AccessDenied),
         "expected AccessDenied, got {refused:?}"
     );
-    assert_eq!(
-        whole_database(&url).await,
-        before,
+    assert!(
+        whole_database(&url).await == before,
         "a refused poll writes nothing"
     );
     assert_eq!(state_of(&url, code).await, "approved");
@@ -1912,9 +1906,8 @@ async fn sqlite_rotated_confidential_secret_refuses_the_old_and_admits_the_new()
         .expect("a poll is an outcome"),
         DevicePoll::ClientRefused
     );
-    assert_eq!(
-        whole_database(&url).await,
-        before,
+    assert!(
+        whole_database(&url).await == before,
         "a refused secret writes nothing"
     );
     assert_eq!(state_of(&url, code).await, "approved");
@@ -1973,9 +1966,8 @@ async fn sqlite_client_deleted_cascades_and_its_poll_is_invalid_grant() {
             .expect("a poll is an outcome"),
         DevicePoll::InvalidGrant
     );
-    assert_eq!(
-        whole_database(&url).await,
-        before,
+    assert!(
+        whole_database(&url).await == before,
         "the refusal writes nothing"
     );
     assert_eq!(refresh_count(&url).await, 0);
@@ -2009,9 +2001,8 @@ async fn sqlite_poll_from_another_tenant_is_invalid_grant_and_writes_nothing() {
             .expect("a poll is an outcome"),
         DevicePoll::InvalidGrant
     );
-    assert_eq!(
-        whole_database(&url).await,
-        before,
+    assert!(
+        whole_database(&url).await == before,
         "the foreign poll writes nothing"
     );
     assert_eq!(state_of(&url, code).await, "approved");
@@ -2088,9 +2079,8 @@ async fn sqlite_admin_membership_lost_after_approval_is_invalid_scope() {
             .expect("a poll is an outcome"),
         DevicePoll::InvalidScope
     );
-    assert_eq!(
-        whole_database(&url).await,
-        before,
+    assert!(
+        whole_database(&url).await == before,
         "the refusal writes nothing"
     );
     assert_eq!(state_of(&url, code).await, "approved");
@@ -2111,12 +2101,18 @@ async fn sqlite_debug_output_of_issued_grants_holds_no_session_or_code() {
         format!("{:?}", DevicePoll::Issued(issue.clone())),
     ];
     for text in texts {
-        assert!(!text.contains(&public), "the session public id: {text}");
-        assert!(!text.contains(session.as_str()), "the session hash: {text}");
-        assert!(!text.contains(code), "the user code: {text}");
+        assert!(
+            !text.contains(&public),
+            "the output holds no session public id"
+        );
+        assert!(
+            !text.contains(session.as_str()),
+            "the output holds no session hash"
+        );
+        assert!(!text.contains(code), "the output holds no user code");
         assert!(
             !text.contains(device_code_hash(&device_of(code)).as_str()),
-            "the device code hash: {text}"
+            "the output holds no device code hash"
         );
     }
 }
@@ -2245,9 +2241,8 @@ async fn sqlite_invalidated_after_peek_refuses_at_poll_and_spends_nothing() {
                 .await
                 .expect("a poll is an outcome");
             assert_eq!(outcome, *expected, "{how:?} with scope {requested}");
-            assert_eq!(
-                whole_database(&url).await,
-                before,
+            assert!(
+                whole_database(&url).await == before,
                 "{how:?} with scope {requested}: nothing is written"
             );
             assert_eq!(refresh_count(&url).await, 0, "{how:?}: no token row");
@@ -2294,9 +2289,8 @@ async fn sqlite_wrong_proof_is_refused_and_spends_nothing() {
                 .await
                 .expect_err("a proof that is not the snapshot is refused");
             assert_conflict(&err, DEVICE_PROOF_MISMATCH);
-            assert_eq!(
-                whole_database(&url).await,
-                before,
+            assert!(
+                whole_database(&url).await == before,
                 "{requested}: a refused proof writes nothing"
             );
         }
@@ -2387,9 +2381,8 @@ async fn sqlite_purge_is_bounded_oldest_first_and_keeps_the_retention_window() {
         0,
         "a zero limit deletes nothing"
     );
-    assert_eq!(
-        whole_database(&url).await,
-        before,
+    assert!(
+        whole_database(&url).await == before,
         "a zero limit writes nothing"
     );
 
@@ -2654,9 +2647,8 @@ async fn pg_approve_stores_the_snapshot_once(store: DynStore, pool: sqlx::postgr
         DeviceDecisionOutcome::NotPending,
         "a denial after approval is NotPending"
     );
-    assert_eq!(
-        pg_snapshot(&pool).await,
-        before,
+    assert!(
+        pg_snapshot(&pool).await == before,
         "a repeat decision changes no row and writes no audit row"
     );
 }
@@ -2713,9 +2705,8 @@ async fn pg_deny_is_terminal_and_needs_no_client_grant(
         DeviceDecisionOutcome::NotPending,
         "a denied grant cannot be approved"
     );
-    assert_eq!(
-        pg_snapshot(&pool).await,
-        before,
+    assert!(
+        pg_snapshot(&pool).await == before,
         "the refused approval changes nothing"
     );
 }
@@ -2749,9 +2740,8 @@ async fn pg_stale_session_and_generation_refuse_approval(
         DeviceDecisionOutcome::SessionChanged,
         "a revoked session refuses approval"
     );
-    assert_eq!(
-        pg_snapshot(&pool).await,
-        before,
+    assert!(
+        pg_snapshot(&pool).await == before,
         "the refusal changes nothing"
     );
 
@@ -2781,9 +2771,8 @@ async fn pg_stale_session_and_generation_refuse_approval(
         DeviceDecisionOutcome::SessionChanged,
         "an approval for a stale generation is refused"
     );
-    assert_eq!(
-        pg_snapshot(&pool).await,
-        before,
+    assert!(
+        pg_snapshot(&pool).await == before,
         "the stale approval changes nothing"
     );
 
@@ -2806,9 +2795,8 @@ async fn pg_stale_session_and_generation_refuse_approval(
         DeviceDecisionOutcome::SessionChanged,
         "a disabled owner refuses approval"
     );
-    assert_eq!(
-        pg_snapshot(&pool).await,
-        before,
+    assert!(
+        pg_snapshot(&pool).await == before,
         "the disabled-owner refusal changes nothing"
     );
     assert_eq!(pg_state_of(&pool, "ABCD2345").await, "pending");
@@ -2845,9 +2833,8 @@ async fn pg_client_changes_refuse_approval_then_recover(
         DeviceDecisionOutcome::ClientChanged,
         "a client without the device grant refuses approval"
     );
-    assert_eq!(
-        pg_snapshot(&pool).await,
-        before,
+    assert!(
+        pg_snapshot(&pool).await == before,
         "the refusal changes nothing"
     );
 
@@ -2866,9 +2853,8 @@ async fn pg_client_changes_refuse_approval_then_recover(
         DeviceDecisionOutcome::ScopeChanged,
         "a client that lost a requested scope refuses approval"
     );
-    assert_eq!(
-        pg_snapshot(&pool).await,
-        before,
+    assert!(
+        pg_snapshot(&pool).await == before,
         "the scope refusal changes nothing"
     );
 
@@ -2930,9 +2916,8 @@ async fn pg_admin_scope_follows_current_membership(store: DynStore, pool: sqlx::
         DeviceDecisionOutcome::ScopeChanged,
         "a non-member cannot approve a request that displays hatid:admin"
     );
-    assert_eq!(
-        pg_snapshot(&pool).await,
-        before,
+    assert!(
+        pg_snapshot(&pool).await == before,
         "the refusal changes nothing"
     );
 
@@ -3021,9 +3006,8 @@ async fn pg_unknown_and_foreign_codes_change_nothing(
         DeviceDecisionOutcome::Unknown,
         "another tenant's code is Unknown"
     );
-    assert_eq!(
-        pg_snapshot(&pool).await,
-        before,
+    assert!(
+        pg_snapshot(&pool).await == before,
         "neither refusal changes anything"
     );
     assert_eq!(pg_state_of(&pool, "ABCD2345").await, "pending");
@@ -3046,9 +3030,8 @@ async fn pg_decisions_after_expiry_change_nothing(store: DynStore, pool: sqlx::p
             "a decision after expiry is Expired"
         );
     }
-    assert_eq!(
-        pg_snapshot(&pool).await,
-        before,
+    assert!(
+        pg_snapshot(&pool).await == before,
         "the expired grant is unchanged"
     );
 }
@@ -3097,10 +3080,7 @@ async fn pg_concurrent_decisions_have_one_winner(store: DynStore, pool: sqlx::po
                 )
             })
             .count();
-        assert_eq!(
-            winners, 1,
-            "exactly one decision wins for {code}: {outcomes:?}"
-        );
+        assert_eq!(winners, 1, "exactly one decision wins for the code");
         let state = pg_state_of(&pool, code).await;
         let winner_is_approve = outcomes
             .iter()
@@ -3112,7 +3092,7 @@ async fn pg_concurrent_decisions_have_one_winner(store: DynStore, pool: sqlx::po
             } else {
                 "denied"
             },
-            "the row holds the winning decision for {code}"
+            "the row holds the winning decision"
         );
     }
 }
@@ -3162,9 +3142,8 @@ async fn pg_purge_is_bounded_oldest_first_and_keeps_the_retention_window(
         0,
         "a zero limit deletes nothing"
     );
-    assert_eq!(
-        pg_snapshot(&pool).await,
-        before,
+    assert!(
+        pg_snapshot(&pool).await == before,
         "a zero limit writes nothing"
     );
 
@@ -3561,9 +3540,8 @@ async fn pg_another_clients_poll_is_invalid_grant_and_changes_nothing(
             .expect("a poll is an outcome"),
         DevicePoll::InvalidGrant
     );
-    assert_eq!(
-        pg_snapshot(&pool).await,
-        before,
+    assert!(
+        pg_snapshot(&pool).await == before,
         "a pending foreign poll writes nothing"
     );
     let (tenant, _user, _session, _created, _granted) =
@@ -3576,9 +3554,8 @@ async fn pg_another_clients_poll_is_invalid_grant_and_changes_nothing(
             .expect("a poll is an outcome"),
         DevicePoll::InvalidGrant
     );
-    assert_eq!(
-        pg_snapshot(&pool).await,
-        before,
+    assert!(
+        pg_snapshot(&pool).await == before,
         "a foreign poll of an approval writes nothing"
     );
     assert_eq!(pg_state_of(&pool, "BCDE2346").await, "approved");
@@ -3603,9 +3580,8 @@ async fn pg_approved_poll_without_proof_retries_and_writes_nothing(
             DevicePoll::Retry,
             "{requested}: no proof, nothing spent"
         );
-        assert_eq!(
-            pg_snapshot(&pool).await,
-            before,
+        assert!(
+            pg_snapshot(&pool).await == before,
             "{requested}: a retry writes nothing"
         );
         assert_eq!(pg_state_of(&pool, code).await, "approved");
@@ -3647,9 +3623,8 @@ async fn pg_proof_issues_once_with_successor_audit_and_no_replay(
             .fetch_one(&pool)
             .await
             .expect("the successor row");
-    assert_eq!(
-        link,
-        Some(issue.session_public_id),
+    assert!(
+        link == Some(issue.session_public_id),
         "linked to the approving session"
     );
     let replay = successor(&tenant, &user, &granted, created, "replay");
@@ -3716,9 +3691,8 @@ async fn pg_wrong_proof_is_refused_and_spends_nothing(
         .expect_err("a mismatched proof is refused");
         assert_conflict(&err, DEVICE_PROOF_MISMATCH);
     }
-    assert_eq!(
-        pg_snapshot(&pool).await,
-        before,
+    assert!(
+        pg_snapshot(&pool).await == before,
         "a refused proof writes nothing"
     );
     assert_eq!(pg_state_of(&pool, "ABCD2345").await, "approved");
@@ -3789,9 +3763,8 @@ async fn pg_successor_that_does_not_bind_the_grant_is_refused(
         .await
         .expect_err("a successor that does not bind the grant is refused");
         assert_conflict(&err, DEVICE_SUCCESSOR_MISMATCH);
-        assert_eq!(
-            pg_snapshot(&pool).await,
-            before,
+        assert!(
+            pg_snapshot(&pool).await == before,
             "{field}: a refused successor writes nothing"
         );
         assert_eq!(pg_state_of(&pool, "ABCD2345").await, "approved");
@@ -3822,9 +3795,8 @@ async fn pg_successor_mismatch_and_failed_insert_roll_back(
         .await
         .expect_err("a missing successor is refused");
     assert_conflict(&err, DEVICE_SUCCESSOR_MISMATCH);
-    assert_eq!(
-        pg_snapshot(&pool).await,
-        before,
+    assert!(
+        pg_snapshot(&pool).await == before,
         "a contract error writes nothing"
     );
     let stored = successor(&tenant, &user, &granted, created, "dup");
@@ -3870,7 +3842,10 @@ async fn pg_peek_is_some_only_for_a_live_approval_and_never_writes(
         None,
         "pending is not approved"
     );
-    assert_eq!(pg_snapshot(&pool).await, before);
+    assert!(
+        pg_snapshot(&pool).await == before,
+        "the database snapshot is unchanged"
+    );
     assert!(matches!(
         pg_decide(
             &store,
@@ -3897,7 +3872,7 @@ async fn pg_peek_is_some_only_for_a_live_approval_and_never_writes(
         None,
         "another client sees nothing"
     );
-    assert_eq!(pg_snapshot(&pool).await, before, "peeks write nothing");
+    assert!(pg_snapshot(&pool).await == before, "peeks write nothing");
     assert_eq!(pg_state_of(&pool, "ABCD2345").await, "approved");
 }
 
@@ -3957,9 +3932,8 @@ async fn pg_future_start_refuses_peek_and_poll(
         matches!(refused, DevicePoll::AccessDenied),
         "expected AccessDenied, got {refused:?}"
     );
-    assert_eq!(
-        pg_snapshot(&pool).await,
-        before,
+    assert!(
+        pg_snapshot(&pool).await == before,
         "a refused poll writes nothing"
     );
     assert_eq!(
@@ -4081,9 +4055,8 @@ async fn pg_rotated_confidential_secret_refuses_the_old_and_admits_the_new(
         .expect("a poll is an outcome"),
         DevicePoll::ClientRefused
     );
-    assert_eq!(
-        pg_writes(&pool).await,
-        before,
+    assert!(
+        pg_writes(&pool).await == before,
         "a refused secret writes nothing"
     );
     assert_eq!(pg_state_of(&pool, code).await, "approved");
@@ -4142,7 +4115,10 @@ async fn pg_client_deleted_cascades_and_its_poll_is_invalid_grant(
             .expect("a poll is an outcome"),
         DevicePoll::InvalidGrant
     );
-    assert_eq!(pg_writes(&pool).await, before, "the refusal writes nothing");
+    assert!(
+        pg_writes(&pool).await == before,
+        "the refusal writes nothing"
+    );
 }
 
 /// S27 at poll, PostgreSQL: a poll for another tenant holds no grant of this one, even with the same client registered.
@@ -4174,9 +4150,8 @@ async fn pg_poll_from_another_tenant_is_invalid_grant_and_writes_nothing(
             .expect("a poll is an outcome"),
         DevicePoll::InvalidGrant
     );
-    assert_eq!(
-        pg_writes(&pool).await,
-        before,
+    assert!(
+        pg_writes(&pool).await == before,
         "the foreign poll writes nothing"
     );
     assert_eq!(pg_state_of(&pool, code).await, "approved");
@@ -4254,7 +4229,10 @@ async fn pg_admin_membership_lost_after_approval_is_invalid_scope(
             .expect("a poll is an outcome"),
         DevicePoll::InvalidScope
     );
-    assert_eq!(pg_writes(&pool).await, before, "the refusal writes nothing");
+    assert!(
+        pg_writes(&pool).await == before,
+        "the refusal writes nothing"
+    );
     assert_eq!(pg_state_of(&pool, code).await, "approved");
 }
 
@@ -4301,9 +4279,8 @@ async fn pg_peek_before_approval_then_blind_poll_retries_then_issues_with_proof(
             DevicePoll::Retry,
             "{requested}: an approved grant polled without a proof is retried"
         );
-        assert_eq!(
-            pg_writes(&pool).await,
-            before,
+        assert!(
+            pg_writes(&pool).await == before,
             "{requested}: the blind poll writes nothing"
         );
         assert_eq!(pg_state_of(&pool, &code).await, "approved");
@@ -4368,9 +4345,8 @@ async fn pg_invalidated_after_peek_refuses_at_poll_and_spends_nothing(
             expected,
             "{how:?}"
         );
-        assert_eq!(
-            pg_snapshot(&pool).await,
-            before,
+        assert!(
+            pg_snapshot(&pool).await == before,
             "{how:?}: the refusal writes nothing"
         );
         assert_eq!(pg_state_of(&pool, &code).await, "approved", "{how:?}");
@@ -4623,14 +4599,7 @@ async fn queued_behind(
         }
         tokio::time::sleep(LOCK_WAIT_PAUSE).await;
     }
-    let activity: Vec<(i32, String, Option<String>)> = sqlx::query_as(
-        "SELECT pid, state, wait_event_type FROM pg_stat_activity WHERE application_name = $1",
-    )
-    .bind(app)
-    .fetch_all(&mut *observer)
-    .await
-    .expect("read the activity table");
-    panic!("{want} backend(s) of {app} never queued behind {blocker}: {activity:?}");
+    panic!("the expected backends never queued behind the blocker");
 }
 
 /// How many backends of `app` wait on any lock, read until at least `want` do. For a second waiter, whose blocker is
