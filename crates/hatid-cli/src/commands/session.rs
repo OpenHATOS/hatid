@@ -90,7 +90,7 @@ pub async fn revoke(
     if ctx.json {
         return print_json(&outcome);
     }
-    println!("{}", revoke_text(&user_id.to_string(), &outcome));
+    println!("{}", revoke_text(&outcome));
     Ok(())
 }
 
@@ -110,7 +110,7 @@ pub async fn revoke_all(
     if ctx.json {
         return print_json(&outcome);
     }
-    println!("{}", revoke_all_text(&user_id.to_string(), &outcome));
+    println!("{}", revoke_all_text(&outcome));
     Ok(())
 }
 
@@ -144,23 +144,24 @@ fn session_id(text: &str) -> Result<SessionId, Failure> {
         .map_err(|_| Failure::Error(format!("not a session ID: {}", escape_control(text))))
 }
 
-/// The human lines name the user by public user ID, not by username, so the output carries no user name.
-fn revoke_text(user: &str, outcome: &RevokeSessionResponse) -> String {
+/// The human line names the session by its public ID and never the user, by username or by user ID.
+fn revoke_text(outcome: &RevokeSessionResponse) -> String {
     let id = outcome.id.0;
     match outcome.outcome {
         SessionRevokeOutcome::Revoked => format!(
-            "Revoked session {id} of user {user}. Ended {} unused code(s) and revoked {} refresh token(s).",
+            "Revoked session {id}. Ended {} unused code(s) and revoked {} refresh token(s).",
             outcome.auth_codes, outcome.refresh_tokens
         ),
         SessionRevokeOutcome::AlreadyEnded => {
-            format!("Session {id} of user {user} had already ended. Nothing changed.")
+            format!("Session {id} had already ended. Nothing changed.")
         }
     }
 }
 
-fn revoke_all_text(user: &str, outcome: &RevokeAllSessionsResponse) -> String {
+/// The human line for revoke-all carries the counts and the offline caveat, and never the user.
+fn revoke_all_text(outcome: &RevokeAllSessionsResponse) -> String {
     let mut text = format!(
-        "Ended {} session(s) of user {user}. Spent {} unused code(s) and revoked {} refresh token(s).",
+        "Ended {} session(s). Spent {} unused code(s) and revoked {} refresh token(s).",
         outcome.sessions, outcome.auth_codes, outcome.refresh_tokens
     );
     if outcome.access_generation_bumped {
@@ -204,6 +205,56 @@ mod tests {
     fn a_positional_form_without_a_session_is_refused() {
         assert!(revoke_arguments(Some("carol".to_owned()), None, false).is_err());
         assert!(revoke_arguments(None, None, false).is_err());
+    }
+
+    #[test]
+    fn the_human_lines_name_the_session_and_never_the_user() {
+        let id = SessionId(Uuid::from_u128(2));
+        let revoked = revoke_text(&RevokeSessionResponse {
+            id: id.clone(),
+            outcome: SessionRevokeOutcome::Revoked,
+            auth_codes: 3,
+            refresh_tokens: 4,
+        });
+        assert_eq!(
+            revoked,
+            format!(
+                "Revoked session {}. Ended 3 unused code(s) and revoked 4 refresh token(s).",
+                id.0
+            )
+        );
+        let ended = revoke_text(&RevokeSessionResponse {
+            id: id.clone(),
+            outcome: SessionRevokeOutcome::AlreadyEnded,
+            auth_codes: 0,
+            refresh_tokens: 0,
+        });
+        assert_eq!(
+            ended,
+            format!("Session {} had already ended. Nothing changed.", id.0)
+        );
+        let all = revoke_all_text(&RevokeAllSessionsResponse {
+            sessions: 2,
+            auth_codes: 5,
+            refresh_tokens: 6,
+            access_generation_bumped: true,
+        });
+        assert!(
+            all.starts_with(
+                "Ended 2 session(s). Spent 5 unused code(s) and revoked 6 refresh token(s)."
+            ),
+            "{all}"
+        );
+        assert!(
+            all.contains("Offline-verified access tokens stay valid until they expire"),
+            "{all}"
+        );
+        for text in [&revoked, &ended, &all] {
+            let names_user = text
+                .split(|c: char| !c.is_alphanumeric())
+                .any(|word| word == "user");
+            assert!(!names_user, "{text}");
+        }
     }
 
     #[test]

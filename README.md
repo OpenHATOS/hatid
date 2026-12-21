@@ -276,7 +276,7 @@ Token policy, by command:
 - Under both commands, an access token or ID token that a relying party verifies offline by signature and expiry stays valid until it expires.
 - A fresh sign-in works after a revoke, so the user can sign in again at once.
 
-Every session command accepts `--json` before `session`. The JSON for `list` is the session list, with keys `id`, `created_at`, `expires_at`, `active` and `current`. No cookie value, token or hash is printed.
+Every session command accepts `--json` before `session`. The JSON for `list` is the session list, with keys `id`, `created_at`, `expires_at`, `active` and `current`. No cookie value, token or hash is printed. The human line for `revoke` names the session by its public ID and gives the counts; the human line for `revoke-all` gives the counts and the offline caveat. Neither names the user, by username or by user ID.
 
 ## Revoking tokens and ending a relying party's logout
 
