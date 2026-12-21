@@ -22,6 +22,8 @@ mod consent_tests;
 #[cfg(test)]
 mod contract_tests;
 #[cfg(test)]
+mod device_confirm_tests;
+#[cfg(test)]
 mod device_migration_tests;
 #[cfg(test)]
 mod device_tests;
@@ -1456,13 +1458,29 @@ pub trait Store: Send + Sync {
     /// user is read from that session under the write lock, never supplied by the caller (R2 amendment). An
     /// approval also needs the user's access generation to equal `generation`, the one the confirmation page
     /// showed. Every refusal leaves the row unchanged and writes no audit row, and approval writes none either
-    /// (policy A4, C5).
+    /// (policy A4, C5). [`DeviceDecision::ApproveWithoutAdmin`] is refused with
+    /// `Conflict(DEVICE_CONFIRMATION_REQUIRED)` here: only the confirmation ceremony can bind that display.
     async fn decide_device_grant(
         &self,
         tenant: &TenantId,
         user_code_hash: &SecretHash,
         session: &SecretHash,
         generation: i64,
+        decision: DeviceDecision,
+    ) -> Result<DeviceDecisionOutcome, StoreError>;
+    /// Confirms a pending grant from its one-use confirmation ceremony (issue #22 CP3). `current_session` is the
+    /// request's own live session (hash of the current cookie); it must equal the ceremony's bound session for both
+    /// allow and deny. The row is found by the
+    /// ceremony's device-code hash, never by user code, so a reissued human code cannot receive a stale decision.
+    /// Under the lock it must match the ceremony's client, owner, session public ID and authentication time,
+    /// generation and expiry, and the decision must be the displayed variant (or a denial). Every refusal leaves the
+    /// row unchanged and writes no audit row. Deny binds the same identity and session, but not the client's
+    /// registration (see [`Store::decide_device_grant`]).
+    async fn confirm_device_grant(
+        &self,
+        tenant: &TenantId,
+        confirmation: &DeviceConfirmation,
+        current_session: &SecretHash,
         decision: DeviceDecision,
     ) -> Result<DeviceDecisionOutcome, StoreError>;
     /// Read-only peek at an approved grant, so the caller can build the tokens and the successor before it
