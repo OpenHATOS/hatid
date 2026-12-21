@@ -1,11 +1,11 @@
-//! Device grant store contract (issue #22). Covers create and view (S01–S06, S29), approval and denial on SQLite
-//! (S07–S10 and the decide refusals), and the SQLite poll slice S11–S19 (`slow_down`, pending, the wrong-client and
-//! denied answers, the single issue with its successor and audit, a failed insert rolling back, replay, and
-//! concurrent polls). Lifecycle refusals at poll time (S21–S26), purge (S28), Debug redaction (S30), the migration
-//! matrix (M01–M03) and the PostgreSQL poll and peek cases are deferred. Backend cases run on SQLite and, when
-//! `HATID_TEST_POSTGRES_URL` is set, on PostgreSQL 17. PostgreSQL create, view, decide and purge are implemented and
-//! covered by the `postgres` variants and the `postgres_state` cases (decide refusals, the one-winner race, purge
-//! bounds, and the SKIP LOCKED purge). PostgreSQL peek and poll are still stubs.
+//! Device grant store contract (issue #22). Covers create and view, approval and denial, purge, peek, the proof-gated
+//! poll (`slow_down`, pending, denied, one issue with its successor and audit, replay, concurrent polls), and the
+//! lifecycle refusals at poll time (revocation, expiry, disabled users, rotated secrets, client deletion, cross-tenant
+//! polls, admin membership loss). SQLite cases are named `sqlite_*`. PostgreSQL 17 cases are in the `postgres` and
+//! `postgres_state` modules (`pg_*`) and in `postgres_held_lock`, which queues real store calls behind held locks and
+//! observes the wait in `pg_stat_activity`. Those PostgreSQL cases run only when `HATID_TEST_POSTGRES_URL` is set;
+//! without it they return early and print a skip line, so the PostgreSQL gate must be run with the URL. Migration
+//! cases are in `device_migration_tests.rs`.
 
 use std::str::FromStr;
 use std::sync::Arc;
@@ -3286,6 +3286,7 @@ postgres_device_state_cases!(
     pg_proof_issues_once_with_successor_audit_and_no_replay,
     pg_wrong_proof_is_refused_and_spends_nothing,
     pg_successor_mismatch_and_failed_insert_roll_back,
+    pg_successor_that_does_not_bind_the_grant_is_refused,
     pg_peek_is_some_only_for_a_live_approval_and_never_writes,
     pg_invalidated_after_peek_refuses_at_poll_and_spends_nothing,
     pg_concurrent_polls_with_proof_issue_once,
@@ -3721,6 +3722,90 @@ async fn pg_wrong_proof_is_refused_and_spends_nothing(
         "a refused proof writes nothing"
     );
     assert_eq!(pg_state_of(&pool, "ABCD2345").await, "approved");
+}
+
+/// A successor binds the grant it issues: client, owner, granted scope, auth time, an unrevoked row, and an unexpired
+/// one. Each variant below changes one bound field, or the revocation or expiry, and is refused as
+/// `DEVICE_SUCCESSOR_MISMATCH`, with the device, refresh and audit state unchanged.
+async fn pg_successor_that_does_not_bind_the_grant_is_refused(
+    store: DynStore,
+    pool: sqlx::postgres::PgPool,
+) {
+    let (tenant, user, _session, created, granted) =
+        pg_approved(&store, &pool, "binds", "ABCD2345", REQUESTED).await;
+    let proof = pg_proof(&store, &tenant, "ABCD2345").await;
+    let other = new_user_in(&store, &tenant, "mallory").await.id;
+    let bound = successor(&tenant, &user, &granted, created, "bind-ok");
+    let variants: [(&str, RefreshTokenRow); 7] = [
+        (
+            "scope",
+            successor(&tenant, &user, "openid", created, "bind-scope"),
+        ),
+        (
+            "owner",
+            successor(&tenant, &other, &granted, created, "bind-owner"),
+        ),
+        (
+            "auth time",
+            successor(
+                &tenant,
+                &user,
+                &granted,
+                created + Duration::seconds(1),
+                "bind-time",
+            ),
+        ),
+        ("client", {
+            let mut token = bound.clone();
+            token.client_id = OTHER.to_owned();
+            token
+        }),
+        ("revoked", {
+            let mut token = bound.clone();
+            token.revoked_at = Some(now());
+            token
+        }),
+        ("expired", {
+            let mut token = bound.clone();
+            token.expires_at = now() - Duration::seconds(1);
+            token
+        }),
+        ("tenant", {
+            let mut token = bound.clone();
+            token.tenant_id = TenantId(Uuid::new_v4());
+            token
+        }),
+    ];
+    for (field, token) in variants {
+        let before = pg_snapshot(&pool).await;
+        let err = pg_poll(
+            &store,
+            &tenant,
+            "ABCD2345",
+            APP,
+            Some(proof.clone()),
+            Some(token),
+        )
+        .await
+        .expect_err("a successor that does not bind the grant is refused");
+        assert_conflict(&err, DEVICE_SUCCESSOR_MISMATCH);
+        assert_eq!(
+            pg_snapshot(&pool).await,
+            before,
+            "{field}: a refused successor writes nothing"
+        );
+        assert_eq!(pg_state_of(&pool, "ABCD2345").await, "approved");
+        assert_eq!(
+            pg_count(&pool, "SELECT count(*) FROM refresh_tokens").await,
+            0,
+            "{field}: no refresh row"
+        );
+    }
+    // The bound successor still issues, so the refusals above came from the fields, not from the proof.
+    let outcome = pg_poll(&store, &tenant, "ABCD2345", APP, Some(proof), Some(bound))
+        .await
+        .expect("the bound successor is an outcome");
+    assert!(matches!(outcome, DevicePoll::Issued(_)), "got {outcome:?}");
 }
 
 /// A grant with `offline_access` needs its successor: a proof without one is a contract error, and a successor whose
@@ -4478,3 +4563,400 @@ async fn pg_poll_waits_for_a_held_user_lock_then_issues(
     assert!(matches!(outcome, DevicePoll::Issued(_)), "got {outcome:?}");
     assert_eq!(pg_audit_count(&pool, "token.issued").await, 1);
 }
+
+// Held-lock transitions, PostgreSQL (issue #22 CP1, review §30.1). Each case queues a real store call behind a lock
+// that a test holder owns, reads the wait from `pg_stat_activity`, then releases the holder. The queue order is set
+// by PostgreSQL, not by timing, so none of these cases depends on a sleep to be correct: the sleeps only bound how
+// long the test waits for the queue to form.
+
+/// How often a case re-reads `pg_stat_activity` while it waits for a queue to form, and how many times it does.
+const LOCK_WAIT_PAUSE: std::time::Duration = std::time::Duration::from_millis(5);
+const LOCK_WAIT_TRIES: usize = 2_000;
+
+/// A PostgreSQL store, a pool, and the connection options for an unnamed observer. Every store and pool connection
+/// carries `app` as its application name, so the test can find its backends in `pg_stat_activity`. `None` when
+/// `HATID_TEST_POSTGRES_URL` is unset.
+async fn named_postgres_fixture(
+    app: &str,
+) -> Option<(DynStore, sqlx::postgres::PgPool, PgConnectOptions)> {
+    let Ok(url) = std::env::var("HATID_TEST_POSTGRES_URL") else {
+        eprintln!("skipping PostgreSQL device tests: HATID_TEST_POSTGRES_URL is not set");
+        return None;
+    };
+    let schema = create_postgres_schema(&url).await;
+    let options = PgConnectOptions::from_str(&url)
+        .expect("valid test PostgreSQL URL")
+        .options([("search_path", schema.as_str())]);
+    let named = options.clone().application_name(app);
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(8)
+        .connect_with(named.clone())
+        .await
+        .expect("open a PostgreSQL pool on the test schema");
+    let store: DynStore = Arc::new(
+        super::postgres::PgStore::connect_with(named)
+            .await
+            .expect("open PostgreSQL store"),
+    );
+    Some((store, pool, options))
+}
+
+/// The backends of `app` that wait on a lock `blocker` holds, read until at least `want` of them are queued.
+async fn queued_behind(
+    observer: &mut sqlx::PgConnection,
+    app: &str,
+    blocker: i32,
+    want: usize,
+) -> Vec<i32> {
+    for _ in 0..LOCK_WAIT_TRIES {
+        let pids: Vec<i32> = sqlx::query_scalar(
+            "SELECT pid FROM pg_stat_activity WHERE application_name = $1 AND wait_event_type = 'Lock' \
+             AND $2 = ANY(pg_blocking_pids(pid)) ORDER BY pid",
+        )
+        .bind(app)
+        .bind(blocker)
+        .fetch_all(&mut *observer)
+        .await
+        .expect("read the activity table");
+        if pids.len() >= want {
+            return pids;
+        }
+        tokio::time::sleep(LOCK_WAIT_PAUSE).await;
+    }
+    let activity: Vec<(i32, String, Option<String>)> = sqlx::query_as(
+        "SELECT pid, state, wait_event_type FROM pg_stat_activity WHERE application_name = $1",
+    )
+    .bind(app)
+    .fetch_all(&mut *observer)
+    .await
+    .expect("read the activity table");
+    panic!("{want} backend(s) of {app} never queued behind {blocker}: {activity:?}");
+}
+
+/// How many backends of `app` wait on any lock, read until at least `want` do. For a second waiter, whose blocker is
+/// the first waiter rather than the holder.
+async fn lock_waiters(observer: &mut sqlx::PgConnection, app: &str, want: i64) {
+    for _ in 0..LOCK_WAIT_TRIES {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity WHERE application_name = $1 AND wait_event_type = 'Lock'",
+        )
+        .bind(app)
+        .fetch_one(&mut *observer)
+        .await
+        .expect("read the activity table");
+        if waiting >= want {
+            return;
+        }
+        tokio::time::sleep(LOCK_WAIT_PAUSE).await;
+    }
+    panic!("fewer than {want} backend(s) of {app} waited on a lock");
+}
+
+/// A backend id of a transaction that holds a lock the test wants to queue behind.
+async fn backend_pid(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>) -> i32 {
+    sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut **tx)
+        .await
+        .expect("the holder's backend id")
+}
+
+/// The ownerless transition (policy C6, review §15–§17), with the decision queued behind the device row. A test
+/// transaction holds the device row. The real approval queues on it after taking the user and client rows. A poll
+/// that read the grant pending, with no owner, queues on the same row behind the approval. The approval commits, so
+/// the poll finds the grant approved with no owner locked. It must roll back, take the user row first, and find no
+/// proof, so it writes nothing. Only a poll that presents the proof consumes the grant.
+async fn ownerless_approval_under_device_wait_retries_user_first(
+    store: DynStore,
+    pool: sqlx::postgres::PgPool,
+    options: PgConnectOptions,
+    app: String,
+) {
+    use sqlx::Connection as _;
+    let (tenant, user) = pg_tenant(&store, "ownerless").await;
+    let (session, created) = live_session_at(&store, &tenant, &user, "approver-ownerless").await;
+    pending(&store, &tenant, "ABCD2345", REQUESTED).await;
+    let device = device_code_hash(&device_of("ABCD2345"));
+    let mut observer = sqlx::PgConnection::connect_with(&options)
+        .await
+        .expect("the observer connection");
+
+    let mut holder = pool.begin().await.expect("a holding transaction");
+    let holder_pid = backend_pid(&mut holder).await;
+    sqlx::query(
+        "SELECT 1 FROM device_grants WHERE tenant_id = $1 AND device_code_hash = $2 FOR UPDATE",
+    )
+    .bind(tenant.0)
+    .bind(device.as_str())
+    .fetch_one(&mut *holder)
+    .await
+    .expect("hold the device row");
+
+    let decider = {
+        let (store, pool, tenant, user, session) = (
+            store.clone(),
+            pool.clone(),
+            tenant.clone(),
+            user.clone(),
+            session.clone(),
+        );
+        tokio::spawn(async move {
+            pg_decide(
+                &store,
+                &pool,
+                &tenant,
+                &user,
+                "ABCD2345",
+                &session,
+                DeviceDecision::Approve,
+            )
+            .await
+        })
+    };
+    queued_behind(&mut observer, &app, holder_pid, 1).await;
+
+    let poll_task = {
+        let (store, tenant, device) = (store.clone(), tenant.clone(), device.clone());
+        tokio::spawn(async move {
+            store
+                .poll_device_grant(&tenant, &device, client_check(APP), None, None)
+                .await
+        })
+    };
+    // The approval and the poll are both queued on the device row: the approval first, then the poll.
+    lock_waiters(&mut observer, &app, 2).await;
+    holder.commit().await.expect("release the device row");
+
+    let granted = match decider.await.expect("the decision task ran") {
+        DeviceDecisionOutcome::Approved { granted_scope } => granted_scope,
+        other => panic!("the queued approval must succeed, got {other:?}"),
+    };
+    let first_poll = poll_task
+        .await
+        .expect("the poll task ran")
+        .expect("a poll is an outcome");
+    assert!(
+        matches!(first_poll, DevicePoll::Retry),
+        "a poll that found the grant approved, with no owner locked, retries and writes nothing: got {first_poll:?}"
+    );
+    assert_eq!(pg_state_of(&pool, "ABCD2345").await, "approved");
+    assert_eq!(
+        pg_count(&pool, "SELECT count(*) FROM refresh_tokens").await,
+        0,
+        "no proof means no successor"
+    );
+    assert_eq!(pg_audit_count(&pool, "token.issued").await, 0);
+
+    let proof = pg_proof(&store, &tenant, "ABCD2345").await;
+    let token = successor(&tenant, &user, &granted, created, "ownerless");
+    let outcome = pg_poll(&store, &tenant, "ABCD2345", APP, Some(proof), Some(token))
+        .await
+        .expect("a poll is an outcome");
+    assert!(matches!(outcome, DevicePoll::Issued(_)), "got {outcome:?}");
+    assert_eq!(pg_state_of(&pool, "ABCD2345").await, "consumed");
+    assert_eq!(
+        pg_count(&pool, "SELECT count(*) FROM refresh_tokens").await,
+        1
+    );
+    assert_eq!(pg_audit_count(&pool, "token.issued").await, 1);
+}
+
+/// Revocation between peek and poll, with the poll queued on the user row that the revoke holds (review §30.1 item 1).
+/// The approval is complete and the proof is taken. The real audited revoke, from another live session of the same
+/// user, takes the user row, then queues on the approving session's row, which a test transaction holds. The poll
+/// with the proof queues on the user row behind the revoke. The revoke commits first. The poll then reads its clock
+/// after the lock and sees the session revoked, so it refuses without consuming anything.
+async fn revoked_session_under_held_row_refuses_the_queued_poll(
+    store: DynStore,
+    pool: sqlx::postgres::PgPool,
+    options: PgConnectOptions,
+    app: String,
+) {
+    use sqlx::Connection as _;
+    let (tenant, user, session, created, granted) =
+        pg_approved(&store, &pool, "revoke-held", "ABCD2345", REQUESTED).await;
+    let proof = pg_proof(&store, &tenant, "ABCD2345").await;
+    let device = device_code_hash(&device_of("ABCD2345"));
+    let mut observer = sqlx::PgConnection::connect_with(&options)
+        .await
+        .expect("the observer connection");
+    let public: Uuid = sqlx::query_scalar("SELECT public_id FROM sessions WHERE id_hash = $1")
+        .bind(session.as_str())
+        .fetch_one(&pool)
+        .await
+        .expect("the approving session's public id");
+
+    // The revoke takes the user row, then writes the approving session's row. The holder keeps that row.
+    let mut holder = pool.begin().await.expect("a holding transaction");
+    let holder_pid = backend_pid(&mut holder).await;
+    sqlx::query("SELECT 1 FROM sessions WHERE tenant_id = $1 AND public_id = $2 FOR UPDATE")
+        .bind(tenant.0)
+        .bind(public)
+        .fetch_one(&mut *holder)
+        .await
+        .expect("hold the approving session's row");
+    let current = live_session(&store, &tenant, &user, &revoker_label()).await;
+    let revoke_task = {
+        let (store, tenant, user) = (store.clone(), tenant.clone(), user.clone());
+        tokio::spawn(async move {
+            store
+                .revoke_session_audited(
+                    &tenant,
+                    &user,
+                    public,
+                    SessionActor::SelfSession { current: &current },
+                    device_audit(&user, "session.revoke"),
+                )
+                .await
+        })
+    };
+    let revoker_pid = queued_behind(&mut observer, &app, holder_pid, 1).await[0];
+
+    let poll_task = {
+        let (store, tenant, device) = (store.clone(), tenant.clone(), device.clone());
+        let token = successor(&tenant, &user, &granted, created, "revoke-held");
+        tokio::spawn(async move {
+            store
+                .poll_device_grant(
+                    &tenant,
+                    &device,
+                    client_check(APP),
+                    Some(proof),
+                    Some(token),
+                )
+                .await
+        })
+    };
+    // The poll is queued on the user row, which the revoke holds.
+    queued_behind(&mut observer, &app, revoker_pid, 1).await;
+    assert_eq!(
+        pg_count(&pool, "SELECT count(*) FROM refresh_tokens").await,
+        0,
+        "nothing is issued while the revoke holds the user row"
+    );
+    holder
+        .commit()
+        .await
+        .expect("release the approving session's row");
+
+    let revoke_outcome = revoke_task
+        .await
+        .expect("the revoke task ran")
+        .expect("the revoke is an outcome");
+    assert!(
+        matches!(revoke_outcome, super::SessionRevocation::Revoked(_)),
+        "the queued revoke ends the session: got {revoke_outcome:?}"
+    );
+    let poll_outcome = poll_task
+        .await
+        .expect("the poll task ran")
+        .expect("a poll is an outcome");
+    assert!(
+        matches!(poll_outcome, DevicePoll::AccessDenied),
+        "a poll that reads its clock after the revoke refuses: got {poll_outcome:?}"
+    );
+    assert_eq!(pg_state_of(&pool, "ABCD2345").await, "approved");
+    assert_eq!(
+        pg_count(&pool, "SELECT count(*) FROM refresh_tokens").await,
+        0
+    );
+    assert_eq!(pg_audit_count(&pool, "token.issued").await, 0);
+    assert_eq!(
+        pg_count(
+            &pool,
+            "SELECT count(*) FROM sessions WHERE revoked_at IS NOT NULL"
+        )
+        .await,
+        1,
+        "only the approving session ended"
+    );
+}
+
+/// Expiry between peek and poll, with the poll queued on the user row that a test transaction holds. The session
+/// expires before the holder releases the row. The poll reads its clock after the user row is granted, so it sees the
+/// expiry and refuses without consuming anything.
+async fn expired_session_under_held_user_row_refuses_the_queued_poll(
+    store: DynStore,
+    pool: sqlx::postgres::PgPool,
+    options: PgConnectOptions,
+    app: String,
+) {
+    use sqlx::Connection as _;
+    let (tenant, user, session, created, granted) =
+        pg_approved(&store, &pool, "expiry-held", "ABCD2345", REQUESTED).await;
+    let proof = pg_proof(&store, &tenant, "ABCD2345").await;
+    let device = device_code_hash(&device_of("ABCD2345"));
+    let mut observer = sqlx::PgConnection::connect_with(&options)
+        .await
+        .expect("the observer connection");
+
+    let mut holder = pool.begin().await.expect("a holding transaction");
+    let holder_pid = backend_pid(&mut holder).await;
+    sqlx::query("SELECT 1 FROM users WHERE tenant_id = $1 AND id = $2 FOR UPDATE")
+        .bind(tenant.0)
+        .bind(user.0)
+        .fetch_one(&mut *holder)
+        .await
+        .expect("hold the user row");
+
+    let poll_task = {
+        let (store, tenant, device) = (store.clone(), tenant.clone(), device.clone());
+        let token = successor(&tenant, &user, &granted, created, "expiry-held");
+        tokio::spawn(async move {
+            store
+                .poll_device_grant(
+                    &tenant,
+                    &device,
+                    client_check(APP),
+                    Some(proof),
+                    Some(token),
+                )
+                .await
+        })
+    };
+    queued_behind(&mut observer, &app, holder_pid, 1).await;
+    sqlx::query("UPDATE sessions SET expires_at = $1 WHERE id_hash = $2")
+        .bind(now() - Duration::seconds(1))
+        .bind(session.as_str())
+        .execute(&pool)
+        .await
+        .expect("the approving session expires");
+    holder.commit().await.expect("release the user row");
+
+    let poll_outcome = poll_task
+        .await
+        .expect("the poll task ran")
+        .expect("a poll is an outcome");
+    assert!(
+        matches!(poll_outcome, DevicePoll::AccessDenied),
+        "a poll that reads its clock after the expiry refuses: got {poll_outcome:?}"
+    );
+    assert_eq!(pg_state_of(&pool, "ABCD2345").await, "approved");
+    assert_eq!(
+        pg_count(&pool, "SELECT count(*) FROM refresh_tokens").await,
+        0
+    );
+    assert_eq!(pg_audit_count(&pool, "token.issued").await, 0);
+}
+
+macro_rules! postgres_held_lock_cases {
+    ($($name:ident),+ $(,)?) => {
+        mod postgres_held_lock {
+            $(
+                #[tokio::test]
+                async fn $name() {
+                    let app = format!("hatid-device-{}", uuid::Uuid::new_v4().simple());
+                    let Some((store, pool, options)) = super::named_postgres_fixture(&app).await else {
+                        return;
+                    };
+                    super::$name(store, pool, options, app).await;
+                }
+            )+
+        }
+    };
+}
+
+postgres_held_lock_cases!(
+    ownerless_approval_under_device_wait_retries_user_first,
+    revoked_session_under_held_row_refuses_the_queued_poll,
+    expired_session_under_held_user_row_refuses_the_queued_poll,
+);
