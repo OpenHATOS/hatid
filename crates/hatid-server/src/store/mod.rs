@@ -591,13 +591,16 @@ impl fmt::Debug for RateBucket {
 }
 
 /// A bucket after one charge: how many attempts its current window has counted, and when that
-/// window ends. `count` includes this charge and never exceeds the cap the caller passed. Callers pass
-/// `cap = limit.saturating_add(1)`, so a caller over its limit sees `count > limit` and the stored count
-/// stays bounded. A limit of `u32::MAX` would saturate the cap and make over-limit unreachable, so the
-/// policy rejects it.
+/// window ends. `count` includes this charge. A charge raises a live count by one only while it is
+/// below the caller's cap, so the cap bounds the increments a caller adds. A count that is already at
+/// or above the cap is preserved and never lowered, so `count` can exceed a lower cap passed by a later
+/// caller. Callers compare `count` with their own limit, not only with their cap. Callers pass
+/// `cap = limit.saturating_add(1)`, so a caller over its limit sees `count > limit`. A limit of
+/// `u32::MAX` would saturate the cap and make over-limit unreachable, so the policy rejects it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RateCharge {
-    /// Attempts charged in the current window, including this one, capped at the caller's cap.
+    /// Attempts charged in the current window, including this one. Raised by one only below the caller's
+    /// cap, and otherwise preserved, so it may exceed a lower cap passed by this caller.
     pub count: u32,
     /// When the current window ends. A charge at or after this instant starts a new window.
     pub window_end: OffsetDateTime,
@@ -1021,6 +1024,20 @@ pub trait Store: Send + Sync {
     ) -> Result<Vec<PasskeyRow>, StoreError>;
     /// Lists every passkey in the tenant, ordered by registration time.
     async fn all_passkeys(&self, tenant: &TenantId) -> Result<Vec<PasskeyRow>, StoreError>;
+    /// The owner of the passkey with this credential ID in the tenant, or `None`. Reads only the owner
+    /// column, so a sign-in can charge the owner before the ceremony without loading passkey state.
+    async fn passkey_owner(
+        &self,
+        tenant: &TenantId,
+        credential_id: &str,
+    ) -> Result<Option<UserId>, StoreError>;
+    /// The passkey with this credential ID in the tenant, or `None`. A targeted lookup by the unique
+    /// credential ID, so no other credential is read.
+    async fn passkey_for_credential(
+        &self,
+        tenant: &TenantId,
+        credential_id: &str,
+    ) -> Result<Option<PasskeyRow>, StoreError>;
     /// Replaces the serialized state of the passkey with this credential ID and records
     /// `used_at` as its last use. Returns `NotFound` if no passkey in the tenant matches.
     async fn update_passkey(
@@ -1051,8 +1068,8 @@ pub trait Store: Send + Sync {
     ) -> Result<Option<CeremonyRow>, StoreError>;
 
     /// Charges one attempt to a bucket. Under the bucket's lock the store reads `clock`, and then either
-    /// advances the live window or starts a new one of length `window` when the old one has ended. The
-    /// count is capped at `cap`. A charge never refuses: the caller compares the count with its limit.
+    /// advances the live window or starts a new one of length `window` when the old one has ended. A live
+    /// count below `cap` rises by one, and a live count at or above `cap` is kept as it is, never lowered. A charge never refuses: the caller compares the count with its limit.
     /// Simultaneous first charges and charges that waited for a lock are each judged once, against the
     /// time they run at.
     async fn charge_rate_limit(

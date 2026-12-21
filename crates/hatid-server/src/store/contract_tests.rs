@@ -661,6 +661,103 @@ async fn passkey_update_sets_last_used(store: DynStore) {
     assert_eq!(passkeys[0].last_used_at, Some(used_at));
 }
 
+/// Sign-in resolves one credential in one tenant. The owner lookup and the targeted row lookup must find
+/// only the tenant's own credential, and must never return another tenant's or another user's row.
+async fn passkey_lookup_is_targeted_and_tenant_scoped(store: DynStore) {
+    let a = new_tenant(&store, "tenant-a").await;
+    let b = new_tenant(&store, "tenant-b").await;
+    let alice = new_user_in(&store, &a.id, "alice").await;
+    let bob = new_user_in(&store, &a.id, "bob").await;
+    let carol = new_user_in(&store, &b.id, "carol").await;
+    for (tenant, user, credential) in [
+        (&a.id, &alice, "cred-a-alice"),
+        (&a.id, &bob, "cred-a-bob"),
+        (&b.id, &carol, "cred-b-carol"),
+    ] {
+        store
+            .add_passkey(
+                tenant,
+                PasskeyRow {
+                    id: Uuid::new_v4(),
+                    user_id: user.id.clone(),
+                    credential_id: credential.to_owned(),
+                    passkey_json: format!("{{\"credential\":\"{credential}\"}}"),
+                    name: "laptop".to_owned(),
+                    created_at: now(),
+                    last_used_at: None,
+                },
+            )
+            .await
+            .expect("add passkey");
+    }
+
+    assert_eq!(
+        store
+            .passkey_owner(&a.id, "cred-a-alice")
+            .await
+            .expect("owner"),
+        Some(alice.id.clone()),
+        "a tenant's own credential names its owner"
+    );
+    assert_eq!(
+        store
+            .passkey_owner(&a.id, "cred-a-bob")
+            .await
+            .expect("owner"),
+        Some(bob.id.clone()),
+        "another user's credential in the same tenant names that user"
+    );
+    assert_eq!(
+        store
+            .passkey_owner(&a.id, "cred-b-carol")
+            .await
+            .expect("owner"),
+        None,
+        "another tenant's credential is absent from this tenant"
+    );
+    assert_eq!(
+        store
+            .passkey_owner(&a.id, "cred-unknown")
+            .await
+            .expect("owner"),
+        None,
+        "an unknown credential has no owner"
+    );
+
+    let row = store
+        .passkey_for_credential(&a.id, "cred-a-alice")
+        .await
+        .expect("row")
+        .expect("the tenant's own credential is found");
+    assert_eq!(row.user_id, alice.id);
+    assert_eq!(row.credential_id, "cred-a-alice");
+    assert_eq!(row.passkey_json, "{\"credential\":\"cred-a-alice\"}");
+    assert_eq!(
+        store
+            .passkey_for_credential(&a.id, "cred-b-carol")
+            .await
+            .expect("row"),
+        None,
+        "a cross-tenant credential is not returned"
+    );
+    assert_eq!(
+        store
+            .passkey_for_credential(&b.id, "cred-a-alice")
+            .await
+            .expect("row"),
+        None,
+        "the other tenant does not see this tenant's credential"
+    );
+    assert_eq!(
+        store
+            .passkey_for_credential(&a.id, "cred-unknown")
+            .await
+            .expect("row"),
+        None,
+        "an unknown credential is not returned"
+    );
+}
+
 async fn passkey_update_unknown_is_not_found(store: DynStore) {
     let a = new_tenant(&store, "tenant-a").await;
     let b = new_tenant(&store, "tenant-b").await;
@@ -3546,9 +3643,12 @@ async fn postgres_enrollment_expiry_is_rechecked_after_waiting_for_the_token_loc
     );
 }
 
-/// Polls a pinned future exactly once and reports whether that first poll is pending. A future that
-/// is first polled after the link expired would never show the held lock, so the tests use this to
-/// put the first poll behind it.
+/// Polls a pinned future exactly once and reports whether that first poll is pending.
+///
+/// This is a weak signal. A pending first poll only shows that the future has not finished yet. On
+/// SQLite it may be the pool's connection acquire, which can ping before any `BEGIN` is sent, so it
+/// does not prove the transaction reached the held write lock. The tests that use it therefore claim
+/// only what their final outcome shows: a link that expired before the work completed is refused.
 async fn first_poll_is_pending<F: std::future::Future>(future: &mut std::pin::Pin<Box<F>>) -> bool {
     std::future::poll_fn(|cx| {
         std::task::Poll::Ready(std::future::Future::poll(future.as_mut(), cx).is_pending())
@@ -3556,10 +3656,10 @@ async fn first_poll_is_pending<F: std::future::Future>(future: &mut std::pin::Pi
     .await
 }
 
-/// The SQLite counterpart: a write lock held by another connection delays the completion past the
-/// link's expiry. The completion takes the lock first and reads the clock after it, so it refuses.
-/// The completion is pinned and polled once while the lock is held, so its first poll is behind
-/// the lock and the link is still live then.
+/// The SQLite counterpart: a write lock held by another connection is held while the link is live,
+/// and the link expires before the lock is released. The completion must then refuse, because it
+/// reads the clock after it returns. The first poll being pending is not proof that the `BEGIN
+/// IMMEDIATE` was queued behind the lock (see `first_poll_is_pending`), so this test does not claim it.
 #[tokio::test]
 async fn sqlite_enrollment_expiry_is_rechecked_after_waiting_for_the_write_lock() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -3590,11 +3690,11 @@ async fn sqlite_enrollment_expiry_is_rechecked_after_waiting_for_the_write_lock(
     ));
     assert!(
         first_poll_is_pending(&mut completion).await,
-        "the completion's first poll must wait behind the rival's write lock"
+        "the completion is still in flight after its first poll, with the rival's write lock held"
     );
     assert_link_live(
         expires_at,
-        "the completion's first poll ran behind the write lock",
+        "the link was still live when the completion was first polled",
     );
     wait_past_expiry(expires_at).await;
     sqlx::query("COMMIT")
@@ -10881,6 +10981,55 @@ async fn rate_limit_count_is_capped_at_the_callers_cap(store: DynStore) {
     );
 }
 
+async fn rate_limit_mixed_caps_never_roll_a_live_count_back(store: DynStore) {
+    // A bucket counted under a high cap must keep that count when a caller with a lower cap charges it.
+    // Lowering the stored count would let the high-limit history be forgotten and refused attempts pass.
+    let tenant = new_tenant(&store, "default").await;
+    let at = now();
+    let window = Duration::minutes(15);
+    let key = bucket("account", "mixed-caps");
+    let mut high = Vec::new();
+    for _ in 0..5 {
+        high.push(charge_at(&store, &tenant.id, &key, window, RATE_CAP, at).await);
+    }
+    assert_eq!(high.last().map(|c| c.count), Some(5));
+
+    // The live count is 5 and the cap is 3: the count is kept, never lowered to the cap.
+    let low = charge_at(&store, &tenant.id, &key, window, 3, at).await;
+    assert_eq!(
+        low.count, 5,
+        "a lower cap keeps the live count above it, never lowering it"
+    );
+    let high_again = charge_at(&store, &tenant.id, &key, window, RATE_CAP, at).await;
+    assert_eq!(
+        high_again.count, 6,
+        "the stored count stayed monotonic through the lower-cap charge"
+    );
+    assert_eq!(
+        high_again.window_end,
+        at + window,
+        "the window did not move"
+    );
+
+    // A live count exactly at the cap stays at the cap, and a higher cap then resumes counting.
+    let fresh = bucket("account", "mixed-caps-edge");
+    for _ in 0..3 {
+        charge_at(&store, &tenant.id, &fresh, window, RATE_CAP, at).await;
+    }
+    let at_cap = charge_at(&store, &tenant.id, &fresh, window, 3, at).await;
+    assert_eq!(at_cap.count, 3, "a count at the cap stays at the cap");
+    let resumed = charge_at(&store, &tenant.id, &fresh, window, RATE_CAP, at).await;
+    assert_eq!(
+        resumed.count, 4,
+        "a higher cap resumes counting from the live count"
+    );
+    let after_window = charge_at(&store, &tenant.id, &fresh, window, 3, at + window).await;
+    assert_eq!(
+        after_window.count, 1,
+        "a new window resets to one under any cap"
+    );
+}
+
 async fn expired_rate_limit_windows_are_purged_within_the_limit(store: DynStore) {
     let tenant = new_tenant(&store, "default").await;
     let other = new_tenant(&store, "other").await;
@@ -11150,6 +11299,7 @@ macro_rules! contract_cases {
             reenable_does_not_revive_a_refresh_token_or_enrollment_link,
             membership_roundtrip,
             passkey_update_sets_last_used,
+            passkey_lookup_is_targeted_and_tenant_scoped,
             passkey_update_unknown_is_not_found,
             secret_hash_rejects_malformed_digest,
             refresh_token_rotates,
@@ -11170,6 +11320,7 @@ macro_rules! contract_cases {
             rate_limit_buckets_are_independent_per_tenant,
             expired_rate_limit_windows_are_purged_within_the_limit,
             rate_limit_count_is_capped_at_the_callers_cap,
+            rate_limit_mixed_caps_never_roll_a_live_count_back,
             rate_limit_zero_limit_purge_deletes_nothing,
             rate_limit_cap_edges_are_clamped_not_overflowed,
             concurrent_rate_limit_charges_count_each_attempt_once,

@@ -117,22 +117,24 @@ pub async fn finish(
     // account is charged even when the ceremony later fails. A refused charge spends nothing.
     let rejected = || ApiError::new(StatusCode::UNAUTHORIZED, SIGNIN_FAILED);
     let credential_id = encode_credential_id(request.credential.get_credential_id());
+    // Only the owner column is read before the charge, so an invalid ceremony never loads passkey state.
     let owner = state
         .store
-        .all_passkeys(&state.tenant.id)
-        .await?
-        .into_iter()
-        .find(|row| row.credential_id == credential_id);
-    crate::rate_limit::charge_resolved_account(
-        &state,
-        owner.as_ref().map(|row| &row.user_id),
-        "signin",
-        &credential_id,
-    )
-    .await?;
+        .passkey_owner(&state.tenant.id, &credential_id)
+        .await?;
+    crate::rate_limit::charge_resolved_account(&state, owner.as_ref(), "signin", &credential_id)
+        .await?;
     let pending: AuthenticateState =
         take_ceremony(&state, "authenticate", request.ceremony_id).await?;
-    let row = owner.ok_or_else(rejected)?;
+    // The full passkey is read by its tenant and credential ID, after the ceremony was taken. The row
+    // must exist and still belong to the owner that was charged, or the sign-in is refused.
+    let owner = owner.ok_or_else(rejected)?;
+    let row = state
+        .store
+        .passkey_for_credential(&state.tenant.id, &credential_id)
+        .await?
+        .filter(|row| row.user_id == owner)
+        .ok_or_else(rejected)?;
 
     // The assertion must name the credential's owner in its user handle. Without this check, a
     // valid credential could sign in under an account it was not registered to, or with no handle.

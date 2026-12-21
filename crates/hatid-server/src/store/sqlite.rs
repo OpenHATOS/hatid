@@ -384,6 +384,18 @@ fn decode_err(err: impl std::error::Error + Send + Sync + 'static) -> sqlx::Erro
     sqlx::Error::Decode(Box::new(err))
 }
 
+/// The live count after one more charge. A count below the caller's cap grows by one, never past the
+/// cap. A count already at or above the cap is kept as it is, so a caller with a lower cap never lowers
+/// a count another caller built up. The stored count is therefore monotonic within a window.
+fn next_live_count(stored: i64, cap: u32) -> u32 {
+    let stored = u32::try_from(stored).unwrap_or(u32::MAX);
+    if stored >= cap.max(1) {
+        stored
+    } else {
+        stored + 1
+    }
+}
+
 /// The window arithmetic for one charge, run while the caller holds the write lock.
 async fn charge_locked(
     conn: &mut sqlx::SqliteConnection,
@@ -409,8 +421,7 @@ async fn charge_locked(
             if stored_end <= now {
                 (now + window, 1)
             } else {
-                let next = u32::try_from(stored.saturating_add(1)).unwrap_or(u32::MAX);
-                (stored_end, next.min(cap.max(1)))
+                (stored_end, next_live_count(stored, cap))
             }
         }
         None => (now + window, 1),
@@ -2957,6 +2968,39 @@ impl Store for SqliteStore {
             .iter()
             .map(passkey_from_row)
             .collect::<Result<_, _>>()?)
+    }
+
+    async fn passkey_owner(
+        &self,
+        tenant: &TenantId,
+        credential_id: &str,
+    ) -> Result<Option<UserId>, StoreError> {
+        let row =
+            sqlx::query("SELECT user_id FROM passkeys WHERE tenant_id = ?1 AND credential_id = ?2")
+                .bind(tenant.0.to_string())
+                .bind(credential_id)
+                .fetch_optional(&self.pool)
+                .await?;
+        row.as_ref()
+            .map(|row| col_uuid(row, "user_id").map(UserId))
+            .transpose()
+            .map_err(StoreError::from)
+    }
+
+    async fn passkey_for_credential(
+        &self,
+        tenant: &TenantId,
+        credential_id: &str,
+    ) -> Result<Option<PasskeyRow>, StoreError> {
+        let row = sqlx::query(
+            "SELECT id, user_id, credential_id, passkey_json, name, created_at, last_used_at \
+             FROM passkeys WHERE tenant_id = ?1 AND credential_id = ?2",
+        )
+        .bind(tenant.0.to_string())
+        .bind(credential_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.as_ref().map(passkey_from_row).transpose()?)
     }
 
     async fn all_passkeys(&self, tenant: &TenantId) -> Result<Vec<PasskeyRow>, StoreError> {

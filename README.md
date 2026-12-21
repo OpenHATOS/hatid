@@ -395,9 +395,11 @@ trusted_proxies = ["10.0.0.1"]
 
 - Each limit uses a fixed window of 15 minutes. The first charge in a window starts it, and the window ends 15 minutes later. A charge at or after the window end starts a new window, and its count begins again at 1.
 - The client address is charged for every browser passkey POST and every token-endpoint request, including malformed and refused ones. The account and client charges apply only after the presented identity is parsed: the account once the credential, link or session user is known, the OAuth client once its ID is read. A request that fails before that point counts only against the address limit. A success does not reset a count.
-- Each count stops at one more than its limit, so a refused attempt does not raise it further.
+- Each count stops at one more than its limit, so a refused attempt does not raise it further. Limits differ by flow, so a bucket can be charged under more than one cap. A live count is never lowered by a charge: a charge under a lower cap keeps a count that is already above it, and only raises a count that is below its cap. Counts therefore only rise within a window.
 - Requests that run at the same moment are counted one at a time, so exactly the limit's worth is admitted in a window.
 - Replicas that share a database need synchronized clocks, because the window end is set from each replica's clock.
+- Replicas that share a database also contend for its write lock on every charge. Charges queue behind one another rather than fail. This is an operational limit of a shared database, and the rate-limit store does not add capacity to it.
+- The `rate_limits` table comes from migration 0011. It has no downgrade, and an older binary is not supported against the upgraded schema. Upgrade every replica before any replica restarts, using the existing migration framework.
 
 ### Which attempts are charged
 
@@ -410,7 +412,7 @@ trusted_proxies = ["10.0.0.1"]
 
 A refused request gets status 429, a `Retry-After` header with the seconds to the window end, rounded up to a whole second and never below 1, and `Cache-Control: no-store`. The browser routes return `{"error":"Too many attempts. Wait before trying again."}`. The token endpoints return `{"error":"temporarily_unavailable","error_description":"Too many attempts. Wait before trying again."}`. The body never names the account, the client, the limit or the scope. A refusal sets no cookie.
 
-A refusal spends nothing. A sign-in ceremony, enrollment or reset link, setup token, authorization code or refresh token is left unspent. If it is still valid when the window ends, it works then. If it has expired in the meantime, request a new one. A refusal does not extend or renew any of them. A valid session cookie is not changed. A refused revoke leaves the token family usable.
+A refusal spends nothing. A sign-in ceremony, enrollment or reset link, setup token, authorization code or refresh token is left unspent. If it is still valid when the window ends, it works then. If it has expired in the meantime, request a new one. A refusal does not extend or renew any of them. A valid session cookie is not changed. A refused revoke leaves the token family usable on the server. `hatid logout` still removes the local sign-in when the server refuses or cannot be reached, so the remote token stays valid until it expires. If remote confirmation is needed, an administrator revokes the session.
 
 If a charge cannot be written, the request fails closed, and nothing is spent or changed. A browser route returns status 500 with `{"error":"The server could not finish this request. Try again."}`. A token endpoint returns status 500 with `{"error":"server_error"}`. Both carry `Cache-Control: no-store`. A protected route that gets no peer address, which a correctly started server never does, fails before any key is made. Browser routes return plain text (`The request could not be processed.`) with status 500, and token endpoints return the `server_error` JSON response. Both carry `Cache-Control: no-store`.
 
@@ -438,11 +440,11 @@ No raw username, token, code, credential ID, client secret or token hash is stor
 The key count is bounded in part only:
 - Unknown shards are bounded: at most 256 for `account` and at most 256 for `client`.
 - Known account and client keys take one row per identity.
-- `ip` and `token-ip` keys take one row per observed address, or per IPv6 /64. Their number grows with the distinct sources seen in a window. A row is removed by cleanup only after its window has ended, so an address seen once can keep a row for up to 15 minutes.
+- `ip` and `token-ip` keys take one row per observed address, or per IPv6 /64. Their number grows with the distinct sources seen in a window. A row is eligible for cleanup only after its window has ended, and it stays until a successful cleanup deletes it, so an address seen once can keep a row for longer than 15 minutes while cleanup is behind.
 
 ### Cleanup and residual risks
 
-- Each protected request first deletes at most 100 expired rate-limit windows. It never deletes a live window. If the delete fails, a fixed message is logged, and the request is still checked and counted as normal. Enforcement does not depend on cleanup.
+- Each protected request first deletes at most 100 expired rate-limit windows. It never deletes a live window. Retention is not a strict TTL: a window becomes eligible for deletion when its window end has passed, and it stays until a later successful cleanup deletes it. If the delete fails, a fixed message is logged, and the request is still checked and counted as normal. Enforcement does not depend on cleanup, so a stale row uses space but never changes a decision.
 - Revocation tombstones are a separate table with their own bounded purge, which runs after each successful revocation. The 100-window bound above does not apply to them, and this release does not change their cleanup.
 - Each account has one budget. An attacker who presents credentials for a known account can use up its budget for the window and block that account's passkey attempts for up to 15 minutes. The address limit slows one source but does not stop a distributed attack.
 - Shards are shared across the flows that use them, and different values can share one. A refusal from a shard can therefore refuse an unrelated unknown request for the same window.
