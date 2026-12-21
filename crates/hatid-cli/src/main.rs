@@ -222,8 +222,9 @@ enum AppCommand {
         /// An exact redirect URI. Repeat the flag for each one. At least one is required.
         #[arg(long = "redirect", value_name = "URI", required = true)]
         redirect_uris: Vec<String>,
-        /// A grant type, `authorization_code` or `refresh_token`. Repeat the flag for each one. Omitted
-        /// means both.
+        /// A grant type: `authorization_code`, `refresh_token`, or `urn:ietf:params:oauth:grant-type:device_code`
+        /// for the device grant, which a client has only when it names it. Repeat the flag for each one. Omitted
+        /// means `authorization_code` and `refresh_token`.
         #[arg(long = "grant", value_name = "GRANT")]
         grant_types: Vec<String>,
         /// A scope the application may request. Repeat the flag for each one. Omitted means the standard

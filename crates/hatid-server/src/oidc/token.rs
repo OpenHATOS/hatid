@@ -129,7 +129,7 @@ impl From<Refusal> for Failure {
 }
 
 impl Failure {
-    fn bad_request(error: &str, description: &str) -> Self {
+    pub(super) fn bad_request(error: &str, description: &str) -> Self {
         Self {
             status: StatusCode::BAD_REQUEST,
             error: OAuthError {

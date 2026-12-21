@@ -1,17 +1,14 @@
-//! Device authorization initiation over HTTP (issue #22, CP2a; RFC 8628 §3.1 and §3.2), on both stores.
+//! Device authorization initiation over HTTP (issue 22, checkpoint 2a; RFC 8628 sections 3.1 and 3.2), on both stores.
 //!
 //! `POST /device_authorization` authenticates the client as `/token` does, charges the shared token budgets
 //! once per request, and stores one pending grant whose codes are hashes. A refusal writes nothing. The codes
 //! and the response body are never printed by an assertion: a failing check names only what it checked.
 //! Every case runs on SQLite, and on PostgreSQL when `HATID_TEST_POSTGRES_URL` is set.
 
-#[expect(
-    dead_code,
-    reason = "the shared harness has helpers this suite does not use"
-)]
 mod common;
 
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
@@ -178,12 +175,20 @@ async fn register_clients(server: &TestServer) {
     }
 }
 
+/// Whether a refusal body contains `text`. Used to prove that the body never echoes a secret or a scope the caller
+/// sent. The check returns a bool, so a failure never prints the body.
+fn echoes(reply: &Reply, text: &str) -> bool {
+    reply.body.to_string().contains(text)
+}
+
 /// Lowercase hex SHA-256 of `input`.
 fn sha256_hex(input: &str) -> String {
-    Sha256::digest(input.as_bytes())
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    let mut hex = String::new();
+    for byte in Sha256::digest(input.as_bytes()) {
+        // Writing to a String cannot fail.
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
 }
 
 /// The device code a successful answer carries.
@@ -203,11 +208,9 @@ fn assert_grant_answer(reply: &Reply, server: &TestServer) {
         reply.cache_control.as_deref() == Some("no-store"),
         "the answer is no-store"
     );
-    let keys: BTreeSet<&str> = reply
-        .body
-        .as_object()
-        .map(|object| object.keys().map(String::as_str).collect())
-        .unwrap_or_default();
+    let keys: BTreeSet<&str> = reply.body.as_object().map_or_else(BTreeSet::new, |object| {
+        object.keys().map(String::as_str).collect()
+    });
     let expected: BTreeSet<&str> = [
         "device_code",
         "user_code",
@@ -230,7 +233,9 @@ fn assert_grant_answer(reply: &Reply, server: &TestServer) {
         "the device code is 43 unpadded base64url characters"
     );
     assert!(
-        URL_SAFE_NO_PAD.decode(&device_code).is_ok_and(|bytes| bytes.len() == 32),
+        URL_SAFE_NO_PAD
+            .decode(&device_code)
+            .is_ok_and(|bytes| bytes.len() == 32),
         "the device code encodes 256 random bits"
     );
     let user_code = user_code_of(reply);
@@ -429,10 +434,19 @@ async fn refused_clients_write_nothing(backend: Backend) {
             && wrong_form.www_authenticate.is_none(),
         "a wrong form secret is refused without a Basic challenge"
     );
-    let no_secret = initiate(&server, None, &[("client_id", CONFIDENTIAL), ("scope", "openid")]).await;
+    let no_secret = initiate(
+        &server,
+        None,
+        &[("client_id", CONFIDENTIAL), ("scope", "openid")],
+    )
+    .await;
     assert!(
         no_secret.is_refusal(StatusCode::UNAUTHORIZED, "invalid_client"),
         "a confidential client with no secret is refused"
+    );
+    assert!(
+        !echoes(&wrong_basic, "not-the-secret") && !echoes(&wrong_form, "not-the-secret"),
+        "a refusal never echoes the secret the caller sent"
     );
     assert!(
         grant_count(&server).await == 0,
@@ -491,7 +505,11 @@ async fn malformed_requests_write_nothing(backend: Backend) {
     let repeated = initiate(
         &server,
         None,
-        &[("client_id", PUBLIC), ("client_id", PUBLIC), ("scope", "openid")],
+        &[
+            ("client_id", PUBLIC),
+            ("client_id", PUBLIC),
+            ("scope", "openid"),
+        ],
     )
     .await;
     assert!(
@@ -540,13 +558,18 @@ async fn scopes_are_canonical_or_refused(backend: Backend) {
     let rows = server.device_grant_rows().await;
     assert!(
         rows.iter().any(|row| row.requested_scope == "openid")
-            && rows.iter().any(|row| row.requested_scope == "profile openid"),
+            && rows
+                .iter()
+                .any(|row| row.requested_scope == "profile openid"),
         "an omitted scope stores openid, and a repeated list stores its first occurrences"
     );
     let before = grant_count(&server).await;
     for (case, scope) in [
-        ("an unregistered scope", "openid bogus"),
-        ("a scope the server offers but this client did not register", "openid hatid:admin"),
+        ("an unregistered scope", "openid bogus-scope-marker"),
+        (
+            "a scope the server offers but this client did not register",
+            "openid hatid:admin",
+        ),
         ("an explicit empty scope", ""),
         ("a whitespace-only scope", "   "),
     ] {
@@ -554,6 +577,10 @@ async fn scopes_are_canonical_or_refused(backend: Backend) {
         assert!(
             reply.is_refusal(StatusCode::BAD_REQUEST, "invalid_scope"),
             "{case} is refused as invalid_scope"
+        );
+        assert!(
+            !echoes(&reply, "bogus-scope-marker"),
+            "a scope refusal never echoes the scope the caller sent"
         );
     }
     assert!(
@@ -638,6 +665,57 @@ async fn omitted_scope_needs_openid_registered(backend: Backend) {
     );
 }
 
+/// Precedence of the checks: authentication first, then the grant, then the scope. A wrong secret is refused as
+/// `invalid_client` whatever else the request names, and a client without the grant is refused as
+/// `unauthorized_client` before its scope is judged.
+async fn authentication_and_grant_precede_scope(backend: Backend) {
+    let Some(server) = start(backend).await else {
+        return;
+    };
+    let wrong_secret_bad_scope = initiate(
+        &server,
+        None,
+        &[
+            ("client_id", NO_GRANT),
+            ("client_secret", "not-the-secret"),
+            ("scope", "openid bogus-scope-marker"),
+        ],
+    )
+    .await;
+    assert!(
+        wrong_secret_bad_scope.is_refusal(StatusCode::UNAUTHORIZED, "invalid_client"),
+        "a wrong secret is refused as invalid_client before the grant or scope is judged"
+    );
+    assert!(
+        !echoes(&wrong_secret_bad_scope, "bogus-scope-marker"),
+        "the refusal never echoes the scope the caller sent"
+    );
+    let unknown_bad_scope = initiate(
+        &server,
+        Some(basic("no-such-client", SECRET)),
+        &[("scope", "openid bogus-scope-marker")],
+    )
+    .await;
+    assert!(
+        unknown_bad_scope.is_refusal(StatusCode::UNAUTHORIZED, "invalid_client"),
+        "an unknown client is refused as invalid_client before the scope is judged"
+    );
+    let no_grant_bad_scope = initiate(
+        &server,
+        Some(basic(NO_GRANT, SECRET)),
+        &[("scope", "openid bogus-scope-marker")],
+    )
+    .await;
+    assert!(
+        no_grant_bad_scope.is_refusal(StatusCode::BAD_REQUEST, "unauthorized_client"),
+        "a client without the grant is refused as unauthorized_client before its scope is judged"
+    );
+    assert!(
+        grant_count(&server).await == 0,
+        "no request refused by precedence stores a grant"
+    );
+}
+
 async fn a_shared_ip_budget_is_charged_once_per_request(backend: Backend) {
     let clock = ManualClock::starting_at(OffsetDateTime::now_utc());
     let limits = RateLimits {
@@ -668,7 +746,11 @@ async fn a_shared_ip_budget_is_charged_once_per_request(backend: Backend) {
         "the third request in the window is refused by the shared budget"
     );
     assert!(
-        third.retry_after.as_deref().and_then(|value| value.parse::<u64>().ok()).is_some_and(|seconds| seconds > 0),
+        third
+            .retry_after
+            .as_deref()
+            .and_then(|value| value.parse::<u64>().ok())
+            .is_some_and(|seconds| seconds > 0),
         "the refusal carries a positive whole-second Retry-After"
     );
     assert!(
@@ -751,6 +833,7 @@ on_both_backends!(
     scopes_are_canonical_or_refused,
     omitted_scope_needs_openid_registered,
     a_registered_admin_scope_is_admitted,
+    authentication_and_grant_precede_scope,
     a_shared_ip_budget_is_charged_once_per_request,
     a_known_client_is_charged_before_its_secret_is_compared,
 );

@@ -360,7 +360,14 @@ impl TestServer {
         };
         rows.into_iter()
             .map(
-                |(device_code_hash, user_code_hash, client_id, requested_scope, state, interval)| {
+                |(
+                    device_code_hash,
+                    user_code_hash,
+                    client_id,
+                    requested_scope,
+                    state,
+                    interval,
+                )| {
                     DeviceGrantRecord {
                         device_code_hash,
                         user_code_hash,
@@ -486,7 +493,7 @@ impl Drop for TestDatabase {
 }
 
 /// One stored device grant, as the database holds it. The codes appear only as hashes.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct DeviceGrantRecord {
     /// Hex digest of the device code under its domain.
     pub device_code_hash: String,

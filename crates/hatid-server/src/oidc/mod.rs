@@ -5,6 +5,7 @@
 
 pub mod authorize;
 pub mod consent;
+pub mod device;
 pub mod discovery;
 pub mod logout;
 pub mod redirect;
@@ -70,6 +71,15 @@ pub fn router(state: &AppState) -> Router<AppState> {
                     token::token_ip_gate,
                 ))
                 .fallback(revoke::method_not_allowed),
+        )
+        .route(
+            "/device_authorization",
+            post(device::device_authorization)
+                .route_layer(middleware::from_fn_with_state(
+                    state.clone(),
+                    token::token_ip_gate,
+                ))
+                .fallback(device::method_not_allowed),
         )
         .route("/userinfo", get(userinfo::userinfo))
         .route(

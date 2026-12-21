@@ -3,3 +3,4 @@
 
 pub mod master_key;
 pub mod signing;
+pub(crate) mod user_code_key;

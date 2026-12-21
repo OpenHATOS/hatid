@@ -118,6 +118,18 @@ impl MasterKey {
             .map_err(|_| MasterKeyError::Open)
     }
 
+    /// Derives a 32-byte subkey for `info` with HKDF-SHA256 (RFC 5869): the master key is the input keying
+    /// material, the salt is empty, and `info` names the purpose. The master key bytes never leave this module.
+    pub(crate) fn derive_subkey(&self, info: &[u8]) -> [u8; KEY_LEN] {
+        let hkdf = hkdf::Hkdf::<sha2::Sha256>::new(None, &self.key);
+        let mut subkey = [0u8; KEY_LEN];
+        // HKDF-SHA256 expands to at most 255 * 32 bytes, so a 32-byte output cannot fail.
+        if hkdf.expand(info, &mut subkey).is_err() {
+            unreachable!("a 32-byte HKDF-SHA256 output is always in range");
+        }
+        subkey
+    }
+
     fn cipher(&self) -> Aes256Gcm {
         Aes256Gcm::new(&self.key.into())
     }
