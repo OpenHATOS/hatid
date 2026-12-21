@@ -58,6 +58,26 @@ pub fn new_request(
     }
 }
 
+/// Apply the machine registration shape, leaving human registrations unchanged.
+#[must_use]
+pub fn machine_request(
+    mut request: CreateClientRequest,
+    target: Option<String>,
+    resource_only: bool,
+) -> CreateClientRequest {
+    if target.is_some() || resource_only {
+        request.target_client_id = target;
+        request.grant_types = Some(if resource_only {
+            Vec::new()
+        } else {
+            vec!["client_credentials".to_owned()]
+        });
+        request.scopes = Some(request.scopes.unwrap_or_default());
+        request.skip_consent = false;
+    }
+    request
+}
+
 /// The post-logout list a `--post-logout-redirect` or `--clear-post-logout-redirects` flag names. A repeated flag
 /// replaces the whole list, and the clear flag sends an explicit empty list. Neither keeps the stored list.
 #[must_use]
@@ -207,11 +227,18 @@ pub fn render_client(client: &Client) -> String {
     }
     lines.push(format!("Grant types: {}", joined(&client.grant_types)));
     lines.push(format!("Scopes: {}", joined(&client.scopes)));
-    lines.push(if client.skip_consent {
-        "Skip consent: yes".to_owned()
+    if let Some(target) = &client.target_client_id {
+        lines.push("Kind: service".to_owned());
+        lines.push(format!("Target: {}", escape_control(target)));
+    } else if is_resource(client) {
+        lines.push("Kind: resource".to_owned());
     } else {
-        format!("Skip consent: no. {CONSENT_NOTE}")
-    });
+        lines.push(if client.skip_consent {
+            "Skip consent: yes".to_owned()
+        } else {
+            format!("Skip consent: no. {CONSENT_NOTE}")
+        });
+    }
     lines.join("\n")
 }
 
@@ -248,6 +275,8 @@ pub fn render_clients(clients: &[Client]) -> String {
         "client ID",
         "name",
         "type",
+        "kind",
+        "target",
         "redirect URIs",
         "post-logout redirect URIs",
         "grant types",
@@ -267,7 +296,19 @@ pub fn render_clients(clients: &[Client]) -> String {
         table.add_row([
             id.as_str(),
             name.as_str(),
-            client.client_type.as_str(),
+            escape_control(&client.client_type).as_str(),
+            if client.target_client_id.is_some() {
+                "service"
+            } else if is_resource(client) {
+                "resource"
+            } else {
+                "human"
+            },
+            client
+                .target_client_id
+                .as_deref()
+                .map_or_else(String::new, escape_control)
+                .as_str(),
             redirects.as_str(),
             joined(&client.post_logout_redirect_uris).as_str(),
             joined(&client.grant_types).as_str(),
@@ -276,6 +317,15 @@ pub fn render_clients(clients: &[Client]) -> String {
         ]);
     }
     table.to_string()
+}
+
+fn is_resource(client: &Client) -> bool {
+    client.client_type == "confidential"
+        && client.target_client_id.is_none()
+        && client.redirect_uris.is_empty()
+        && client.post_logout_redirect_uris.is_empty()
+        && client.grant_types.is_empty()
+        && client.scopes.is_empty()
 }
 
 fn joined(values: &[String]) -> String {
@@ -303,6 +353,74 @@ mod tests {
             skip_consent,
             post_logout_redirect_uris: Vec::new(),
         }
+    }
+
+    #[test]
+    fn machine_requests_use_explicit_wire_shapes() {
+        let base = || {
+            new_request(
+                "Example".to_owned(),
+                "confidential".to_owned(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                false,
+                Vec::new(),
+            )
+        };
+        let resource = machine_request(base(), None, true);
+        assert_eq!(resource.redirect_uris.len(), 0);
+        assert_eq!(resource.grant_types, Some(Vec::new()));
+        assert_eq!(resource.scopes, Some(Vec::new()));
+        assert!(resource.target_client_id.is_none());
+        assert!(!resource.skip_consent);
+        let wire = serde_json::to_value(&resource).expect("serialize resource");
+        assert!(wire["redirect_uris"].as_array().is_some_and(Vec::is_empty));
+        assert!(wire["grant_types"].as_array().is_some_and(Vec::is_empty));
+        assert!(wire["scopes"].as_array().is_some_and(Vec::is_empty));
+        assert!(wire.get("target_client_id").is_none());
+        let mut input = base();
+        input.scopes = Some(vec!["api:read".to_owned()]);
+        let caller = machine_request(input, Some("target".to_owned()), false);
+        assert_eq!(
+            caller.grant_types,
+            Some(vec!["client_credentials".to_owned()])
+        );
+        assert_eq!(caller.scopes, Some(vec!["api:read".to_owned()]));
+        assert!(caller.target_client_id.is_some());
+        assert!(!caller.skip_consent);
+        let wire = serde_json::to_value(&caller).expect("serialize caller");
+        assert!(
+            wire["grant_types"]
+                .as_array()
+                .is_some_and(|grants| grants.len() == 1 && grants[0] == "client_credentials")
+        );
+        assert!(
+            wire["scopes"]
+                .as_array()
+                .is_some_and(|scopes| scopes.len() == 1 && scopes[0] == "api:read")
+        );
+        assert!(wire["target_client_id"].is_string());
+    }
+
+    #[test]
+    fn machine_kinds_and_target_are_visible_without_consent_advice() {
+        let mut resource = client("Resource", "confidential", false);
+        resource.redirect_uris.clear();
+        resource.grant_types.clear();
+        resource.scopes.clear();
+        assert!(render_client(&resource).contains("Kind: resource"));
+        let mut caller = resource.clone();
+        caller.target_client_id = Some("target\nvalue".to_owned());
+        caller.grant_types = vec!["client_credentials".to_owned()];
+        let block = render_client(&caller);
+        assert!(block.contains("Kind: service"));
+        assert!(block.contains("Target: target\\u{a}value"));
+        assert!(!block.contains(CONSENT_NOTE));
+        let table = render_clients(&[resource, caller]);
+        assert!(table.contains("resource"));
+        assert!(table.contains("service"));
+        assert!(table.contains("target\\u{a}value"));
     }
 
     #[test]

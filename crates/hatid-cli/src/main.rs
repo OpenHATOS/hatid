@@ -212,6 +212,9 @@ enum SessionCommand {
 enum AppCommand {
     /// Register an application. A confidential application (the default) prints its client secret once.
     /// A public application gets no secret and must use PKCE. Name it later by its client ID.
+    #[command(
+        after_long_help = "Examples:\n  hatid app add resource --resource-only\n  hatid app add caller --target <UUID> --scope api:read"
+    )]
     Add {
         /// The display name. It is a label, never the identifier.
         name: String,
@@ -223,15 +226,21 @@ enum AppCommand {
             value_parser = ["confidential", "public"]
         )]
         client_type: String,
-        /// An exact redirect URI. Repeat the flag for each one. At least one is required.
-        #[arg(long = "redirect", value_name = "URI", required = true)]
+        /// Human clients require at least one exact redirect URI. Repeat for each one.
+        #[arg(long = "redirect", value_name = "URI", required_unless_present_any = ["target", "resource_only"], conflicts_with_all = ["target", "resource_only"])]
         redirect_uris: Vec<String>,
+        /// Register a confidential service caller targeting a canonical application UUID. Requires `--scope`; implies `client_credentials`.
+        #[arg(long, requires = "scopes", conflicts_with_all = ["resource_only", "grant_types", "require_consent", "post_logout_redirect_uris"])]
+        target: Option<String>,
+        /// Register a confidential resource without grants or redirects.
+        #[arg(long, conflicts_with_all = ["target", "grant_types", "scopes", "require_consent", "post_logout_redirect_uris"])]
+        resource_only: bool,
         /// A grant type: `authorization_code`, `refresh_token`, or `urn:ietf:params:oauth:grant-type:device_code`
-        /// for the device grant, which a client has only when it names it. Repeat the flag for each one. Omitted
+        /// for the device grant, which a human client has only when it names it. Repeat for each one. Omitted
         /// means `authorization_code` and `refresh_token`.
         #[arg(long = "grant", value_name = "GRANT")]
         grant_types: Vec<String>,
-        /// A scope the application may request. Repeat the flag for each one. Omitted means the standard
+        /// A scope the application may request. Repeat the flag for each one. For humans, omitted means the standard
         /// scopes, which never include `hatid:admin` unless it is named.
         #[arg(long = "scope", value_name = "SCOPE")]
         scopes: Vec<String>,
@@ -757,6 +766,15 @@ fn user_args(target: MemberTarget) -> commands::group::UserArgs {
     }
 }
 
+fn validate_app_type(client_type: &str, machine: bool) -> Result<(), Failure> {
+    if machine && client_type != "confidential" {
+        return Err(Failure::Usage(
+            "service and resource applications must be confidential",
+        ));
+    }
+    Ok(())
+}
+
 async fn run_app(ctx: &Context, command: AppCommand) -> Result<(), Failure> {
     use commands::app;
     match command {
@@ -764,12 +782,15 @@ async fn run_app(ctx: &Context, command: AppCommand) -> Result<(), Failure> {
             name,
             client_type,
             redirect_uris,
+            target,
+            resource_only,
             grant_types,
             scopes,
             require_consent,
             post_logout_redirect_uris,
         } => {
-            let request = app::new_request(
+            validate_app_type(&client_type, target.is_some() || resource_only)?;
+            let mut request = app::new_request(
                 name,
                 client_type,
                 redirect_uris,
@@ -778,6 +799,7 @@ async fn run_app(ctx: &Context, command: AppCommand) -> Result<(), Failure> {
                 require_consent,
                 post_logout_redirect_uris,
             );
+            request = app::machine_request(request, target, resource_only);
             app::add(ctx, request).await
         }
         AppCommand::List => app::list(ctx).await,
@@ -831,6 +853,104 @@ async fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn machine_add_arguments_are_checked_before_signin() {
+        use clap::Parser;
+        assert!(matches!(
+            validate_app_type("public", true),
+            Err(Failure::Usage(_))
+        ));
+        assert!(validate_app_type("confidential", true).is_ok());
+        assert!(
+            Cli::try_parse_from(["hatid", "app", "add", "resource", "--resource-only"]).is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "hatid", "app", "add", "caller", "--target", "id", "--scope", "api:read"
+            ])
+            .is_ok()
+        );
+        assert!(Cli::try_parse_from(["hatid", "app", "add", "caller", "--target", "id"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "hatid",
+                "app",
+                "add",
+                "resource",
+                "--resource-only",
+                "--grant",
+                "client_credentials"
+            ])
+            .is_err()
+        );
+        assert!(Cli::try_parse_from(["hatid", "app", "add", "human"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "hatid",
+                "app",
+                "add",
+                "resource",
+                "--resource-only",
+                "--post-logout-redirect",
+                "https://example.test"
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "hatid",
+                "app",
+                "add",
+                "caller",
+                "--target",
+                "id",
+                "--scope",
+                "api:read",
+                "--post-logout-redirect",
+                "https://example.test"
+            ])
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn public_machine_add_is_usage_before_signin() {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let ctx = Context {
+            profile: "default".to_owned(),
+            json: false,
+            hatid_dir: temp.path().to_owned(),
+            config_file: temp.path().join("config.toml"),
+            env_file: false,
+            open: open_store,
+            probe: keyring_available,
+        };
+        for args in [
+            vec![
+                "hatid",
+                "app",
+                "add",
+                "resource",
+                "--resource-only",
+                "--type",
+                "public",
+            ],
+            vec![
+                "hatid", "app", "add", "caller", "--target", "id", "--scope", "api:read", "--type",
+                "public",
+            ],
+        ] {
+            let cli = Cli::try_parse_from(args).expect("valid argument syntax");
+            let Command::App { command } = cli.command else {
+                panic!("expected app command")
+            };
+            assert!(matches!(
+                run_app(&ctx, command).await,
+                Err(Failure::Usage(_))
+            ));
+        }
+    }
 
     fn probe(works: bool) -> impl FnOnce() -> bool {
         move || works
