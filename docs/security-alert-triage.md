@@ -104,3 +104,18 @@ session bus and no PostgreSQL URL. Cargo ran under the shared locked target and 
 
 The new `proxied`-client test was run first against the unchanged client and failed, so it tests
 the change itself.
+
+## Hosted rescan and dispositions
+
+The [Windows r4 CI run](https://github.com/OpenHATOS/hatid/actions/runs/50805354387) and its associated
+PR #57 CodeQL analysis were checked on the draft head `ad3d8d9`. Alerts #3, #4 and #5 were absent from the
+PR's open-alert list after the changes. The main-branch states will update after the merged revision is
+analyzed.
+
+[Alert #2](https://github.com/OpenHATOS/hatid/security/code-scanning/2) was dismissed as a narrowly reviewed
+false positive for the intentionally supported loopback-only HTTP path. The guard, direct no-proxy client,
+redirect refusal, HTTPS-only remote client and regression checks remain in place. A new
+[alert #44](https://github.com/OpenHATOS/hatid/security/code-scanning/44) was dismissed as used in tests:
+its HTTP URL is deliberately supplied to the HTTPS-only client to prove rejection before a connection can
+be attempted. No credential is sent in that test. Both dispositions were independently reviewed. The
+CodeQL rule remains enabled, and no in-source suppression was added.
