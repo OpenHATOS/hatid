@@ -630,6 +630,10 @@ async fn expired_and_unknown_codes_look_the_same(backend: Backend) {
     );
     assert!(expired.is_locked_down());
     assert!(!expired.offers_allow());
+    assert!(
+        expired.confirmation().is_none(),
+        "no ceremony is offered once the grant boundary has passed"
+    );
     assert_eq!(
         state_of(&server, &device).await,
         "pending",

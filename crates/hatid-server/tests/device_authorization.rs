@@ -759,6 +759,59 @@ async fn a_shared_ip_budget_is_charged_once_per_request(backend: Backend) {
     );
 }
 
+async fn malformed_basic_form_only_charges_ip(backend: Backend) {
+    let clock = ManualClock::starting_at(OffsetDateTime::now_utc());
+    let limits = RateLimits {
+        token_ip: 2,
+        client: 1,
+        ..RateLimits::default()
+    };
+    let Some(server) = start_limited(backend, limits, &clock).await else {
+        return;
+    };
+    // A repeated parameter is a malformed form. It is refused before the client is read, so the Basic
+    // credential adds no client charge: the address bucket pays, exactly once.
+    let malformed = initiate(
+        &server,
+        Some(basic(CONFIDENTIAL, SECRET)),
+        &[("scope", "openid"), ("scope", "openid")],
+    )
+    .await;
+    assert!(
+        malformed.is_refusal(StatusCode::BAD_REQUEST, "invalid_request"),
+        "a malformed form with Basic credentials is refused as invalid_request"
+    );
+    assert!(
+        !echoes(&malformed, SECRET),
+        "the refusal never echoes the Basic credential"
+    );
+    // The client bucket was not spent: one wrong-secret request still reaches the secret comparison and is
+    // answered invalid_client instead of the throttle.
+    let wrong = initiate(
+        &server,
+        Some(basic(CONFIDENTIAL, "wrong")),
+        &[("scope", "openid")],
+    )
+    .await;
+    assert!(
+        wrong.is_refusal(StatusCode::UNAUTHORIZED, "invalid_client"),
+        "malformed form did not spend client budget"
+    );
+    // A third request from a different, otherwise valid client is throttled only by the shared address
+    // budget, whose second unit the malformed form spent. Its client bucket is fresh, so the throttle
+    // cannot be explained by any client charge.
+    let third = initiate(&server, None, &[("client_id", PUBLIC), ("scope", "openid")]).await;
+    assert!(
+        third.is_refusal(StatusCode::TOO_MANY_REQUESTS, "temporarily_unavailable"),
+        "malformed form spent one IP unit"
+    );
+    assert_eq!(
+        grant_count(&server).await,
+        0,
+        "no request in the window stored a grant"
+    );
+}
+
 async fn a_known_client_is_charged_before_its_secret_is_compared(backend: Backend) {
     let clock = ManualClock::starting_at(OffsetDateTime::now_utc());
     let limits = RateLimits {
@@ -835,5 +888,6 @@ on_both_backends!(
     a_registered_admin_scope_is_admitted,
     authentication_and_grant_precede_scope,
     a_shared_ip_budget_is_charged_once_per_request,
+    malformed_basic_form_only_charges_ip,
     a_known_client_is_charged_before_its_secret_is_compared,
 );

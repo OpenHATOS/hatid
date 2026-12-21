@@ -32,8 +32,8 @@ use super::{
     CREDENTIAL_REGISTERED, CeremonyRow, ClientCheck, ClientCredentialCheck, ClientPatch, ClientRow,
     CodeBinding, GroupRow, NewUser, PasskeyRow, RateBucket, RateCharge, RateClock, RefreshTokenRow,
     Revocation, SecretHash, SessionRow, SigningKeyRow, Store, StoreError, TenantRow,
-    USERNAME_TAKEN, UserRow, VerifiedPasskey, continues, continues_code, issued_audit_event,
-    new_user_row, now, unique_violation,
+    USERNAME_TAKEN, UserRow, VerifiedPasskey, continues, continues_code, device_judgment_at,
+    issued_audit_event, new_user_row, now, unique_violation,
 };
 use super::{
     CLIENT_CHANGED, CLIENT_TAKEN, CONSENT_CHANGED, CONSENT_KIND, CONSENT_REAP_BATCH,
@@ -4821,7 +4821,7 @@ impl Store for SqliteStore {
         let client = client_in_tx(&mut tx, &tenant_text, grant.client.client_id)
             .await?
             .ok_or_else(client_changed)?;
-        if !admits_client(&client, grant.client)
+        if !admits_client(&client, device_check(grant.client))
             || requested.is_empty()
             || !client_allows_scope(&client, &requested)
         {
@@ -4881,12 +4881,18 @@ impl Store for SqliteStore {
         let Some(row) = row else {
             return Ok(None);
         };
+        let expires_at = col_ts(&row, "expires_at")?;
+        // A fresh reading after the awaited read: a row that expired while this call awaited is refused here,
+        // exactly at the boundary, whatever the query's earlier bound saw.
+        if expires_at <= device_judgment_at() {
+            return Ok(None);
+        }
         let device_hash: String = row.try_get("device_code_hash")?;
         Ok(Some(DeviceGrantView {
             client_id: row.try_get("client_id")?,
             client_name: row.try_get("client_name")?,
             requested_scope: row.try_get("requested_scope")?,
-            expires_at: col_ts(&row, "expires_at")?,
+            expires_at,
             identity: DeviceGrantIdentity::from_ceremony_hex(&device_hash)?,
         }))
     }
