@@ -63,6 +63,17 @@ const FORWARD_HEADERS = new Set(['forwarded', 'x-real-ip', 'x-forwarded-for', 'x
 
 let stage = 'init';
 const cleanupFailures = [];
+
+// Signals (S1). SIGINT and SIGTERM do not end the process at once. onSignal() records the signal,
+// stops the work children this run started, and closes the browser so pending page waits end.
+// Work started after that is refused, but cleanup (teardown of claimed projects) always runs, and
+// no signal stops a cleanup command. Every finally block runs, so the claimed projects and the temp
+// directory are removed. The process then exits with 130 (SIGINT) or 143 (SIGTERM).
+const EXIT_FOR_SIGNAL = { SIGINT: 130, SIGTERM: 143 };
+let interruptedBy = null;
+let cleanupDepth = 0;
+const workChildren = new Set();
+const interruptHooks = [];
 const t0 = Date.now();
 const elapsed = () => ((Date.now() - t0) / 1000).toFixed(1);
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -83,9 +94,15 @@ function redact(text) {
 // Spawns a command with a hard deadline (default 5 minutes). stdin/stdout may be 'pipe', 'ignore',
 // or an open file descriptor number. On timeout the child is killed and the call rejects. Output
 // of the child is captured or discarded here, never printed.
+//
+// Each child is detached into its own process group, so a terminal's Ctrl-C does not reach it. A
+// work child is stopped by onSignal(); a cleanup child is never tracked, so no signal stops it.
 function run(cmd, args, { env, stdin = 'ignore', stdout = 'pipe', timeoutMs = 300000 } = {}) {
+  if (interruptedBy && cleanupDepth === 0) return Promise.reject(new Error(`interrupted by ${interruptedBy}`));
   return new Promise((resolve, reject) => {
-    const child = spawn(cmd, args, { env, stdio: [stdin, stdout, 'pipe'] });
+    const child = spawn(cmd, args, { env, stdio: [stdin, stdout, 'pipe'], detached: true });
+    const tracked = cleanupDepth === 0;
+    if (tracked) workChildren.add(child);
     let out = '';
     let err = '';
     const timer = setTimeout(() => {
@@ -96,13 +113,42 @@ function run(cmd, args, { env, stdin = 'ignore', stdout = 'pipe', timeoutMs = 30
     child.stderr.on('data', c => (err += c));
     child.on('error', e => {
       clearTimeout(timer);
+      workChildren.delete(child);
       reject(e);
     });
     child.on('close', code => {
       clearTimeout(timer);
+      workChildren.delete(child);
       resolve({ code, stdout: out, stderr: err });
     });
   });
+}
+
+// SIGINT or SIGTERM. The first signal sets the state and stops the work children of this run. A
+// repeated signal changes nothing: the cleanup already running is not stopped.
+function onSignal(signal) {
+  if (interruptedBy) return;
+  interruptedBy = signal;
+  console.error(`signal ${signal} received: stopping work and removing this run's resources`);
+  for (const child of workChildren) {
+    if (!child.pid) continue;
+    try {
+      process.kill(-child.pid, 'SIGTERM');
+    } catch {
+      child.kill('SIGTERM');
+    }
+  }
+  for (const hook of interruptHooks) Promise.resolve().then(hook).catch(() => {});
+}
+
+// Runs cleanup work. Cleanup is allowed after a signal, and its children are not stopped by one.
+async function inCleanup(fn) {
+  cleanupDepth++;
+  try {
+    return await fn();
+  } finally {
+    cleanupDepth--;
+  }
 }
 
 // Environment for child processes: the operator's HATID_* and COMPOSE_* settings are removed so
@@ -135,6 +181,7 @@ function freePort() {
 // Request to the issuer or to the app. An https URL needs the run's CA; the server name is
 // localhost, which the leaf certificate covers, and certificate verification stays on.
 function get(url, { method = 'GET', headers = {}, body = null, ca = null } = {}) {
+  if (interruptedBy) return Promise.reject(new Error(`interrupted by ${interruptedBy}`));
   return new Promise((resolve, reject) => {
     const u = new URL(url);
     const secure = u.protocol === 'https:';
@@ -820,7 +867,7 @@ async function runStore(store, ctx, browser) {
     for (const source of [second, S]) {
       if (!source.claimed) continue;
       try {
-        await teardown(S, source.project);
+        await inCleanup(() => teardown(S, source.project));
       } catch (e) {
         cleanupFailures.push(`${source.project}: ${redact(e.message)}`);
       }
@@ -833,6 +880,10 @@ async function runStore(store, ctx, browser) {
 }
 
 async function main() {
+  // Installed first, so a signal at any point after this line runs the cleanup path. With a handler
+  // installed, Node does not end the process on the signal by itself.
+  process.on('SIGINT', () => onSignal('SIGINT'));
+  process.on('SIGTERM', () => onSignal('SIGTERM'));
   const args = process.argv.slice(2);
   let engineName = 'podman-compose';
   let stores = ['sqlite', 'postgres'];
@@ -894,13 +945,17 @@ async function main() {
       mark('local CA and leaf certificate generated', 'isolated browser trust store');
     }
     browser = await chromium.launch({ headless: true, executablePath: chrome, env: browserEnv });
+    // A signal closes the browser, which ends any pending page wait at once.
+    const launched = browser;
+    interruptHooks.push(() => launched.close());
     for (const store of stores) {
       await runStore(store, ctx, browser);
       mark(`${store} lifecycle complete`, `transport=${transport}`);
     }
   } catch (err) {
     failed = true;
-    console.error(`FAIL stage=${stage} error=${redact(err.message)}`);
+    const reason = interruptedBy ? `interrupted by ${interruptedBy}` : redact(err.message);
+    console.error(`FAIL stage=${stage} error=${reason}`);
   } finally {
     if (browser) await browser.close().catch(() => {});
     await new Promise(r => callback.close(r));
@@ -911,11 +966,20 @@ async function main() {
     failed = true;
     console.error(`FAIL stage=cleanup error=${redact(cleanupFailures.join('; '))}`);
   }
+  if (interruptedBy) {
+    // A run stopped by a signal never prints PASS. Its exit status is 130 for SIGINT and 143 for
+    // SIGTERM, whatever the cleanup result. The FAIL line above names the interruption if the
+    // stores had already finished when it arrived.
+    if (!failed) console.error(`FAIL stage=${stage} error=interrupted by ${interruptedBy}`);
+    process.exitCode = EXIT_FOR_SIGNAL[interruptedBy];
+    return;
+  }
   if (failed) process.exitCode = 1;
   else console.log(`PASS stores=${stores.join(',')} transport=${transport} engine=${engineName} elapsed=${elapsed()}s`);
 }
 
 main().catch(err => {
-  console.error(`FAIL stage=${stage} error=${redact(err.message)}`);
-  process.exitCode = 1;
+  const reason = interruptedBy ? `interrupted by ${interruptedBy}` : redact(err.message);
+  console.error(`FAIL stage=${stage} error=${reason}`);
+  process.exitCode = interruptedBy ? EXIT_FOR_SIGNAL[interruptedBy] : 1;
 });

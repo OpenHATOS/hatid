@@ -69,6 +69,8 @@ jobs:
         run: bash scripts/ci-smoke-setup.sh
       - name: Restore and backup doc command blocks (mocked engine)
         run: bash scripts/test-restore-doc.sh
+      - name: Smoke signal cleanup (mocked engine, real smoke script)
+        run: node deploy/compose/smoke/signal-cleanup-test.cjs
       - name: Pull the pinned PostgreSQL image
         run: |
           set -euo pipefail

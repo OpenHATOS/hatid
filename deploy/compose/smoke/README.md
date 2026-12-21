@@ -109,6 +109,25 @@ cleanup failure is reported as `FAIL stage=cleanup` and fails the run.
   named and labelled with their project, so cleanup finds them after a timeout.
 - Cleanup runs on every path, including failures. It closes the HTTPS proxy, and it deletes the temp
   directory, which contains the archives, the generated keys and the browser profile.
+- SIGINT and SIGTERM are handled as an orderly stop. The first signal stops the children this run
+  started and closes the browser, so pending waits end. It refuses new work, but the teardown of the
+  projects this run claimed still runs, from the same `finally` blocks as a failure. No signal stops a
+  cleanup command, and a second signal changes nothing. The process does not exit early, so the
+  temp directory is removed. Exit status is 130 for SIGINT and 143 for SIGTERM, whatever the cleanup
+  result. Children are started in their own process group, so a terminal's Ctrl-C reaches only the
+  smoke, which then handles it.
+
+`signal-cleanup-test.cjs` checks this with the real smoke, unchanged. It runs against a mock `docker`
+and a stub `playwright`, so it needs only Node.js, with no engine, image or browser. It waits for the
+first project to be claimed, sends SIGINT or SIGTERM, and checks the exit status, that no resources
+or temp directory remain, that `compose down` ran, and that no setup link is printed. It also sends a
+second signal while `compose down` is running, to check that cleanup finishes. It does not show that a
+real engine stops a real container. That needs an engine run, which the hosted CI does not do for
+signals.
+
+```sh
+node deploy/compose/smoke/signal-cleanup-test.cjs
+```
 
 ## Remote PostgreSQL over TLS (`remote-pg-tls.sh`)
 
