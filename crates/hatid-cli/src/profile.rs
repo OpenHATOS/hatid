@@ -213,13 +213,26 @@ fn write_then_rename(temp: &Path, path: &Path, bytes: &[u8]) -> io::Result<()> {
 pub fn sync_dir(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
-        File::open(dir)?.sync_all()
+        File::from(open_directory(dir)?).sync_all()
     }
     #[cfg(not(unix))]
     {
         let _ = dir;
         Ok(())
     }
+}
+
+/// Opens `dir` for reading as a directory. A link to a directory is followed, as before. `O_DIRECTORY`
+/// refuses anything that is not a directory, and `O_NONBLOCK` means the open never waits for a writer
+/// when the entry is a named pipe, so a pipe is refused rather than blocking the caller.
+#[cfg(unix)]
+pub(crate) fn open_directory(dir: &Path) -> rustix::io::Result<rustix::fd::OwnedFd> {
+    use rustix::fs::{Mode, OFlags};
+    rustix::fs::open(
+        dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
 }
 
 /// Creates a file that must not exist yet, readable and writable only by the owner on Unix.
