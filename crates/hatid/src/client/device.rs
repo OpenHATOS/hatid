@@ -593,6 +593,7 @@ async fn request_authorization(
 fn device_request_error(error: ClientError) -> ClientError {
     match error {
         ClientError::Http(transport) => ClientError::DeviceSignIn(transport_failure(&transport)),
+        ClientError::Json(_) => ClientError::DeviceSignIn(DeviceFailure::Malformed),
         other => other,
     }
 }

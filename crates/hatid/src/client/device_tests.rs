@@ -973,6 +973,41 @@ async fn a_known_denial_is_reported_with_no_server_text() {
 }
 
 #[tokio::test]
+async fn hostile_discovery_parse_error_is_fixed() {
+    let mock = mock_issuer(|_| {
+        vec![(
+            "/.well-known/openid-configuration",
+            vec![Served::Json(
+                200,
+                json!({"scopes_supported": "HOSTILE-MARK"}),
+            )],
+        )]
+    })
+    .await;
+    let error = device_sign_in(
+        &options(&mock.base),
+        |_: &DevicePrompt| Ok(()),
+        &Virtual::new(),
+        StdDuration::from_secs(5),
+    )
+    .await
+    .expect_err("invalid discovery must fail");
+    assert!(
+        matches!(error, ClientError::DeviceSignIn(DeviceFailure::Malformed)),
+        "discovery parse failure has fixed type"
+    );
+    assert!(
+        !error.to_string().contains("HOSTILE-MARK"),
+        "discovery text is not exposed"
+    );
+    assert_eq!(
+        mock.paths().len(),
+        1,
+        "no device request follows invalid discovery"
+    );
+}
+
+#[tokio::test]
 async fn a_server_without_the_device_grant_is_refused_before_any_device_request() {
     let mock = mock_issuer(|base| {
         vec![

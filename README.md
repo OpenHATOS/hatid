@@ -17,7 +17,7 @@ hatid login --server http://localhost:8080
 
 1. `up` builds the image and starts hatid on <http://localhost:8080>, with SQLite in the `hatid-data` volume. The port is published on `127.0.0.1` only.
 2. `logs` shows the first-run setup banner once the server is ready. If it is not there yet, run the command again. Open the setup link in the banner to register the first administrator with a passkey. The link is valid for one hour; for a new one, run `docker compose -f deploy/compose/docker-compose.yml exec hatid /usr/local/bin/hatid-server setup-link`.
-3. `hatid login` signs in through the browser and saves the server for later commands. Run it after the administrator exists. On a machine without a browser, use `hatid login --device`. See [Signing in without a browser](#signing-in-without-a-browser).
+3. `hatid login --server http://localhost:8080` signs in through the browser and saves the server for later commands. Run it after the administrator exists. On a machine without a browser, use `hatid login --device --server http://localhost:8080`. See [Signing in without a browser](#signing-in-without-a-browser).
 
 To use PostgreSQL 17 instead of SQLite, create the bootstrap password file, then start `deploy/compose/docker-compose.postgres.yml` in place of the file above:
 
@@ -407,7 +407,7 @@ docker compose -f deploy/compose/docker-compose.yml exec hatid /usr/local/bin/ha
 
 Open the printed link in a browser. It creates a new administrator account, with the username you choose and a new passkey. The existing administrator account is not changed.
 
-To replace the passkeys of an existing administrator instead, sign in as another administrator with `hatid login` and run `hatid user reset <username>`. The reset replaces that account's passkeys and keeps the account, its administrator membership and its data.
+To replace the passkeys of an existing administrator instead, sign in as another administrator with `hatid login --server https://id.example.test` and run `hatid user reset <username>`. The reset replaces that account's passkeys and keeps the account, its administrator membership and its data.
 
 Run `hatid-server setup-link` only where you control the server's data. Anyone who can run it can create an administrator.
 
@@ -457,7 +457,7 @@ and enter this code: ABCD-EFGH
 The code expires in 600 seconds.
 ```
 
-The prompt goes to stderr. Stdout carries `Signed in.` once the sign-in is approved and saved. With `--json` before the command, stdout carries one JSON object with `profile` and `server`, and the prompt still goes to stderr, so a script can read stdout alone. The sign-in is saved under the profile named by `--profile`, and other profiles are not changed. `--server` is required. It must be `https://`, or `http://` on `localhost` or a loopback address.
+The prompt goes to stderr. Stdout carries `Signed in.` once the sign-in is approved and saved. With `--json` before the command, stdout carries one JSON object with `profile` and `server`, and the prompt still goes to stderr, so a script can read stdout alone. The sign-in is saved under the profile named by `--profile`, and other profiles are not changed. `--server` is required. It must be `https://`, or `http://` on `localhost`, `127.0.0.1`, or `[::1]`.
 
 ### Approving the sign-in
 
@@ -474,7 +474,7 @@ Open the link in a browser, then:
 - **Results.** Allow and Deny keep the browser on a local page, and neither sends it anywhere else. The command learns the result from its next poll.
 - **Other codes.** An unknown, expired or already used code gets the same page, which says the code cannot be used.
 
-A denied code cannot be approved later. The command stops with a denial, and a new sign-in needs a new `hatid login --device`.
+A denied code cannot be approved later. The command stops with a denial, and a new sign-in needs a new `hatid login --device --server https://id.example.test`.
 
 ### How the command waits
 
@@ -482,7 +482,7 @@ The command reads the server's discovery document at `/.well-known/openid-config
 
 The command then requests a code from `POST /device_authorization`. The answer carries the device code and the user code. The command shows only the user code and the link. It sends the device code only to `POST /token`, with `grant_type` set to the device grant, on each poll. The first poll comes one interval after the code is issued.
 
-- **Interval.** The server sets 10 seconds. The first poll comes one interval after the code is issued, and the command waits one interval after each answer. Each `slow_down` adds 5 seconds, and the server never asks for more than 120 seconds.
+- **Interval.** The server sets 10 seconds. The first poll comes one interval after the code is issued, and the command waits one interval after each answer. A poll that arrives early while the grant is pending receives `slow_down` (RFC 8628 §3.5). An approved grant can be redeemed immediately, but clients must still wait the prescribed interval in all cases. Each `slow_down` adds 5 seconds, and the server never asks for more than 120 seconds.
 - **Lifetime.** A code lasts 600 seconds. The command stops at that deadline, even if the server has not answered.
 - **Network.** A request with no answer within 30 seconds is a timeout. Each timeout doubles the wait. The fourth timeout in a row stops the command.
 - **Stopping answers.** `access_denied` and `expired_token` stop the command at once, and so does a `429` answer. The command does not retry.
@@ -649,7 +649,7 @@ trusted_proxies = ["10.0.0.1"]
 ### How windows count
 
 - Each limit uses a fixed window of 15 minutes. The first charge in a window starts it, and the window ends 15 minutes later. A charge at or after the window end starts a new window, and its count begins again at 1.
-- The client address is charged for each browser passkey ceremony POST, each device page POST and each OAuth token, revocation or device authorization POST, including malformed and refused ones. The account and client charges apply only after the presented identity is parsed: the account once the credential, link or session user is known, the OAuth client once its ID is read. A request that fails before that point counts only against the address limit. A success does not reset a count.
+- The client address is charged for each browser passkey ceremony POST, each device page POST and each OAuth token, revocation or device authorization POST, including malformed and refused ones. The account and client charges apply only after the presented identity is parsed: the account once the credential, link or session user is known, the OAuth client once its ID is read. A request that fails before that point counts only against the address limit. If a device authorization form cannot be parsed, only the client address is charged, even when HTTP Basic credentials are present. A success does not reset a count.
 - With matching limits, each count stops at one more than its limit, so a refused attempt does not raise it further. Replicas with different configurations, for example during a staggered configuration change, can charge a bucket under different caps. A live count is never lowered by a charge: a charge under a lower cap keeps a count that is already above it, and only raises a count that is below its cap. Counts therefore only rise within a window.
 - Requests that run at the same moment are counted one at a time, so exactly the limit's worth is admitted in a window.
 - Replicas that share a database need synchronized clocks, because the window end is set from each replica's clock.
