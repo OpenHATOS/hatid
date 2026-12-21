@@ -1,8 +1,10 @@
-//! Device grant store contract (issue #22). This checkpoint covers create, view and the pure code functions:
-//! S01 (hash-only storage, file-backed), S02 (refused client), S03 (user-code collision), S04 (simultaneous
-//! creates), S05 (view), S06 (normalisation), S29 (domain separation). Decide, poll, purge and the rest of the
-//! matrix are deferred (see the checkpoint report). Backend cases run on SQLite and, when
-//! `HATID_TEST_POSTGRES_URL` is set, on PostgreSQL 17; PostgreSQL is still stubbed, so those cases stay red.
+//! Device grant store contract (issue #22). Covers create and view (S01–S06, S29), approval and denial on SQLite
+//! (S07–S10 and the decide refusals), and the SQLite poll slice S11–S19 (`slow_down`, pending, the wrong-client and
+//! denied answers, the single issue with its successor and audit, a failed insert rolling back, replay, and
+//! concurrent polls). Lifecycle refusals at poll time (S21–S26), purge (S28), Debug redaction (S30), the migration
+//! matrix (M01–M03) and every PostgreSQL device case beyond the create/view variants are deferred. Backend cases run
+//! on SQLite and, when `HATID_TEST_POSTGRES_URL` is set, on PostgreSQL 17; PostgreSQL decide, poll and purge are still
+//! stubs, so those cases stay red when a URL is set.
 
 use std::str::FromStr;
 use std::sync::Arc;
@@ -10,18 +12,18 @@ use std::sync::Arc;
 use serde_json::json;
 use sqlx::Row;
 use sqlx::postgres::PgConnectOptions;
-use time::Duration;
+use time::{Duration, OffsetDateTime};
 
 use super::sqlite::encode_ts;
-use super::{DeviceDecision, DeviceDecisionOutcome, SessionRow, now};
+use super::{DeviceDecision, DeviceDecisionOutcome, DevicePoll, SessionRow, now};
 
 use super::contract_tests::{
     create_postgres_schema, new_tenant, new_user_in, sqlite_table_snapshot,
 };
 use super::{
     CLIENT_CHANGED, ClientCheck, ClientRow, DEVICE_CODE_GRANT, DynStore, NewDeviceGrant,
-    SecretHash, StoreError, TenantId, USER_CODE_COLLISION, UserId, device_code_hash,
-    normalise_user_code, user_code_hash,
+    RefreshTokenRow, SecretHash, StoreError, TenantId, USER_CODE_COLLISION, UserId,
+    device_code_hash, normalise_user_code, user_code_hash,
 };
 
 const APP: &str = "device-app";
@@ -971,6 +973,475 @@ async fn sqlite_admin_scope_follows_current_membership_and_never_widens() {
         },
         "a member's request is approved as displayed"
     );
+}
+
+/// The device-code string the poll cases use for the grant that `pending` creates for `code`.
+fn device_of(code: &str) -> String {
+    format!("device-{code}")
+}
+
+/// A live session and the time it began. The approval stores that time as `auth_time`.
+async fn live_session_at(
+    store: &DynStore,
+    tenant: &TenantId,
+    user: &UserId,
+    label: &str,
+) -> (SecretHash, OffsetDateTime) {
+    let hash = SecretHash::of(&format!("hatid:test-session:{label}"));
+    let created = now();
+    store
+        .create_session(SessionRow {
+            id_hash: hash.clone(),
+            tenant_id: tenant.clone(),
+            user_id: user.clone(),
+            created_at: created,
+            expires_at: created + Duration::hours(1),
+        })
+        .await
+        .expect("create the session");
+    (hash, created)
+}
+
+/// One poll for the device code of `code`, as `client`, with an optional successor.
+async fn poll(
+    store: &DynStore,
+    tenant: &TenantId,
+    code: &str,
+    client: &'static str,
+    successor: Option<RefreshTokenRow>,
+) -> Result<DevicePoll, StoreError> {
+    store
+        .poll_device_grant(
+            tenant,
+            &device_code_hash(&device_of(code)),
+            client_check(client),
+            successor,
+        )
+        .await
+}
+
+/// The stored polling interval and next poll time of the grant for `code`.
+async fn schedule_of(url: &str, code: &str) -> (i64, OffsetDateTime) {
+    let mut conn = inspect(url).await;
+    let row = sqlx::query(
+        "SELECT interval_secs, next_poll_at FROM device_grants WHERE device_code_hash = ?1",
+    )
+    .bind(device_code_hash(&device_of(code)).as_str())
+    .fetch_one(&mut conn)
+    .await
+    .expect("the grant row");
+    let next: String = row.get("next_poll_at");
+    (
+        row.get("interval_secs"),
+        super::sqlite::decode_ts(&next).expect("a stored poll time"),
+    )
+}
+
+async fn refresh_count(url: &str) -> i64 {
+    let mut conn = inspect(url).await;
+    sqlx::query_scalar("SELECT count(*) FROM refresh_tokens")
+        .fetch_one(&mut conn)
+        .await
+        .expect("the refresh row count")
+}
+
+async fn audit_count(url: &str, action: &str) -> i64 {
+    let mut conn = inspect(url).await;
+    sqlx::query_scalar("SELECT count(*) FROM audit_events WHERE action = ?1")
+        .bind(action.to_owned())
+        .fetch_one(&mut conn)
+        .await
+        .expect("the audit row count")
+}
+
+/// The stored public ID of a session, as text.
+async fn public_id_of(url: &str, session: &SecretHash) -> String {
+    let mut conn = inspect(url).await;
+    sqlx::query_scalar("SELECT public_id FROM sessions WHERE id_hash = ?1")
+        .bind(session.as_str())
+        .fetch_one(&mut conn)
+        .await
+        .expect("the session row")
+}
+
+/// The successor refresh row a poll would store, bound to what the approval recorded. The store must not trust
+/// the caller for any of it beyond what it checks itself.
+fn successor(
+    tenant: &TenantId,
+    user: &UserId,
+    scope: &str,
+    auth_time: OffsetDateTime,
+    label: &str,
+) -> RefreshTokenRow {
+    RefreshTokenRow {
+        token_hash: SecretHash::of(&format!("hatid:test-refresh:{label}")),
+        tenant_id: tenant.clone(),
+        client_id: APP.to_owned(),
+        user_id: user.clone(),
+        family_id: format!("family-{label}"),
+        scope: scope.to_owned(),
+        auth_time,
+        expires_at: now() + Duration::hours(1),
+        revoked_at: None,
+        session_public_id: None,
+    }
+}
+
+/// A tenant with one pending grant for `code`, approved by a live session. Returns the approving session, its
+/// start time and the granted scope.
+async fn approved_grant(
+    store: &DynStore,
+    url: &str,
+    code: &str,
+) -> (TenantId, UserId, SecretHash, OffsetDateTime, String) {
+    let (tenant, user) = fixture(store).await;
+    let (session, created) = live_session_at(store, &tenant, &user, "approver").await;
+    pending(store, &tenant, code, REQUESTED).await;
+    let granted = match decide(
+        store,
+        url,
+        &tenant,
+        &user,
+        code,
+        &session,
+        DeviceDecision::Approve,
+    )
+    .await
+    {
+        DeviceDecisionOutcome::Approved { granted_scope } => granted_scope,
+        other => panic!("expected the approval to succeed, got {other:?}"),
+    };
+    (tenant, user, session, created, granted)
+}
+
+/// Moves the next poll time of `code` to `at`, as a fixture. No sleep is used.
+async fn set_next_poll(url: &str, code: &str, at: OffsetDateTime) {
+    raw(
+        url,
+        "UPDATE device_grants SET next_poll_at = ?1 WHERE device_code_hash = ?2",
+        vec![
+            encode_ts(at),
+            device_code_hash(&device_of(code)).as_str().to_owned(),
+        ],
+    )
+    .await;
+}
+
+/// S11: a poll before the first interval is `SlowDown`. The interval grows by 5 s from 10 s and the new schedule
+/// is stored. No state changes.
+#[tokio::test]
+async fn sqlite_too_fast_first_poll_slows_down_and_persists_the_interval() {
+    let (store, url, _dir) = file_store().await;
+    let (tenant, _user) = fixture(&store).await;
+    pending(&store, &tenant, "ABCD2345", REQUESTED).await;
+    let before = now();
+    let outcome = poll(&store, &tenant, "ABCD2345", APP, None)
+        .await
+        .expect("a poll is an outcome");
+    assert_eq!(outcome, DevicePoll::SlowDown { interval_secs: 15 });
+    let (interval, next) = schedule_of(&url, "ABCD2345").await;
+    assert_eq!(interval, 15, "the stored interval is the one returned");
+    assert!(
+        next >= before + Duration::seconds(15),
+        "the next poll waits the new interval"
+    );
+    assert_eq!(state_of(&url, "ABCD2345").await, "pending");
+}
+
+/// S12: an on-time poll is `Pending` at the current interval, and its next poll time moves on.
+#[tokio::test]
+async fn sqlite_on_time_poll_is_pending_and_advances_next_poll_at() {
+    let (store, url, _dir) = file_store().await;
+    let (tenant, _user) = fixture(&store).await;
+    pending(&store, &tenant, "ABCD2345", REQUESTED).await;
+    set_next_poll(&url, "ABCD2345", now() - Duration::seconds(1)).await;
+    let before = now();
+    let outcome = poll(&store, &tenant, "ABCD2345", APP, None)
+        .await
+        .expect("a poll is an outcome");
+    assert_eq!(outcome, DevicePoll::Pending { interval_secs: 10 });
+    let (interval, next) = schedule_of(&url, "ABCD2345").await;
+    assert_eq!(interval, 10);
+    assert!(next >= before + Duration::seconds(10));
+    assert_eq!(state_of(&url, "ABCD2345").await, "pending");
+}
+
+/// S13: each too-fast poll adds 5 s to the interval, cumulatively, and the interval never exceeds 120 s.
+#[tokio::test]
+async fn sqlite_slow_down_is_cumulative_and_capped_at_120() {
+    let (store, url, _dir) = file_store().await;
+    let (tenant, _user) = fixture(&store).await;
+    pending(&store, &tenant, "ABCD2345", REQUESTED).await;
+    let mut seen = Vec::new();
+    for _ in 0..3 {
+        seen.push(
+            poll(&store, &tenant, "ABCD2345", APP, None)
+                .await
+                .expect("a poll is an outcome"),
+        );
+    }
+    assert_eq!(
+        seen,
+        vec![
+            DevicePoll::SlowDown { interval_secs: 15 },
+            DevicePoll::SlowDown { interval_secs: 20 },
+            DevicePoll::SlowDown { interval_secs: 25 },
+        ]
+    );
+    raw(
+        &url,
+        "UPDATE device_grants SET interval_secs = 118 WHERE device_code_hash = ?1",
+        vec![device_code_hash(&device_of("ABCD2345")).as_str().to_owned()],
+    )
+    .await;
+    for _ in 0..2 {
+        assert_eq!(
+            poll(&store, &tenant, "ABCD2345", APP, None)
+                .await
+                .expect("a poll is an outcome"),
+            DevicePoll::SlowDown { interval_secs: 120 },
+            "the interval stops at 120 s"
+        );
+    }
+    assert_eq!(schedule_of(&url, "ABCD2345").await.0, 120);
+}
+
+/// S14: another client's poll is `InvalidGrant` and changes nothing, not even the schedule.
+#[tokio::test]
+async fn sqlite_another_clients_poll_is_invalid_grant_and_changes_nothing() {
+    let (store, url, _dir) = file_store().await;
+    let (tenant, _user) = fixture(&store).await;
+    pending(&store, &tenant, "ABCD2345", REQUESTED).await;
+    let before = whole_database(&url).await;
+    assert_eq!(
+        poll(&store, &tenant, "ABCD2345", OTHER, None)
+            .await
+            .expect("a poll is an outcome"),
+        DevicePoll::InvalidGrant
+    );
+    assert_eq!(
+        whole_database(&url).await,
+        before,
+        "a foreign poll writes nothing"
+    );
+}
+
+/// S15: a denied grant answers `AccessDenied` on every poll, with no write, until it expires. Then `ExpiredToken`.
+#[tokio::test]
+async fn sqlite_denied_poll_is_access_denied_until_expiry_then_expired_token() {
+    let (store, url, _dir) = file_store().await;
+    let (tenant, user) = fixture(&store).await;
+    let session = live_session(&store, &tenant, &user, "denier").await;
+    pending(&store, &tenant, "ABCD2345", REQUESTED).await;
+    assert_eq!(
+        decide(
+            &store,
+            &url,
+            &tenant,
+            &user,
+            "ABCD2345",
+            &session,
+            DeviceDecision::Deny
+        )
+        .await,
+        DeviceDecisionOutcome::Denied
+    );
+    let denied = whole_database(&url).await;
+    for _ in 0..2 {
+        assert_eq!(
+            poll(&store, &tenant, "ABCD2345", APP, None)
+                .await
+                .expect("a poll is an outcome"),
+            DevicePoll::AccessDenied
+        );
+    }
+    assert_eq!(
+        whole_database(&url).await,
+        denied,
+        "a denied poll writes nothing"
+    );
+    raw(
+        &url,
+        "UPDATE device_grants SET expires_at = ?1 WHERE device_code_hash = ?2",
+        vec![
+            encode_ts(now() - Duration::seconds(1)),
+            device_code_hash(&device_of("ABCD2345")).as_str().to_owned(),
+        ],
+    )
+    .await;
+    assert_eq!(
+        poll(&store, &tenant, "ABCD2345", APP, None)
+            .await
+            .expect("a poll is an outcome"),
+        DevicePoll::ExpiredToken,
+        "expiry is checked before the denial"
+    );
+    assert_eq!(state_of(&url, "ABCD2345").await, "denied");
+}
+
+/// S16: an approved poll issues once. The grant is consumed, the successor is stored bound to the approving
+/// session, and `token.issued` is audited.
+#[tokio::test]
+async fn sqlite_approved_poll_issues_once_with_the_successor_and_audit() {
+    let (store, url, _dir) = file_store().await;
+    let code = "ABCD2345";
+    let (tenant, user, session, created, granted) = approved_grant(&store, &url, code).await;
+    let successor = successor(&tenant, &user, &granted, created, "issue");
+    let token_hash = successor.token_hash.clone();
+    let outcome = poll(&store, &tenant, code, APP, Some(successor))
+        .await
+        .expect("a poll is an outcome");
+    let DevicePoll::Issued(issue) = outcome else {
+        panic!("expected Issued, got {outcome:?}");
+    };
+    assert_eq!(issue.user_id, user);
+    assert_eq!(issue.scope, granted);
+    assert_eq!(issue.auth_time, created, "auth_time is the approval's");
+    assert_eq!(issue.generation, generation_of(&url, &user).await);
+    assert_eq!(
+        issue.session_public_id.to_string(),
+        public_id_of(&url, &session).await
+    );
+    assert_eq!(state_of(&url, code).await, "consumed");
+    assert_eq!(refresh_count(&url).await, 1, "one successor is stored");
+    let mut conn = inspect(&url).await;
+    let link: Option<String> =
+        sqlx::query_scalar("SELECT session_public_id FROM refresh_tokens WHERE token_hash = ?1")
+            .bind(token_hash.as_str())
+            .fetch_one(&mut conn)
+            .await
+            .expect("the successor row");
+    assert_eq!(
+        link.as_deref(),
+        Some(public_id_of(&url, &session).await.as_str()),
+        "the successor is linked to the approving session, not a caller's value"
+    );
+    assert_eq!(audit_count(&url, "token.issued").await, 1);
+}
+
+/// S17: a successor that cannot be stored (a duplicate hash) rolls the whole issue back. The grant stays approved.
+#[tokio::test]
+async fn sqlite_failed_successor_insert_rolls_back_and_leaves_the_grant_approved() {
+    let (store, url, _dir) = file_store().await;
+    let code = "ABCD2345";
+    let (tenant, user, _session, created, granted) = approved_grant(&store, &url, code).await;
+    let successor = successor(&tenant, &user, &granted, created, "duplicate");
+    store
+        .create_refresh_token(successor.clone())
+        .await
+        .expect("an unrelated token already holds this hash");
+    let before = whole_database(&url).await;
+    let refused = poll(&store, &tenant, code, APP, Some(successor))
+        .await
+        .expect_err("a duplicate successor is refused");
+    assert!(
+        matches!(refused, StoreError::Db(_)),
+        "the failure is the unique-hash insert itself, not a stub or a conflict: got {refused:?}"
+    );
+    assert_eq!(
+        whole_database(&url).await,
+        before,
+        "the whole issue rolled back"
+    );
+    assert_eq!(state_of(&url, code).await, "approved");
+    assert_eq!(audit_count(&url, "token.issued").await, 0);
+}
+
+/// S18: a second poll after an issue is `InvalidGrant`. It stores no second successor and revokes nothing.
+#[tokio::test]
+async fn sqlite_second_poll_after_issue_is_invalid_grant_and_mints_nothing() {
+    let (store, url, _dir) = file_store().await;
+    let code = "ABCD2345";
+    let (tenant, user, _session, created, granted) = approved_grant(&store, &url, code).await;
+    let first = successor(&tenant, &user, &granted, created, "first");
+    let first_hash = first.token_hash.clone();
+    assert!(matches!(
+        poll(&store, &tenant, code, APP, Some(first))
+            .await
+            .expect("a poll is an outcome"),
+        DevicePoll::Issued(_)
+    ));
+    let after = whole_database(&url).await;
+    let second = successor(&tenant, &user, &granted, created, "second");
+    assert_eq!(
+        poll(&store, &tenant, code, APP, Some(second))
+            .await
+            .expect("a poll is an outcome"),
+        DevicePoll::InvalidGrant
+    );
+    assert_eq!(
+        whole_database(&url).await,
+        after,
+        "a replayed poll writes nothing"
+    );
+    let mut conn = inspect(&url).await;
+    let revoked: Option<String> =
+        sqlx::query_scalar("SELECT revoked_at FROM refresh_tokens WHERE token_hash = ?1")
+            .bind(first_hash.as_str())
+            .fetch_one(&mut conn)
+            .await
+            .expect("the first successor row");
+    assert!(revoked.is_none(), "the first family is not revoked");
+}
+
+/// S19: concurrent polls on one approved code: exactly one issues, the rest are `InvalidGrant`.
+#[tokio::test]
+async fn sqlite_concurrent_polls_on_one_approved_code_issue_once() {
+    let (store, url, _dir) = file_store().await;
+    let code = "ABCD2345";
+    let (tenant, user, _session, created, granted) = approved_grant(&store, &url, code).await;
+    let device = device_code_hash(&device_of(code));
+    let mut tasks = tokio::task::JoinSet::new();
+    for index in 0..4 {
+        let store = store.clone();
+        let tenant = tenant.clone();
+        let device = device.clone();
+        let successor = successor(&tenant, &user, &granted, created, &format!("race-{index}"));
+        tasks.spawn(async move {
+            store
+                .poll_device_grant(&tenant, &device, client_check(APP), Some(successor))
+                .await
+        });
+    }
+    let mut outcomes = Vec::new();
+    while let Some(joined) = tasks.join_next().await {
+        outcomes.push(
+            joined
+                .expect("the poll task ran")
+                .expect("a poll is an outcome"),
+        );
+    }
+    let issued = outcomes
+        .iter()
+        .filter(|outcome| matches!(outcome, DevicePoll::Issued(_)))
+        .count();
+    let refused = outcomes
+        .iter()
+        .filter(|outcome| **outcome == DevicePoll::InvalidGrant)
+        .count();
+    assert_eq!((issued, refused), (1, 3), "one winner, the rest refused");
+    assert_eq!(refresh_count(&url).await, 1, "one successor is stored");
+    assert_eq!(audit_count(&url, "token.issued").await, 1);
+}
+
+/// Reviewer P1 (§15): an approved grant whose granted scope needs a successor, polled without one, must not be consumed.
+/// The answer is the explicit retry outcome, and nothing is written, so the grant stays approved for a later poll that
+/// has the successor ready.
+#[tokio::test]
+async fn sqlite_approved_offline_poll_without_successor_retries_and_writes_nothing() {
+    let (store, url, _dir) = file_store().await;
+    let code = "ABCD2345";
+    let (tenant, _user, _session, _created, _granted) = approved_grant(&store, &url, code).await;
+    let before = whole_database(&url).await;
+    assert_eq!(
+        poll(&store, &tenant, code, APP, None)
+            .await
+            .expect("a poll is an outcome"),
+        DevicePoll::Retry,
+        "the successor is not ready: retry, do not consume"
+    );
+    assert_eq!(whole_database(&url).await, before, "a retry writes nothing");
+    assert_eq!(state_of(&url, code).await, "approved");
 }
 
 async fn sqlite_store() -> DynStore {

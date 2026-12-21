@@ -29,6 +29,10 @@ pub const DEVICE_INTERVAL_STEP_SECS: u32 = 5;
 pub const DEVICE_RETENTION: Duration = Duration::hours(1);
 /// Conflict text when a generated user code is already stored. The caller draws another code.
 pub const USER_CODE_COLLISION: &str = "the user code is already in use; draw another";
+/// Conflict text when a poll's successor does not match its approval, or is missing or extra for the granted
+/// scope. A caller contract error, not an RFC answer: nothing is written.
+pub const DEVICE_SUCCESSOR_MISMATCH: &str =
+    "the successor does not match the approved device grant";
 /// Conflict text every CP1 stub returns.
 pub const DEVICE_STUB: &str = "device grant store is not implemented (CP1 red stub)";
 
@@ -220,6 +224,9 @@ pub enum DevicePoll {
     InvalidScope,
     /// The client's credential or grant changed under the lock. Nothing issued.
     ClientRefused,
+    /// The grant is approved, but the successor its scope needs is not ready. Nothing is written and the grant stays
+    /// approved, so a later poll with the successor can issue (reviewer P1, §15).
+    Retry,
     /// Issued. The row is consumed and the successor refresh row (if any) is stored in the same transaction.
     Issued(DeviceIssue),
 }
