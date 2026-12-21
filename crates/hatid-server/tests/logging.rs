@@ -196,6 +196,20 @@ async fn trace_level_never_logs_sql_or_the_setup_token() {
         .await;
         assert_eq!(ready.status(), StatusCode::OK);
 
+        let marker = uuid::Uuid::new_v4().to_string();
+        let protected = format!("http://localhost:{}/api/v1/whoami", serving.port);
+        let refusal = client
+            .get(protected)
+            .bearer_auth(&marker)
+            .send()
+            .await
+            .expect("request a protected endpoint with an invalid credential");
+        assert_eq!(refusal.status(), StatusCode::UNAUTHORIZED);
+        assert!(
+            !serving.stdout().contains(&marker) && !serving.stderr().contains(&marker),
+            "the presented authorization credential must never reach process output"
+        );
+
         let stderr = serving.stderr();
         assert!(
             stderr.contains("serving HTTP"),
@@ -309,4 +323,32 @@ fn invalid_log_settings_are_refused_without_echo() {
         assert!(text.contains(name), "the error names the setting");
         assert!(!text.contains(value), "the error echoed the value");
     }
+}
+
+#[tokio::test]
+async fn postgres_authentication_failure_does_not_echo_the_password() {
+    if test_database_present(Backend::Postgres).is_none() {
+        eprintln!("skipping PostgreSQL: HATID_TEST_POSTGRES_URL is not set");
+        return;
+    }
+    let dir = tempfile::tempdir().expect("data directory");
+    let (database, _db) = database_for(Backend::Postgres, dir.path()).await;
+    let mut rejected = url::Url::parse(&database).expect("parse the fixture URL");
+    let marker = uuid::Uuid::new_v4().to_string();
+    rejected
+        .set_password(Some(&marker))
+        .expect("set a wrong password");
+    let (status, output) = run_to_exit(
+        dir.path(),
+        &["serve"],
+        &[
+            ("HATID_DATABASE_URL", rejected.as_str()),
+            ("HATID_LOG_LEVEL", "trace"),
+        ],
+    );
+    assert!(!status.success(), "a wrong database password is refused");
+    assert!(
+        !output.contains(&marker),
+        "the rejected database password must never reach process output"
+    );
 }

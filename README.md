@@ -571,7 +571,7 @@ Logs go to stderr. The following settings choose what is logged. An environment 
 | `log_level` | `HATID_LOG_LEVEL` | `info` | The most verbose level for hatid's own crates: `error`, `warn`, `info`, `debug` or `trace`. Every other crate, such as the database driver, the HTTP stack and the HTTP client, is capped at `warn`, whatever the level. |
 | `log_format` | `HATID_LOG_FORMAT` | automatic | `text` or `json`. Unset means JSON when stderr is not a terminal, and text when it is. |
 
-An unknown level or format stops the server at start with a fixed message that names the setting and does not repeat the value. hatid's own log events do not include SQL statements, authorization headers, passwords, or the first-run setup link, and no dependency logs above `warn`. The setup link is printed once in a box on stdout, in the same form as before, and the log records only that a link was issued. Metrics are not part of this release.
+An unknown level or format stops the server at start with a fixed message that names the setting and does not repeat the value. SQL statement logging is disabled, and dependency logging is capped at `warn` to avoid verbose database and HTTP diagnostics. The first-run setup link is printed once in a box on stdout, in the same form as before; the corresponding structured warning records only that a link was issued. Process output can contain operational error details and the bootstrap credential, so restrict access to it. Metrics are not part of this release.
 
 ## Crates
 

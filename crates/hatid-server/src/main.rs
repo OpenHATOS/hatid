@@ -6,7 +6,7 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 use hatid_server::bootstrap;
 use hatid_server::build_app;
-use hatid_server::config::{Config, LogFormat};
+use hatid_server::config::{Config, LogFormat, LogLevel};
 use hatid_server::crypto::master_key::MasterKey;
 use hatid_server::data_dir;
 use hatid_server::probe;
@@ -108,12 +108,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
 /// URL or statement logging can be switched on. `HATID_LOG_FORMAT` picks the line format; when it
 /// is unset, JSON is used unless stderr is a terminal.
 fn init_logging(config: &Config) {
-    let level = LevelFilter::from_level(config.log_level.to_tracing());
-    let dependencies = level.min(LevelFilter::WARN);
-    let mut targets = Targets::new().with_default(dependencies);
-    for target in SERVER_TARGETS {
-        targets = targets.with_target(target, level);
-    }
+    let targets = log_targets(config.log_level);
     let json = match config.log_format {
         Some(LogFormat::Json) => true,
         Some(LogFormat::Text) => false,
@@ -137,6 +132,15 @@ fn init_logging(config: &Config) {
             )
             .init();
     }
+}
+
+fn log_targets(log_level: LogLevel) -> Targets {
+    let level = LevelFilter::from_level(log_level.to_tracing());
+    let dependencies = level.min(LevelFilter::WARN);
+    SERVER_TARGETS.into_iter().fold(
+        Targets::new().with_default(dependencies),
+        |targets, target| targets.with_target(target, level),
+    )
 }
 
 /// Bootstraps the store, then serves HTTP on the configured address until the process stops.
@@ -223,4 +227,23 @@ fn print_setup_banner(link: &Url) {
         println!("| {line:<width$} |");
     }
     println!("{border}");
+}
+
+#[cfg(test)]
+mod logging_tests {
+    use super::*;
+    use tracing::Level;
+
+    #[test]
+    fn dependency_logging_never_exceeds_warn() {
+        let trace = log_targets(LogLevel::Trace);
+        assert!(trace.would_enable("hatid_server::web", &Level::TRACE));
+        for target in ["sqlx::query", "hyper::proto", "reqwest::connect"] {
+            assert!(!trace.would_enable(target, &Level::INFO));
+            assert!(!trace.would_enable(target, &Level::DEBUG));
+            assert!(!trace.would_enable(target, &Level::TRACE));
+            assert!(trace.would_enable(target, &Level::WARN));
+            assert!(!log_targets(LogLevel::Error).would_enable(target, &Level::WARN));
+        }
+    }
 }
