@@ -81,7 +81,15 @@ test('wall deadline stops a trickling response and successful requests clear the
     req.end = () => { const res = new EventEmitter(); res.statusCode = 200; res.destroy = () => {}; callback(res); res.emit('end'); }; return req;
   } };
   destroyed = false;
-  assert.equal(await request(suite, Buffer.from('x'), '/', 'GET', undefined, undefined, success, 20), null);
+  const originalSetTimeout = global.setTimeout; const originalClearTimeout = global.clearTimeout;
+  let requestTimer; const cleared = [];
+  global.setTimeout = (...args) => { requestTimer = originalSetTimeout(...args); return requestTimer; };
+  global.clearTimeout = handle => { cleared.push(handle); return originalClearTimeout(handle); };
+  try {
+    assert.equal(await request(suite, Buffer.from('x'), '/', 'GET', undefined, undefined, success, 20), null);
+    assert.ok(requestTimer);
+    assert.ok(cleared.includes(requestTimer));
+  } finally { global.setTimeout = originalSetTimeout; global.clearTimeout = originalClearTimeout; }
   await new Promise(resolve => setTimeout(resolve, 40));
   assert.equal(destroyed, false);
 });
