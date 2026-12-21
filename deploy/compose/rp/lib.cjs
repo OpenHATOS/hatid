@@ -16,6 +16,13 @@ const STORES = {
   sqlite: { file: 'docker-compose.yml', services: ['hatid'] },
   postgres: { file: 'docker-compose.postgres.yml', services: ['postgres', 'hatid'] },
 };
+// The pinned PostgreSQL 17 image named in the PostgreSQL compose file. Its tar and stat serve the volume helpers below.
+const PG_IMAGE = (() => {
+  const text = require('node:fs').readFileSync(path.join(COMPOSE_DIR, STORES.postgres.file), 'utf8');
+  const m = text.match(/image:\s*(docker\.io\/library\/postgres:17@sha256:[0-9a-f]{64})/);
+  if (!m) throw new Error('pinned postgres image is not named in the compose file');
+  return m[1];
+})();
 const PROJECT_LABEL = 'com.docker.compose.project';
 const CLIENT_ID = 'hatid-cli';
 const ADMIN_SCOPE = 'openid profile groups offline_access hatid:admin';
@@ -33,17 +40,18 @@ const mark = (label, detail = '') => console.log(`[${elapsed()}s] ${label} ok${d
 const lines = text => text.split('\n').map(s => s.trim()).filter(Boolean);
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
-// Spawns a child with a hard deadline. Output is captured and never printed.
-function run(cmd, args, { env, timeoutMs = 600000 } = {}) {
+// Spawns a child with a hard deadline. Output is captured and never printed. stdin/stdout may be an open file
+// descriptor number instead (archive and restore stream through files); then no output is captured.
+function run(cmd, args, { env, timeoutMs = 600000, stdin = 'ignore', stdout = 'pipe' } = {}) {
   return new Promise((resolve, reject) => {
-    const child = spawn(cmd, args, { env, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(cmd, args, { env, stdio: [stdin, stdout, 'pipe'] });
     let out = '';
     let err = '';
     const timer = setTimeout(() => {
       child.kill('SIGKILL');
       reject(new Error(`${path.basename(cmd)} timed out`));
     }, timeoutMs);
-    child.stdout.on('data', c => (out += c));
+    if (stdout === 'pipe') child.stdout.on('data', c => (out += c));
     child.stderr.on('data', c => (err += c));
     child.on('error', e => {
       clearTimeout(timer);
@@ -292,6 +300,74 @@ class Stack {
       await sleep(2000);
     }
     throw new Error(`${service} did not become healthy`);
+  }
+
+  get runtime() {
+    return this.engine === 'podman-compose' ? 'podman' : 'docker';
+  }
+
+  // Every container in this stack must be stopped. Fails on any running, paused or restarting one.
+  async assertStopped(services) {
+    for (const service of services) {
+      const ids = await this.engineLines(['ps', '-a', '-q', '--filter', `label=${PROJECT_LABEL}=${this.project}`, '--filter', `label=com.docker.compose.service=${service}`]);
+      if (ids.length !== 1) throw new Error(`expected one ${service} container`);
+      const r = await run(this.runtime, ['inspect', '--format', '{{.State.Status}}', ids[0]], { env: this.env });
+      const state = r.stdout.trim();
+      if (r.code !== 0 || state === 'running' || state === 'paused' || state === 'restarting') throw new Error(`${service} is not stopped`);
+    }
+  }
+
+  // Named volumes of this project, by exact name, after the project label check. Returns [name, engine volume name].
+  async volumesOf(names) {
+    const all = await this.engineLines(['volume', 'ls', '--filter', `label=${PROJECT_LABEL}=${this.project}`, '--format', '{{.Name}}']);
+    return names.map(name => {
+      const hit = all.find(v => v === `${this.project}_${name}`);
+      if (!hit) throw new Error(`volume ${name} not found in this project`);
+      return [name, hit];
+    });
+  }
+
+  // Helper containers carry this project's label and a random name, so teardown removes them after an error too.
+  // They run the pinned PostgreSQL image (tar, stat, cat), with no network.
+  helperArgs(tag) {
+    return ['--name', `${this.project}-${tag}-${crypto.randomBytes(3).toString('hex')}`, '--label', `${PROJECT_LABEL}=${this.project}`,
+      '--pull=never', '--network', 'none', '--user', '0:0'];
+  }
+
+  // Runs one command in a helper container on a volume; returns its stdout. Only the command's own output is returned.
+  async helperOutput(volume, entrypoint, args, mode) {
+    const r = await run(this.runtime, ['run', '--rm', ...this.helperArgs(entrypoint), '-v', `${volume}:/data:${mode}`, '--entrypoint', entrypoint, PG_IMAGE, ...args], { env: this.env });
+    if (r.code !== 0) throw new Error(`${entrypoint} on a volume failed (exit ${r.code})`);
+    return r.stdout;
+  }
+
+  // Numeric owner, group and mode of a volume's root, read through a read-only helper.
+  async ownerOf(volume) {
+    return (await this.helperOutput(volume, 'stat', ['-c', '%u:%g %a', '/data'], 'ro')).trim();
+  }
+
+  // Archive of a volume, streamed to a 0600 file with numeric owners. The volume is mounted read-only.
+  async archiveVolume(volume, file) {
+    const fh = await fsp.open(file, 'w', 0o600);
+    try {
+      const r = await run(this.runtime, ['run', '--rm', ...this.helperArgs('archive'), '-v', `${volume}:/data:ro`, '--entrypoint', 'tar', PG_IMAGE,
+        '-C', '/data', '--numeric-owner', '-cpf', '-', '.'], { env: this.env, stdout: fh.fd });
+      if (r.code !== 0) throw new Error(`archive of a volume failed (exit ${r.code})`);
+    } finally {
+      await fh.close();
+    }
+  }
+
+  // Extracts an archive into an empty volume, keeping numeric owners.
+  async restoreVolume(volume, file) {
+    const fh = await fsp.open(file, 'r');
+    try {
+      const r = await run(this.runtime, ['run', '--rm', '-i', ...this.helperArgs('restore'), '-v', `${volume}:/data`, '--entrypoint', 'tar', PG_IMAGE,
+        '-C', '/data', '--numeric-owner', '-xpf', '-'], { env: this.env, stdin: fh.fd });
+      if (r.code !== 0) throw new Error(`restore of a volume failed (exit ${r.code})`);
+    } finally {
+      await fh.close();
+    }
   }
 
   // Removes only resources carrying this run's exact project label, and checks that none remain.

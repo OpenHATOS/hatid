@@ -11,17 +11,21 @@
 // Usage (from the repository root):
 //   HATID_IMAGE=ghcr.io/openhatos/hatid@sha256:319b8a49a4ad6dc1a67079ea1a2cff607c075a1a3ca7adaac6ae1c4352fee93a \
 //   HATID_SMOKE_CHROME=/usr/sbin/google-chrome HATID_SMOKE_TMPDIR=<private dir> NODE_PATH=/path/to/node_modules \
-//   node deploy/compose/rp/grafana-rp.cjs [--store sqlite,postgres] [--cp4]
+//   node deploy/compose/rp/grafana-rp.cjs [--store sqlite,postgres] [--cp4 | --cp5]
 // --cp4 adds the lifecycle stage: Hatid-side disable and family revoke before the natural access-token expiry, then
 // refresh, refusal, logout and fresh sign-in checks after it. It waits for the real access lifetime (about 10 minutes).
+// --cp5 adds recovery through the RP: restart, quiesced backup of the Hatid volumes, and restore into a new project with
+// the same issuer. Real Grafana callbacks for both users follow each step. It does not wait for expiry, and it cannot be
+// combined with --cp4. Grafana's own data directory is kept (it is not restored from the archive).
 
 const { chromium } = require('playwright');
+const crypto = require('node:crypto');
 const fsp = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 const L = require('./lib.cjs');
 const { run, need, baseEnv, freePort, get, startProxy, makeTls, isolatedBrowserHome, passkeyContext, Stack,
-  createAdmin, assertSecureSession, passkeySignIn, whoami, adminApi, mark, elapsed, b64url, rand, sleep,
+  createAdmin, assertSecureSession, passkeySignIn, whoami, adminApi, hatidLogs, mark, elapsed, b64url, rand, sleep,
   ADMIN_SCOPE, USER_SCOPE, ADMIN_USER, STORES, PROJECT_LABEL, CLIENT_ID } = L;
 
 // Pinned by digest, as pulled and recorded in CP0 (Grafana OSS 13.0.2).
@@ -31,6 +35,10 @@ const GRAFANA_UID = 472;
 // sign-in, then stops. It does not wait for expiry and is never a checkpoint result (no PASS line is printed).
 const CP4_DIAG = process.argv.includes('--cp4-diag');
 const CP4 = process.argv.includes('--cp4') || CP4_DIAG;
+// --cp5: restart, quiesced backup and restore into a new project, each followed by fresh real Grafana callbacks for both
+// users. It does not wait for token expiry, so it runs alone (the CP4 state, a disabled user and a revoked family, would
+// break it). Combining --cp5 with --cp4 is refused.
+const CP5 = process.argv.includes('--cp5');
 // --cp4-logout-only: partial diagnostic. Runs CP2/CP3, then only the admin logout check on the fresh real Grafana session.
 // No expiry wait, no refresh checks. It prints LOGOUT-ONLY, never PASS, because it is not a checkpoint result.
 const LOGOUT_ONLY = process.argv.includes('--cp4-logout-only');
@@ -175,8 +183,11 @@ async function startGrafana(G, project) {
   G.started = true;
 }
 
+// Graceful stop first, so Grafana flushes its SQLite database before the container is removed. The data directory is a
+// host bind mount and is not removed.
 async function stopGrafana(G) {
   if (!G.started) return;
+  await run('podman', ['stop', '-t', '30', G.name], { env: baseEnv() }).catch(() => {});
   await run('podman', ['rm', '-f', G.name], { env: baseEnv() }).catch(() => {});
   G.started = false;
 }
@@ -627,6 +638,125 @@ async function cp4(c, store) {
   mark(`${store} CP4 complete`);
 }
 
+// ---- CP5 (--cp5): restart, quiesced backup, restore into a new project, real Grafana callbacks after each step. ----
+// Before every sign-in the browser cookies of that user's context are cleared. The passkey authenticator is kept. So
+// neither the Hatid session nor the Grafana session carries over, and a sign-in counts only if it goes through the real
+// Grafana callback: one authorization code with a refresh token, redeemed by Grafana, then Grafana's own identity and org
+// role. The Hatid subject and user id are checked with a direct passkey sign-in as well.
+const sha256 = s => crypto.createHash('sha256').update(s).digest('hex');
+const VOLUMES = { sqlite: ['hatid-data'], postgres: ['pgdata', 'hatid-data'] };
+const SERVICES = { sqlite: ['hatid'], postgres: ['postgres', 'hatid'] };
+
+async function jwksText(S) {
+  const r = await get(`${S.issuer}/jwks`, { ca: S.ca });
+  if (r.status !== 200) throw new Error(`/jwks returned ${r.status}`);
+  return r.text;
+}
+
+async function readyz(S) {
+  const r = await get(`${S.issuer}/readyz`, { ca: S.ca });
+  if (r.status !== 200) throw new Error(`/readyz returned ${r.status}`);
+}
+
+// One real Grafana callback for this user. The first call records the Grafana numeric id (the baseline); later calls must match it.
+async function freshGrafanaSignIn(S, G, u, obs) {
+  await u.who.context.clearCookies();
+  resetObserver(obs);
+  await grafanaSignIn(S, G, u.who, obs);
+  const cb = grantWithRefresh(obs, 'authorization_code', 200);
+  if (cb < 1) throw new Error(`${u.login}: the callback issued no authorization code with a refresh token`);
+  const me = await grafanaCall(u.who.page, '/api/user');
+  const orgs = await grafanaCall(u.who.page, '/api/user/orgs');
+  if (me.status !== 200 || me.json.login !== u.login) throw new Error(`${u.login}: grafana identity is not this user`);
+  if (u.grafanaId === undefined) u.grafanaId = me.json.id;
+  if (me.json.id !== u.grafanaId) throw new Error(`${u.login}: grafana user id changed`);
+  const role = (orgs.json || []).find(o => o.orgId === me.json.orgId);
+  if (!role || role.role !== u.role) throw new Error(`${u.login}: org role is not ${u.role} (got ${role ? role.role : 'none'})`);
+  if (me.json.isGrafanaAdmin !== false) throw new Error(`${u.login}: grafana server admin`);
+  return { cb, authorize: obs.seen.authorize, pkce: obs.seen.pkceS256 };
+}
+
+// The callback sign-in, then a direct Hatid passkey sign-in. The ID token subject (verified against /jwks by passkeySignIn)
+// must match the baseline, and /userinfo must return the same subject for the access token. whoami is admin-only (CP1),
+// so it is called for the administrator alone; the second user is identified by subject.
+async function freshSignIn(S, G, u, obs, when, store) {
+  const g = await freshGrafanaSignIn(S, G, u, obs);
+  const direct = await passkeySignIn(S, u.who, u.scope);
+  if (u.sub === undefined) u.sub = direct.sub;
+  if (direct.sub !== u.sub) throw new Error(`${u.login}: id token subject changed after ${when}`);
+  const info = await get(`${S.issuer}/userinfo`, { headers: { authorization: `Bearer ${direct.access}` }, ca: S.ca });
+  if (info.status !== 200 || JSON.parse(info.text).sub !== u.sub) throw new Error(`${u.login}: /userinfo subject differs after ${when}`);
+  if (u.whoamiUser && (await whoami(S, direct.access)) !== u.hatidId) throw new Error(`${u.login}: hatid user id changed after ${when}`);
+  mark(`${store} CP5 ${when}: ${u.login} fresh grafana callback`, `role=${u.role} authorize=${g.authorize} pkce_s256=${g.pkce} code_with_refresh=${g.cb}; subject unchanged via id token and userinfo`);
+}
+
+async function cp5(c, store) {
+  const { S, G, obs, tmp, users } = c;
+  const jwksBase = await jwksText(S);
+  mark(`${store} CP5 baseline /jwks`, `sha256=${sha256(jwksBase).slice(0, 12)}`);
+  for (const u of users) await freshSignIn(S, G, u, obs, 'baseline', store);
+
+  // Restart: the Hatid containers and the Grafana container. The data directories stay the same.
+  await S.compose('restart', []);
+  await S.waitHealthy('hatid');
+  if (store === 'postgres') await S.waitHealthy('postgres');
+  await stopGrafana(G);
+  await startGrafana(G, S.project);
+  await waitGrafana(G, S.ca);
+  await readyz(S);
+  if ((await jwksText(S)) !== jwksBase) throw new Error('/jwks changed across restart');
+  for (const u of users) await freshSignIn(S, G, u, obs, 'after restart', store);
+
+  // Quiesced backup: Grafana, then the Hatid containers and PostgreSQL, stopped and verified before any archive.
+  await stopGrafana(G);
+  await S.compose('stop', []);
+  await S.assertStopped(SERVICES[store]);
+  const archives = path.join(tmp, `${store}-cp5-archives`);
+  await fsp.mkdir(archives, { mode: 0o700 });
+  const owners = {};
+  for (const [name, vol] of await S.volumesOf(VOLUMES[store])) {
+    owners[name] = await S.ownerOf(vol);
+    await S.archiveVolume(vol, path.join(archives, `${name}.tar`));
+  }
+  mark(`${store} CP5 quiesced backup`, `services-stopped=${SERVICES[store].join(',')} grafana-stopped volumes=${VOLUMES[store].join(',')} owners=${Object.values(owners).join(' ')}`);
+
+  // Restore: a new project with new volumes, the same issuer (same app port and proxy), and the same image.
+  // The source stays stopped, so the port is free for the restored project. Its teardown runs even on failure.
+  await S.assertStopped(SERVICES[store]);
+  const R = new Stack({ store, engine: S.engine, image: S.image, pgPasswordFile: S.pgPasswordFile, tmp, transport: 'https',
+    port: S.port, proxyPort: S.proxyPort, ca: S.ca, callbackPort: S.callbackPort, env: S.env });
+  if (R.project === S.project || R.issuer !== S.issuer) throw new Error('restore project must be new with the same issuer');
+  await R.assertAbsent();
+  R.claimed = true;
+  let done = false;
+  try {
+    await R.compose('up', ['--no-start', '--no-build']);
+    for (const [name, vol] of await R.volumesOf(VOLUMES[store])) {
+      await R.restoreVolume(vol, path.join(archives, `${name}.tar`));
+      if ((await R.ownerOf(vol)) !== owners[name]) throw new Error(`owner of ${name} changed on restore`);
+    }
+    if (store === 'postgres') {
+      const [[, pgVol]] = await R.volumesOf(['pgdata']);
+      if ((await R.helperOutput(pgVol, 'cat', ['/data/PG_VERSION'], 'ro')).trim() !== '17') throw new Error('restored PG_VERSION is not 17');
+    }
+    await R.compose('up', ['-d', '--no-build']);
+    await R.waitHealthy('hatid');
+    if (store === 'postgres') await R.waitHealthy('postgres');
+    await readyz(R);
+    if ((await jwksText(R)) !== jwksBase) throw new Error('/jwks differs after restore');
+    if ((await hatidLogs(R)).includes('/setup?token=')) throw new Error('restored project printed a setup link');
+    mark(`${store} CP5 restored project up`, `new project, same issuer, /jwks byte-identical`);
+    await startGrafana(G, S.project);
+    await waitGrafana(G, S.ca);
+    for (const u of users) await freshSignIn(R, G, u, obs, 'after restore', store);
+    done = true;
+  } finally {
+    if (done) await R.teardown();
+    else await R.teardown().catch(() => {});
+  }
+  mark(`${store} CP5 restored project removed`);
+}
+
 async function runStore(store, ctx, browser) {
   const { tmp, tls, callbackPort } = ctx;
   const port = await freePort();
@@ -790,7 +920,6 @@ async function runStore(store, ctx, browser) {
     stage = `${store}:operations`;
     // Success needs a real JSON 200. A refusal needs a real JSON 403. A redirect or HTML page is neither.
     const jsonOk = r => r.status === 200 && !r.redirected && r.contentType.includes('application/json');
-    const jsonRefused = r => r.status === 403 && !r.redirected && r.contentType.includes('application/json');
     const describe = r => `status=${r.status} redirected=${r.redirected} json=${r.contentType.includes('application/json')}`;
     const probe = `rp-probe-${rand()}`;
     const dash = (title) => ({ dashboard: { title, panels: [] }, overwrite: false });
@@ -837,6 +966,14 @@ async function runStore(store, ctx, browser) {
     mark(`${store} hatid saw grafana requests`, `authorize=${s.authorize} pkce_s256=${s.pkceS256} offline_access=${s.offlineAccess} groups_scope=${s.groupsScope} jwks=${s.jwks} token=${s.token} userinfo=${s.userinfo}`);
     if (s.pkceS256 < 3 || s.offlineAccess < 3 || s.jwks < 1 || s.token < 3 || s.userinfo < 3) throw new Error('hatid did not see the expected grafana requests');
 
+    if (ctx.cp5) {
+      stage = `${store}:cp5`;
+      const users = [
+        { who: admin, login: ADMIN_USER, role: 'Admin', scope: ADMIN_SCOPE, hatidId: adminId, whoamiUser: true },
+        { who: bob, login: SECOND_USER, role: 'Viewer', scope: USER_SCOPE, hatidId: bobId, whoamiUser: false },
+      ];
+      await cp5({ S, G, obs, tmp, users }, store);
+    }
     if (ctx.cp4) {
       stage = `${store}:cp4`;
       await cp4({ S, G, obs, admin, bob, carol, adminId, bobId, carolId, issued,
@@ -874,6 +1011,7 @@ async function main() {
     const i = args.indexOf(name);
     return i >= 0 ? args[i + 1] : null;
   };
+  if (CP5 && CP4) throw new Error('--cp5 cannot be combined with --cp4');
   const stores = (opt('--store') || 'sqlite,postgres').split(',');
   for (const s of stores) if (!STORES[s]) throw new Error('unknown store');
   const image = need('HATID_IMAGE');
@@ -893,7 +1031,7 @@ async function main() {
   let failed = null;
   try {
     for (const store of stores) {
-      await runStore(store, { image, tls, tmp, callbackPort, cp4: CP4, logoutOnly: LOGOUT_ONLY }, browser);
+      await runStore(store, { image, tls, tmp, callbackPort, cp4: CP4, cp5: CP5, logoutOnly: LOGOUT_ONLY }, browser);
       mark(`${store} complete`);
     }
   } catch (err) {
@@ -915,7 +1053,8 @@ async function main() {
     console.log(`DIAG-ONLY stores=${stores.join(',')} not a checkpoint result elapsed=${elapsed()}s`);
     return;
   }
-  console.log(`PASS stores=${stores.join(',')} rp=grafana-oss-13.0.2 transport=https engine=podman-compose${CP4 ? ' scope=cp2-cp4' : ''} elapsed=${elapsed()}s`);
+  const scope = CP5 ? 'scope=cp2-cp3-cp5' : CP4 ? ' scope=cp2-cp4' : '';
+  console.log(`PASS stores=${stores.join(',')} rp=grafana-oss-13.0.2 transport=https engine=podman-compose ${scope} elapsed=${elapsed()}s`.replace(/ {2,}/g, ' '));
 }
 
 main().catch(err => {
