@@ -745,6 +745,8 @@ just test-pg-tls   # tests against TLS, socket and LAN-address PostgreSQL contai
 just deny      # cargo-deny: licenses, advisories, bans, sources
 ```
 
+See the [OpenID Connect conformance spike](deploy/conformance/README.md) for the opt-in profile inventory and runner.
+
 ## License
 
 `hatid-server` and `hatid-cli` are licensed under AGPL-3.0-only (see `LICENSE`).
