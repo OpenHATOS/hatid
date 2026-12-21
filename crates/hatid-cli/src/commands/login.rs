@@ -351,6 +351,7 @@ mod tests {
 
     /// An opener that must never be reached: a login whose state directory cannot be synced stops
     /// before any store is opened.
+    #[cfg(unix)]
     fn open_must_not_be_called(
         _kind: StoreKind,
         _dir: &Path,

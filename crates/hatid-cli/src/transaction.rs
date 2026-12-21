@@ -292,6 +292,7 @@ pub fn ensure_trusted_dir(hatid_dir: &Path) -> Result<(), Failure> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn untrusted_journal(path: &Path) -> Failure {
     Failure::Error(format!(
         "the switch journal {} is not trusted: it must be a regular file that only you can read and write, and not a link; nothing was removed; if no sign-in change is running, remove that file",
@@ -679,6 +680,7 @@ fn canonicalize_allowing_missing(path: &Path) -> io::Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
+    #[cfg(unix)]
     use std::ffi::OsStr;
     use std::fs;
     use std::path::PathBuf;
@@ -788,6 +790,7 @@ mod tests {
     }
 
     /// The journal text naming one legacy plain file credential of `default`.
+    #[cfg(unix)]
     const LEGACY_DEFAULT_JOURNAL: &str =
         "version = 1\n[[refs]]\nprofile = \"default\"\nstore = \"file\"\nkey = \"default\"\n";
 
@@ -1566,10 +1569,12 @@ mod tests {
 
     /// A store that keeps its tokens but refuses every save, as the owner-only check does on a file
     /// system that cannot keep files owner-only.
+    #[cfg(unix)]
     struct RefusesSaves {
         inner: FileStore,
     }
 
+    #[cfg(unix)]
     impl TokenStore for RefusesSaves {
         fn load(&self, profile: &str) -> Result<Option<TokenSet>, ClientError> {
             self.inner.load(profile)
@@ -1586,6 +1591,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn open_refusing_files(kind: StoreKind, dir: &Path) -> Result<Box<dyn TokenStore>, Failure> {
         match kind {
             StoreKind::Keyring => open_fake(kind, dir),
