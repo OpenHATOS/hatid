@@ -95,12 +95,29 @@ pub(super) async fn issue(
         ServiceIssuance::Expired => return Err(Failure::server("service issuance expired")),
         ServiceIssuance::Issued => {}
     }
+    let response_clock = now();
     let access_token =
         signed.ok_or_else(|| Failure::server("service issuance invariant failed"))?;
+    token_response(access_token, scope, exp, response_clock)
+}
+
+fn token_response(
+    access_token: String,
+    scope: &str,
+    exp: i64,
+    clock: time::OffsetDateTime,
+) -> Result<TokenResponse, Failure> {
+    let remaining = exp
+        .saturating_sub(clock.unix_timestamp())
+        .min(ACCESS_TOKEN_TTL.whole_seconds());
+    if remaining <= 0 {
+        return Err(Failure::server("service issuance expired"));
+    }
     Ok(TokenResponse {
         access_token,
         token_type: "Bearer".to_owned(),
-        expires_in: u64::try_from(ACCESS_TOKEN_TTL.whole_seconds()).unwrap_or_default(),
+        expires_in: u64::try_from(remaining)
+            .map_err(|_| Failure::server("service issuance expired"))?,
         id_token: None,
         refresh_token: None,
         scope: Some(scope.to_owned()),
@@ -129,4 +146,50 @@ pub(super) fn owned_token(
         claims.jti,
         time::OffsetDateTime::from_unix_timestamp(claims.exp).ok()?,
     ))
+}
+
+#[cfg(test)]
+mod response_tests {
+    use super::*;
+
+    #[test]
+    fn remaining_lifetime_uses_response_clock() {
+        let exp = 1_700_000_600;
+        for (clock, expected) in [
+            (exp - 600, 600),
+            (exp - 570, 570),
+            (exp - 1, 1),
+            (exp - 900, 600),
+        ] {
+            let response = token_response(
+                "synthetic".to_owned(),
+                "api:read",
+                exp,
+                time::OffsetDateTime::from_unix_timestamp(clock).unwrap(),
+            )
+            .ok()
+            .unwrap();
+            assert_eq!(response.expires_in, expected);
+        }
+        let fractional = time::OffsetDateTime::from_unix_timestamp(exp - 1).unwrap()
+            + time::Duration::milliseconds(500);
+        assert_eq!(
+            token_response("synthetic".to_owned(), "api:read", exp, fractional)
+                .ok()
+                .unwrap()
+                .expires_in,
+            1
+        );
+        for clock in [exp, exp + 1] {
+            assert!(
+                token_response(
+                    "synthetic".to_owned(),
+                    "api:read",
+                    exp,
+                    time::OffsetDateTime::from_unix_timestamp(clock).unwrap()
+                )
+                .is_err()
+            );
+        }
+    }
 }
