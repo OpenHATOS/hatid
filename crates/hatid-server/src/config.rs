@@ -9,9 +9,27 @@ use serde::Deserialize;
 use thiserror::Error;
 use url::{Host, Url};
 
+use crate::client_ip::Cidr;
+
 const DEFAULT_LISTEN: &str = "0.0.0.0:8080";
 const DEFAULT_ISSUER: &str = "http://localhost:8080";
 const CONTAINER_DATA_DIR: &str = "/var/lib/hatid";
+
+/// Default attempts per 15-minute window for the `ip` scope: the browser passkey routes (sign-in,
+/// setup, enrollment and reset), every attempt counted, including malformed and unknown ones. The
+/// token endpoint has its own scopes, `token_ip` and `client`.
+pub const DEFAULT_RATE_LIMIT_IP: u32 = 100;
+/// Default attempts per window for the `account` scope, keyed by user ID.
+pub const DEFAULT_RATE_LIMIT_ACCOUNT: u32 = 20;
+/// Default attempts per window for the `token-ip` scope: every token and revoke request from one
+/// client address, successful or not. Sized so a shared NAT or proxy with many legitimate clients
+/// is not throttled as one.
+pub const DEFAULT_RATE_LIMIT_TOKEN_IP: u32 = 300;
+/// Default attempts per window for the `client` scope: every token and revoke request for one
+/// OAuth client ID, across all addresses. Bounds a distributed attack on a single client.
+pub const DEFAULT_RATE_LIMIT_CLIENT: u32 = 120;
+/// The largest limit an operator may set. Anything larger is refused at load.
+pub const MAX_RATE_LIMIT: u32 = 10_000;
 
 /// Effective server configuration.
 #[derive(Clone, PartialEq, Eq)]
@@ -24,6 +42,36 @@ pub struct Config {
     pub database_url: String,
     /// Directory that holds the database and other server state.
     pub data_dir: PathBuf,
+    /// Peers whose `X-Forwarded-For` header is read. Empty by default, so no forwarded address is
+    /// believed until an operator names the reverse proxy.
+    pub trusted_proxies: Vec<Cidr>,
+    /// Attempts allowed per fixed 15-minute window, for each rate-limit scope.
+    pub rate_limits: RateLimits,
+}
+
+/// Attempts allowed per fixed window, for each rate-limit scope. Each value is in
+/// `1..=MAX_RATE_LIMIT`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RateLimits {
+    /// Attempts per client address (IPv6 by its /64).
+    pub ip: u32,
+    /// Attempts per resolved user account.
+    pub account: u32,
+    /// Token and revoke requests per client address, successful or not.
+    pub token_ip: u32,
+    /// Token and revoke requests per OAuth client ID, successful or not.
+    pub client: u32,
+}
+
+impl Default for RateLimits {
+    fn default() -> Self {
+        RateLimits {
+            ip: DEFAULT_RATE_LIMIT_IP,
+            account: DEFAULT_RATE_LIMIT_ACCOUNT,
+            token_ip: DEFAULT_RATE_LIMIT_TOKEN_IP,
+            client: DEFAULT_RATE_LIMIT_CLIENT,
+        }
+    }
 }
 
 // Manual `Debug` so a password in `database_url` never reaches logs or panic messages.
@@ -34,6 +82,8 @@ impl fmt::Debug for Config {
             .field("issuer", &self.issuer)
             .field("database_url", &redact_database_url(&self.database_url))
             .field("data_dir", &self.data_dir)
+            .field("trusted_proxies", &self.trusted_proxies)
+            .field("rate_limits", &self.rate_limits)
             .finish()
     }
 }
@@ -70,6 +120,17 @@ pub enum ConfigError {
     /// The data directory is relative. It must be absolute so the database URL is unambiguous.
     #[error("data directory `{}` must be an absolute path", .0.display())]
     InvalidDataDir(PathBuf),
+    /// A trusted proxy entry is not an IP address or CIDR range, or is empty. The entry is not
+    /// included, so a malformed value cannot leak through diagnostics.
+    #[error(
+        "trusted proxies must be IP addresses or CIDR ranges, such as 10.0.0.1 or 10.0.0.0/8, \
+         and no entry may be empty"
+    )]
+    InvalidTrustedProxy,
+    /// A rate limit is not a whole number from 1 to 10000. `0`, negative and too-large values
+    /// are refused. The name is the setting's key, never the value.
+    #[error("rate limit {0} must be a whole number from 1 to 10000")]
+    InvalidRateLimit(&'static str),
 }
 
 /// The keys the TOML file may set. Unknown keys are an error so typos surface.
@@ -80,6 +141,12 @@ struct FileConfig {
     issuer: Option<String>,
     database_url: Option<String>,
     data_dir: Option<PathBuf>,
+    trusted_proxies: Option<Vec<String>>,
+    // Read as `i64` so that out-of-range values reach the limit check and get the fixed message.
+    rate_limit_ip: Option<i64>,
+    rate_limit_account: Option<i64>,
+    rate_limit_token_ip: Option<i64>,
+    rate_limit_client: Option<i64>,
 }
 
 impl Config {
@@ -145,13 +212,101 @@ impl Config {
             .or(file.database_url)
             .unwrap_or_else(|| default_sqlite_url(&data_dir));
 
+        let trusted_proxies = match env.get("HATID_TRUSTED_PROXIES") {
+            Some(raw) => parse_trusted_env(raw)?,
+            None => parse_trusted_file(file.trusted_proxies.as_deref().unwrap_or_default())?,
+        };
+
+        let rate_limits = RateLimits {
+            ip: resolve_rate_limit(
+                "rate_limit_ip",
+                env,
+                "HATID_RATE_LIMIT_IP",
+                file.rate_limit_ip,
+                DEFAULT_RATE_LIMIT_IP,
+            )?,
+            account: resolve_rate_limit(
+                "rate_limit_account",
+                env,
+                "HATID_RATE_LIMIT_ACCOUNT",
+                file.rate_limit_account,
+                DEFAULT_RATE_LIMIT_ACCOUNT,
+            )?,
+            token_ip: resolve_rate_limit(
+                "rate_limit_token_ip",
+                env,
+                "HATID_RATE_LIMIT_TOKEN_IP",
+                file.rate_limit_token_ip,
+                DEFAULT_RATE_LIMIT_TOKEN_IP,
+            )?,
+            client: resolve_rate_limit(
+                "rate_limit_client",
+                env,
+                "HATID_RATE_LIMIT_CLIENT",
+                file.rate_limit_client,
+                DEFAULT_RATE_LIMIT_CLIENT,
+            )?,
+        };
+
         Ok(Config {
             listen,
             issuer,
             database_url,
             data_dir,
+            trusted_proxies,
+            rate_limits,
         })
     }
+}
+
+/// Parses the `HATID_TRUSTED_PROXIES` value. Entries are separated by commas, and whitespace
+/// around each entry is ignored. A blank value means no proxy is trusted, and it replaces any
+/// list in the file. An empty entry between commas is an error.
+fn parse_trusted_env(raw: &str) -> Result<Vec<Cidr>, ConfigError> {
+    if raw.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    raw.split(',').map(parse_trusted_entry).collect()
+}
+
+/// Parses the `trusted_proxies` list from the TOML file, with the same entry rules as the env
+/// value.
+fn parse_trusted_file(entries: &[String]) -> Result<Vec<Cidr>, ConfigError> {
+    entries
+        .iter()
+        .map(|entry| parse_trusted_entry(entry))
+        .collect()
+}
+
+/// Parses one trusted entry: an IP address or a CIDR range, with surrounding whitespace removed.
+fn parse_trusted_entry(entry: &str) -> Result<Cidr, ConfigError> {
+    Cidr::parse(entry.trim()).ok_or(ConfigError::InvalidTrustedProxy)
+}
+
+/// The effective value of one rate-limit setting: the env value if set, else the file value,
+/// else `default`. The value must be a whole number from 1 to `MAX_RATE_LIMIT`.
+fn resolve_rate_limit(
+    name: &'static str,
+    env: &HashMap<String, String>,
+    env_key: &str,
+    file: Option<i64>,
+    default: u32,
+) -> Result<u32, ConfigError> {
+    let value = match env.get(env_key) {
+        Some(raw) => Some(
+            raw.trim()
+                .parse::<i64>()
+                .map_err(|_| ConfigError::InvalidRateLimit(name))?,
+        ),
+        None => file,
+    };
+    let Some(value) = value else {
+        return Ok(default);
+    };
+    u32::try_from(value)
+        .ok()
+        .filter(|limit| (1..=MAX_RATE_LIMIT).contains(limit))
+        .ok_or(ConfigError::InvalidRateLimit(name))
 }
 
 /// Turns a TOML parse failure into a position-only error. The document text is never kept,
@@ -514,5 +669,163 @@ mod tests {
         let file = temp_toml("data_dir = \"data\"\n");
         let err = Config::load(Some(file.path()), &HashMap::new()).unwrap_err();
         assert!(matches!(err, ConfigError::InvalidDataDir(_)), "{err:?}");
+    }
+
+    fn trusted_texts(cfg: &Config) -> Vec<String> {
+        cfg.trusted_proxies
+            .iter()
+            .map(ToString::to_string)
+            .collect()
+    }
+
+    #[test]
+    fn defaults_trust_no_proxy_and_use_documented_limits() {
+        let cfg = Config::load(None, &HashMap::new()).expect("defaults load");
+        assert_eq!(cfg.trusted_proxies.len(), 0);
+        assert_eq!(cfg.rate_limits.ip, 100);
+        assert_eq!(cfg.rate_limits.account, 20);
+        assert_eq!(cfg.rate_limits.token_ip, 300);
+        assert_eq!(cfg.rate_limits.client, 120);
+    }
+
+    #[test]
+    fn env_trusted_proxies_accept_addresses_and_ranges_with_whitespace() {
+        let cfg = Config::load(
+            None,
+            &env(&[(
+                "HATID_TRUSTED_PROXIES",
+                " 10.0.0.1 ,192.168.0.0/16 , 2001:db8::/32 ",
+            )]),
+        )
+        .expect("load");
+        assert_eq!(
+            trusted_texts(&cfg),
+            ["10.0.0.1/32", "192.168.0.0/16", "2001:db8::/32"]
+        );
+    }
+
+    #[test]
+    fn empty_env_trusted_proxies_trusts_nothing_and_overrides_the_file() {
+        let file = temp_toml("trusted_proxies = [\"10.0.0.1\"]\n");
+        let cfg = Config::load(Some(file.path()), &env(&[("HATID_TRUSTED_PROXIES", "   ")]))
+            .expect("load");
+        assert_eq!(cfg.trusted_proxies.len(), 0);
+    }
+
+    #[test]
+    fn file_trusted_proxies_apply_without_env() {
+        let file = temp_toml("trusted_proxies = [\" 10.0.0.0/8\", \"127.0.0.1\"]\n");
+        let cfg = Config::load(Some(file.path()), &HashMap::new()).expect("load");
+        assert_eq!(trusted_texts(&cfg), ["10.0.0.0/8", "127.0.0.1/32"]);
+    }
+
+    #[test]
+    fn malformed_trusted_proxies_fail_closed_without_echoing_input() {
+        let cases: [&str; 6] = [
+            "10.0.0.0/33s3cret",
+            "10.0.0.1,,192.168.0.1",
+            "10.0.0.1,s3cret",
+            "10.0.0.1,",
+            "2001:db8::/129 s3cret",
+            "not-an-ip s3cret",
+        ];
+        for raw in cases {
+            let err = Config::load(None, &env(&[("HATID_TRUSTED_PROXIES", raw)])).unwrap_err();
+            assert!(
+                matches!(err, ConfigError::InvalidTrustedProxy),
+                "{raw}: {err:?}"
+            );
+            assert_no_secret(&format!("{err:?}"), "s3cret");
+            assert_no_secret(&format!("{err}"), "s3cret");
+        }
+    }
+
+    #[test]
+    fn file_trusted_proxy_entries_are_validated_too() {
+        let file = temp_toml("trusted_proxies = [\"10.0.0.1\", \"\"]\n");
+        let err = Config::load(Some(file.path()), &HashMap::new()).unwrap_err();
+        assert!(matches!(err, ConfigError::InvalidTrustedProxy), "{err:?}");
+        let file = temp_toml("trusted_proxies = [\"10.0.0.0/40 s3cret\"]\n");
+        let err = Config::load(Some(file.path()), &HashMap::new()).unwrap_err();
+        assert!(matches!(err, ConfigError::InvalidTrustedProxy), "{err:?}");
+        assert_no_secret(&format!("{err:?}"), "s3cret");
+    }
+
+    #[test]
+    fn rate_limit_env_overrides_file_and_accepts_bounds() {
+        let file = temp_toml("rate_limit_ip = 5\n");
+        let cfg = Config::load(
+            Some(file.path()),
+            &env(&[
+                ("HATID_RATE_LIMIT_IP", " 1 "),
+                ("HATID_RATE_LIMIT_ACCOUNT", "10000"),
+                ("HATID_RATE_LIMIT_TOKEN_IP", "3"),
+                ("HATID_RATE_LIMIT_CLIENT", "10000"),
+            ]),
+        )
+        .expect("load");
+        assert_eq!(cfg.rate_limits.ip, 1);
+        assert_eq!(cfg.rate_limits.account, 10_000);
+        assert_eq!(cfg.rate_limits.token_ip, 3);
+        assert_eq!(cfg.rate_limits.client, 10_000);
+    }
+
+    #[test]
+    fn file_rate_limits_apply_without_env() {
+        let file =
+            temp_toml("rate_limit_ip = 7\nrate_limit_token_ip = 9\nrate_limit_client = 11\n");
+        let cfg = Config::load(Some(file.path()), &HashMap::new()).expect("load");
+        assert_eq!(cfg.rate_limits.ip, 7);
+        assert_eq!(cfg.rate_limits.account, 20);
+        assert_eq!(cfg.rate_limits.token_ip, 9);
+        assert_eq!(cfg.rate_limits.client, 11);
+    }
+
+    #[test]
+    fn out_of_range_rate_limits_are_refused_by_name_and_value() {
+        let bad = [
+            "0",
+            "-1",
+            "10001",
+            "4294967295",
+            "4294967296",
+            "99999999999999999999999",
+            "",
+            "abc",
+            "12s3cret",
+        ];
+        for key in [
+            "HATID_RATE_LIMIT_IP",
+            "HATID_RATE_LIMIT_ACCOUNT",
+            "HATID_RATE_LIMIT_TOKEN_IP",
+            "HATID_RATE_LIMIT_CLIENT",
+        ] {
+            for raw in bad {
+                let err = Config::load(None, &env(&[(key, raw)])).unwrap_err();
+                assert!(
+                    matches!(err, ConfigError::InvalidRateLimit(_)),
+                    "{key}={raw}: {err:?}"
+                );
+                assert_no_secret(&format!("{err:?}"), "s3cret");
+                assert_no_secret(&format!("{err}"), "s3cret");
+            }
+        }
+    }
+
+    #[test]
+    fn out_of_range_file_rate_limits_are_refused() {
+        for value in ["0", "-5", "10001", "4294967295"] {
+            let file = temp_toml(&format!("rate_limit_account = {value}\n"));
+            let err = Config::load(Some(file.path()), &HashMap::new()).unwrap_err();
+            assert!(
+                matches!(err, ConfigError::InvalidRateLimit(_)),
+                "{value}: {err:?}"
+            );
+        }
+        // A number beyond i64 never reaches the limit check: the TOML parser refuses it with a
+        // position-only error, which is still a refusal and echoes nothing.
+        let file = temp_toml("rate_limit_account = 99999999999999999999999\n");
+        let err = Config::load(Some(file.path()), &HashMap::new()).unwrap_err();
+        assert!(matches!(err, ConfigError::Parse { .. }), "{err:?}");
     }
 }

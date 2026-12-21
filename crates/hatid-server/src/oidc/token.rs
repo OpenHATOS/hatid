@@ -12,9 +12,11 @@
 
 use axum::Json;
 use axum::extract::Form;
+use axum::extract::Request;
 use axum::extract::State;
 use axum::extract::rejection::FormRejection;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
@@ -31,6 +33,11 @@ use super::{
     no_store, s256, s256_digest, user_claims,
 };
 use crate::AppState;
+use crate::client_ip::client_ip_of;
+use crate::rate_limit::{
+    Refusal, THROTTLED_MESSAGE, charge_known_client, charge_token_ip, charge_unknown_client,
+    purge_expired,
+};
 use crate::session::random_value;
 use crate::store::{
     AuditEvent, ClientCheck, ClientRow, CodeBinding, RefreshTokenRow, SecretHash, UserRow,
@@ -72,6 +79,53 @@ pub(super) struct Failure {
     status: StatusCode,
     error: OAuthError,
     basic_challenge: bool,
+    /// Whole seconds before a retry may succeed. Set only on a rate-limit refusal.
+    retry_after: Option<u64>,
+}
+
+/// The IP gate for `POST /token` and `POST /revoke`. It runs before the form is read, so a malformed
+/// request counts like any other, and a refusal is the OAuth-shaped 429.
+pub(super) async fn token_ip_gate(
+    State(state): State<AppState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    // No peer address: the OAuth-shaped server_error, no-store, nothing keyed. Browser routes keep
+    // their own generic 500.
+    let Ok(ip) = client_ip_of(request.extensions(), request.headers(), &state) else {
+        return Failure::from(Refusal::Failed).into_response();
+    };
+    purge_expired(&state).await;
+    if let Err(refusal) = charge_token_ip(&state, ip).await {
+        return Failure::from(refusal).into_response();
+    }
+    next.run(request).await
+}
+
+impl From<Refusal> for Failure {
+    fn from(refusal: Refusal) -> Self {
+        match refusal {
+            Refusal::Throttled(seconds) => Self {
+                status: StatusCode::TOO_MANY_REQUESTS,
+                error: OAuthError {
+                    error: "temporarily_unavailable".to_owned(),
+                    error_description: Some(THROTTLED_MESSAGE.to_owned()),
+                },
+                basic_challenge: false,
+                retry_after: Some(seconds),
+            },
+            // The cause was logged where the charge failed, and is not sent.
+            Refusal::Failed => Self {
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+                error: OAuthError {
+                    error: "server_error".to_owned(),
+                    error_description: None,
+                },
+                basic_challenge: false,
+                retry_after: None,
+            },
+        }
+    }
 }
 
 impl Failure {
@@ -83,6 +137,7 @@ impl Failure {
                 error_description: Some(description.to_owned()),
             },
             basic_challenge: false,
+            retry_after: None,
         }
     }
 
@@ -99,6 +154,7 @@ impl Failure {
                 error_description: Some("the body is larger than this endpoint reads".to_owned()),
             },
             basic_challenge: false,
+            retry_after: None,
         }
     }
 
@@ -111,6 +167,7 @@ impl Failure {
                 error_description: Some("this endpoint accepts POST only".to_owned()),
             },
             basic_challenge: false,
+            retry_after: None,
         }
     }
 
@@ -133,6 +190,7 @@ impl Failure {
                 error_description: Some("client authentication failed".to_owned()),
             },
             basic_challenge: basic,
+            retry_after: None,
         }
     }
 
@@ -146,17 +204,24 @@ impl Failure {
                 error_description: None,
             },
             basic_challenge: false,
+            retry_after: None,
         }
     }
 }
 
 impl IntoResponse for Failure {
     fn into_response(self) -> Response {
+        let retry_after = self.retry_after;
         let mut response = (self.status, Json(self.error)).into_response();
         if self.basic_challenge {
             response
                 .headers_mut()
                 .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Basic"));
+        }
+        if let Some(seconds) = retry_after {
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from(seconds));
         }
         no_store(response)
     }
@@ -212,29 +277,29 @@ pub(super) async fn authenticate_client(
     form_client_id: Option<&str>,
     form_secret: Option<&str>,
 ) -> Result<ClientRow, Failure> {
-    let (client_id, secret, via_basic) = if let Some((id, secret)) = basic_credentials(headers)? {
-        if form_secret.is_some() {
-            return Err(Failure::invalid_request(
-                "use one client authentication method",
-            ));
+    let (client_id, secret, via_basic) = match claimed_client(headers, form_client_id, form_secret)
+    {
+        Ok(claimed) => claimed,
+        Err(failure) => {
+            // No usable client is named, so the attempt is charged to the unknown shard with no
+            // presented text, and then refused exactly as it was before.
+            charge_unknown_client(state, "").await?;
+            return Err(failure);
         }
-        if form_client_id.is_some_and(|other| other != id) {
-            return Err(Failure::invalid_client(true));
-        }
-        (id, Some(secret), true)
-    } else {
-        let id = form_client_id
-            .map(str::to_owned)
-            .ok_or_else(|| Failure::invalid_client(false))?;
-        (id, form_secret.map(str::to_owned), false)
     };
 
-    let client = state
+    let Some(client) = state
         .store
         .get_client(&state.tenant.id, &client_id)
         .await
         .map_err(Failure::server)?
-        .ok_or_else(|| Failure::invalid_client(via_basic))?;
+    else {
+        // An unregistered ID is charged to its bounded shard, at the same threshold as a known one.
+        charge_unknown_client(state, &client_id).await?;
+        return Err(Failure::invalid_client(via_basic));
+    };
+    // The charge is made before the secret is compared, so a guess spends the client's budget.
+    charge_known_client(state, &client.id).await?;
     // An empty secret is no secret, so a public client that sends `client_id:` is accepted.
     let presented = secret.filter(|value| !value.is_empty());
     match client.client_type.as_str() {
@@ -263,6 +328,31 @@ pub(super) async fn authenticate_client(
         }
         _ => Err(Failure::server("the client has an unknown type")),
     }
+}
+
+/// The client ID and secret a request claims, with the same precedence and errors as before: Basic
+/// and form credentials are not mixed, and a Basic ID must match a form ID. The flag records whether
+/// Basic was used, for the challenge. Nothing here reads the store.
+fn claimed_client(
+    headers: &HeaderMap,
+    form_client_id: Option<&str>,
+    form_secret: Option<&str>,
+) -> Result<(String, Option<String>, bool), Failure> {
+    if let Some((id, secret)) = basic_credentials(headers)? {
+        if form_secret.is_some() {
+            return Err(Failure::invalid_request(
+                "use one client authentication method",
+            ));
+        }
+        if form_client_id.is_some_and(|other| other != id) {
+            return Err(Failure::invalid_client(true));
+        }
+        return Ok((id, Some(secret), true));
+    }
+    let id = form_client_id
+        .map(str::to_owned)
+        .ok_or_else(|| Failure::invalid_client(false))?;
+    Ok((id, form_secret.map(str::to_owned), false))
 }
 
 /// The client ID and secret from an `Authorization: Basic` header, or `None` when there is no Basic

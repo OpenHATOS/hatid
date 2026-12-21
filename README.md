@@ -366,6 +366,90 @@ The `hatid` command keeps its state in one directory: `hatid/` under the platfor
   `hatid --json logout` prints `profile`, `signed_out` and `remote_revocation`, whose value is `confirmed`, `unconfirmed` or `not_applicable`. The exit code is 0 when the local sign-in is removed, whatever the remote status. A local failure is reported as before. A command that runs at the same moment as a logout can fail with `admin API error 401`, because the server has ended the access tokens of that refresh token's family.
 - **Recovery and safety.** A sign-in change writes the new sign-in first, then names it in `config.toml` (the commit point), then removes the old one. If the process stops in between, the next `hatid` command finishes the cleanup. `switch.journal` holds profile names, store names and slot keys, never tokens. On Unix, `hatid` uses a configuration directory only when you own it and no other user can write to it (`chmod go-w` fixes the mode), and it refuses a journal that is a link or is readable by others. On Windows these owner checks are not made. Each command syncs the configuration directory and its parents to disk before it changes a sign-in, so a power loss does not lose the directory that holds it. A configuration directory that does not exist yet is made only inside a parent you can read; otherwise the command stops before it makes anything. A parent you can search but not read is skipped by that sync, because `hatid` never makes anything in it, and it is never changed. Your configuration directory itself must always sync. Windows has no directory sync, so that guarantee does not hold there.
 
+## Rate limits
+
+hatid limits the browser passkey routes and the token endpoints so that repeated guesses are refused. The counters live in the database, so every replica of the same database shares them.
+
+### Configuration
+
+Set the limits in the optional TOML file, passed as `hatid-server --config <path>`, or with an environment variable. An environment variable overrides the file. Each limit is a whole number from 1 to 10000. A value that is zero, negative, too large or not a number stops the server at start with a fixed message that names the setting.
+
+| TOML key | Environment variable | Default | Charged by |
+| --- | --- | --- | --- |
+| `rate_limit_ip` | `HATID_RATE_LIMIT_IP` | 100 | Each browser passkey POST, per client address |
+| `rate_limit_account` | `HATID_RATE_LIMIT_ACCOUNT` | 20 | Each browser passkey POST that names an account, per account |
+| `rate_limit_token_ip` | `HATID_RATE_LIMIT_TOKEN_IP` | 300 | Each `POST /token` and `POST /revoke`, per client address |
+| `rate_limit_client` | `HATID_RATE_LIMIT_CLIENT` | 120 | Each `POST /token` and `POST /revoke`, per OAuth client ID |
+
+The TOML file can also set `trusted_proxies`, a list of IP addresses or CIDR ranges. The environment variable `HATID_TRUSTED_PROXIES` takes the same entries as a comma-separated list. Whitespace around an entry is ignored. A blank value trusts nothing and replaces the file list. An empty entry, or an entry that is not an address or range, stops the server at start with a fixed message that does not repeat the entry. The default is no trusted proxy.
+
+```toml
+rate_limit_ip = 100
+rate_limit_account = 20
+rate_limit_token_ip = 300
+rate_limit_client = 120
+trusted_proxies = ["10.0.0.1"]
+```
+
+### How windows count
+
+- Each limit uses a fixed window of 15 minutes. The first charge in a window starts it, and the window ends 15 minutes later. A charge at or after the window end starts a new window, and its count begins again at 1.
+- The client address is charged for every browser passkey POST and every token-endpoint request, including malformed and refused ones. The account and client charges apply only after the presented identity is parsed: the account once the credential, link or session user is known, the OAuth client once its ID is read. A request that fails before that point counts only against the address limit. A success does not reset a count.
+- With matching limits, each count stops at one more than its limit, so a refused attempt does not raise it further. Replicas with different configurations, for example during a staggered configuration change, can charge a bucket under different caps. A live count is never lowered by a charge: a charge under a lower cap keeps a count that is already above it, and only raises a count that is below its cap. Counts therefore only rise within a window.
+- Requests that run at the same moment are counted one at a time, so exactly the limit's worth is admitted in a window.
+- Replicas that share a database need synchronized clocks, because the window end is set from each replica's clock.
+- Charges contend for the database writer lock on SQLite and the bucket row lock on PostgreSQL. Contention can delay requests, and a database timeout fails closed. The rate-limit store shares the available database capacity with other operations.
+- The `rate_limits` table comes from migration 0011. It has no downgrade, and an older binary is not supported against the upgraded schema. Upgrade every replica before any replica restarts, using the existing migration framework.
+
+### Which attempts are charged
+
+- **Browser passkey routes.** The ceremony `start` and `finish` POST requests for sign-in, setup, enrollment, reset and passkey registration from the account page are charged to the client address before their bodies are read, so a malformed request counts too. Setup is charged to the address only, because no account exists yet.
+- **Account charge.** Sign-in finish is charged to the account that owns the presented credential, not to the user handle the client claims. Enrollment and reset, start and finish, are charged to the owner of the presented link. Account passkey registration, start and finish, is charged to the signed-in account. An unknown credential or link is charged to one of 256 shards, `unknown.000` to `unknown.255`, under the same threshold as a known account. A shard is chosen from the first two bytes of a SHA-256 over a fixed domain label, the flow name, a zero byte and the presented value, taken modulo 256. One value always lands in the same shard. Different values can share a shard, and each shard has its own count.
+- **Token endpoints.** `POST /token` and `POST /revoke` are charged to the client address first, on every request, successful or not. The OAuth client is charged next, after its ID is read from the request and before its secret is compared or any grant, refresh token or family is changed. A missing or unregistered client is charged to one of the same 256 shards. A registered and an unregistered client therefore face the same threshold.
+- **Not charged.** Page renders, including GET reads and setup, enrollment and reset form-fallback requests. Passkey removal, the admin API, health checks, discovery, sign-out and session revocation are also uncharged.
+
+### What a refusal does
+
+A refused request gets status 429, a `Retry-After` header with the seconds to the window end, rounded up to a whole second and never below 1, and `Cache-Control: no-store`. The browser routes return `{"error":"Too many attempts. Wait before trying again."}`. The token endpoints return `{"error":"temporarily_unavailable","error_description":"Too many attempts. Wait before trying again."}`. The body never names the account, the client, the limit or the scope. A refusal sets no cookie.
+
+A refusal spends nothing. A sign-in ceremony, enrollment or reset link, setup token, authorization code or refresh token is left unspent. If it is still valid when the window ends, it works then. If it has expired in the meantime, request a new one. A refusal does not extend or renew any of them. A valid session cookie is not changed. A refused revoke leaves the token family usable on the server. `hatid logout` still removes the local sign-in when the server refuses or cannot be reached, so the remote token stays valid until it expires. If remote confirmation is needed, an administrator revokes the session.
+
+If a charge cannot be written, the request fails closed, and nothing is spent or changed. A browser route returns status 500 with `{"error":"The server could not finish this request. Try again."}`. A token endpoint returns status 500 with `{"error":"server_error"}`. Both carry `Cache-Control: no-store`. A protected route that gets no peer address, which a correctly started server never does, fails before any key is made. Browser routes return plain text (`The request could not be processed.`) with status 500, and token endpoints return the `server_error` JSON response. Both carry `Cache-Control: no-store`.
+
+### Client address and trusted proxies
+
+The client address is the TCP peer, unless the peer is a trusted proxy. By default no proxy is trusted, so `X-Forwarded-For` is ignored and a client cannot change its budget by sending that header.
+
+- Only when the peer is trusted is `X-Forwarded-For` read. Its entries are read from right to left. Trusted entries are skipped, and the first entry that is not trusted is the client.
+- An entry on the left of that point is never parsed, so a value a client adds to the front of the header has no effect.
+- If every entry is trusted, the leftmost entry is the client. If an entry the walk reaches is malformed, the peer is the client.
+- A request with more than one `X-Forwarded-For` line has the header ignored, and the peer is the client. Other forwarding headers are ignored.
+- IPv6 is keyed by its /64 network. An IPv4-mapped IPv6 address is keyed as its IPv4 address.
+- Trust only the address of the proxy you run. Private address ranges are not trusted automatically. The proxy must set `X-Forwarded-For` itself and must not pass on a value from the client.
+
+### What is stored
+
+The table `rate_limits` holds one row for each scope and key, with the window end and the count. The keys are:
+
+- `ip` and `token-ip`: a canonical client address, or the /64 of an IPv6 address.
+- `account`: a canonical user ID, or `unknown.NNN`.
+- `client`: `id.` followed by a 40-character hex digest of the client ID, or `unknown.NNN`.
+
+No raw username, token, code, credential ID, client secret or token hash is stored, or appears in a log line or a response. Unknown shards store only the index.
+
+The key count is bounded in part only:
+- Unknown shards are bounded: at most 256 for `account` and at most 256 for `client`.
+- Known account and client keys take one row per identity.
+- `ip` and `token-ip` keys take one row per observed address, or per IPv6 /64. Their number grows with the distinct sources seen in a window. A row is eligible for cleanup only after its window has ended, and it stays until a successful cleanup deletes it, so an address seen once can keep a row for longer than 15 minutes while cleanup is behind.
+
+### Cleanup and residual risks
+
+- Each protected request first deletes at most 100 expired rate-limit windows. It never deletes a live window. Retention is not a strict TTL: a window becomes eligible for deletion when its window end has passed, and it stays until a later successful cleanup deletes it. If the delete fails, a fixed message is logged, and the request is still checked and counted as normal. Enforcement does not depend on cleanup, so a stale row uses space but never changes a decision.
+- Revocation tombstones are a separate table with their own bounded purge, which runs after each successful revocation. The 100-window bound above does not apply to them, and this release does not change their cleanup.
+- Each account has one budget. An attacker who presents credentials for a known account can use up its budget for the window and block that account's passkey attempts for up to 15 minutes. The address limit slows one source but does not stop a distributed attack.
+- Shards are shared across the flows that use them, and different values can share one. A refusal from a shard can therefore refuse an unrelated unknown request for the same window.
+- Refusals write no audit event in this release.
+
 ## Crates
 
 - `hatid` (MIT OR Apache-2.0): shared types and an optional client library behind the `client` feature.

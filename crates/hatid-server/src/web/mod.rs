@@ -30,7 +30,7 @@ use webauthn_rs::prelude::{CreationChallengeResponse, RegisterPublicKeyCredentia
 use webauthn_rs_proto::extensions::RequestRegistrationExtensions;
 use webauthn_rs_proto::options::{AuthenticatorSelectionCriteria, ResidentKeyRequirement};
 
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, HeaderValue, header};
 
 use crate::AppState;
 use crate::session::SessionUser;
@@ -85,24 +85,56 @@ const INTERNAL_MESSAGE: &str = "The server could not finish this request. Try ag
 
 /// The complete router for the browser surface, with the CSP and header layer on every response.
 pub fn router(state: AppState) -> Router {
+    // The browser IP gate. It runs before any extractor, so a malformed attempt is counted too.
+    let gate = || middleware::from_fn_with_state(state.clone(), crate::rate_limit::ip_gate);
     Router::new()
         .route("/", get(home))
         .route("/healthz", get(healthz))
         .route("/setup", get(setup::page).post(setup::form_fallback))
-        .route("/setup/passkey/start", post(setup::start))
-        .route("/setup/passkey/finish", post(setup::finish))
+        .route(
+            "/setup/passkey/start",
+            post(setup::start).route_layer(gate()),
+        )
+        .route(
+            "/setup/passkey/finish",
+            post(setup::finish).route_layer(gate()),
+        )
         .route("/enroll", get(enroll::page).post(enroll::form_fallback))
-        .route("/enroll/passkey/start", post(enroll::start))
-        .route("/enroll/passkey/finish", post(enroll::finish))
+        .route(
+            "/enroll/passkey/start",
+            post(enroll::start).route_layer(gate()),
+        )
+        .route(
+            "/enroll/passkey/finish",
+            post(enroll::finish).route_layer(gate()),
+        )
         .route("/signin", get(signin::page))
-        .route("/signin/passkey/start", post(signin::start))
-        .route("/signin/passkey/finish", post(signin::finish))
+        .route(
+            "/signin/passkey/start",
+            post(signin::start).route_layer(gate()),
+        )
+        .route(
+            "/signin/passkey/finish",
+            post(signin::finish).route_layer(gate()),
+        )
         .route("/reset", get(reset::page).post(reset::form_fallback))
-        .route("/reset/passkey/start", post(reset::start))
-        .route("/reset/passkey/finish", post(reset::finish))
+        .route(
+            "/reset/passkey/start",
+            post(reset::start).route_layer(gate()),
+        )
+        .route(
+            "/reset/passkey/finish",
+            post(reset::finish).route_layer(gate()),
+        )
         .route("/account", get(account::page))
-        .route("/account/passkeys/start", post(account::add_start))
-        .route("/account/passkeys/finish", post(account::add_finish))
+        .route(
+            "/account/passkeys/start",
+            post(account::add_start).route_layer(gate()),
+        )
+        .route(
+            "/account/passkeys/finish",
+            post(account::add_finish).route_layer(gate()),
+        )
         .route("/account/passkeys/remove", post(account::remove))
         .route(
             "/account/sessions/revoke-all",
@@ -117,7 +149,7 @@ pub fn router(state: AppState) -> Router {
             get(account::sign_out_page).post(account::sign_out),
         )
         .route("/assets/{name}", get(assets::serve))
-        .merge(crate::oidc::router())
+        .merge(crate::oidc::router(&state))
         .merge(crate::admin_api::router())
         .fallback(not_found)
         .layer(middleware::from_fn(csp::apply))
@@ -213,6 +245,8 @@ async fn not_found() -> Response {
 pub struct ApiError {
     status: StatusCode,
     message: String,
+    /// Whole seconds before a retry may succeed. Set only on a rate-limit refusal.
+    retry_after: Option<u64>,
 }
 
 impl ApiError {
@@ -221,6 +255,17 @@ impl ApiError {
         Self {
             status,
             message: message.to_owned(),
+            retry_after: None,
+        }
+    }
+
+    /// A rate-limit refusal: 429, the fixed message, and a `Retry-After` of `seconds`.
+    #[must_use]
+    pub fn throttled(seconds: u64) -> Self {
+        Self {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            message: crate::rate_limit::THROTTLED_MESSAGE.to_owned(),
+            retry_after: Some(seconds),
         }
     }
 
@@ -239,7 +284,14 @@ impl From<crate::store::StoreError> for ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (self.status, Json(json!({ "error": self.message }))).into_response()
+        let mut response = (self.status, Json(json!({ "error": self.message }))).into_response();
+        let headers = response.headers_mut();
+        // Every error is for this request only, so no cache may keep it.
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        if let Some(seconds) = self.retry_after {
+            headers.insert(header::RETRY_AFTER, HeaderValue::from(seconds));
+        }
+        response
     }
 }
 

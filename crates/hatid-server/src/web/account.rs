@@ -194,6 +194,7 @@ pub async fn add_start(
 ) -> Result<Json<Started<CreationChallengeResponse>>, ApiError> {
     check_origin(&state, &headers)?;
     let user = recent_user(user)?;
+    crate::rate_limit::charge_account(&state, &user.user_id).await?;
 
     let existing = state
         .store
@@ -245,6 +246,7 @@ pub async fn add_finish(
 ) -> Result<Response, ApiError> {
     check_origin(&state, &headers)?;
     let user = recent_user(user)?;
+    crate::rate_limit::charge_account(&state, &user.user_id).await?;
     let pending: AddState = take_ceremony(&state, "account-add", request.ceremony_id).await?;
     if pending.user_id != user.user_id.0 || pending.session_hash != user.session_hash.as_str() {
         return Err(ApiError::new(StatusCode::GONE, CEREMONY_EXPIRED));

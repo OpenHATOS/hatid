@@ -529,6 +529,83 @@ pub struct PasskeyRow {
     pub last_used_at: Option<OffsetDateTime>,
 }
 
+/// Longest key a rate-limit bucket may carry, in bytes. Keys are public identifiers, so a bounded
+/// length keeps index entries bounded.
+pub const RATE_BUCKET_KEY_MAX: usize = 64;
+
+/// The time a rate-limit charge is judged against. The store calls it after the bucket is locked, so
+/// a charge that waited for a lock uses the time it runs at, not the time it was requested.
+pub type RateClock = Arc<dyn Fn() -> OffsetDateTime + Send + Sync>;
+
+/// One rate-limit bucket: a fixed scope label and a public key within it. A key is an IP address, a
+/// user ID or a similar stable identifier, never a raw username, token, code, secret or credential.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RateBucket {
+    scope: &'static str,
+    key: String,
+}
+
+impl RateBucket {
+    /// Builds a bucket. The scope must be a short lowercase label, and the key 1 to
+    /// [`RATE_BUCKET_KEY_MAX`] bytes of ASCII letters, digits, `:`, `.`, `-` or `_`. Returns `None`
+    /// for anything else. The check bounds length and alphabet only: it cannot tell a public ID from a
+    /// secret that happens to fit. Callers must build keys only from public identifiers, through the
+    /// one central request policy, and never from raw tokens, codes, secrets or credential IDs.
+    #[must_use]
+    pub fn new(scope: &'static str, key: &str) -> Option<Self> {
+        let scope_ok = !scope.is_empty()
+            && scope.len() <= 16
+            && scope.bytes().all(|b| b.is_ascii_lowercase() || b == b'-');
+        let key_ok = !key.is_empty()
+            && key.len() <= RATE_BUCKET_KEY_MAX
+            && key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'.' | b'-' | b'_'));
+        (scope_ok && key_ok).then(|| Self {
+            scope,
+            key: key.to_owned(),
+        })
+    }
+
+    /// The scope label, such as `ip` or `account`.
+    #[must_use]
+    pub fn scope(&self) -> &str {
+        self.scope
+    }
+
+    /// The key within the scope. Only for storage; diagnostics use the redacted `Debug` form.
+    #[must_use]
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+}
+
+// The key is public, but it is still kept out of logs and panic messages by default.
+impl fmt::Debug for RateBucket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RateBucket")
+            .field("scope", &self.scope)
+            .field("key", &"[redacted]")
+            .finish()
+    }
+}
+
+/// A bucket after one charge: how many attempts its current window has counted, and when that
+/// window ends. `count` includes this charge. A charge raises a live count by one only while it is
+/// below the caller's cap, so the cap bounds the increments a caller adds. A count that is already at
+/// or above the cap is preserved and never lowered, so `count` can exceed a lower cap passed by a later
+/// caller. Callers compare `count` with their own limit, not only with their cap. Callers pass
+/// `cap = limit.saturating_add(1)`, so a caller over its limit sees `count > limit`. A limit of
+/// `u32::MAX` would saturate the cap and make over-limit unreachable, so the policy rejects it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RateCharge {
+    /// Attempts charged in the current window, including this one. Raised by one only below the caller's
+    /// cap, and otherwise preserved, so it may exceed a lower cap passed by this caller.
+    pub count: u32,
+    /// When the current window ends. A charge at or after this instant starts a new window.
+    pub window_end: OffsetDateTime,
+}
+
 /// An in-flight WebAuthn ceremony, taken exactly once.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CeremonyRow {
@@ -947,6 +1024,20 @@ pub trait Store: Send + Sync {
     ) -> Result<Vec<PasskeyRow>, StoreError>;
     /// Lists every passkey in the tenant, ordered by registration time.
     async fn all_passkeys(&self, tenant: &TenantId) -> Result<Vec<PasskeyRow>, StoreError>;
+    /// The owner of the passkey with this credential ID in the tenant, or `None`. Reads only the owner
+    /// column, so a sign-in can charge the owner before the ceremony without loading passkey state.
+    async fn passkey_owner(
+        &self,
+        tenant: &TenantId,
+        credential_id: &str,
+    ) -> Result<Option<UserId>, StoreError>;
+    /// The passkey with this credential ID in the tenant, or `None`. A targeted lookup by the unique
+    /// credential ID, so no other credential is read.
+    async fn passkey_for_credential(
+        &self,
+        tenant: &TenantId,
+        credential_id: &str,
+    ) -> Result<Option<PasskeyRow>, StoreError>;
     /// Replaces the serialized state of the passkey with this credential ID and records
     /// `used_at` as its last use. Returns `NotFound` if no passkey in the tenant matches.
     async fn update_passkey(
@@ -976,6 +1067,27 @@ pub trait Store: Send + Sync {
         id: Uuid,
     ) -> Result<Option<CeremonyRow>, StoreError>;
 
+    /// Charges one attempt to a bucket. Under the bucket's lock the store reads `clock`, and then either
+    /// advances the live window or starts a new one of length `window` when the old one has ended. A live
+    /// count below `cap` rises by one, and a live count at or above `cap` is kept as it is, never lowered. A charge never refuses: the caller compares the count with its limit.
+    /// Simultaneous first charges and charges that waited for a lock are each judged once, against the
+    /// time they run at.
+    async fn charge_rate_limit(
+        &self,
+        tenant: &TenantId,
+        bucket: &RateBucket,
+        window: time::Duration,
+        cap: u32,
+        clock: &RateClock,
+    ) -> Result<RateCharge, StoreError>;
+    /// Deletes at most `limit` of the tenant's rate-limit windows that ended at or before `clock()`, and
+    /// returns how many it deleted. A live window is never touched, and a limit of 0 deletes nothing.
+    async fn delete_expired_rate_limits(
+        &self,
+        tenant: &TenantId,
+        clock: &RateClock,
+        limit: u32,
+    ) -> Result<u64, StoreError>;
     /// Stores a new session. A disabled user gets no session: the write fails with
     /// [`StoreError::Conflict`] carrying [`USER_DISABLED`], and a missing user fails with
     /// [`StoreError::NotFound`]. Nothing is stored in either case. Both stores enforce this under the user's lock.

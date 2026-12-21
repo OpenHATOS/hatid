@@ -11,9 +11,9 @@ use super::postgres_tls;
 use super::{
     AuditEvent, AuditRow, AuthCodeRow, BootstrapCompletion, CREDENTIAL_REGISTERED, CeremonyRow,
     ClientCheck, ClientCredentialCheck, ClientPatch, ClientRow, CodeBinding, NewUser, PasskeyRow,
-    RefreshTokenRow, Revocation, SecretHash, SessionRow, SigningKeyRow, Store, StoreError,
-    TenantRow, USERNAME_TAKEN, UserRow, VerifiedPasskey, continues, continues_code, new_user_row,
-    now, unique_violation,
+    RateBucket, RateCharge, RateClock, RefreshTokenRow, Revocation, SecretHash, SessionRow,
+    SigningKeyRow, Store, StoreError, TenantRow, USERNAME_TAKEN, UserRow, VerifiedPasskey,
+    continues, continues_code, new_user_row, now, unique_violation,
 };
 use super::{
     CLIENT_CHANGED, CLIENT_TAKEN, PUBLIC_CLIENT_HAS_NO_SECRET, USER_DISABLED, admits_client,
@@ -433,6 +433,17 @@ fn client_from_row(row: &PgRow) -> Result<ClientRow, sqlx::Error> {
         skip_consent: row.try_get("skip_consent")?,
         post_logout_redirect_uris_json: row.try_get("post_logout_redirect_uris_json")?,
     })
+}
+
+/// The live count after one more charge: grows by one below the caller's cap, and is kept as it is at
+/// or above it, so a lower-cap caller never lowers a count another caller built up. See the SQLite store.
+fn next_live_count(stored: i64, cap: u32) -> u32 {
+    let stored = u32::try_from(stored).unwrap_or(u32::MAX);
+    if stored >= cap.max(1) {
+        stored
+    } else {
+        stored + 1
+    }
 }
 
 fn passkey_from_row(row: &PgRow) -> Result<PasskeyRow, sqlx::Error> {
@@ -2904,6 +2915,39 @@ impl Store for PgStore {
             .collect::<Result<_, _>>()?)
     }
 
+    async fn passkey_owner(
+        &self,
+        tenant: &TenantId,
+        credential_id: &str,
+    ) -> Result<Option<UserId>, StoreError> {
+        let row =
+            sqlx::query("SELECT user_id FROM passkeys WHERE tenant_id = $1 AND credential_id = $2")
+                .bind(tenant.0)
+                .bind(credential_id)
+                .fetch_optional(&self.pool)
+                .await?;
+        row.as_ref()
+            .map(|row| row.try_get("user_id").map(UserId))
+            .transpose()
+            .map_err(StoreError::from)
+    }
+
+    async fn passkey_for_credential(
+        &self,
+        tenant: &TenantId,
+        credential_id: &str,
+    ) -> Result<Option<PasskeyRow>, StoreError> {
+        let row = sqlx::query(
+            "SELECT id, user_id, credential_id, passkey_json, name, created_at, last_used_at \
+             FROM passkeys WHERE tenant_id = $1 AND credential_id = $2",
+        )
+        .bind(tenant.0)
+        .bind(credential_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.as_ref().map(passkey_from_row).transpose()?)
+    }
+
     async fn all_passkeys(&self, tenant: &TenantId) -> Result<Vec<PasskeyRow>, StoreError> {
         let rows = sqlx::query(
             "SELECT id, user_id, credential_id, passkey_json, name, created_at, last_used_at \
@@ -2981,6 +3025,82 @@ impl Store for PgStore {
         .bind(i64::from(limit))
         .execute(&self.pool)
         .await?;
+        Ok(result.rows_affected())
+    }
+
+    async fn charge_rate_limit(
+        &self,
+        tenant: &TenantId,
+        bucket: &RateBucket,
+        window: time::Duration,
+        cap: u32,
+        clock: &RateClock,
+    ) -> Result<RateCharge, StoreError> {
+        // READ COMMITTED is pinned. The upsert locks the bucket's row in one statement, creating it as an
+        // expired placeholder if absent, so no purge can remove it between the insert and the lock. The
+        // clock is read only after that lock is held.
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .execute(&mut *tx)
+            .await?;
+        let row = sqlx::query(
+            "INSERT INTO rate_limits (tenant_id, scope, bucket, window_end, count) \
+             VALUES ($1, $2, $3, 'epoch', 0) \
+             ON CONFLICT (tenant_id, scope, bucket) DO UPDATE SET count = rate_limits.count \
+             RETURNING window_end, count",
+        )
+        .bind(tenant.0)
+        .bind(bucket.scope())
+        .bind(bucket.key())
+        .fetch_one(&mut *tx)
+        .await?;
+        let now = clock();
+        let stored_end: OffsetDateTime = row.try_get("window_end")?;
+        let stored: i64 = row.try_get("count")?;
+        let (window_end, count) = if stored_end <= now {
+            (now + window, 1)
+        } else {
+            (stored_end, next_live_count(stored, cap))
+        };
+        sqlx::query(
+            "UPDATE rate_limits SET window_end = $4, count = $5 \
+             WHERE tenant_id = $1 AND scope = $2 AND bucket = $3",
+        )
+        .bind(tenant.0)
+        .bind(bucket.scope())
+        .bind(bucket.key())
+        .bind(window_end)
+        .bind(i64::from(count))
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(RateCharge { count, window_end })
+    }
+
+    async fn delete_expired_rate_limits(
+        &self,
+        tenant: &TenantId,
+        clock: &RateClock,
+        limit: u32,
+    ) -> Result<u64, StoreError> {
+        // READ COMMITTED is pinned, as for charges, so cleanup never runs under a stricter default that could
+        // abort it. The time is read once, before the delete: an earlier instant only keeps more rows.
+        let now = clock();
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .execute(&mut *tx)
+            .await?;
+        let result = sqlx::query(
+            "DELETE FROM rate_limits WHERE (tenant_id, scope, bucket) IN (\
+             SELECT tenant_id, scope, bucket FROM rate_limits \
+             WHERE tenant_id = $1 AND window_end <= $2 LIMIT $3 FOR UPDATE SKIP LOCKED)",
+        )
+        .bind(tenant.0)
+        .bind(now)
+        .bind(i64::from(limit))
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
         Ok(result.rows_affected())
     }
 

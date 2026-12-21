@@ -98,9 +98,13 @@ async fn serve(
 
     let listener = TcpListener::bind(listen).await?;
     tracing::info!(address = %listen, "serving HTTP");
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    // The TCP peer is recorded for every request, so rate limits can key by the real address.
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await?;
     tracing::info!("HTTP server stopped");
     Ok(())
 }
