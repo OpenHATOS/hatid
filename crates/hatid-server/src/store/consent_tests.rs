@@ -5,11 +5,16 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use serde_json::json;
-use sqlx::postgres::PgConnectOptions;
+use sqlx::Connection;
+use sqlx::postgres::{PgConnectOptions, PgConnection};
 use time::Duration;
 use uuid::Uuid;
 
-use super::contract_tests::{create_postgres_schema, new_tenant, new_user_in};
+use super::contract_tests::{
+    create_postgres_schema, first_poll_is_pending, future, new_tenant, new_user_in,
+    pg_lock_fixture_with, reset_completion, reset_issue_audit, reset_link, rival_locks_client,
+    rival_locks_user, wait_for_lock_waiters,
+};
 use super::{
     AdminAuthority, AuditEvent, AuthCodeRow, CLIENT_CHANGED, CONSENT_CHANGED, CONSENT_KIND,
     ClientRow, CodeBinding, ConsentDecision, ConsentOutcome, ConsentRedirect, DynStore,
@@ -1653,4 +1658,366 @@ backend_cases!(
     positive_max_age_expiry_at_decision_refuses_approval_and_denial_answers,
     two_concurrent_approvals_issue_exactly_one_code,
     redeem_binds_the_code_and_links_one_successor,
+    reset_success_refuses_the_pending_request_and_ends_the_session,
 );
+
+/// The number of connections of `app` queued on a lock now. A held-lock case checks this before it releases the rival,
+/// so the racers are verified queued rather than assumed to be.
+async fn lock_waiters(observer: &mut PgConnection, app: &str) -> i64 {
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pg_stat_activity WHERE application_name = $1 AND wait_event_type = 'Lock'",
+    )
+    .bind(app)
+    .fetch_one(&mut *observer)
+    .await
+    .expect("count the queued connections")
+}
+
+/// Starts one approval of `pending` in its own task, so that it can queue behind a rival's lock.
+fn spawn_approval(
+    store: &DynStore,
+    tenant: &TenantId,
+    pending: Uuid,
+    code: &'static str,
+) -> tokio::task::JoinHandle<Result<ConsentOutcome, StoreError>> {
+    let store = store.clone();
+    let tenant = tenant.clone();
+    tokio::spawn(async move { decide_approve(&store, &tenant, pending, "cookie-a", code).await })
+}
+
+/// The stricter session default the held-lock cases pin. The decision sets its own READ COMMITTED level, so it must
+/// still read what a rival committed while it waited, rather than its snapshot from before the wait.
+const REPEATABLE: [(&str, &str); 1] = [("default_transaction_isolation", "repeatable read")];
+
+/// A registration change committed while an approval waits for the client's shared lock. The approval sees the
+/// committed change and refuses it as a consent change, with no code. The request was valid before the change and is
+/// kept: once the registration is valid again, the same request approves.
+#[tokio::test]
+async fn postgres_approval_queued_behind_a_client_change_refuses_and_keeps_the_request() {
+    let lock_app = format!("hatid-consent-client-{}", Uuid::new_v4().simple());
+    let Some((store, options)) = pg_lock_fixture_with(&lock_app, &REPEATABLE).await else {
+        return;
+    };
+    let (tenant, user) = fixture(&store, false).await;
+    let request_id = pending(&store, &tenant, &user, false).await;
+    let mut rival = PgConnection::connect_with(&options)
+        .await
+        .expect("rival connection");
+    let mut observer = PgConnection::connect_with(&options)
+        .await
+        .expect("observer connection");
+
+    let mut rival_tx = rival.begin().await.expect("begin the rival transaction");
+    rival_locks_client(&mut rival_tx, &tenant, APP, true).await;
+    let approval = spawn_approval(&store, &tenant, request_id, "code-moved");
+    wait_for_lock_waiters(&mut observer, &lock_app, 1).await;
+    sqlx::query("UPDATE clients SET redirect_uris_json = $1 WHERE tenant_id = $2 AND id = $3")
+        .bind(json!(["https://app.example/moved"]).to_string())
+        .bind(tenant.0)
+        .bind(APP)
+        .execute(&mut *rival_tx)
+        .await
+        .expect("the rival moves the registered redirect");
+    rival_tx.commit().await.expect("release the client");
+
+    let outcome = approval.await.expect("join the approval");
+    assert!(
+        matches!(&outcome, Err(StoreError::Conflict(reason)) if reason.as_str() == CONSENT_CHANGED),
+        "an approval that waited behind the registration change is refused as a consent change"
+    );
+    assert!(
+        !code_stored(&store, &tenant, "code-moved").await,
+        "the refused approval issues no code"
+    );
+
+    store
+        .upsert_client(&tenant, app(false))
+        .await
+        .expect("restore the registration");
+    let restored = decide_approve(&store, &tenant, request_id, "cookie-a", "code-restored").await;
+    assert!(
+        matches!(restored, Ok(ConsentOutcome::Approved(_))),
+        "the pending request was kept and approves once the registration is valid again"
+    );
+}
+
+/// Two approvals of one request, both queued behind a held user lock. Both are verified queued before the lock is
+/// released. Exactly one issues a code; the other finds the request spent.
+#[tokio::test]
+async fn postgres_two_approvals_queued_behind_the_user_lock_issue_one_code() {
+    let lock_app = format!("hatid-consent-user-{}", Uuid::new_v4().simple());
+    let Some((store, options)) = pg_lock_fixture_with(&lock_app, &REPEATABLE).await else {
+        return;
+    };
+    let (tenant, user) = fixture(&store, false).await;
+    let request_id = pending(&store, &tenant, &user, false).await;
+    let mut rival = PgConnection::connect_with(&options)
+        .await
+        .expect("rival connection");
+    let mut observer = PgConnection::connect_with(&options)
+        .await
+        .expect("observer connection");
+
+    let mut rival_tx = rival.begin().await.expect("begin the rival transaction");
+    rival_locks_user(&mut rival_tx, &tenant, &user).await;
+    let first = spawn_approval(&store, &tenant, request_id, "code-one");
+    let second = spawn_approval(&store, &tenant, request_id, "code-two");
+    wait_for_lock_waiters(&mut observer, &lock_app, 2).await;
+    assert_eq!(
+        lock_waiters(&mut observer, &lock_app).await,
+        2,
+        "both approvals are queued behind the user lock"
+    );
+    rival_tx.commit().await.expect("release the user");
+
+    let outcomes = [
+        first.await.expect("join the first approval"),
+        second.await.expect("join the second approval"),
+    ];
+    let approved = outcomes
+        .iter()
+        .filter(|o| matches!(o, Ok(ConsentOutcome::Approved(_))))
+        .count();
+    let unavailable = outcomes
+        .iter()
+        .filter(|o| matches!(o, Err(StoreError::NotFound)))
+        .count();
+    assert_eq!(
+        (approved, unavailable),
+        (1, 1),
+        "one approval issues, the other finds the request spent"
+    );
+    let stored = usize::from(code_stored(&store, &tenant, "code-one").await)
+        + usize::from(code_stored(&store, &tenant, "code-two").await);
+    assert_eq!(stored, 1, "exactly one code is stored");
+}
+
+/// A disable committed while an approval waits for the user lock. The approval then finds the account disabled: not
+/// found, no code, and the disable is the committed state.
+#[tokio::test]
+async fn postgres_approval_queued_behind_a_disable_is_not_found_and_issues_no_code() {
+    let lock_app = format!("hatid-consent-disable-{}", Uuid::new_v4().simple());
+    let Some((store, options)) = pg_lock_fixture_with(&lock_app, &REPEATABLE).await else {
+        return;
+    };
+    let (tenant, user) = fixture(&store, false).await;
+    let request_id = pending(&store, &tenant, &user, false).await;
+    let mut rival = PgConnection::connect_with(&options)
+        .await
+        .expect("rival connection");
+    let mut observer = PgConnection::connect_with(&options)
+        .await
+        .expect("observer connection");
+
+    let mut rival_tx = rival.begin().await.expect("begin the rival transaction");
+    rival_locks_user(&mut rival_tx, &tenant, &user).await;
+    let approval = spawn_approval(&store, &tenant, request_id, "code-disabled");
+    wait_for_lock_waiters(&mut observer, &lock_app, 1).await;
+    sqlx::query("UPDATE users SET enabled = FALSE WHERE tenant_id = $1 AND id = $2")
+        .bind(tenant.0)
+        .bind(user.0)
+        .execute(&mut *rival_tx)
+        .await
+        .expect("the rival disables the user");
+    rival_tx.commit().await.expect("release the user");
+
+    let outcome = approval.await.expect("join the approval");
+    assert!(
+        matches!(outcome, Err(StoreError::NotFound)),
+        "an approval that waited behind the disable is not found"
+    );
+    assert!(
+        !code_stored(&store, &tenant, "code-disabled").await,
+        "the approval issues no code"
+    );
+    let enabled: bool =
+        sqlx::query_scalar("SELECT enabled FROM users WHERE tenant_id = $1 AND id = $2")
+            .bind(tenant.0)
+            .bind(user.0)
+            .fetch_one(&mut observer)
+            .await
+            .expect("read the user");
+    assert!(!enabled, "the disable is the committed state");
+}
+
+/// A session revoke committed while an approval waits for the user lock, which the revoke takes first. The approval
+/// then finds its session revoked: not found, no code, and the revoke is the committed state.
+#[tokio::test]
+async fn postgres_approval_queued_behind_a_session_revoke_is_not_found_and_issues_no_code() {
+    let lock_app = format!("hatid-consent-revoke-{}", Uuid::new_v4().simple());
+    let Some((store, options)) = pg_lock_fixture_with(&lock_app, &REPEATABLE).await else {
+        return;
+    };
+    let (tenant, user) = fixture(&store, false).await;
+    let request_id = pending(&store, &tenant, &user, false).await;
+    let mut rival = PgConnection::connect_with(&options)
+        .await
+        .expect("rival connection");
+    let mut observer = PgConnection::connect_with(&options)
+        .await
+        .expect("observer connection");
+
+    let mut rival_tx = rival.begin().await.expect("begin the rival transaction");
+    rival_locks_user(&mut rival_tx, &tenant, &user).await;
+    let approval = spawn_approval(&store, &tenant, request_id, "code-revoked");
+    wait_for_lock_waiters(&mut observer, &lock_app, 1).await;
+    sqlx::query("UPDATE sessions SET revoked_at = $1 WHERE tenant_id = $2 AND id_hash = $3")
+        .bind(now())
+        .bind(tenant.0)
+        .bind(hash_secret("cookie-a").as_str())
+        .execute(&mut *rival_tx)
+        .await
+        .expect("the rival revokes the session");
+    rival_tx.commit().await.expect("release the user");
+
+    let outcome = approval.await.expect("join the approval");
+    assert!(
+        matches!(outcome, Err(StoreError::NotFound)),
+        "an approval that waited behind the revoke is not found"
+    );
+    assert!(
+        !code_stored(&store, &tenant, "code-revoked").await,
+        "the approval issues no code"
+    );
+    let revoked: bool = sqlx::query_scalar(
+        "SELECT revoked_at IS NOT NULL FROM sessions WHERE tenant_id = $1 AND id_hash = $2",
+    )
+    .bind(tenant.0)
+    .bind(hash_secret("cookie-a").as_str())
+    .fetch_one(&mut observer)
+    .await
+    .expect("read the session");
+    assert!(revoked, "the revoke is the committed state");
+}
+
+/// SQLite file store. A rival takes the write lock with `BEGIN IMMEDIATE`, disables the user and commits. The
+/// approval is polled once while the lock is held. A pending first poll does not prove the approval reached the lock
+/// (see `first_poll_is_pending`), so the claim rests on the final outcome: the approval finds the disabled user, and
+/// no code is stored.
+#[tokio::test]
+async fn sqlite_file_approval_queued_behind_a_write_lock_sees_the_committed_disable() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let url = format!("sqlite://{}/hatid.db?mode=rwc", dir.path().display());
+    let store: DynStore = Arc::new(
+        super::sqlite::SqliteStore::open(&url)
+            .await
+            .expect("open SQLite store"),
+    );
+    let (tenant, user) = fixture(&store, false).await;
+    let request_id = pending(&store, &tenant, &user, false).await;
+
+    let mut rival = sqlx::SqliteConnection::connect(&url)
+        .await
+        .expect("rival connection");
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut rival)
+        .await
+        .expect("rival takes the write lock");
+    let session = hash_secret("cookie-a");
+    let mut approval =
+        Box::pin(store.decide_consent(&tenant, request_id, &session, approve("code-file")));
+    assert!(
+        first_poll_is_pending(&mut approval).await,
+        "the approval is still in flight while the rival holds the write lock"
+    );
+    sqlx::query("UPDATE users SET enabled = 0 WHERE tenant_id = ?1 AND id = ?2")
+        .bind(tenant.0.to_string())
+        .bind(user.0.to_string())
+        .execute(&mut rival)
+        .await
+        .expect("rival disables the user");
+    sqlx::query("COMMIT")
+        .execute(&mut rival)
+        .await
+        .expect("rival releases the write lock");
+
+    let outcome = approval.await;
+    assert!(
+        matches!(outcome, Err(StoreError::NotFound)),
+        "an approval that waited for the write lock finds the committed disable"
+    );
+    assert!(
+        !code_stored(&store, &tenant, "code-file").await,
+        "the approval issues no code"
+    );
+    let enabled: i64 =
+        sqlx::query_scalar("SELECT enabled FROM users WHERE tenant_id = ?1 AND id = ?2")
+            .bind(tenant.0.to_string())
+            .bind(user.0.to_string())
+            .fetch_one(&mut rival)
+            .await
+            .expect("read the user");
+    assert_eq!(enabled, 0, "the disable is the committed state");
+}
+
+/// A successful reset ends the user's session, and the request pending in that session is refused on both approval
+/// and denial, with no code. The setup mirrors the contract suite's successful reset: an administrator issues a link
+/// with a future expiry, and completion registers a passkey with a new credential ID, audited with the user as actor.
+/// The pending row itself is not deleted by reset; it is unusable because its session is revoked.
+async fn reset_success_refuses_the_pending_request_and_ends_the_session(backend: Backend) {
+    let Backend { store, raw: _ } = backend;
+    let (tenant, user) = fixture(&store, false).await;
+    store
+        .add_passkey(&tenant, passkey(&user, "cred-alice-old"))
+        .await
+        .expect("register the passkey");
+    let admin = new_user_in(&store, &tenant, "admin").await;
+    let request_id = pending(&store, &tenant, &user, false).await;
+    store
+        .issue_reset(
+            &tenant,
+            &user,
+            reset_link("reset-consent", future()),
+            reset_issue_audit(&admin.id, &user),
+        )
+        .await
+        .expect("issue a reset link");
+    let outcome = store
+        .complete_reset(
+            &tenant,
+            &hash_secret("reset-consent"),
+            reset_completion(&user, "cred-alice-new"),
+        )
+        .await
+        .expect("complete the reset")
+        .expect("a live reset link recovers the user");
+    assert_eq!(outcome.user.id, user);
+    assert_eq!(
+        outcome.superseded_passkeys, 1,
+        "the old credential is replaced"
+    );
+    assert_eq!(
+        outcome.revoked_sessions, 1,
+        "the request's session is ended"
+    );
+    assert!(
+        store
+            .get_session(&tenant, &hash_secret("cookie-a"))
+            .await
+            .expect("read the session")
+            .is_none(),
+        "the session is no longer live"
+    );
+
+    let approved = decide_approve(&store, &tenant, request_id, "cookie-a", "code-reset").await;
+    assert!(
+        matches!(approved, Err(StoreError::NotFound)),
+        "approval after the reset is not found"
+    );
+    let denied = store
+        .decide_consent(
+            &tenant,
+            request_id,
+            &hash_secret("cookie-a"),
+            ConsentDecision::Deny,
+        )
+        .await;
+    assert!(
+        matches!(denied, Err(StoreError::NotFound)),
+        "denial after the reset is not found"
+    );
+    assert!(
+        !code_stored(&store, &tenant, "code-reset").await,
+        "no code is issued after the reset"
+    );
+}
