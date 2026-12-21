@@ -100,10 +100,52 @@ cleanup failure is reported as `FAIL stage=cleanup` and fails the run.
 - Cleanup runs on every path, including failures. It closes the HTTPS proxy, and it deletes the temp
   directory, which contains the archives, the generated keys and the browser profile.
 
+## Remote PostgreSQL over TLS (`remote-pg-tls.sh`)
+
+`remote-pg-tls.sh` is a separate script. It does not use the Compose files. It runs the hatid image
+against a PostgreSQL 17 container on a private bridge network, where hatid reaches the server by a
+non-loopback name. Nothing else is needed on the host except the two images.
+
+- A CA and a server certificate with the single name `postgres-tls` are generated for each run, with
+  the same `openssl` commands as `scripts/test-pg-tls.sh`. Keys are mode 0600 in a private directory.
+- The server's `pg_hba.conf` has `local all all trust`, for the image's initialisation over the
+  Unix socket inside that container only, and `hostssl all all all scram-sha-256` for TCP. No socket
+  is shared, and no port is published.
+- The server has two aliases: `postgres-tls`, which the certificate names, and `postgres-wrong-host`,
+  which it does not.
+- Checks, in order: a helper connects with `verify-full` (readiness) and with `sslmode=disable`
+  (the server must refuse the cleartext connection); hatid starts with the trusted CA mounted
+  read-only, and `hatid-server healthcheck`, `/readyz` (through a loopback port) and `/jwks` all
+  succeed; three further hatid starts must fail, each with a fixed refusal:
+  - wrong CA (`UnknownIssuer`);
+  - wrong host, the `postgres-wrong-host` alias (`NotValidForName`);
+  - `sslmode=disable` (`insecure database connection refused`, before any connection).
+- The database URL is percent-encoded. The password is random, and it holds characters that need
+  encoding. It is kept only in 0600 env files and in a helper's environment, never in an argument.
+- Refusal and secret checks read the containers' output from private files with fixed strings read
+  from a 0600 file. Nothing from a container is printed.
+- Every resource carries the label `hatid.smoke.run=<run id>`. Cleanup removes only names with
+  this run's label, then checks that each name is gone, including on failure.
+
+Invocation, from the repository root:
+
+```sh
+HATID_IMAGE=localhost/hatid:dev \
+deploy/compose/smoke/remote-pg-tls.sh --engine podman
+```
+
+Output is stage markers and one final line. A passing run ends with
+`PASS remote-pg-tls engine=podman image=localhost/hatid:dev pg=17 elapsed=...s`. A failing run
+prints `FAIL stage=<stage> error=<category>`, and the exit status is nonzero. The PostgreSQL image
+must already be present, and it is never pulled.
+
+Recorded runs with this image (podman 6.2.1, `localhost/hatid:dev` ID `163ae7180114`): two passes,
+both with `PASS remote-pg-tls ... elapsed=6s` and 14 stage markers, with no container, network,
+volume or temporary directory left behind. The Docker engine is not yet exercised: that happens in
+hosted CI.
+
 ## Not covered
 
-- Remote PostgreSQL over TLS (`verify-full`, a trusted and an untrusted CA, a wrong host name):
-  a separate checkpoint (CP4c), with its own script on a private network.
 - The Docker Compose engine (not yet exercised).
 - A published image pulled from a registry. The run uses the local image only.
 - Second-user enrollment, and the proxy's trusted peer address in a real deployment.

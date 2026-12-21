@@ -54,7 +54,12 @@ name.
    Compose files. A `.env` file that holds only the image name and digest holds no secret, so it may
    be kept under version control. Never put a secret in a file under version control. Alternatively,
    record only the digest in your change log.
-3. Run `docker compose ... config` and check the `image:` line. It must show the `@sha256:` form.
+3. Run `docker compose -f deploy/compose/docker-compose.yml config --images` and check that the line
+   it prints carries the `@sha256:` form. Do not run the full `config` command to check this: it
+   prints the resolved environment, including any password or database URL in your override files.
+   `config --images` prints only the image names. After the stack has started, also check the image
+   that the engine actually runs, with `docker image inspect --format '{{index .RepoDigests 0}}'`
+   on the image name, or the equivalent for your engine.
 4. Run `up -d --no-build`. Compose then runs the same bytes on every start, until you change the pin.
 
 The image user is fixed: the container runs as UID and GID `65532`. Its root filesystem is read-only,
@@ -256,9 +261,11 @@ must match the certificate's name. Use the server's name, not an IP address, unl
 lists that address.
 
 Verify the remote path before you rely on it: `/readyz` must return 200 through your public URL, and
-a wrong CA or a wrong host name must fail. This guide does not claim that the remote TLS path has been
-run by the smoke test yet. Its test (a private network, a TLS PostgreSQL server, and a trusted and an
-untrusted CA) is a separate checkpoint.
+a wrong CA or a wrong host name must fail. The committed smoke `deploy/compose/smoke/remote-pg-tls.sh`
+tests this with the release image and a PostgreSQL 17 server on a private network, and it can be run
+against your own image. See the smoke README for its checks and output. A passing run on this
+repository's image is recorded there; it covers the container configuration and the network path,
+not your certificates or your database host.
 
 ## Upgrades
 
@@ -397,11 +404,25 @@ volumes and no networks. Any existing resource means the name is taken, so pick 
 
 ```sh
 NEW=hatid-restore-$(openssl rand -hex 4)
-test -z "$(docker ps -aq --filter label=com.docker.compose.project=$NEW)" \
-  && test -z "$(docker volume ls -q --filter label=com.docker.compose.project=$NEW)" \
-  && test -z "$(docker network ls -q --filter label=com.docker.compose.project=$NEW)" \
-  && echo "project $NEW is unused" || echo "project $NEW is in use; choose another name"
+(
+  set -e
+  ps_out=$(docker ps -aq --filter label=com.docker.compose.project="$NEW")
+  [ -z "$ps_out" ]
+  vol_out=$(docker volume ls -q --filter label=com.docker.compose.project="$NEW")
+  [ -z "$vol_out" ]
+  net_out=$(docker network ls -q --filter label=com.docker.compose.project="$NEW")
+  [ -z "$net_out" ]
+  # A volume or network with the expected name is also a taken name, labelled or not.
+  for v in "${NEW}_pgdata" "${NEW}_hatid-data"; do
+    if docker volume inspect "$v" >/dev/null 2>&1; then false; fi
+  done
+  if docker network inspect "${NEW}_default" >/dev/null 2>&1; then false; fi
+) && echo "project $NEW is unused" || { echo "project $NEW is in use or could not be checked; choose another name" >&2; false; }
 ```
+
+The subshell stops at the first failed check, and the final `false` makes the whole command fail if
+any check fails. A failing `docker` command also fails, so an unreachable engine is never read as
+"unused". Do not continue with the next steps unless this prints `is unused`.
 
 Then create the project's containers and volumes, without starting them:
 
@@ -411,21 +432,51 @@ docker compose -p "$NEW" -f deploy/compose/docker-compose.postgres.yml up --no-s
 
 ### Restoring into the new volumes
 
-Each new volume must be empty before the archive is extracted, so that nothing is overwritten.
-Check both volumes first, then extract into them. Use the same archive names as the backup:
+Each new volume must be empty before the archive is extracted, so that nothing is overwritten. The
+check lists every entry with `ls -A`, including hidden files and directories, and it stops the whole
+restore at the first non-empty volume or failed command. The extraction runs in the same subshell,
+so it cannot start after a failed check. The archives keep their numeric owners (`--numeric-owner`),
+and `tar` keeps their modes (`-p`). Use the same archive names as the backup:
 
 ```sh
-for v in "${NEW}_pgdata" "${NEW}_hatid-data"; do
-  docker run --rm --network none --user 0:0 -v "$v":/data:ro --entrypoint sh "$PGIMG" -c 'test -z "$(ls -A /data)"' \
-    || { echo "volume $v is not empty; stop and choose another project name"; false; }
-done
-docker run --rm -i --network none --user 0:0 -v "${NEW}_pgdata":/data --entrypoint tar "$PGIMG" \
-  -C /data --numeric-owner -xpf - < "$BACKUP_DIR/pgdata.tar"
-docker run --rm -i --network none --user 0:0 -v "${NEW}_hatid-data":/data --entrypoint tar "$PGIMG" \
-  -C /data --numeric-owner -xpf - < "$BACKUP_DIR/hatid-data.tar"
+(
+  set -e
+  for v in "${NEW}_pgdata" "${NEW}_hatid-data"; do
+    listing=$(docker run --rm --network none --user 0:0 -v "$v":/data:ro --entrypoint sh "$PGIMG" -c 'ls -A /data')
+    [ -z "$listing" ] || { echo "volume $v is not empty; stop and choose another project name" >&2; exit 1; }
+  done
+  docker run --rm -i --network none --user 0:0 -v "${NEW}_pgdata":/data --entrypoint tar "$PGIMG" \
+    -C /data --numeric-owner -xpf - < "$BACKUP_DIR/pgdata.tar"
+  docker run --rm -i --network none --user 0:0 -v "${NEW}_hatid-data":/data --entrypoint tar "$PGIMG" \
+    -C /data --numeric-owner -xpf - < "$BACKUP_DIR/hatid-data.tar"
+) || { echo "restore stopped; do not start project $NEW, and choose another name for a new restore" >&2; false; }
 ```
 
-The SQLite stack is the same with one volume, `${NEW}_hatid-data`, and `docker-compose.yml`.
+A fresh volume created by `up --no-start` passes this check. When a container first mounts an empty
+named volume, Docker and Podman copy in the image's content at that path. The `pgdata` and
+`hatid-data` paths hold empty directories in their images, so no entries are copied and `ls -A`
+prints nothing. If the check lists anything, the volume already holds data, and that is a reason to
+stop, not to extract over it. The recovery smoke restores both stacks into volumes made this way and
+starts the restored project successfully.
+
+### Restoring the SQLite stack
+
+The SQLite stack has one volume, `${NEW}_hatid-data`, and `hatid` as its only service. The source
+stack must still be stopped. Create the project without starting it, then run the same empty check
+and extraction on that one volume:
+
+```sh
+docker compose -p "$NEW" -f deploy/compose/docker-compose.yml up --no-start --no-build
+(
+  set -e
+  listing=$(docker run --rm --network none --user 0:0 -v "${NEW}_hatid-data":/data:ro --entrypoint sh "$PGIMG" -c 'ls -A /data')
+  [ -z "$listing" ] || { echo "volume ${NEW}_hatid-data is not empty; stop and choose another project name" >&2; exit 1; }
+  docker run --rm -i --network none --user 0:0 -v "${NEW}_hatid-data":/data --entrypoint tar "$PGIMG" \
+    -C /data --numeric-owner -xpf - < "$BACKUP_DIR/hatid-data.tar"
+) || { echo "restore stopped; do not start project $NEW" >&2; false; }
+```
+
+The SQLite volume holds the master key, and it is restored with its owner and mode unchanged.
 
 ### Starting the restored project
 
@@ -444,10 +495,11 @@ name, after you confirm you no longer need its volumes.
 
 ### When a restore refuses to start
 
-A start with a different `HATID_ISSUER` than the stored one is refused. The README states that the
-refusal happens before writes. Migrations and key preparation can run before that check, though, so do
-not rely on a refused restore's volumes. Restore again from the archives into a fresh project with a
-new name, using the stored issuer.
+A start with a different `HATID_ISSUER` than the stored one is refused, and the message shows the stored
+issuer. The refusal does not promise that nothing was written. Startup steps such as migrations, and
+the preparation of key material, can run before the issuer check. So after a refused start, treat that
+project's volumes as used. Do not start it again with a corrected issuer as a repair. Restore again
+from the archives into a fresh project with a new name, using the stored issuer.
 
 ## Upgrade and recovery checklist
 
