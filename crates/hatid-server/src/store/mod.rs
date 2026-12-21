@@ -1257,7 +1257,9 @@ pub trait Store: Send + Sync {
     /// Decides the pending consent request `pending`. The request must be live, and its user's session must be
     /// the one it was created in. Approval revalidates the client, the granted scope and the admin membership
     /// under the locks, then consumes the request and stores the code in the same transaction. Denial
-    /// revalidates the client's existence and the redirect URI, then consumes the request. A refusal is
+    /// revalidates the client's existence and the redirect URI, then consumes the request. Denial is allowed
+    /// after the request's `max_age` has passed: it issues no code and elevates nothing, and it needs only the
+    /// live bound session and the current registration of the exact redirect URI. A refusal is
     /// [`StoreError::Conflict`] with [`CONSENT_CHANGED`] and rolls back, so the request stays pending. An
     /// unavailable request (missing, expired, another session or a disabled user) is [`StoreError::NotFound`]
     /// and writes nothing. A consumed request never yields a second decision.
@@ -1452,6 +1454,8 @@ pub const CONSENT_CHANGED: &str =
 pub const CONSENT_KIND: &str = "consent";
 /// How long a pending consent request lives: the same as a WebAuthn ceremony.
 pub const CONSENT_REQUEST_TTL: time::Duration = time::Duration::minutes(5);
+/// The most expired ceremonies one consent creation reaps, so creation stays bounded.
+const CONSENT_REAP_BATCH: u32 = 100;
 
 /// A new pending consent request, from validated server code. The store reads the client, the session, the
 /// membership and the clock itself. Nothing here is proof of the user's consent.
@@ -1508,7 +1512,7 @@ impl fmt::Debug for NewConsentRequest {
 /// once, at creation, and reads it back only under the locks of a decision. It holds no cookie, no session
 /// hash and no display name: the session is bound by its public ID.
 #[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(super) struct ConsentSnapshot {
+struct ConsentSnapshot {
     /// The client the request was made by.
     pub client_id: String,
     /// The validated redirect URI.
@@ -1538,11 +1542,11 @@ pub(super) struct ConsentSnapshot {
 /// The decision on a pending consent request.
 pub enum ConsentDecision {
     /// Approve. `code_hash` is the hash of a code the caller generated; the value never reaches the store.
+    /// The code's expiry is not an input: the store sets it from the clock read under the lock, so a long wait
+    /// for the lock cannot store a code that is already expired.
     Approve {
         /// SHA-256 of the authorization code.
         code_hash: SecretHash,
-        /// When the code stops being redeemable.
-        code_expires_at: OffsetDateTime,
     },
     /// Deny. Nothing is issued.
     Deny,
@@ -1583,7 +1587,7 @@ pub enum ConsentOutcome {
 /// How a code issue was admitted. The skip path and the approved-consent path are separate, so a caller can
 /// never present one as the other.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum CodeAdmission {
+enum CodeAdmission {
     /// The client skips consent. Admitted only while `skip_consent` is true.
     SkipConsent,
     /// The user approved a pending request, which the store verified under the locks. Admitted only while
@@ -1749,11 +1753,7 @@ pub(super) fn client_allows_redirect(client: &ClientRow, redirect_uri: &str) -> 
 /// Whether the client row still admits an authorization code issue under `admission`: the client is the
 /// code's client, still allows the authorization code grant, the code's redirect URI and every scope in the
 /// code, and the consent condition of `admission` still holds.
-pub(super) fn admits_code_issue(
-    client: &ClientRow,
-    code: &AuthCodeRow,
-    admission: CodeAdmission,
-) -> bool {
+fn admits_code_issue(client: &ClientRow, code: &AuthCodeRow, admission: CodeAdmission) -> bool {
     let consent_admitted = match admission {
         CodeAdmission::SkipConsent => client.skip_consent,
         CodeAdmission::ApprovedConsent {
