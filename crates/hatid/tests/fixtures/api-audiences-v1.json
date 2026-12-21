@@ -1,0 +1,765 @@
+{
+  "version": 1,
+  "now": 1300,
+  "issuer": "synthetic-issuer",
+  "registrations": {
+    "A": {
+      "id": "11111111-1111-4111-8111-111111111111",
+      "type": "confidential",
+      "status": "enabled",
+      "target": "B",
+      "credential": "current"
+    },
+    "B": {
+      "id": "22222222-2222-4222-8222-222222222222",
+      "type": "confidential",
+      "status": "enabled",
+      "target": null,
+      "credential": "current"
+    },
+    "C": {
+      "id": "33333333-3333-4333-8333-333333333333",
+      "type": "confidential",
+      "status": "enabled",
+      "target": null,
+      "credential": "current"
+    },
+    "A2": {
+      "id": "44444444-4444-4444-8444-444444444444",
+      "type": "confidential",
+      "status": "enabled",
+      "target": "B",
+      "credential": "current"
+    },
+    "public": {
+      "id": "55555555-5555-4555-8555-555555555555",
+      "type": "public",
+      "status": "enabled",
+      "target": null,
+      "credential": "none"
+    },
+    "disabled": {
+      "id": "66666666-6666-4666-8666-666666666666",
+      "type": "confidential",
+      "status": "disabled",
+      "target": "B",
+      "credential": "current"
+    },
+    "rotated": {
+      "id": "77777777-7777-4777-8777-777777777777",
+      "type": "confidential",
+      "status": "enabled",
+      "target": "B",
+      "credential": "current"
+    }
+  },
+  "claims": {
+    "machine": {
+      "iss": "synthetic-issuer",
+      "sub": "client:11111111-1111-4111-8111-111111111111",
+      "client_id": "11111111-1111-4111-8111-111111111111",
+      "aud": "22222222-2222-4222-8222-222222222222",
+      "scope": "api:read",
+      "iat": 1000,
+      "exp": 1600,
+      "jti": "synthetic-access"
+    },
+    "human_admin": {
+      "iss": "synthetic-issuer",
+      "sub": "88888888-8888-4888-8888-888888888888",
+      "client_id": "22222222-2222-4222-8222-222222222222",
+      "aud": "22222222-2222-4222-8222-222222222222",
+      "scope": "hatid:admin",
+      "iat": 1000,
+      "exp": 1600,
+      "jti": "synthetic-human",
+      "access_generation": 1
+    },
+    "human_user": {
+      "iss": "synthetic-issuer",
+      "sub": "88888888-8888-4888-8888-888888888888",
+      "client_id": "22222222-2222-4222-8222-222222222222",
+      "aud": "22222222-2222-4222-8222-222222222222",
+      "scope": "profile",
+      "iat": 1000,
+      "exp": 1600,
+      "jti": "synthetic-human",
+      "access_generation": 1
+    },
+    "id": {
+      "iss": "synthetic-issuer",
+      "sub": "88888888-8888-4888-8888-888888888888",
+      "aud": "22222222-2222-4222-8222-222222222222",
+      "iat": 1000,
+      "exp": 1600
+    },
+    "refresh": {
+      "opaque": "synthetic-refresh",
+      "client_id": "22222222-2222-4222-8222-222222222222"
+    },
+    "wrong_issuer": {
+      "iss": "other-issuer",
+      "sub": "client:11111111-1111-4111-8111-111111111111",
+      "client_id": "11111111-1111-4111-8111-111111111111",
+      "aud": "22222222-2222-4222-8222-222222222222",
+      "scope": "api:read",
+      "iat": 1000,
+      "exp": 1600,
+      "jti": "synthetic-access"
+    },
+    "expired": {
+      "iss": "synthetic-issuer",
+      "sub": "client:11111111-1111-4111-8111-111111111111",
+      "client_id": "11111111-1111-4111-8111-111111111111",
+      "aud": "22222222-2222-4222-8222-222222222222",
+      "scope": "api:read",
+      "iat": 1000,
+      "exp": 1300,
+      "jti": "synthetic-access"
+    },
+    "forged_admin": {
+      "iss": "synthetic-issuer",
+      "sub": "client:11111111-1111-4111-8111-111111111111",
+      "client_id": "11111111-1111-4111-8111-111111111111",
+      "aud": "22222222-2222-4222-8222-222222222222",
+      "scope": "hatid:admin",
+      "iat": 1000,
+      "exp": 1600,
+      "jti": "synthetic-access"
+    },
+    "rotated": {
+      "iss": "synthetic-issuer",
+      "sub": "client:77777777-7777-4777-8777-777777777777",
+      "client_id": "77777777-7777-4777-8777-777777777777",
+      "aud": "22222222-2222-4222-8222-222222222222",
+      "scope": "api:read",
+      "iat": 1000,
+      "exp": 1600,
+      "jti": "synthetic-access"
+    },
+    "human_openid": {
+      "iss": "synthetic-issuer",
+      "sub": "88888888-8888-4888-8888-888888888888",
+      "client_id": "22222222-2222-4222-8222-222222222222",
+      "aud": "22222222-2222-4222-8222-222222222222",
+      "scope": "openid",
+      "iat": 1000,
+      "exp": 1600,
+      "jti": "synthetic-human",
+      "access_generation": 1
+    }
+  },
+  "introspection": [
+    {
+      "name": "owner",
+      "claim": "machine",
+      "caller": "A",
+      "credential": "current",
+      "issuer_state": "enabled",
+      "target_state": "enabled",
+      "result": "active"
+    },
+    {
+      "name": "target",
+      "claim": "machine",
+      "caller": "B",
+      "credential": "current",
+      "issuer_state": "enabled",
+      "target_state": "enabled",
+      "result": "active"
+    },
+    {
+      "name": "peer",
+      "claim": "machine",
+      "caller": "A2",
+      "credential": "current",
+      "issuer_state": "enabled",
+      "target_state": "enabled",
+      "result": "inactive"
+    },
+    {
+      "name": "other",
+      "claim": "machine",
+      "caller": "C",
+      "credential": "current",
+      "issuer_state": "enabled",
+      "target_state": "enabled",
+      "result": "inactive"
+    },
+    {
+      "name": "public_caller",
+      "claim": "machine",
+      "caller": "public",
+      "credential": "none",
+      "issuer_state": "enabled",
+      "target_state": "enabled",
+      "result": "invalid_client"
+    },
+    {
+      "name": "disabled_caller",
+      "claim": "machine",
+      "caller": "disabled",
+      "credential": "current",
+      "issuer_state": "enabled",
+      "target_state": "enabled",
+      "result": "invalid_client"
+    },
+    {
+      "name": "bad_credential",
+      "claim": "machine",
+      "caller": "B",
+      "credential": "bad",
+      "issuer_state": "enabled",
+      "target_state": "enabled",
+      "result": "invalid_client"
+    },
+    {
+      "name": "old_credential",
+      "claim": "machine",
+      "caller": "rotated",
+      "credential": "old",
+      "issuer_state": "enabled",
+      "target_state": "enabled",
+      "result": "invalid_client"
+    },
+    {
+      "name": "deleted_caller",
+      "claim": "machine",
+      "caller": "A",
+      "credential": "current",
+      "issuer_state": "deleted",
+      "target_state": "enabled",
+      "result": "invalid_client",
+      "caller_state": "deleted"
+    },
+    {
+      "name": "disabled_issuer",
+      "claim": "machine",
+      "caller": "B",
+      "credential": "current",
+      "issuer_state": "disabled",
+      "target_state": "enabled",
+      "result": "inactive"
+    },
+    {
+      "name": "deleted_issuer",
+      "claim": "machine",
+      "caller": "B",
+      "credential": "current",
+      "issuer_state": "deleted",
+      "target_state": "enabled",
+      "result": "inactive"
+    },
+    {
+      "name": "missing_target",
+      "claim": "machine",
+      "caller": "A",
+      "credential": "current",
+      "issuer_state": "enabled",
+      "target_state": "deleted",
+      "result": "inactive"
+    },
+    {
+      "name": "revoked",
+      "claim": "machine",
+      "caller": "B",
+      "credential": "current",
+      "issuer_state": "revoked",
+      "target_state": "enabled",
+      "result": "inactive"
+    },
+    {
+      "name": "expired",
+      "claim": "expired",
+      "caller": "B",
+      "credential": "current",
+      "issuer_state": "enabled",
+      "target_state": "enabled",
+      "result": "inactive"
+    },
+    {
+      "name": "id",
+      "claim": "id",
+      "caller": "B",
+      "credential": "current",
+      "issuer_state": "enabled",
+      "target_state": "enabled",
+      "result": "inactive"
+    },
+    {
+      "name": "refresh_owner",
+      "claim": "refresh",
+      "caller": "B",
+      "credential": "current",
+      "issuer_state": "enabled",
+      "target_state": "enabled",
+      "result": "active"
+    },
+    {
+      "name": "refresh_other",
+      "claim": "refresh",
+      "caller": "C",
+      "credential": "current",
+      "issuer_state": "enabled",
+      "target_state": "enabled",
+      "result": "inactive"
+    },
+    {
+      "name": "rotated_token",
+      "claim": "rotated",
+      "caller": "B",
+      "credential": "current",
+      "issuer_state": "enabled",
+      "target_state": "enabled",
+      "result": "active"
+    },
+    {
+      "name": "new_credential",
+      "claim": "rotated",
+      "caller": "rotated",
+      "credential": "current",
+      "issuer_state": "enabled",
+      "target_state": "enabled",
+      "result": "active"
+    }
+  ],
+  "scope_requests": [
+    {
+      "allow": [
+        "api:read"
+      ],
+      "request": [
+        "api:read"
+      ],
+      "result": "ok"
+    },
+    {
+      "allow": [
+        "api:read"
+      ],
+      "request": [],
+      "result": "invalid_scope"
+    },
+    {
+      "allow": [
+        "api:read"
+      ],
+      "request": [
+        "api:write"
+      ],
+      "result": "invalid_scope"
+    },
+    {
+      "allow": [
+        "api:read"
+      ],
+      "request": [
+        "openid"
+      ],
+      "result": "invalid_scope"
+    },
+    {
+      "allow": [
+        "api:read"
+      ],
+      "request": [
+        "hatid:admin"
+      ],
+      "result": "invalid_scope"
+    },
+    {
+      "allow": [
+        "api:read"
+      ],
+      "request": [
+        "groups"
+      ],
+      "result": "invalid_scope"
+    }
+  ],
+  "scope_registration": [
+    {
+      "scopes": [
+        "api:read"
+      ],
+      "valid": true
+    },
+    {
+      "scopes": [],
+      "valid": false
+    },
+    {
+      "scopes": [
+        "*"
+      ],
+      "valid": false
+    },
+    {
+      "scopes": [
+        "openid"
+      ],
+      "valid": false
+    },
+    {
+      "scopes": [
+        "profile"
+      ],
+      "valid": false
+    },
+    {
+      "scopes": [
+        "email"
+      ],
+      "valid": false
+    },
+    {
+      "scopes": [
+        "offline_access"
+      ],
+      "valid": false
+    },
+    {
+      "scopes": [
+        "groups"
+      ],
+      "valid": false
+    },
+    {
+      "scopes": [
+        "hatid:admin"
+      ],
+      "valid": false
+    },
+    {
+      "scopes": [
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      ],
+      "valid": false
+    },
+    {
+      "scopes": [
+        "API:read"
+      ],
+      "valid": false
+    },
+    {
+      "scopes": [
+        "api:read",
+        "api:read"
+      ],
+      "valid": false
+    },
+    {
+      "scopes": [
+        "s0",
+        "s1",
+        "s2",
+        "s3",
+        "s4",
+        "s5",
+        "s6",
+        "s7",
+        "s8",
+        "s9",
+        "s10",
+        "s11",
+        "s12",
+        "s13",
+        "s14",
+        "s15",
+        "s16",
+        "s17",
+        "s18",
+        "s19",
+        "s20",
+        "s21",
+        "s22",
+        "s23",
+        "s24",
+        "s25",
+        "s26",
+        "s27",
+        "s28",
+        "s29",
+        "s30",
+        "s31",
+        "s32"
+      ],
+      "valid": false
+    }
+  ],
+  "consumers": [
+    {
+      "name": "api_b",
+      "claim": "machine",
+      "endpoint": "api",
+      "audience": "B",
+      "issuer_state": "enabled",
+      "user": "none",
+      "member": false,
+      "result": "allow",
+      "required_scope": "api:read"
+    },
+    {
+      "name": "api_c",
+      "claim": "machine",
+      "endpoint": "api",
+      "audience": "C",
+      "issuer_state": "enabled",
+      "user": "none",
+      "member": false,
+      "result": "deny"
+    },
+    {
+      "name": "issuer_substitution",
+      "claim": "wrong_issuer",
+      "endpoint": "api",
+      "audience": "B",
+      "issuer_state": "enabled",
+      "user": "none",
+      "member": false,
+      "result": "deny"
+    },
+    {
+      "name": "id_substitution",
+      "claim": "id",
+      "endpoint": "api",
+      "audience": "B",
+      "issuer_state": "enabled",
+      "user": "enabled",
+      "member": true,
+      "result": "deny"
+    },
+    {
+      "name": "expired",
+      "claim": "expired",
+      "endpoint": "api",
+      "audience": "B",
+      "issuer_state": "enabled",
+      "user": "none",
+      "member": false,
+      "result": "deny"
+    },
+    {
+      "name": "admin",
+      "claim": "human_admin",
+      "endpoint": "admin",
+      "audience": "B",
+      "issuer_state": "enabled",
+      "user": "enabled",
+      "member": true,
+      "result": "allow"
+    },
+    {
+      "name": "user_admin",
+      "claim": "human_user",
+      "endpoint": "admin",
+      "audience": "B",
+      "issuer_state": "enabled",
+      "user": "enabled",
+      "member": false,
+      "result": "deny"
+    },
+    {
+      "name": "machine_admin",
+      "claim": "forged_admin",
+      "endpoint": "admin",
+      "audience": "B",
+      "issuer_state": "enabled",
+      "user": "none",
+      "member": true,
+      "result": "deny"
+    },
+    {
+      "name": "disabled_user",
+      "claim": "human_admin",
+      "endpoint": "admin",
+      "audience": "B",
+      "issuer_state": "enabled",
+      "user": "disabled",
+      "member": true,
+      "result": "deny"
+    },
+    {
+      "name": "removed_admin",
+      "claim": "human_admin",
+      "endpoint": "admin",
+      "audience": "B",
+      "issuer_state": "enabled",
+      "user": "enabled",
+      "member": false,
+      "result": "deny"
+    },
+    {
+      "name": "deleted_client_admin",
+      "claim": "human_admin",
+      "endpoint": "admin",
+      "audience": "B",
+      "issuer_state": "deleted",
+      "user": "enabled",
+      "member": true,
+      "result": "allow"
+    },
+    {
+      "name": "deleted_client_userinfo",
+      "claim": "human_openid",
+      "endpoint": "userinfo",
+      "audience": "B",
+      "issuer_state": "deleted",
+      "user": "enabled",
+      "member": true,
+      "result": "allow"
+    },
+    {
+      "name": "machine_userinfo",
+      "claim": "machine",
+      "endpoint": "userinfo",
+      "audience": "B",
+      "issuer_state": "enabled",
+      "user": "none",
+      "member": false,
+      "result": "deny"
+    },
+    {
+      "name": "offline_deleted",
+      "claim": "machine",
+      "endpoint": "api",
+      "audience": "B",
+      "issuer_state": "deleted",
+      "user": "none",
+      "member": false,
+      "result": "allow"
+    },
+    {
+      "name": "offline_revoked",
+      "claim": "machine",
+      "endpoint": "api",
+      "audience": "B",
+      "issuer_state": "revoked",
+      "user": "none",
+      "member": false,
+      "result": "allow"
+    },
+    {
+      "name": "human_api_b",
+      "claim": "human_admin",
+      "endpoint": "api",
+      "audience": "B",
+      "issuer_state": "enabled",
+      "user": "enabled",
+      "member": true,
+      "result": "allow"
+    },
+    {
+      "name": "offline_disabled",
+      "claim": "machine",
+      "endpoint": "api",
+      "audience": "B",
+      "issuer_state": "disabled",
+      "user": "none",
+      "member": false,
+      "result": "allow"
+    },
+    {
+      "name": "deleted_client_userinfo_no_openid",
+      "claim": "human_admin",
+      "endpoint": "userinfo",
+      "audience": "B",
+      "issuer_state": "deleted",
+      "user": "enabled",
+      "member": true,
+      "result": "deny"
+    },
+    {
+      "name": "refresh_api",
+      "claim": "refresh",
+      "endpoint": "api",
+      "audience": "B",
+      "issuer_state": "enabled",
+      "user": "enabled",
+      "member": true,
+      "result": "deny"
+    },
+    {
+      "name": "refresh_userinfo",
+      "claim": "refresh",
+      "endpoint": "userinfo",
+      "audience": "B",
+      "issuer_state": "enabled",
+      "user": "enabled",
+      "member": true,
+      "result": "deny"
+    },
+    {
+      "name": "id_userinfo",
+      "claim": "id",
+      "endpoint": "userinfo",
+      "audience": "B",
+      "issuer_state": "enabled",
+      "user": "enabled",
+      "member": true,
+      "result": "deny"
+    },
+    {
+      "name": "refresh_admin",
+      "claim": "refresh",
+      "endpoint": "admin",
+      "audience": "B",
+      "issuer_state": "enabled",
+      "user": "enabled",
+      "member": true,
+      "result": "deny"
+    },
+    {
+      "name": "id_admin",
+      "claim": "id",
+      "endpoint": "admin",
+      "audience": "B",
+      "issuer_state": "enabled",
+      "user": "enabled",
+      "member": true,
+      "result": "deny"
+    },
+    {
+      "name": "human_api_c",
+      "claim": "human_admin",
+      "endpoint": "api",
+      "audience": "C",
+      "issuer_state": "enabled",
+      "user": "enabled",
+      "member": true,
+      "result": "deny"
+    },
+    {
+      "name": "api_missing_scope",
+      "claim": "machine",
+      "endpoint": "api",
+      "audience": "B",
+      "issuer_state": "enabled",
+      "user": "none",
+      "member": false,
+      "result": "deny",
+      "required_scope": "api:write"
+    }
+  ],
+  "issuance": [
+    {
+      "name": "confidential",
+      "caller": "A",
+      "state": "enabled",
+      "result": "ok"
+    },
+    {
+      "name": "public",
+      "caller": "public",
+      "state": "enabled",
+      "result": "invalid_client"
+    },
+    {
+      "name": "deleted",
+      "caller": "A",
+      "state": "deleted",
+      "result": "invalid_client"
+    }
+  ]
+}
