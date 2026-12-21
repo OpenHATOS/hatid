@@ -551,8 +551,10 @@ fn assert_token_response(reply: &Reply, scope: &str, what: &str) {
         "{what}: token type is Bearer"
     );
     assert!(
-        reply.body["expires_in"] == json!(600),
-        "{what}: token lifetime is 600 seconds"
+        reply.body["expires_in"]
+            .as_u64()
+            .is_some_and(|n| (1..=600).contains(&n)),
+        "{what}: remaining lifetime is positive and bounded"
     );
     assert!(
         reply.body["scope"].as_str() == Some(scope),
@@ -852,8 +854,19 @@ async fn finish_issuance(
 
 async fn issue_verified(m: &Matrix, client: &ConfidentialClient, scope: &str) -> IssuedToken {
     let before = audit_snapshot(&m.server, SERVICE_ISSUED).await;
+    let start = now_secs();
     let reply = issue_basic(&m.server, client, scope).await;
-    finish_issuance(m, client, scope, &reply, &before).await
+    let end = now_secs();
+    let token = finish_issuance(m, client, scope, &reply, &before).await;
+    let exp = token.claims["exp"].as_i64().expect("machine exp");
+    let remaining = reply.body["expires_in"]
+        .as_i64()
+        .expect("remaining lifetime");
+    assert!(
+        (exp - end).clamp(1, 600) <= remaining && remaining <= (exp - start).clamp(1, 600),
+        "response lifetime matches signed expiry and request clock"
+    );
+    token
 }
 
 async fn issue_verified_form(m: &Matrix, client: &ConfidentialClient, scope: &str) -> IssuedToken {

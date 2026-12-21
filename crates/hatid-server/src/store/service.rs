@@ -12,8 +12,8 @@ use super::{
 /// [`ServiceIssuance::Issued`] commits its audit event; every other outcome writes nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServiceIssuance {
-    /// The audit event was committed with the issuance. A token the caller has already signed for
-    /// this window may be delivered only after that commit, never before.
+    /// The audit event was committed after the expiry check under lock. The caller checks remaining
+    /// lifetime before constructing a response. Commit does not guarantee network delivery.
     Issued,
     /// The caller is missing, was rotated or deleted, or is not a confidential client. Nothing was
     /// written.
@@ -24,8 +24,7 @@ pub enum ServiceIssuance {
     /// The requested scope is not a nonempty subset of the caller's allowed scopes in the strict
     /// grammar. Nothing was written.
     InvalidScope,
-    /// The requested expiry has passed by the fresh clock read under the locks. Nothing was written,
-    /// so no signature can be delivered for an expired window.
+    /// The requested expiry has passed by the fresh clock read under the locks. Nothing was written.
     Expired,
 }
 

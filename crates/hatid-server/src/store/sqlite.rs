@@ -5253,12 +5253,12 @@ impl Store for SqliteStore {
         now_at: OffsetDateTime,
         limit: u32,
     ) -> Result<u64, StoreError> {
-        // The bounded deletes run in one immediate transaction, so a cleanup sees one consistent write lock.
         // Each statement walks the expiry index and deletes at most `limit` expired rows of its table.
         let at = encode_ts(now_at);
+        // Each statement autocommits independently; retain the first failure and attempt the rest.
         let mut conn = self.pool.acquire().await?;
-        let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
         let mut deleted = 0_u64;
+        let mut first_error = None;
         for statement in [
             "DELETE FROM access_token_revocations WHERE rowid IN (SELECT rowid FROM \
              access_token_revocations WHERE expires_at <= ?1 ORDER BY expires_at LIMIT ?2)",
@@ -5267,15 +5267,22 @@ impl Store for SqliteStore {
             "DELETE FROM service_token_revocations WHERE rowid IN (SELECT rowid FROM \
              service_token_revocations WHERE expires_at <= ?1 ORDER BY expires_at LIMIT ?2)",
         ] {
-            deleted += sqlx::query(statement)
+            match sqlx::query(statement)
                 .bind(&at)
                 .bind(i64::from(limit))
-                .execute(&mut *tx)
-                .await?
-                .rows_affected();
+                .execute(&mut *conn)
+                .await
+            {
+                Ok(result) => deleted += result.rows_affected(),
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
         }
-        tx.commit().await?;
-        Ok(deleted)
+        match first_error {
+            Some(error) => Err(error.into()),
+            None => Ok(deleted),
+        }
     }
 
     async fn add_signing_key(&self, key: SigningKeyRow) -> Result<(), StoreError> {

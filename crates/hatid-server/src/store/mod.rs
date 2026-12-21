@@ -1503,11 +1503,11 @@ pub trait Store: Send + Sync {
     /// of the caller's current allowed scopes in the strict grammar, the full allowed set included,
     /// with single ASCII spaces, no duplicates and at most 32 names; otherwise
     /// [`ServiceIssuance::InvalidScope`]. `expires_at` is compared with a fresh clock read under the
-    /// locks; an expired window is [`ServiceIssuance::Expired`] and nothing is written, so no
-    /// signature is ever delivered for an expired token. On success a `token.service_issued` audit
+    /// locks before audit. An expired window is [`ServiceIssuance::Expired`] and nothing is written.
+    /// On success a `token.service_issued` audit
     /// event with no actor and a detail of exactly `{client_id, target_client_id}` is appended in the
-    /// same transaction; a token the caller has already signed for this window may be delivered only
-    /// after that commit. Any failure rolls everything back, so no orphan event is left behind.
+    /// same transaction. Commit does not guarantee successful network delivery. The caller must check
+    /// remaining lifetime before constructing a response. Any transaction failure rolls everything back.
     async fn issue_service_token_audited(
         &self,
         tenant: &TenantId,
@@ -1545,7 +1545,9 @@ pub trait Store: Send + Sync {
     ) -> Result<bool, StoreError>;
 
     /// Deletes expired tombstones: at most `limit` rows from each of the three tables, oldest first, by the
-    /// indexed expiry. Returns the total deleted. Live rows are never deleted.
+    /// indexed expiry. The three cleanup statements commit independently and all are attempted. On any
+    /// failure the first error is returned after possible partial success. The total is returned only
+    /// on full success. The existing caller logs failures. Live rows are never deleted.
     async fn purge_revocation_tombstones(
         &self,
         now: OffsetDateTime,
