@@ -370,8 +370,11 @@ fn device_login_saves_the_selected_profile_and_leaves_the_other_unchanged() {
 
     let output = sandbox.run(&device_login(&issuer, false));
 
-    assert_eq!(output.status.code(), Some(0), "{}", stderr_text(&output));
-    assert_eq!(stdout_text(&output), "Signed in.\n");
+    assert!(output.status.success(), "the sign-in exits 0");
+    assert!(
+        stdout_text(&output) == "Signed in.\n",
+        "stdout is the signed-in line only"
+    );
     let stderr = stderr_text(&output);
     assert_eq!(
         stderr.matches(USER_CODE).count(),
@@ -413,7 +416,7 @@ fn the_device_request_asks_for_the_cli_scopes_and_the_poll_uses_the_device_grant
 
     let output = sandbox.run(&device_login(&issuer, false));
 
-    assert_eq!(output.status.code(), Some(0), "{}", stderr_text(&output));
+    assert!(output.status.success(), "the sign-in exits 0");
     let posts = issuer.posts.lock().expect("the request log lock").clone();
     let (_, start) = posts
         .iter()
@@ -449,12 +452,15 @@ fn device_login_json_prints_only_the_signed_in_result() {
 
     let output = sandbox.run(&device_login(&issuer, true));
 
-    assert_eq!(output.status.code(), Some(0), "{}", stderr_text(&output));
+    assert!(output.status.success(), "the sign-in exits 0");
     let result: Value =
         serde_json::from_slice(&output.stdout).expect("stdout is one JSON document");
     assert_eq!(result["profile"], "work");
     // The server is printed as the parsed URL, which ends in a slash, as the loopback login prints it.
-    assert_eq!(result["server"], format!("{}/", issuer.base).as_str());
+    assert!(
+        result["server"].as_str() == Some(format!("{}/", issuer.base).as_str()),
+        "the server is the configured one"
+    );
     let stdout = stdout_text(&output);
     assert!(!stdout.contains(USER_CODE) && !stdout.contains(DEVICE_CODE));
     assert_eq!(stderr_text(&output).matches(USER_CODE).count(), 1);
@@ -488,9 +494,8 @@ fn a_denied_device_login_keeps_the_prior_sign_in_and_echoes_no_server_text() {
     );
     assert_eq!(issuer.token_posts(), 1, "a denial is not retried");
     assert_eq!(stored_access(&sandbox, "work").as_deref(), Some("kept"));
-    assert_eq!(
-        std::fs::read(sandbox.config_file()).expect("read the configuration"),
-        config_before,
+    assert!(
+        std::fs::read(sandbox.config_file()).expect("read the configuration") == config_before,
         "the configuration is untouched"
     );
     assert!(!all_file_text(&sandbox.hatid_dir()).contains(DEVICE_CODE));
