@@ -2,9 +2,10 @@
 //! (S07–S10 and the decide refusals), and the SQLite poll slice S11–S19 (`slow_down`, pending, the wrong-client and
 //! denied answers, the single issue with its successor and audit, a failed insert rolling back, replay, and
 //! concurrent polls). Lifecycle refusals at poll time (S21–S26), purge (S28), Debug redaction (S30), the migration
-//! matrix (M01–M03) and every PostgreSQL device case beyond the create/view variants are deferred. Backend cases run
-//! on SQLite and, when `HATID_TEST_POSTGRES_URL` is set, on PostgreSQL 17; PostgreSQL decide, poll and purge are still
-//! stubs, so those cases stay red when a URL is set.
+//! matrix (M01–M03) and the PostgreSQL poll and peek cases are deferred. Backend cases run on SQLite and, when
+//! `HATID_TEST_POSTGRES_URL` is set, on PostgreSQL 17. PostgreSQL create, view, decide and purge are implemented and
+//! covered by the `postgres` variants and the `postgres_state` cases (decide refusals, the one-winner race, purge
+//! bounds, and the SKIP LOCKED purge). PostgreSQL peek and poll are still stubs.
 
 use std::str::FromStr;
 use std::sync::Arc;
@@ -2003,4 +2004,786 @@ device_cases!(
     user_code_collision_keeps_first_row,
     simultaneous_creates_yield_one_row,
     live_pending_view_is_some_and_others_none,
+);
+
+// PostgreSQL decide and purge (issue #22 CP1 parity). Each case seeds and inspects rows through a pool on the
+// same test schema, so a refusal is checked against the whole device and audit tables, not one outcome.
+
+/// A PostgreSQL store and a pool on its test schema. `None` when `HATID_TEST_POSTGRES_URL` is unset.
+async fn postgres_fixture() -> Option<(DynStore, sqlx::postgres::PgPool)> {
+    let Ok(url) = std::env::var("HATID_TEST_POSTGRES_URL") else {
+        eprintln!("skipping PostgreSQL device tests: HATID_TEST_POSTGRES_URL is not set");
+        return None;
+    };
+    let schema = create_postgres_schema(&url).await;
+    let options = PgConnectOptions::from_str(&url)
+        .expect("valid test PostgreSQL URL")
+        .options([("search_path", schema.as_str())]);
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(4)
+        .connect_with(options.clone())
+        .await
+        .expect("open a PostgreSQL pool on the test schema");
+    let store: DynStore = Arc::new(
+        super::postgres::PgStore::connect_with(options)
+            .await
+            .expect("open PostgreSQL store"),
+    );
+    Some((store, pool))
+}
+
+/// Every device row and every audit row, as text. A refusal or a repeat decision must leave both unchanged.
+async fn pg_snapshot(pool: &sqlx::postgres::PgPool) -> Vec<String> {
+    let mut rows: Vec<String> = sqlx::query_scalar(
+        "SELECT row_to_json(d)::text FROM device_grants d ORDER BY device_code_hash",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("device rows");
+    rows.extend(
+        sqlx::query_scalar::<_, String>(
+            "SELECT row_to_json(a)::text FROM audit_events a ORDER BY id",
+        )
+        .fetch_all(pool)
+        .await
+        .expect("audit rows"),
+    );
+    rows
+}
+
+async fn pg_state_of(pool: &sqlx::postgres::PgPool, code: &str) -> String {
+    sqlx::query_scalar("SELECT state FROM device_grants WHERE user_code_hash = $1")
+        .bind(user_hash(code).as_str())
+        .fetch_one(pool)
+        .await
+        .expect("the grant row")
+}
+
+async fn pg_present(pool: &sqlx::postgres::PgPool, code: &str) -> bool {
+    let rows: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM device_grants WHERE user_code_hash = $1")
+            .bind(user_hash(code).as_str())
+            .fetch_one(pool)
+            .await
+            .expect("count the grant row");
+    rows == 1
+}
+
+/// Sets a grant's expiry relative to the store's clock. A raw fixture, not a wait.
+async fn pg_expire(pool: &sqlx::postgres::PgPool, code: &str, offset: Duration) {
+    sqlx::query("UPDATE device_grants SET expires_at = $1 WHERE user_code_hash = $2")
+        .bind(now() + offset)
+        .bind(user_hash(code).as_str())
+        .execute(pool)
+        .await
+        .expect("set the expiry");
+}
+
+/// One decision on PostgreSQL. The generation is read now, as the confirmation page would have read it.
+async fn pg_decide(
+    store: &DynStore,
+    pool: &sqlx::postgres::PgPool,
+    tenant: &TenantId,
+    user: &UserId,
+    code: &str,
+    session: &SecretHash,
+    decision: DeviceDecision,
+) -> DeviceDecisionOutcome {
+    let generation: i64 = sqlx::query_scalar("SELECT access_generation FROM users WHERE id = $1")
+        .bind(user.0)
+        .fetch_one(pool)
+        .await
+        .expect("the user's generation");
+    store
+        .decide_device_grant(tenant, &user_hash(code), session, generation, decision)
+        .await
+        .expect("a decision is an outcome, not an error")
+}
+
+/// Approval stores the snapshot once. Every later decision is `NotPending` and changes no device or audit row.
+async fn pg_approve_stores_the_snapshot_once(store: DynStore, pool: sqlx::postgres::PgPool) {
+    let (tenant, user) = fixture(&store).await;
+    let session = live_session(&store, &tenant, &user, "live").await;
+    pending(&store, &tenant, "ABCD2345", REQUESTED).await;
+    let approved = pg_decide(
+        &store,
+        &pool,
+        &tenant,
+        &user,
+        "ABCD2345",
+        &session,
+        DeviceDecision::Approve,
+    )
+    .await;
+    assert_eq!(
+        approved,
+        DeviceDecisionOutcome::Approved {
+            granted_scope: REQUESTED.to_owned()
+        }
+    );
+    assert_eq!(pg_state_of(&pool, "ABCD2345").await, "approved");
+    let recorded_owner: Option<uuid::Uuid> =
+        sqlx::query_scalar("SELECT approved_user_id FROM device_grants WHERE user_code_hash = $1")
+            .bind(user_hash("ABCD2345").as_str())
+            .fetch_one(&pool)
+            .await
+            .expect("the recorded owner");
+    assert_eq!(
+        recorded_owner,
+        Some(user.0),
+        "the approval records the session's owner"
+    );
+    let before = pg_snapshot(&pool).await;
+    assert_eq!(
+        pg_decide(
+            &store,
+            &pool,
+            &tenant,
+            &user,
+            "ABCD2345",
+            &session,
+            DeviceDecision::Approve
+        )
+        .await,
+        DeviceDecisionOutcome::NotPending,
+        "a second approval is NotPending"
+    );
+    assert_eq!(
+        pg_decide(
+            &store,
+            &pool,
+            &tenant,
+            &user,
+            "ABCD2345",
+            &session,
+            DeviceDecision::Deny
+        )
+        .await,
+        DeviceDecisionOutcome::NotPending,
+        "a denial after approval is NotPending"
+    );
+    assert_eq!(
+        pg_snapshot(&pool).await,
+        before,
+        "a repeat decision changes no row and writes no audit row"
+    );
+}
+
+/// A denial is terminal, needs no client grant, and records no approver. Approving afterwards is `NotPending`.
+async fn pg_deny_is_terminal_and_needs_no_client_grant(
+    store: DynStore,
+    pool: sqlx::postgres::PgPool,
+) {
+    let (tenant, user) = fixture(&store).await;
+    let session = live_session(&store, &tenant, &user, "live").await;
+    pending(&store, &tenant, "ABCD2346", REQUESTED).await;
+    rescope(
+        &store,
+        &tenant,
+        &json!(["authorization_code", "refresh_token"]),
+        &json!(["openid", "offline_access"]),
+    )
+    .await;
+    assert_eq!(
+        pg_decide(
+            &store,
+            &pool,
+            &tenant,
+            &user,
+            "ABCD2346",
+            &session,
+            DeviceDecision::Deny
+        )
+        .await,
+        DeviceDecisionOutcome::Denied,
+        "a denial survives the client losing the device grant"
+    );
+    assert_eq!(pg_state_of(&pool, "ABCD2346").await, "denied");
+    let approver: Option<uuid::Uuid> =
+        sqlx::query_scalar("SELECT approved_user_id FROM device_grants WHERE user_code_hash = $1")
+            .bind(user_hash("ABCD2346").as_str())
+            .fetch_one(&pool)
+            .await
+            .expect("the approver");
+    assert_eq!(approver, None, "a denial records no approver");
+    let before = pg_snapshot(&pool).await;
+    assert_eq!(
+        pg_decide(
+            &store,
+            &pool,
+            &tenant,
+            &user,
+            "ABCD2346",
+            &session,
+            DeviceDecision::Approve
+        )
+        .await,
+        DeviceDecisionOutcome::NotPending,
+        "a denied grant cannot be approved"
+    );
+    assert_eq!(
+        pg_snapshot(&pool).await,
+        before,
+        "the refused approval changes nothing"
+    );
+}
+
+/// A revoked session, a disabled owner, and a generation the page did not show each refuse approval with no change.
+async fn pg_stale_session_and_generation_refuse_approval(
+    store: DynStore,
+    pool: sqlx::postgres::PgPool,
+) {
+    let (tenant, user) = fixture(&store).await;
+    let revoked = live_session(&store, &tenant, &user, "revoked").await;
+    pending(&store, &tenant, "ABCD2345", REQUESTED).await;
+    sqlx::query("UPDATE sessions SET revoked_at = $1 WHERE id_hash = $2")
+        .bind(now())
+        .bind(revoked.as_str())
+        .execute(&pool)
+        .await
+        .expect("revoke the session");
+    let before = pg_snapshot(&pool).await;
+    assert_eq!(
+        pg_decide(
+            &store,
+            &pool,
+            &tenant,
+            &user,
+            "ABCD2345",
+            &revoked,
+            DeviceDecision::Approve
+        )
+        .await,
+        DeviceDecisionOutcome::SessionChanged,
+        "a revoked session refuses approval"
+    );
+    assert_eq!(
+        pg_snapshot(&pool).await,
+        before,
+        "the refusal changes nothing"
+    );
+
+    let stale_generation: i64 =
+        sqlx::query_scalar("SELECT access_generation FROM users WHERE id = $1")
+            .bind(user.0)
+            .fetch_one(&pool)
+            .await
+            .expect("the generation the page showed");
+    sqlx::query("UPDATE users SET access_generation = access_generation + 1 WHERE id = $1")
+        .bind(user.0)
+        .execute(&pool)
+        .await
+        .expect("bump the generation");
+    let live = live_session(&store, &tenant, &user, "fresh").await;
+    assert_eq!(
+        store
+            .decide_device_grant(
+                &tenant,
+                &user_hash("ABCD2345"),
+                &live,
+                stale_generation,
+                DeviceDecision::Approve
+            )
+            .await
+            .expect("an outcome"),
+        DeviceDecisionOutcome::SessionChanged,
+        "an approval for a stale generation is refused"
+    );
+    assert_eq!(
+        pg_snapshot(&pool).await,
+        before,
+        "the stale approval changes nothing"
+    );
+
+    sqlx::query("UPDATE users SET enabled = false WHERE id = $1")
+        .bind(user.0)
+        .execute(&pool)
+        .await
+        .expect("disable the owner");
+    assert_eq!(
+        pg_decide(
+            &store,
+            &pool,
+            &tenant,
+            &user,
+            "ABCD2345",
+            &live,
+            DeviceDecision::Approve
+        )
+        .await,
+        DeviceDecisionOutcome::SessionChanged,
+        "a disabled owner refuses approval"
+    );
+    assert_eq!(
+        pg_snapshot(&pool).await,
+        before,
+        "the disabled-owner refusal changes nothing"
+    );
+    assert_eq!(pg_state_of(&pool, "ABCD2345").await, "pending");
+}
+
+/// A client that lost the device grant, or whose scope no longer covers the request, refuses approval with no change.
+/// Restoring the registration lets the same grant be approved.
+async fn pg_client_changes_refuse_approval_then_recover(
+    store: DynStore,
+    pool: sqlx::postgres::PgPool,
+) {
+    let (tenant, user) = fixture(&store).await;
+    let session = live_session(&store, &tenant, &user, "live").await;
+    pending(&store, &tenant, "ABCD2345", REQUESTED).await;
+    rescope(
+        &store,
+        &tenant,
+        &json!(["authorization_code", "refresh_token"]),
+        &json!(["openid", "offline_access"]),
+    )
+    .await;
+    let before = pg_snapshot(&pool).await;
+    assert_eq!(
+        pg_decide(
+            &store,
+            &pool,
+            &tenant,
+            &user,
+            "ABCD2345",
+            &session,
+            DeviceDecision::Approve
+        )
+        .await,
+        DeviceDecisionOutcome::ClientChanged,
+        "a client without the device grant refuses approval"
+    );
+    assert_eq!(
+        pg_snapshot(&pool).await,
+        before,
+        "the refusal changes nothing"
+    );
+
+    rescope(&store, &tenant, &full_grants(), &json!(["openid"])).await;
+    assert_eq!(
+        pg_decide(
+            &store,
+            &pool,
+            &tenant,
+            &user,
+            "ABCD2345",
+            &session,
+            DeviceDecision::Approve
+        )
+        .await,
+        DeviceDecisionOutcome::ScopeChanged,
+        "a client that lost a requested scope refuses approval"
+    );
+    assert_eq!(
+        pg_snapshot(&pool).await,
+        before,
+        "the scope refusal changes nothing"
+    );
+
+    rescope(
+        &store,
+        &tenant,
+        &full_grants(),
+        &json!(["openid", "offline_access"]),
+    )
+    .await;
+    assert_eq!(
+        pg_decide(
+            &store,
+            &pool,
+            &tenant,
+            &user,
+            "ABCD2345",
+            &session,
+            DeviceDecision::Approve
+        )
+        .await,
+        DeviceDecisionOutcome::Approved {
+            granted_scope: REQUESTED.to_owned()
+        },
+        "the restored registration approves the displayed scope"
+    );
+}
+
+/// Admin scope follows current membership and never widens. A request for hatid:admin is refused for a non-member;
+/// joining the group does not add hatid:admin to a request that did not name it.
+async fn pg_admin_scope_follows_current_membership(store: DynStore, pool: sqlx::postgres::PgPool) {
+    let (tenant, user) = fixture(&store).await;
+    rescope(
+        &store,
+        &tenant,
+        &full_grants(),
+        &json!(["openid", "offline_access", ADMIN]),
+    )
+    .await;
+    let session = live_session(&store, &tenant, &user, "live").await;
+    store
+        .ensure_group(&tenant, hatid::ADMINS_GROUP)
+        .await
+        .expect("the admin group");
+    let admin_request = "openid offline_access hatid:admin";
+    pending(&store, &tenant, "ABCD2345", admin_request).await;
+    let before = pg_snapshot(&pool).await;
+    assert_eq!(
+        pg_decide(
+            &store,
+            &pool,
+            &tenant,
+            &user,
+            "ABCD2345",
+            &session,
+            DeviceDecision::Approve
+        )
+        .await,
+        DeviceDecisionOutcome::ScopeChanged,
+        "a non-member cannot approve a request that displays hatid:admin"
+    );
+    assert_eq!(
+        pg_snapshot(&pool).await,
+        before,
+        "the refusal changes nothing"
+    );
+
+    sqlx::query(
+        "INSERT INTO group_members (tenant_id, group_id, principal_id) \
+         SELECT g.tenant_id, g.id, $1 FROM groups g WHERE g.tenant_id = $2 AND g.name = $3",
+    )
+    .bind(user.0)
+    .bind(tenant.0)
+    .bind(hatid::ADMINS_GROUP)
+    .execute(&pool)
+    .await
+    .expect("join the admin group");
+    assert_eq!(
+        pg_decide(
+            &store,
+            &pool,
+            &tenant,
+            &user,
+            "ABCD2345",
+            &session,
+            DeviceDecision::Approve
+        )
+        .await,
+        DeviceDecisionOutcome::Approved {
+            granted_scope: admin_request.to_owned()
+        },
+        "a current member approves the displayed admin scope"
+    );
+    pending(&store, &tenant, "ABCD2346", REQUESTED).await;
+    assert_eq!(
+        pg_decide(
+            &store,
+            &pool,
+            &tenant,
+            &user,
+            "ABCD2346",
+            &session,
+            DeviceDecision::Approve
+        )
+        .await,
+        DeviceDecisionOutcome::Approved {
+            granted_scope: REQUESTED.to_owned()
+        },
+        "membership does not add hatid:admin to a request that did not name it"
+    );
+}
+
+/// An unknown code, and another tenant's code, are `Unknown` and change nothing.
+async fn pg_unknown_and_foreign_codes_change_nothing(
+    store: DynStore,
+    pool: sqlx::postgres::PgPool,
+) {
+    let (tenant, user) = fixture(&store).await;
+    let session = live_session(&store, &tenant, &user, "live").await;
+    pending(&store, &tenant, "ABCD2345", REQUESTED).await;
+    let before = pg_snapshot(&pool).await;
+    assert_eq!(
+        pg_decide(
+            &store,
+            &pool,
+            &tenant,
+            &user,
+            "ZZZZ2345",
+            &session,
+            DeviceDecision::Approve
+        )
+        .await,
+        DeviceDecisionOutcome::Unknown,
+        "an unknown code is Unknown"
+    );
+    let other = new_tenant(&store, "elsewhere").await;
+    let other_user = new_user_in(&store, &other.id, "bob").await;
+    let other_session = live_session(&store, &other.id, &other_user.id, "elsewhere").await;
+    assert_eq!(
+        pg_decide(
+            &store,
+            &pool,
+            &other.id,
+            &user,
+            "ABCD2345",
+            &other_session,
+            DeviceDecision::Approve
+        )
+        .await,
+        DeviceDecisionOutcome::Unknown,
+        "another tenant's code is Unknown"
+    );
+    assert_eq!(
+        pg_snapshot(&pool).await,
+        before,
+        "neither refusal changes anything"
+    );
+    assert_eq!(pg_state_of(&pool, "ABCD2345").await, "pending");
+}
+
+/// A decision after expiry is `Expired`, whatever the decision, and changes nothing.
+async fn pg_decisions_after_expiry_change_nothing(store: DynStore, pool: sqlx::postgres::PgPool) {
+    let (tenant, user) = fixture(&store).await;
+    let session = live_session(&store, &tenant, &user, "live").await;
+    pending(&store, &tenant, "ABCD2345", REQUESTED).await;
+    pg_expire(&pool, "ABCD2345", Duration::minutes(-1)).await;
+    let before = pg_snapshot(&pool).await;
+    for decision in [DeviceDecision::Approve, DeviceDecision::Deny] {
+        assert_eq!(
+            pg_decide(
+                &store, &pool, &tenant, &user, "ABCD2345", &session, decision
+            )
+            .await,
+            DeviceDecisionOutcome::Expired,
+            "a decision after expiry is Expired"
+        );
+    }
+    assert_eq!(
+        pg_snapshot(&pool).await,
+        before,
+        "the expired grant is unchanged"
+    );
+}
+
+/// Approve and deny race on one pending grant, from several connections. Exactly one decision wins and the row
+/// holds that winner. Every other decision is `NotPending`.
+async fn pg_concurrent_decisions_have_one_winner(store: DynStore, pool: sqlx::postgres::PgPool) {
+    let (tenant, user) = fixture(&store).await;
+    let session = live_session(&store, &tenant, &user, "live").await;
+    let generation: i64 = sqlx::query_scalar("SELECT access_generation FROM users WHERE id = $1")
+        .bind(user.0)
+        .fetch_one(&pool)
+        .await
+        .expect("the generation");
+    for code in ["ABCD2345", "ABCD2346", "ABCD2347", "ABCD2348"] {
+        pending(&store, &tenant, code, REQUESTED).await;
+        let hash = user_hash(code);
+        let (a, b, c) = tokio::join!(
+            store.decide_device_grant(
+                &tenant,
+                &hash,
+                &session,
+                generation,
+                DeviceDecision::Approve
+            ),
+            store.decide_device_grant(&tenant, &hash, &session, generation, DeviceDecision::Deny),
+            store.decide_device_grant(
+                &tenant,
+                &hash,
+                &session,
+                generation,
+                DeviceDecision::Approve
+            ),
+        );
+        let outcomes = [
+            a.expect("an outcome"),
+            b.expect("an outcome"),
+            c.expect("an outcome"),
+        ];
+        let winners = outcomes
+            .iter()
+            .filter(|outcome| {
+                matches!(
+                    outcome,
+                    DeviceDecisionOutcome::Approved { .. } | DeviceDecisionOutcome::Denied
+                )
+            })
+            .count();
+        assert_eq!(
+            winners, 1,
+            "exactly one decision wins for {code}: {outcomes:?}"
+        );
+        let state = pg_state_of(&pool, code).await;
+        let winner_is_approve = outcomes
+            .iter()
+            .any(|outcome| matches!(outcome, DeviceDecisionOutcome::Approved { .. }));
+        assert_eq!(
+            state,
+            if winner_is_approve {
+                "approved"
+            } else {
+                "denied"
+            },
+            "the row holds the winning decision for {code}"
+        );
+    }
+}
+
+/// Purge is bounded, oldest first, and keeps the one-hour retention window on PostgreSQL, as on SQLite.
+async fn pg_purge_is_bounded_oldest_first_and_keeps_the_retention_window(
+    store: DynStore,
+    pool: sqlx::postgres::PgPool,
+) {
+    let (tenant, user) = fixture(&store).await;
+    for code in [
+        "ABCD2345", "ABCD2346", "ABCD2347", "ABCD2348", "ABCD2349", "ABCD2350",
+    ] {
+        pending(&store, &tenant, code, REQUESTED).await;
+    }
+    let session = live_session(&store, &tenant, &user, "live").await;
+    assert_eq!(
+        pg_decide(
+            &store,
+            &pool,
+            &tenant,
+            &user,
+            "ABCD2350",
+            &session,
+            DeviceDecision::Deny
+        )
+        .await,
+        DeviceDecisionOutcome::Denied,
+        "the fixture is denied"
+    );
+    for (code, offset) in [
+        ("ABCD2345", Duration::hours(-3)),
+        ("ABCD2346", Duration::hours(-2)),
+        ("ABCD2347", Duration::minutes(-59)),
+        ("ABCD2348", Duration::hours(1)),
+        ("ABCD2349", Duration::minutes(-61)),
+        ("ABCD2350", Duration::minutes(-150)),
+    ] {
+        pg_expire(&pool, code, offset).await;
+    }
+    let before = pg_snapshot(&pool).await;
+    assert_eq!(
+        store
+            .purge_device_grants(0)
+            .await
+            .expect("a zero-limit purge"),
+        0,
+        "a zero limit deletes nothing"
+    );
+    assert_eq!(
+        pg_snapshot(&pool).await,
+        before,
+        "a zero limit writes nothing"
+    );
+
+    assert_eq!(
+        store.purge_device_grants(1).await.expect("a one-row purge"),
+        1,
+        "the limit caps the delete"
+    );
+    assert!(
+        !pg_present(&pool, "ABCD2345").await,
+        "the oldest eligible row goes first"
+    );
+    assert!(
+        pg_present(&pool, "ABCD2346").await,
+        "the second eligible row waits for the next call"
+    );
+
+    assert_eq!(
+        store.purge_device_grants(100).await.expect("a full purge"),
+        3,
+        "the remaining eligible rows go"
+    );
+    assert!(
+        !pg_present(&pool, "ABCD2350").await,
+        "a denied row two and a half hours past expiry is purged"
+    );
+    assert!(
+        !pg_present(&pool, "ABCD2349").await,
+        "61 minutes past expiry is purged"
+    );
+    assert!(
+        pg_present(&pool, "ABCD2347").await,
+        "59 minutes past expiry is inside retention"
+    );
+    assert!(
+        pg_present(&pool, "ABCD2348").await,
+        "a live grant is never purged"
+    );
+    assert_eq!(
+        store
+            .purge_device_grants(100)
+            .await
+            .expect("a repeat purge"),
+        0,
+        "a repeat purge finds nothing new"
+    );
+}
+
+/// A row another transaction holds is skipped, not waited for, so purge cannot deadlock with a decision or poll.
+/// Once that transaction ends, the row is purged by the next call.
+async fn pg_purge_skips_rows_locked_elsewhere(store: DynStore, pool: sqlx::postgres::PgPool) {
+    let (tenant, _user) = fixture(&store).await;
+    pending(&store, &tenant, "ABCD2345", REQUESTED).await;
+    pending(&store, &tenant, "ABCD2346", REQUESTED).await;
+    pg_expire(&pool, "ABCD2345", Duration::hours(-2)).await;
+    pg_expire(&pool, "ABCD2346", Duration::hours(-2)).await;
+    let mut holder = pool.begin().await.expect("a holding transaction");
+    sqlx::query("SELECT 1 FROM device_grants WHERE user_code_hash = $1 FOR UPDATE")
+        .bind(user_hash("ABCD2345").as_str())
+        .fetch_one(&mut *holder)
+        .await
+        .expect("hold the row lock");
+    let purged = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        store.purge_device_grants(100),
+    )
+    .await
+    .expect("purge must not wait for a locked row")
+    .expect("a purge");
+    assert_eq!(purged, 1, "only the unlocked eligible row is purged");
+    assert!(
+        pg_present(&pool, "ABCD2345").await,
+        "the locked row is kept for now"
+    );
+    holder.commit().await.expect("release the holder");
+    assert_eq!(
+        store
+            .purge_device_grants(100)
+            .await
+            .expect("a second purge"),
+        1,
+        "the released row is purged"
+    );
+    assert!(!pg_present(&pool, "ABCD2345").await);
+}
+
+macro_rules! postgres_device_state_cases {
+    ($($name:ident),+ $(,)?) => {
+        mod postgres_state {
+            $(
+                #[tokio::test]
+                async fn $name() {
+                    let Some((store, pool)) = super::postgres_fixture().await else {
+                        return;
+                    };
+                    super::$name(store, pool).await;
+                }
+            )+
+        }
+    };
+}
+
+postgres_device_state_cases!(
+    pg_approve_stores_the_snapshot_once,
+    pg_deny_is_terminal_and_needs_no_client_grant,
+    pg_stale_session_and_generation_refuse_approval,
+    pg_client_changes_refuse_approval_then_recover,
+    pg_admin_scope_follows_current_membership,
+    pg_unknown_and_foreign_codes_change_nothing,
+    pg_decisions_after_expiry_change_nothing,
+    pg_concurrent_decisions_have_one_winner,
+    pg_purge_is_bounded_oldest_first_and_keeps_the_retention_window,
+    pg_purge_skips_rows_locked_elsewhere,
 );

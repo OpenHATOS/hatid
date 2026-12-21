@@ -3,9 +3,14 @@
 use async_trait::async_trait;
 
 use super::device::{
-    DeviceDecision, DeviceDecisionOutcome, DeviceGrantView, DeviceIssue, DevicePoll,
-    NewDeviceGrant, device_stub,
+    DEVICE_CODE_GRANT, DEVICE_CODE_TTL, DEVICE_INTERVAL_SECS, DEVICE_RETENTION, DeviceDecision,
+    DeviceDecisionOutcome, DeviceGrantView, DeviceIssue, DevicePoll, NewDeviceGrant,
+    USER_CODE_COLLISION, canonical_scope, device_stub,
 };
+
+/// PostgreSQL's default name for the table's `UNIQUE (tenant_id, user_code_hash)` in migration 0013. A unique
+/// violation on this name is the user-code collision; any other violation is an error.
+const DEVICE_USER_CODE_CONSTRAINT: &str = "device_grants_tenant_id_user_code_hash_key";
 use hatid::{ADMINS_GROUP, GroupId, TenantId, UserId};
 use sqlx::ConnectOptions;
 use sqlx::Row;
@@ -1221,6 +1226,57 @@ async fn session_public_id_tx(
 /// The public ID and `created_at` (the session's `auth_time`) of the session `id_hash` when it is live for
 /// `user` at `at`. It applies exactly the predicates of [`session_public_id_tx`], in the same single query.
 /// Called only after the user's row lock is held.
+/// The unlocked pre-read for a decision: the device row's client and the session's owner. Both are immutable, so
+/// the read only names the rows to lock, and every check is repeated under those locks. `None` when no grant
+/// has this user code in the tenant.
+async fn decide_pre_read(
+    pool: &PgPool,
+    tenant: &TenantId,
+    user_code_hash: &SecretHash,
+    session: &SecretHash,
+) -> Result<Option<(String, Option<Uuid>)>, StoreError> {
+    let Some(row) = sqlx::query(
+        "SELECT client_id FROM device_grants WHERE tenant_id = $1 AND user_code_hash = $2",
+    )
+    .bind(tenant.0)
+    .bind(user_code_hash.as_str())
+    .fetch_optional(pool)
+    .await?
+    else {
+        return Ok(None);
+    };
+    let client_id: String = row.try_get("client_id")?;
+    let owner: Option<Uuid> =
+        sqlx::query_scalar("SELECT user_id FROM sessions WHERE tenant_id = $1 AND id_hash = $2")
+            .bind(tenant.0)
+            .bind(session.as_str())
+            .fetch_optional(pool)
+            .await?;
+    Ok(Some((client_id, owner)))
+}
+
+/// Writes a denial of a pending device row. The caller holds the user and device locks and commits.
+async fn deny_device_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tenant: Uuid,
+    device_hash: &str,
+    at: OffsetDateTime,
+) -> Result<(), StoreError> {
+    let denied = sqlx::query(
+        "UPDATE device_grants SET state = 'denied', decided_at = $1 \
+         WHERE tenant_id = $2 AND device_code_hash = $3 AND state = 'pending'",
+    )
+    .bind(at)
+    .bind(tenant)
+    .bind(device_hash)
+    .execute(&mut **tx)
+    .await?;
+    if denied.rows_affected() != 1 {
+        return Err(StoreError::NotFound);
+    }
+    Ok(())
+}
+
 async fn session_identity_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     tenant: Uuid,
@@ -4404,32 +4460,213 @@ impl Store for PgStore {
         .await
     }
 
-    // CP1 red stubs for issue #22 (device grant). Each returns the named stub conflict.
     async fn create_device_grant(
         &self,
-        _tenant: &TenantId,
-        _grant: NewDeviceGrant<'_>,
+        tenant: &TenantId,
+        grant: NewDeviceGrant<'_>,
     ) -> Result<(), StoreError> {
-        Err(device_stub())
+        let requested = canonical_scope(&grant.requested_scope);
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .execute(&mut *tx)
+            .await?;
+        // The client row is locked before the device row is written, as on SQLite. A client update or delete
+        // waits for this transaction, so the registration checked here is the one the grant is written under.
+        let client_changed = || StoreError::Conflict(CLIENT_CHANGED.to_owned());
+        let client = client_shared_tx(&mut tx, tenant.0, grant.client.client_id)
+            .await?
+            .ok_or_else(client_changed)?;
+        if !admits_client(&client, grant.client)
+            || requested.is_empty()
+            || !client_allows_scope(&client, &requested)
+        {
+            return Err(client_changed());
+        }
+        // The store owns the clock, read after the client lock wait.
+        let at = now();
+        let expires_at = at + DEVICE_CODE_TTL;
+        let next_poll_at = at + time::Duration::seconds(i64::from(DEVICE_INTERVAL_SECS));
+        let interval =
+            i32::try_from(DEVICE_INTERVAL_SECS).expect("the initial interval fits INTEGER");
+        let inserted = sqlx::query(
+            "INSERT INTO device_grants (tenant_id, device_code_hash, user_code_hash, client_id, \
+             requested_scope, state, interval_secs, next_poll_at, created_at, expires_at) \
+             VALUES ($1, $2, $3, $4, $5, 'pending', $6, $7, $8, $9)",
+        )
+        .bind(tenant.0)
+        .bind(grant.device_code_hash.as_str())
+        .bind(grant.user_code_hash.as_str())
+        .bind(&client.id)
+        .bind(&requested)
+        .bind(interval)
+        .bind(next_poll_at)
+        .bind(at)
+        .bind(expires_at)
+        .execute(&mut *tx)
+        .await;
+        match inserted {
+            Ok(_) => {}
+            // Matched by the structured constraint name, never by message text. The name is PostgreSQL's default
+            // for the table's UNIQUE (tenant_id, user_code_hash) in migration 0013.
+            Err(sqlx::Error::Database(db))
+                if db.is_unique_violation()
+                    && db.constraint() == Some(DEVICE_USER_CODE_CONSTRAINT) =>
+            {
+                return Err(StoreError::Conflict(USER_CODE_COLLISION.to_owned()));
+            }
+            Err(err) => return Err(err.into()),
+        }
+        tx.commit().await?;
+        Ok(())
     }
 
     async fn device_grant_view(
         &self,
-        _tenant: &TenantId,
-        _user_code_hash: &SecretHash,
+        tenant: &TenantId,
+        user_code_hash: &SecretHash,
     ) -> Result<Option<DeviceGrantView>, StoreError> {
-        Err(device_stub())
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .execute(&mut *tx)
+            .await?;
+        // Only a live pending row is returned. Unknown, expired, decided and consumed rows look the same: None.
+        let row = sqlx::query(
+            "SELECT d.client_id, c.name AS client_name, d.requested_scope, d.expires_at \
+             FROM device_grants d JOIN clients c ON c.tenant_id = d.tenant_id AND c.id = d.client_id \
+             WHERE d.tenant_id = $1 AND d.user_code_hash = $2 AND d.state = 'pending' AND d.expires_at > $3",
+        )
+        .bind(tenant.0)
+        .bind(user_code_hash.as_str())
+        .bind(now())
+        .fetch_optional(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        Ok(Some(DeviceGrantView {
+            client_id: row.try_get("client_id")?,
+            client_name: row.try_get("client_name")?,
+            requested_scope: row.try_get("requested_scope")?,
+            expires_at: row.try_get("expires_at")?,
+        }))
     }
 
     async fn decide_device_grant(
         &self,
-        _tenant: &TenantId,
-        _user_code_hash: &SecretHash,
-        _session: &SecretHash,
-        _generation: i64,
-        _decision: DeviceDecision,
+        tenant: &TenantId,
+        user_code_hash: &SecretHash,
+        session: &SecretHash,
+        generation: i64,
+        decision: DeviceDecision,
     ) -> Result<DeviceDecisionOutcome, StoreError> {
-        Err(device_stub())
+        // Unlocked pre-reads name the rows to lock: the device row's client, and the session's owner. Both are
+        // immutable, so a stale read here can only lead to a lock on the wrong row, which the checks below refuse.
+        let Some((client_id, owner)) =
+            decide_pre_read(&self.pool, tenant, user_code_hash, session).await?
+        else {
+            return Ok(DeviceDecisionOutcome::Unknown);
+        };
+
+        // Lock order: user, then client (approve only), then device. Every lock wait is over before the clock is
+        // read. A denial takes the user and the device row only.
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .execute(&mut *tx)
+            .await?;
+        let user = match owner {
+            Some(owner) => user_locked_tx(&mut tx, tenant.0, owner).await?,
+            None => None,
+        };
+        let client = match decision {
+            DeviceDecision::Approve => client_shared_tx(&mut tx, tenant.0, &client_id).await?,
+            DeviceDecision::Deny => None,
+        };
+        let Some(row) = sqlx::query(
+            "SELECT device_code_hash, client_id, state, requested_scope, expires_at FROM device_grants \
+             WHERE tenant_id = $1 AND user_code_hash = $2 FOR UPDATE",
+        )
+        .bind(tenant.0)
+        .bind(user_code_hash.as_str())
+        .fetch_optional(&mut *tx)
+        .await?
+        else {
+            return Ok(DeviceDecisionOutcome::Unknown);
+        };
+        let device_hash: String = row.try_get("device_code_hash")?;
+        let state: String = row.try_get("state")?;
+        let requested: String = row.try_get("requested_scope")?;
+        let expires_at: OffsetDateTime = row.try_get("expires_at")?;
+        // The client was locked by the pre-read's client_id. A device row's client never changes, so this holds;
+        // if it ever did not, the locked client is not the grant's client and nothing is approved.
+        let locked_client: String = row.try_get("client_id")?;
+        if locked_client != client_id {
+            return Ok(DeviceDecisionOutcome::ClientChanged);
+        }
+        // The clock is read after the last lock wait. Expiry is judged first, whatever the state (policy C3).
+        let at = now();
+        if expires_at <= at {
+            return Ok(DeviceDecisionOutcome::Expired);
+        }
+        // The session must be live for the owner it names, checked under the user lock. Its public ID and auth_time
+        // come from the same check.
+        let (Some(owner), Some(_user)) = (owner, user.as_ref()) else {
+            return Ok(DeviceDecisionOutcome::SessionChanged);
+        };
+        let Some((public_id, auth_time)) =
+            session_identity_tx(&mut tx, tenant.0, session, owner, at, None).await?
+        else {
+            return Ok(DeviceDecisionOutcome::SessionChanged);
+        };
+        if state != "pending" {
+            return Ok(DeviceDecisionOutcome::NotPending);
+        }
+        if decision == DeviceDecision::Deny {
+            deny_device_tx(&mut tx, tenant.0, &device_hash, at).await?;
+            tx.commit().await?;
+            return Ok(DeviceDecisionOutcome::Denied);
+        }
+        let Some(user) = user else {
+            return Ok(DeviceDecisionOutcome::SessionChanged);
+        };
+        if user.access_generation != generation {
+            return Ok(DeviceDecisionOutcome::SessionChanged);
+        }
+        let Some(client) = client.filter(|client| client_allows_grant(client, DEVICE_CODE_GRANT))
+        else {
+            return Ok(DeviceDecisionOutcome::ClientChanged);
+        };
+        // The approvable scope is recomputed under the consent rule and must equal the displayed request exactly
+        // (policy R2a). `hatid:admin` counts only for a current member, read under the user lock.
+        let admin =
+            requests_admin(&requested) && is_admin_member_tx(&mut tx, tenant.0, owner).await?;
+        let allowed = json_list(&client.scopes_json).unwrap_or_default();
+        let granted = granted_scopes(&allowed, &requested, admin).join(" ");
+        if granted.is_empty() || granted != requested {
+            return Ok(DeviceDecisionOutcome::ScopeChanged);
+        }
+        let approved = sqlx::query(
+            "UPDATE device_grants SET state = 'approved', decided_at = $1, approved_user_id = $2, \
+             approved_session_public_id = $3, approved_auth_time = $4, approved_generation = $5, granted_scope = $6 \
+             WHERE tenant_id = $7 AND device_code_hash = $8 AND state = 'pending'",
+        )
+        .bind(at)
+        .bind(owner)
+        .bind(public_id)
+        .bind(auth_time)
+        .bind(user.access_generation)
+        .bind(&granted)
+        .bind(tenant.0)
+        .bind(&device_hash)
+        .execute(&mut *tx)
+        .await?;
+        if approved.rows_affected() != 1 {
+            return Err(StoreError::NotFound);
+        }
+        tx.commit().await?;
+        Ok(DeviceDecisionOutcome::Approved {
+            granted_scope: granted,
+        })
     }
 
     async fn peek_approved_device_grant(
@@ -4452,8 +4689,31 @@ impl Store for PgStore {
         Err(device_stub())
     }
 
-    async fn purge_device_grants(&self, _limit: u32) -> Result<u64, StoreError> {
-        Err(device_stub())
+    async fn purge_device_grants(&self, limit: u32) -> Result<u64, StoreError> {
+        // A zero limit deletes nothing and takes no lock. The victims are chosen by the expiry index, oldest first,
+        // and locked with SKIP LOCKED: a row another transaction holds is passed over, never waited for, so purge
+        // cannot deadlock with a decision or a poll. The cut-off is read after BEGIN; a row eligible at any earlier
+        // clock stays eligible, so the read cannot purge a live row.
+        if limit == 0 {
+            return Ok(0);
+        }
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .execute(&mut *tx)
+            .await?;
+        let cutoff = now() - DEVICE_RETENTION;
+        let deleted = sqlx::query(
+            "DELETE FROM device_grants WHERE (tenant_id, device_code_hash) IN (\
+             SELECT tenant_id, device_code_hash FROM device_grants WHERE expires_at <= $1 \
+             ORDER BY expires_at LIMIT $2 FOR UPDATE SKIP LOCKED)",
+        )
+        .bind(cutoff)
+        .bind(i64::from(limit))
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        tx.commit().await?;
+        Ok(deleted)
     }
 
     async fn purge_revocation_tombstones(
