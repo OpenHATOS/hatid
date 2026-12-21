@@ -2,7 +2,7 @@
 //! when `HATID_TEST_POSTGRES_URL` is set, against PostgreSQL in a fresh schema.
 
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use hatid::{ADMINS_GROUP, GroupId, TenantId, UserId};
 use sqlx::Connection;
@@ -11224,6 +11224,743 @@ macro_rules! contract_cases {
             }
         )+
     };
+}
+
+// ---- Rate limits under contention: fresh clock after a lock wait, simultaneous charges, purge races
+// and populated upgrades (issue #17). Each held-lock test pins the racing call with one poll, so it is
+// queued behind the rival's lock before the test moves the clock or releases the lock.
+
+/// A clock the test moves. A charge or purge reads it after it holds its lock, so moving it while the
+/// call is queued decides which window the call judges.
+#[derive(Clone)]
+struct MovableClock(Arc<Mutex<OffsetDateTime>>);
+
+impl MovableClock {
+    fn at(time: OffsetDateTime) -> Self {
+        Self(Arc::new(Mutex::new(time)))
+    }
+
+    fn set(&self, time: OffsetDateTime) {
+        *self.0.lock().expect("clock lock") = time;
+    }
+
+    fn rate_clock(&self) -> RateClock {
+        let inner = Arc::clone(&self.0);
+        Arc::new(move || *inner.lock().expect("clock lock"))
+    }
+}
+
+/// `charges` simultaneous charges to one bucket, each on its own task. Returns their counts in order.
+/// With a cap, every count is distinct up to the cap and then repeats it, so none is lost or doubled.
+async fn simultaneous_charge_counts(
+    store: &DynStore,
+    tenant: &TenantId,
+    key: &RateBucket,
+    cap: u32,
+    charges: u32,
+    clock: &RateClock,
+) -> Vec<u32> {
+    let window = Duration::minutes(15);
+    let tasks: Vec<_> = (0..charges)
+        .map(|_| {
+            let (store, tenant, key, clock) = (
+                Arc::clone(store),
+                tenant.clone(),
+                key.clone(),
+                Arc::clone(clock),
+            );
+            tokio::spawn(async move {
+                store
+                    .charge_rate_limit(&tenant, &key, window, cap, &clock)
+                    .await
+            })
+        })
+        .collect();
+    let mut counts = Vec::new();
+    for task in tasks {
+        counts.push(task.await.expect("join").expect("charge").count);
+    }
+    counts.sort_unstable();
+    counts
+}
+
+/// The stored form of a window end in the SQLite schema: the same UTC text the store writes.
+fn sqlite_timestamp_text(at: OffsetDateTime) -> String {
+    at.to_offset(time::UtcOffset::UTC)
+        .format(time::macros::format_description!(
+            "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:9]Z"
+        ))
+        .expect("a UTC timestamp always formats")
+}
+
+#[tokio::test]
+async fn sqlite_rate_limit_charge_queued_behind_a_write_lock_starts_a_fresh_window() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let url = format!("sqlite://{}/hatid.db?mode=rwc", dir.path().display());
+    let store: DynStore = Arc::new(
+        super::sqlite::SqliteStore::open(&url)
+            .await
+            .expect("open SQLite store"),
+    );
+    let tenant = new_tenant(&store, "default").await;
+    let key = bucket("ip", "192.0.2.10");
+    let window = Duration::minutes(15);
+    let clock = MovableClock::at(now());
+    let rate_clock = clock.rate_clock();
+    let first = charge_at(&store, &tenant.id, &key, window, RATE_CAP, now()).await;
+    assert_eq!(first.count, 1, "the first charge opens the window");
+
+    // A rival holds the write lock. The queued charge is pinned behind it, so it has read no clock yet.
+    let mut rival = sqlx::SqliteConnection::connect(&url)
+        .await
+        .expect("rival connection");
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut rival)
+        .await
+        .expect("rival takes the write lock");
+    let mut queued =
+        Box::pin(store.charge_rate_limit(&tenant.id, &key, window, RATE_CAP, &rate_clock));
+    assert!(
+        first_poll_is_pending(&mut queued).await,
+        "the charge must wait behind the rival's write lock"
+    );
+    // The first window ends while the charge waits. Its clock is read only after the lock is granted.
+    let later = first.window_end + Duration::seconds(1);
+    clock.set(later);
+    sqlx::query("COMMIT")
+        .execute(&mut rival)
+        .await
+        .expect("rival releases the write lock");
+
+    let charge = queued.await.expect("queued charge");
+    assert_eq!(
+        charge.count, 1,
+        "a charge that waited past the window end starts a fresh window, not a count in the expired one"
+    );
+    assert_eq!(
+        charge.window_end,
+        later + window,
+        "the fresh window is judged at the time the charge ran"
+    );
+}
+
+/// A charge queued behind a rival's row lock starts a fresh window when the lock is released, with the
+/// clock read after the wait. `isolation` sets the session default. The store pins READ COMMITTED for
+/// its transaction, so both defaults must give the same answer.
+async fn postgres_queued_rate_limit_charge_starts_a_fresh_window(isolation: Option<&str>) {
+    let Ok(url) = std::env::var("HATID_TEST_POSTGRES_URL") else {
+        eprintln!("skipping PostgreSQL rate-limit lock test: HATID_TEST_POSTGRES_URL is not set");
+        return;
+    };
+    let schema = create_postgres_schema(&url).await;
+    let mut settings = vec![("search_path", schema.as_str())];
+    if let Some(level) = isolation {
+        settings.push(("default_transaction_isolation", level));
+    }
+    let options = PgConnectOptions::from_str(&url)
+        .expect("valid test PostgreSQL URL")
+        .options(settings);
+    let app = format!("hatid-rate-lock-{}", Uuid::new_v4().simple());
+    let store: DynStore = Arc::new(
+        super::postgres::PgStore::connect_with(options.clone().application_name(&app))
+            .await
+            .expect("open PostgreSQL store"),
+    );
+    let tenant = new_tenant(&store, "default").await;
+    let key = bucket("ip", "192.0.2.20");
+    let window = Duration::minutes(15);
+    let clock = MovableClock::at(now());
+    let rate_clock = clock.rate_clock();
+    let first = charge_at(&store, &tenant.id, &key, window, RATE_CAP, now()).await;
+
+    let mut rival = PgConnection::connect_with(&options)
+        .await
+        .expect("rival connection");
+    let mut observer = PgConnection::connect_with(&options)
+        .await
+        .expect("observer connection");
+    let mut rival_tx = rival.begin().await.expect("begin rival transaction");
+    sqlx::query(
+        "SELECT 1 FROM rate_limits WHERE tenant_id = $1 AND scope = $2 AND bucket = $3 FOR UPDATE",
+    )
+    .bind(tenant.id.0)
+    .bind(key.scope())
+    .bind(key.key())
+    .execute(&mut *rival_tx)
+    .await
+    .expect("rival locks the bucket row");
+
+    let queued = {
+        let store = Arc::clone(&store);
+        let tenant_id = tenant.id.clone();
+        let key = key.clone();
+        let rate_clock = Arc::clone(&rate_clock);
+        tokio::spawn(async move {
+            store
+                .charge_rate_limit(&tenant_id, &key, window, RATE_CAP, &rate_clock)
+                .await
+        })
+    };
+    wait_for_lock_waiters(&mut observer, &app, 1).await;
+    let later = first.window_end + Duration::seconds(1);
+    clock.set(later);
+    rival_tx.commit().await.expect("release the bucket row");
+
+    let charge = queued.await.expect("join").expect("queued charge");
+    assert_eq!(
+        charge.count, 1,
+        "a charge that waited past the window end starts a fresh window"
+    );
+    assert_eq!(
+        charge.window_end,
+        later + window,
+        "the fresh window is judged at the time the charge ran"
+    );
+}
+
+#[tokio::test]
+async fn postgres_rate_limit_charge_queued_behind_a_row_lock_starts_a_fresh_window() {
+    postgres_queued_rate_limit_charge_starts_a_fresh_window(None).await;
+}
+
+#[tokio::test]
+async fn postgres_rate_limit_charge_queued_behind_a_row_lock_ignores_repeatable_read_default() {
+    postgres_queued_rate_limit_charge_starts_a_fresh_window(Some("repeatable read")).await;
+}
+
+#[tokio::test]
+async fn sqlite_rate_limit_simultaneous_first_charges_on_separate_connections_count_once() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let url = format!("sqlite://{}/hatid.db?mode=rwc", dir.path().display());
+    let store: DynStore = Arc::new(
+        super::sqlite::SqliteStore::open(&url)
+            .await
+            .expect("open SQLite store"),
+    );
+    let tenant = new_tenant(&store, "default").await;
+    let key = bucket("ip", "198.51.100.8");
+    let clock = fixed_clock(now());
+    // The file pool has several connections, so these charges contend for the write lock. The cap is
+    // below the charge count, so the capped tail is checked too.
+    let counts = simultaneous_charge_counts(&store, &tenant.id, &key, 5, 12, &clock).await;
+    assert_eq!(
+        counts,
+        vec![1, 2, 3, 4, 5, 5, 5, 5, 5, 5, 5, 5],
+        "each simultaneous charge counts once, and the count stops at the cap"
+    );
+}
+
+#[tokio::test]
+async fn postgres_rate_limit_simultaneous_first_charges_ignore_repeatable_read_default() {
+    let Ok(url) = std::env::var("HATID_TEST_POSTGRES_URL") else {
+        eprintln!(
+            "skipping PostgreSQL rate-limit concurrency test: HATID_TEST_POSTGRES_URL is not set"
+        );
+        return;
+    };
+    let schema = create_postgres_schema(&url).await;
+    let options = PgConnectOptions::from_str(&url)
+        .expect("valid test PostgreSQL URL")
+        .options([
+            ("search_path", schema.as_str()),
+            ("default_transaction_isolation", "repeatable read"),
+        ]);
+    let store: DynStore = Arc::new(
+        super::postgres::PgStore::connect_with(options)
+            .await
+            .expect("open PostgreSQL store"),
+    );
+    let tenant = new_tenant(&store, "default").await;
+    let key = bucket("ip", "198.51.100.9");
+    let clock = fixed_clock(now());
+    // Under a REPEATABLE READ default, the first insert must not fail or read a stale snapshot. The cap
+    // is applied to every charge after the first.
+    let counts = simultaneous_charge_counts(&store, &tenant.id, &key, 5, 12, &clock).await;
+    assert_eq!(
+        counts,
+        vec![1, 2, 3, 4, 5, 5, 5, 5, 5, 5, 5, 5],
+        "no simultaneous first charge fails, and each counts once up to the cap"
+    );
+}
+
+/// A charge cancelled while it is still queued for the write lock, before `BEGIN IMMEDIATE` is granted.
+/// It leaves no lock behind and no count. This covers queued cancellation only. Cancellation after the
+/// transaction is acquired is handled by the existing RAII guard, which this stage does not change.
+#[tokio::test]
+async fn sqlite_rate_limit_charge_cancelled_while_queued_leaves_no_lock_behind() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let url = format!("sqlite://{}/hatid.db?mode=rwc", dir.path().display());
+    let store: DynStore = Arc::new(
+        super::sqlite::SqliteStore::open(&url)
+            .await
+            .expect("open SQLite store"),
+    );
+    let tenant = new_tenant(&store, "default").await;
+    let key = bucket("ip", "192.0.2.30");
+    let window = Duration::minutes(15);
+    let clock = MovableClock::at(now());
+    let rate_clock = clock.rate_clock();
+    let first = charge_at(&store, &tenant.id, &key, window, RATE_CAP, now()).await;
+
+    let mut rival = sqlx::SqliteConnection::connect(&url)
+        .await
+        .expect("rival connection");
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut rival)
+        .await
+        .expect("rival takes the write lock");
+    let mut queued =
+        Box::pin(store.charge_rate_limit(&tenant.id, &key, window, RATE_CAP, &rate_clock));
+    assert!(
+        first_poll_is_pending(&mut queued).await,
+        "the charge must wait behind the rival's write lock"
+    );
+    drop(queued);
+    sqlx::query("COMMIT")
+        .execute(&mut rival)
+        .await
+        .expect("rival releases the write lock");
+
+    assert_write_lock_is_free(&url).await;
+    let next = charge_at(&store, &tenant.id, &key, window, RATE_CAP, now()).await;
+    assert_eq!(
+        next.count, 2,
+        "the cancelled charge counted nothing, so this is the second charge"
+    );
+    assert_eq!(next.window_end, first.window_end, "in the same window");
+}
+
+/// Purge queued behind a refresh. The purge reads its clock before it waits for the write lock, so it
+/// judges the old window ended. While it waits, the rival starts a new window that ends later than the
+/// purge's clock. The purge must delete nothing, and the refreshed window must keep its count.
+#[tokio::test]
+async fn sqlite_rate_limit_purge_queued_behind_a_refresh_keeps_the_live_window() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let url = format!("sqlite://{}/hatid.db?mode=rwc", dir.path().display());
+    let store: DynStore = Arc::new(
+        super::sqlite::SqliteStore::open(&url)
+            .await
+            .expect("open SQLite store"),
+    );
+    let tenant = new_tenant(&store, "default").await;
+    let key = bucket("ip", "192.0.2.40");
+    let window = Duration::minutes(15);
+    let first = charge_at(&store, &tenant.id, &key, window, RATE_CAP, now()).await;
+
+    let expired_at = first.window_end + Duration::seconds(1);
+    let clock = MovableClock::at(expired_at);
+    let rate_clock = clock.rate_clock();
+    let mut rival = sqlx::SqliteConnection::connect(&url)
+        .await
+        .expect("rival connection");
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut rival)
+        .await
+        .expect("rival takes the write lock");
+    let mut purge = Box::pin(store.delete_expired_rate_limits(&tenant.id, &rate_clock, 100));
+    assert!(
+        first_poll_is_pending(&mut purge).await,
+        "the purge must wait behind the rival's write lock"
+    );
+
+    let refreshed_end = expired_at + window;
+    sqlx::query(
+        "UPDATE rate_limits SET window_end = ?1, count = 1 \
+         WHERE tenant_id = ?2 AND scope = 'ip' AND bucket = ?3",
+    )
+    .bind(sqlite_timestamp_text(refreshed_end))
+    .bind(tenant.id.0.to_string())
+    .bind(key.key())
+    .execute(&mut rival)
+    .await
+    .expect("rival starts a new window");
+    sqlx::query("COMMIT")
+        .execute(&mut rival)
+        .await
+        .expect("rival releases the write lock");
+
+    let removed = purge.await.expect("purge");
+    assert_eq!(
+        removed, 0,
+        "a purge that waited past a refresh deletes no live window"
+    );
+    let next = charge_at(&store, &tenant.id, &key, window, RATE_CAP, expired_at).await;
+    assert_eq!(next.count, 2, "the refreshed window kept its count");
+    assert_eq!(next.window_end, refreshed_end, "and its end");
+}
+
+/// Purge against a row a charge holds. PostgreSQL cleanup skips a locked row rather than waiting for it,
+/// so the purge finishes at once and deletes nothing. A live window refreshed under that lock survives.
+#[tokio::test]
+async fn postgres_rate_limit_purge_skips_a_row_a_charge_holds() {
+    let Ok(url) = std::env::var("HATID_TEST_POSTGRES_URL") else {
+        eprintln!("skipping PostgreSQL rate-limit purge test: HATID_TEST_POSTGRES_URL is not set");
+        return;
+    };
+    let schema = create_postgres_schema(&url).await;
+    let options = PgConnectOptions::from_str(&url)
+        .expect("valid test PostgreSQL URL")
+        .options([("search_path", schema.as_str())]);
+    let store: DynStore = Arc::new(
+        super::postgres::PgStore::connect_with(options.clone())
+            .await
+            .expect("open PostgreSQL store"),
+    );
+    let tenant = new_tenant(&store, "default").await;
+    let key = bucket("ip", "192.0.2.50");
+    let window = Duration::minutes(15);
+    let first = charge_at(&store, &tenant.id, &key, window, RATE_CAP, now()).await;
+
+    let expired_at = first.window_end + Duration::seconds(1);
+    let clock = MovableClock::at(expired_at);
+    let mut rival = PgConnection::connect_with(&options)
+        .await
+        .expect("rival connection");
+    let mut rival_tx = rival.begin().await.expect("begin rival transaction");
+    sqlx::query(
+        "SELECT 1 FROM rate_limits WHERE tenant_id = $1 AND scope = $2 AND bucket = $3 FOR UPDATE",
+    )
+    .bind(tenant.id.0)
+    .bind(key.scope())
+    .bind(key.key())
+    .execute(&mut *rival_tx)
+    .await
+    .expect("rival locks the expired row, as a charge would");
+
+    let removed = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        store.delete_expired_rate_limits(&tenant.id, &clock.rate_clock(), 100),
+    )
+    .await
+    .expect("the purge must skip a locked row, not wait for it")
+    .expect("purge");
+    assert_eq!(removed, 0, "a row another transaction holds is skipped");
+
+    let refreshed_end = expired_at + window;
+    sqlx::query(
+        "UPDATE rate_limits SET window_end = $4, count = 1 \
+         WHERE tenant_id = $1 AND scope = $2 AND bucket = $3",
+    )
+    .bind(tenant.id.0)
+    .bind(key.scope())
+    .bind(key.key())
+    .bind(refreshed_end)
+    .execute(&mut *rival_tx)
+    .await
+    .expect("the locked row is refreshed");
+    rival_tx.commit().await.expect("release the row");
+
+    let next = charge_at(&store, &tenant.id, &key, window, RATE_CAP, expired_at).await;
+    assert_eq!(next.count, 2, "the refreshed window kept its count");
+    assert_eq!(next.window_end, refreshed_end, "and its end");
+}
+
+/// Every existing table's rows as text, sorted per table, for the upgrade tests. `rate_limits` is new
+/// in 0011 and the migration ledger is checked separately, so both are left out.
+async fn sqlite_table_snapshot(
+    conn: &mut sqlx::SqliteConnection,
+) -> std::collections::BTreeMap<String, Vec<String>> {
+    use sqlx::Row;
+    let names: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' \
+         AND name NOT LIKE '_sqlx%' AND name <> 'rate_limits'",
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .expect("list tables");
+    let mut snapshot = std::collections::BTreeMap::new();
+    for name in names {
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!("SELECT * FROM \"{name}\"")))
+            .fetch_all(&mut *conn)
+            .await
+            .expect("read a table");
+        let mut cells: Vec<String> = rows
+            .iter()
+            .map(|row| {
+                (0..row.len())
+                    .map(|index| {
+                        if let Ok(text) = row.try_get::<Option<String>, _>(index) {
+                            format!("{text:?}")
+                        } else if let Ok(number) = row.try_get::<Option<i64>, _>(index) {
+                            format!("{number:?}")
+                        } else {
+                            format!("{:?}", row.try_get::<Option<Vec<u8>>, _>(index))
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("|")
+            })
+            .collect();
+        cells.sort();
+        snapshot.insert(name, cells);
+    }
+    snapshot
+}
+
+/// The PostgreSQL counterpart of [`sqlite_table_snapshot`], each row as its JSON text.
+async fn postgres_table_snapshot(
+    conn: &mut PgConnection,
+) -> std::collections::BTreeMap<String, Vec<String>> {
+    let names: Vec<String> = sqlx::query_scalar(
+        "SELECT table_name::text FROM information_schema.tables \
+         WHERE table_schema = current_schema() AND table_type = 'BASE TABLE' \
+         AND table_name NOT IN ('_sqlx_migrations', 'rate_limits')",
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .expect("list tables");
+    let mut snapshot = std::collections::BTreeMap::new();
+    for name in names {
+        let mut rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT row_to_json(t)::text FROM \"{name}\" AS t"
+        )))
+        .fetch_all(&mut *conn)
+        .await
+        .expect("read a table");
+        rows.sort();
+        snapshot.insert(name, rows);
+    }
+    snapshot
+}
+
+/// Populates a 0010 SQLite database with one representative row in each table the upgrade must keep.
+async fn sqlite_0010_population(pool: &sqlx::SqlitePool, tenant: &TenantId, alice: &UserId) {
+    let (t, u) = (tenant.0.to_string(), alice.0.to_string());
+    let (created, later) = (
+        "2026-12-20T00:00:00.000000000Z",
+        "2026-12-21T00:00:00.000000000Z",
+    );
+    sqlx::query("INSERT INTO tenants (id, slug, issuer, created_at) VALUES (?1, 'default', 'https://issuer.example.test', ?2)")
+        .bind(&t).bind(created).execute(pool).await.expect("tenant");
+    sqlx::query(
+        "INSERT INTO principals (id, tenant_id, kind, created_at) VALUES (?1, ?2, 'user', ?3)",
+    )
+    .bind(&u)
+    .bind(&t)
+    .bind(created)
+    .execute(pool)
+    .await
+    .expect("principal");
+    sqlx::query(
+        "INSERT INTO users (id, tenant_id, username, created_at) VALUES (?1, ?2, 'alice', ?3)",
+    )
+    .bind(&u)
+    .bind(&t)
+    .bind(created)
+    .execute(pool)
+    .await
+    .expect("user");
+    sqlx::query("INSERT INTO clients (id, tenant_id, name, client_type, secret_hash, redirect_uris_json, grant_types_json, scopes_json, skip_consent) VALUES ('hatid-cli', ?1, 'CLI', 'public', NULL, '[]', '[]', '[]', 0)")
+        .bind(&t).execute(pool).await.expect("client");
+    sqlx::query("INSERT INTO sessions (id_hash, tenant_id, user_id, created_at, expires_at, public_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6)")
+        .bind(hash_secret("legacy-session").as_str()).bind(&t).bind(&u).bind(created).bind(later).bind(Uuid::new_v4().to_string())
+        .execute(pool).await.expect("session");
+    sqlx::query("INSERT INTO passkeys (id, tenant_id, user_id, credential_id, passkey_json, name, created_at, last_used_at) VALUES ('pk-legacy', ?1, ?2, 'cred-legacy', '{\"legacy\":true}', 'Laptop', ?3, NULL)")
+        .bind(&t).bind(&u).bind(created).execute(pool).await.expect("passkey");
+    sqlx::query("INSERT INTO refresh_tokens (token_hash, tenant_id, client_id, user_id, scope, auth_time, expires_at, revoked_at, family_id) VALUES (?1, ?2, 'hatid-cli', ?3, 'openid', ?4, ?5, NULL, ?6)")
+        .bind(hash_secret("legacy-refresh").as_str()).bind(&t).bind(&u).bind(created).bind(later).bind(format!("family-{t}"))
+        .execute(pool).await.expect("refresh token");
+    sqlx::query("INSERT INTO auth_codes (code_hash, tenant_id, client_id, user_id, redirect_uri, scope, nonce, code_challenge, auth_time, expires_at, used_at) VALUES (?1, ?2, 'hatid-cli', ?3, 'https://app.example.test/cb', 'openid', 'n-1', NULL, ?4, ?5, NULL)")
+        .bind(hash_secret("legacy-code").as_str()).bind(&t).bind(&u).bind(created).bind(later)
+        .execute(pool).await.expect("auth code");
+    sqlx::query("INSERT INTO audit_events (id, tenant_id, at, actor_principal_id, action, detail_json) VALUES ('audit-legacy', ?1, ?2, ?3, 'user.create', '{\"n\":1}')")
+        .bind(&t).bind(created).bind(&u).execute(pool).await.expect("audit event");
+    sqlx::query("INSERT INTO signing_keys (kid, tenant_id, alg, sealed_private_key, public_jwk_json, created_at, retired_at) VALUES ('kid-legacy', ?1, 'EdDSA', x'0102', '{\"kid\":\"kid-legacy\"}', ?2, NULL)")
+        .bind(&t).bind(created).execute(pool).await.expect("signing key");
+}
+
+/// Populates a 0010 PostgreSQL database with the same representative rows as the SQLite fixture.
+async fn postgres_0010_population(pool: &sqlx::PgPool, tenant: &TenantId, alice: &UserId) {
+    let t = tenant.0;
+    let u = alice.0;
+    sqlx::query("INSERT INTO tenants (id, slug, issuer, created_at) VALUES ($1, 'default', 'https://issuer.example.test', now())")
+        .bind(t).execute(pool).await.expect("tenant");
+    sqlx::query(
+        "INSERT INTO principals (id, tenant_id, kind, created_at) VALUES ($1, $2, 'user', now())",
+    )
+    .bind(u)
+    .bind(t)
+    .execute(pool)
+    .await
+    .expect("principal");
+    sqlx::query(
+        "INSERT INTO users (id, tenant_id, username, created_at) VALUES ($1, $2, 'alice', now())",
+    )
+    .bind(u)
+    .bind(t)
+    .execute(pool)
+    .await
+    .expect("user");
+    sqlx::query("INSERT INTO clients (id, tenant_id, name, client_type, secret_hash, redirect_uris_json, grant_types_json, scopes_json, skip_consent) VALUES ('hatid-cli', $1, 'CLI', 'public', NULL, '[]', '[]', '[]', FALSE)")
+        .bind(t).execute(pool).await.expect("client");
+    sqlx::query("INSERT INTO sessions (id_hash, tenant_id, user_id, created_at, expires_at, public_id) VALUES ($1, $2, $3, now(), now() + interval '1 hour', $4)")
+        .bind(hash_secret("legacy-session").as_str()).bind(t).bind(u).bind(Uuid::new_v4()).execute(pool).await.expect("session");
+    sqlx::query("INSERT INTO passkeys (id, tenant_id, user_id, credential_id, passkey_json, name, created_at, last_used_at) VALUES ($1, $2, $3, 'cred-legacy', '{\"legacy\":true}', 'Laptop', now(), NULL)")
+        .bind(Uuid::new_v4()).bind(t).bind(u).execute(pool).await.expect("passkey");
+    sqlx::query("INSERT INTO refresh_tokens (token_hash, tenant_id, client_id, user_id, scope, auth_time, expires_at, revoked_at, family_id) VALUES ($1, $2, 'hatid-cli', $3, 'openid', now(), now() + interval '1 day', NULL, $4)")
+        .bind(hash_secret("legacy-refresh").as_str()).bind(t).bind(u).bind(format!("family-{t}")).execute(pool).await.expect("refresh token");
+    sqlx::query("INSERT INTO auth_codes (code_hash, tenant_id, client_id, user_id, redirect_uri, scope, nonce, code_challenge, auth_time, expires_at, used_at) VALUES ($1, $2, 'hatid-cli', $3, 'https://app.example.test/cb', 'openid', 'n-1', NULL, now(), now() + interval '1 minute', NULL)")
+        .bind(hash_secret("legacy-code").as_str()).bind(t).bind(u).execute(pool).await.expect("auth code");
+    sqlx::query("INSERT INTO audit_events (id, tenant_id, at, actor_principal_id, action, detail_json) VALUES ($1, $2, now(), $3, 'user.create', '{\"n\":1}')")
+        .bind(Uuid::new_v4()).bind(t).bind(u).execute(pool).await.expect("audit event");
+    sqlx::query("INSERT INTO signing_keys (kid, tenant_id, alg, sealed_private_key, public_jwk_json, created_at, retired_at) VALUES ('kid-legacy', $1, 'EdDSA', '\\x0102'::bytea, '{\"kid\":\"kid-legacy\"}', now(), NULL)")
+        .bind(t).execute(pool).await.expect("signing key");
+}
+
+/// The tables that the 0010 population must have filled, so an empty snapshot cannot pass by accident.
+const UPGRADE_FIXTURE_TABLES: [&str; 9] = [
+    "tenants",
+    "principals",
+    "users",
+    "clients",
+    "sessions",
+    "passkeys",
+    "refresh_tokens",
+    "auth_codes",
+    "audit_events",
+];
+
+/// Migration 0011 on a populated 0010 SQLite database. Every existing table keeps the exact rows it had
+/// before the migration, the rate-limit table starts empty, version 11 is recorded once, and the
+/// limiter works after the upgrade.
+#[tokio::test]
+async fn sqlite_0011_upgrade_keeps_populated_rows_and_adds_rate_limits() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let url = format!("sqlite://{}/hatid.db?mode=rwc", dir.path().display());
+    let options = sqlx::sqlite::SqliteConnectOptions::from_str(&url)
+        .expect("valid SQLite URL")
+        .foreign_keys(true);
+    let legacy = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .expect("connect");
+    sqlx::migrate!("migrations/sqlite")
+        .run_to(10, &legacy)
+        .await
+        .expect("migrate to 0010");
+    let (tenant, alice) = (TenantId(Uuid::new_v4()), UserId(Uuid::new_v4()));
+    sqlite_0010_population(&legacy, &tenant, &alice).await;
+    let mut inspect = sqlx::SqliteConnection::connect(&url)
+        .await
+        .expect("inspection connection");
+    let before = sqlite_table_snapshot(&mut inspect).await;
+    legacy.close().await;
+    for table in UPGRADE_FIXTURE_TABLES {
+        assert_eq!(
+            before[table].len(),
+            1,
+            "{table} is populated before the upgrade"
+        );
+    }
+
+    let store: DynStore = Arc::new(
+        super::sqlite::SqliteStore::open(&url)
+            .await
+            .expect("upgrade to 0011"),
+    );
+    let mut inspect = sqlx::SqliteConnection::connect(&url)
+        .await
+        .expect("inspection connection");
+    assert_eq!(
+        sqlite_table_snapshot(&mut inspect).await,
+        before,
+        "every existing row keeps its exact values across the upgrade"
+    );
+    let limits: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM rate_limits")
+        .fetch_one(&mut inspect)
+        .await
+        .expect("rate_limits");
+    assert_eq!(limits, 0, "the new table starts empty");
+    let recorded: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations WHERE version = 11")
+            .fetch_one(&mut inspect)
+            .await
+            .expect("count migration 0011");
+    assert_eq!(recorded, 1, "migration 0011 is recorded once");
+
+    let charge = charge_at(
+        &store,
+        &tenant,
+        &bucket("ip", "192.0.2.60"),
+        Duration::minutes(15),
+        RATE_CAP,
+        now(),
+    )
+    .await;
+    assert_eq!(charge.count, 1, "the limiter works after the upgrade");
+}
+
+/// Migration 0011 on a populated 0010 PostgreSQL database, with the same exact-snapshot checks.
+#[tokio::test]
+async fn postgres_0011_upgrade_keeps_populated_rows_and_adds_rate_limits() {
+    let Ok(url) = std::env::var("HATID_TEST_POSTGRES_URL") else {
+        eprintln!("skipping PostgreSQL upgrade test: HATID_TEST_POSTGRES_URL is not set");
+        return;
+    };
+    let schema = create_postgres_schema(&url).await;
+    let options = PgConnectOptions::from_str(&url)
+        .expect("valid test PostgreSQL URL")
+        .options([("search_path", schema.as_str())]);
+    let (tenant, alice) = (TenantId(Uuid::new_v4()), UserId(Uuid::new_v4()));
+    let legacy = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(options.clone())
+        .await
+        .expect("connect");
+    sqlx::migrate!("migrations/postgres")
+        .run_to(10, &legacy)
+        .await
+        .expect("migrate to 0010");
+    postgres_0010_population(&legacy, &tenant, &alice).await;
+    let mut inspect = PgConnection::connect_with(&options)
+        .await
+        .expect("inspection connection");
+    let before = postgres_table_snapshot(&mut inspect).await;
+    legacy.close().await;
+    for table in UPGRADE_FIXTURE_TABLES {
+        assert_eq!(
+            before[table].len(),
+            1,
+            "{table} is populated before the upgrade"
+        );
+    }
+
+    let store: DynStore = Arc::new(
+        super::postgres::PgStore::connect_with(options.clone())
+            .await
+            .expect("upgrade to 0011"),
+    );
+    let mut inspect = PgConnection::connect_with(&options)
+        .await
+        .expect("inspection connection");
+    assert_eq!(
+        postgres_table_snapshot(&mut inspect).await,
+        before,
+        "every existing row keeps its exact values across the upgrade"
+    );
+    let limits: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM rate_limits")
+        .fetch_one(&mut inspect)
+        .await
+        .expect("rate_limits");
+    assert_eq!(limits, 0, "the new table starts empty");
+    let recorded: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations WHERE version = 11")
+            .fetch_one(&mut inspect)
+            .await
+            .expect("count migration 0011");
+    assert_eq!(recorded, 1, "migration 0011 is recorded once");
+
+    let charge = charge_at(
+        &store,
+        &tenant,
+        &bucket("ip", "192.0.2.61"),
+        Duration::minutes(15),
+        RATE_CAP,
+        now(),
+    )
+    .await;
+    assert_eq!(charge.count, 1, "the limiter works after the upgrade");
 }
 
 /// The first-key insert must not inherit a REPEATABLE READ default from the session. Under that
