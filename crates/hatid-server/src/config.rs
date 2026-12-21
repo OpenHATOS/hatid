@@ -710,6 +710,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn container_flag_selects_var_lib() {
         let cfg = Config::load(None, &env(&[("HATID_CONTAINER", "1")])).expect("load");
         assert_eq!(cfg.data_dir, PathBuf::from("/var/lib/hatid"));
@@ -721,15 +722,35 @@ mod tests {
 
     #[test]
     fn data_dir_env_drives_database_url() {
-        let cfg = Config::load(None, &env(&[("HATID_DATA_DIR", "/srv/hatid")])).expect("load");
-        assert_eq!(cfg.data_dir, PathBuf::from("/srv/hatid"));
+        #[cfg(unix)]
+        let dir = PathBuf::from("/srv/hatid");
+        #[cfg(not(unix))]
+        let temp = tempfile::tempdir().expect("create a data directory");
+        #[cfg(not(unix))]
+        let dir = temp.path().join("hatid");
+        let cfg = Config::load(
+            None,
+            &env(&[("HATID_DATA_DIR", dir.to_str().expect("utf-8 path"))]),
+        )
+        .expect("load");
+        assert_eq!(cfg.data_dir, dir);
+        #[cfg(unix)]
         assert_eq!(cfg.database_url, "sqlite:///srv/hatid/hatid.db?mode=rwc");
+        let opts = SqliteConnectOptions::from_str(&cfg.database_url).expect("sqlx parses the URL");
+        assert_eq!(opts.get_filename(), dir.join("hatid.db").as_path());
     }
 
     #[test]
     fn default_sqlite_url_round_trips_through_sqlx() {
         // `?`, `#`, `%` and a space are the characters sqlx's parser would misread.
+        // Windows filenames cannot contain `?`; still exercise the other characters on a
+        // native absolute path, including its drive letter and directory separators.
+        #[cfg(unix)]
         let dir = PathBuf::from("/srv/odd ?dir%#/x");
+        #[cfg(not(unix))]
+        let temp = tempfile::tempdir().expect("create a data directory");
+        #[cfg(not(unix))]
+        let dir = temp.path().join("odd dir%#").join("x");
         let cfg = Config::load(
             None,
             &env(&[("HATID_DATA_DIR", dir.to_str().expect("utf-8 path"))]),
