@@ -1099,13 +1099,15 @@ pub trait Store: Send + Sync {
     /// `verified.passkey_json`, the state the assertion was verified against. Only then are `passkey_json`
     /// and `used_at` stored and the session inserted. A reset (which replaces the row) or an overlapping
     /// sign-in (which advanced the state) therefore leaves no session and writes nothing: the call
-    /// returns `false`, and a stale assertion can never move a counter backward.
+    /// returns `false`, and a stale assertion can never move a counter backward. `audit` is appended in
+    /// the same transaction and only when the session is stored; if it cannot be stored, everything rolls back.
     async fn create_session_with_passkey(
         &self,
         session: SessionRow,
         verified: &VerifiedPasskey,
         passkey_json: &str,
         used_at: OffsetDateTime,
+        audit: AuditEvent,
     ) -> Result<bool, StoreError>;
     /// Starts a session for the passkey setup has just registered, in one transaction under the user's
     /// lock. Only the row identity is checked: the row `passkey_id` must still belong to the session's

@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::config::Config;
-use crate::store::{SecretHash, SessionRow, StoreError, VerifiedPasskey, now};
+use crate::store::{AuditEvent, SecretHash, SessionRow, StoreError, VerifiedPasskey, now};
 use crate::web::internal_error;
 
 /// How long a session stays valid after sign-in.
@@ -92,18 +92,20 @@ pub async fn start(
 }
 
 /// Starts a session for a passkey sign-in, in one store transaction that also records the passkey's
-/// new state and last use. The store refuses the session unless the passkey still belongs to `user_id`,
-/// so a reset that completed after the assertion was verified leaves no session behind. `Ok(None)` means
-/// the passkey is no longer registered to the user, and nothing was stored.
+/// new state and last use, and `audit`. The store refuses the session unless the passkey still belongs to
+/// `user_id`, so a reset that completed after the assertion was verified leaves no session behind. `Ok(None)`
+/// means the passkey is no longer registered to the user (or its state moved), and nothing was stored,
+/// including `audit`.
 ///
 /// # Errors
 ///
-/// Returns [`StoreError`] if the store fails.
+/// Returns [`StoreError`] if the store fails, including when `audit` cannot be stored. Nothing is stored then.
 pub async fn start_with_passkey(
     state: &AppState,
     user_id: UserId,
     verified: &VerifiedPasskey,
     passkey_json: &str,
+    audit: AuditEvent,
 ) -> Result<Option<NewSession>, StoreError> {
     let raw = random_value();
     let created_at = now();
@@ -114,6 +116,7 @@ pub async fn start_with_passkey(
             verified,
             passkey_json,
             created_at,
+            audit,
         )
         .await?;
     Ok(stored.then(|| new_session(state, &raw, created_at)))

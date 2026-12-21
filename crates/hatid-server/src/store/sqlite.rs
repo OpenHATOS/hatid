@@ -2107,6 +2107,7 @@ impl Store for SqliteStore {
         verified: &VerifiedPasskey,
         passkey_json: &str,
         used_at: OffsetDateTime,
+        audit: AuditEvent,
     ) -> Result<bool, StoreError> {
         let tenant = session.tenant_id.0.to_string();
         let user = session.user_id.0.to_string();
@@ -2140,6 +2141,7 @@ impl Store for SqliteStore {
         .execute(&mut *tx)
         .await?;
         insert_session_tx(&mut tx, &session).await?;
+        audit_tx(&mut tx, &tenant, &audit, &encode_ts(session.created_at)).await?;
         tx.commit().await?;
         Ok(true)
     }

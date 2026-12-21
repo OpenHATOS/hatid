@@ -448,7 +448,7 @@ The key count is bounded in part only:
 - Revocation tombstones are a separate table with their own bounded purge, which runs after each successful revocation. The 100-window bound above does not apply to them, and this release does not change their cleanup.
 - Each account has one budget. An attacker who presents credentials for a known account can use up its budget for the window and block that account's passkey attempts for up to 15 minutes. The address limit slows one source but does not stop a distributed attack.
 - Shards are shared across the flows that use them, and different values can share one. A refusal from a shard can therefore refuse an unrelated unknown request for the same window.
-- Refusals write no audit event in this release.
+- Rate-limit refusals write no audit event in this release. A sign-in that the limiter admits and that then fails is recorded as `user.signin.failure` with a fixed reason and no request data; a successful passkey sign-in is recorded as `user.signin`.
 
 ## Crates
 

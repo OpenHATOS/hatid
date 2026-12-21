@@ -2050,6 +2050,7 @@ impl Store for PgStore {
         verified: &VerifiedPasskey,
         passkey_json: &str,
         used_at: OffsetDateTime,
+        audit: AuditEvent,
     ) -> Result<bool, StoreError> {
         let mut tx = self.pool.begin().await?;
         sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
@@ -2083,6 +2084,7 @@ impl Store for PgStore {
         .execute(&mut *tx)
         .await?;
         insert_session_tx(&mut tx, &session).await?;
+        audit_tx(&mut tx, session.tenant_id.0, &audit, session.created_at).await?;
         tx.commit().await?;
         Ok(true)
     }

@@ -169,6 +169,15 @@ async fn duplicate_username_is_conflict(store: DynStore) {
 }
 
 /// The `user.create` event the admin API writes when `actor` creates `username` as `user`.
+/// The event a passkey sign-in records for `user`. Its detail is the fixed method, never request data.
+fn passkey_sign_in_audit(user: &UserId) -> AuditEvent {
+    AuditEvent {
+        actor: Some(user.clone()),
+        action: "user.signin".to_owned(),
+        detail: json!({ "method": "passkey" }),
+    }
+}
+
 fn user_create_audit(actor: UserId, user: &UserId, username: &str) -> AuditEvent {
     AuditEvent {
         actor: Some(actor),
@@ -4791,7 +4800,8 @@ async fn session_bound_sign_in_refuses_a_credential_a_reset_removed(store: DynSt
                     passkey_json: old.passkey_json.clone(),
                 },
                 "{}",
-                now()
+                now(),
+                passkey_sign_in_audit(&carol.id)
             )
             .await
             .expect("sign-in after a reset"),
@@ -4816,11 +4826,152 @@ async fn session_bound_sign_in_refuses_a_credential_a_reset_removed(store: DynSt
                     passkey_json: replacement.passkey_json.clone(),
                 },
                 "{}",
-                now()
+                now(),
+                passkey_sign_in_audit(&carol.id)
             )
             .await
             .expect("sign-in with the new passkey"),
         "the replacement passkey signs in"
+    );
+}
+
+/// A passkey sign-in records `user.signin` only together with the session and passkey state it stores. Two
+/// sign-ins that race on one verified state store exactly one session, and only that one records an event.
+/// A sign-in against a state that has since moved, and a sign-in for a disabled account, store nothing and
+/// record nothing.
+#[expect(
+    clippy::too_many_lines,
+    reason = "a race case states each sign-in and its audit event in order"
+)]
+async fn sign_in_audit_follows_the_session_it_stores(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let (carol, admin) = reset_fixture(&store, &tenant.id).await;
+    make_enrolled_admin(&store, &tenant.id, &admin, "cred-admin-signin").await;
+    let verified = {
+        let row = store
+            .passkeys_for_user(&tenant.id, &carol.id)
+            .await
+            .expect("passkeys")
+            .remove(0);
+        VerifiedPasskey {
+            id: row.id,
+            passkey_json: row.passkey_json,
+        }
+    };
+    let before = store.list_audit(&tenant.id).await.expect("audit").len();
+    let session = |hash: &str| SessionRow {
+        id_hash: hash_secret(hash),
+        tenant_id: tenant.id.clone(),
+        user_id: carol.id.clone(),
+        created_at: now(),
+        expires_at: future(),
+    };
+
+    let (first, second) = tokio::join!(
+        store.create_session_with_passkey(
+            session("race-a"),
+            &verified,
+            "{\"counter\":3}",
+            now(),
+            passkey_sign_in_audit(&carol.id)
+        ),
+        store.create_session_with_passkey(
+            session("race-b"),
+            &verified,
+            "{\"counter\":4}",
+            now(),
+            passkey_sign_in_audit(&carol.id)
+        ),
+    );
+    let stored = [
+        first.expect("first sign-in"),
+        second.expect("second sign-in"),
+    ];
+    assert_eq!(
+        stored.iter().filter(|stored| **stored).count(),
+        1,
+        "exactly one sign-in verified against this state stores"
+    );
+    let events = store.list_audit(&tenant.id).await.expect("audit");
+    assert_eq!(
+        events.len(),
+        before + 1,
+        "only the stored sign-in records an event"
+    );
+    let event = &events[before];
+    assert!(
+        event.action == "user.signin",
+        "the stored sign-in records the wrong action"
+    );
+    assert!(
+        event.actor == Some(carol.id.clone()),
+        "the stored sign-in records the wrong actor"
+    );
+    assert!(
+        event.detail == json!({"method": "passkey"}),
+        "the stored sign-in records a detail other than the fixed method"
+    );
+
+    // The state has moved on, so an assertion verified against the old state is refused and records nothing.
+    assert!(
+        !store
+            .create_session_with_passkey(
+                session("stale"),
+                &verified,
+                "{\"counter\":9}",
+                now(),
+                passkey_sign_in_audit(&carol.id)
+            )
+            .await
+            .expect("stale sign-in"),
+        "a stale assertion stores no session"
+    );
+    assert_eq!(
+        store.list_audit(&tenant.id).await.expect("audit").len(),
+        before + 1,
+        "the refused sign-in records no event"
+    );
+
+    // A disabled account gets no session, and records no event, whatever its passkey state.
+    store
+        .set_user_enabled_audited(
+            &tenant.id,
+            &carol.id,
+            false,
+            &authority(&admin),
+            lifecycle_audit(&admin, "user.disable", json!({})),
+        )
+        .await
+        .expect("disable carol");
+    let current = {
+        let row = store
+            .passkeys_for_user(&tenant.id, &carol.id)
+            .await
+            .expect("passkeys")
+            .remove(0);
+        VerifiedPasskey {
+            id: row.id,
+            passkey_json: row.passkey_json,
+        }
+    };
+    let audits = store.list_audit(&tenant.id).await.expect("audit").len();
+    assert!(
+        !store
+            .create_session_with_passkey(
+                session("disabled"),
+                &current,
+                "{\"counter\":10}",
+                now(),
+                passkey_sign_in_audit(&carol.id)
+            )
+            .await
+            .expect("disabled sign-in"),
+        "a disabled account stores no session"
+    );
+    assert_eq!(
+        store.list_audit(&tenant.id).await.expect("audit").len(),
+        audits,
+        "the refused sign-in records no event"
     );
 }
 
@@ -4870,7 +5021,8 @@ async fn sign_in_verified_before_a_same_id_reset_writes_nothing(store: DynStore)
                     passkey_json: before.passkey_json.clone(),
                 },
                 "{\"counter\":2}",
-                now()
+                now(),
+                passkey_sign_in_audit(&carol.id)
             )
             .await
             .expect("stale sign-in"),
@@ -4927,7 +5079,13 @@ async fn overlapping_sign_ins_cannot_regress_a_passkey_state(store: DynStore) {
     };
     assert!(
         store
-            .create_session_with_passkey(first, &verified, "{\"counter\":3}", first_at)
+            .create_session_with_passkey(
+                first,
+                &verified,
+                "{\"counter\":3}",
+                first_at,
+                passkey_sign_in_audit(&carol.id)
+            )
             .await
             .expect("first sign-in"),
         "the first sign-in stores its state"
@@ -4941,7 +5099,13 @@ async fn overlapping_sign_ins_cannot_regress_a_passkey_state(store: DynStore) {
     };
     assert!(
         !store
-            .create_session_with_passkey(second.clone(), &verified, "{\"counter\":2}", now())
+            .create_session_with_passkey(
+                second.clone(),
+                &verified,
+                "{\"counter\":2}",
+                now(),
+                passkey_sign_in_audit(&carol.id)
+            )
             .await
             .expect("second sign-in"),
         "a sign-in verified against the superseded state is refused"
@@ -4997,6 +5161,7 @@ async fn setup_session_keeps_a_newer_passkey_state(store: DynStore) {
                 },
                 "{\"counter\":2}",
                 signed_in_at,
+                passkey_sign_in_audit(&user.id),
             )
             .await
             .expect("sign-in"),
@@ -11363,6 +11528,7 @@ macro_rules! contract_cases {
             session_bound_sign_in_refuses_a_credential_a_reset_removed,
             sign_in_verified_before_a_same_id_reset_writes_nothing,
             overlapping_sign_ins_cannot_regress_a_passkey_state,
+            sign_in_audit_follows_the_session_it_stores,
             setup_session_keeps_a_newer_passkey_state,
             auth_code_needs_a_live_session_of_its_user,
         );
@@ -13157,6 +13323,7 @@ async fn disabled_user_cannot_sign_in_enroll_reset_or_redeem(store: DynStore) {
             &verified,
             &passkey.passkey_json,
             now(),
+            passkey_sign_in_audit(&alice.id),
         )
         .await
         .expect("sign-in");
@@ -13338,6 +13505,7 @@ async fn reenable_restores_sign_in_but_no_ended_credential(store: DynStore) {
                 &verified,
                 &verified.passkey_json,
                 now(),
+                passkey_sign_in_audit(&alice.id),
             )
             .await
             .expect("sign in again"),
@@ -18125,7 +18293,13 @@ async fn sign_in_refuses_a_credential_outside_the_session_user(store: DynStore) 
         };
         assert!(
             !store
-                .create_session_with_passkey(session, &verified, "{}", now())
+                .create_session_with_passkey(
+                    session.clone(),
+                    &verified,
+                    "{}",
+                    now(),
+                    passkey_sign_in_audit(&session.user_id)
+                )
                 .await
                 .expect("sign-in"),
             "a credential of {label} signs no one in"
@@ -18406,6 +18580,7 @@ async fn reset_racing_sign_in_leaves_no_session_of_the_replaced_passkey(store: D
         let store = store.clone();
         let tenant_id = tenant.id.clone();
         let user = carol.id.clone();
+        let audit = passkey_sign_in_audit(&user);
         let hash = hash.clone();
         let verified = VerifiedPasskey {
             id: old.id,
@@ -18424,6 +18599,7 @@ async fn reset_racing_sign_in_leaves_no_session_of_the_replaced_passkey(store: D
                     &verified,
                     "{}",
                     now(),
+                    audit,
                 )
                 .await
                 .expect("sign in")
