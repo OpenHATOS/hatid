@@ -529,6 +529,26 @@ pub struct PasskeyRow {
     pub last_used_at: Option<OffsetDateTime>,
 }
 
+/// One rate-limit bucket: a scope such as `ip` or `account`, and the bucket's key within it. Keys
+/// are never raw credentials, tokens or secret hashes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RateBucket {
+    /// The dimension the bucket counts, such as `ip` or `account`.
+    pub scope: String,
+    /// The bucket's key within the scope, such as a user ID or a client address.
+    pub key: String,
+}
+
+/// A bucket after one charge: how many attempts its current window has counted, and when that
+/// window ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RateCharge {
+    /// Attempts charged in the current window, including this one.
+    pub count: u32,
+    /// When the current window ends. A charge at or after this instant starts a new window.
+    pub window_end: OffsetDateTime,
+}
+
 /// An in-flight WebAuthn ceremony, taken exactly once.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CeremonyRow {
@@ -976,6 +996,25 @@ pub trait Store: Send + Sync {
         id: Uuid,
     ) -> Result<Option<CeremonyRow>, StoreError>;
 
+    /// Charges one attempt to a rate-limit bucket. The bucket's window starts at the first charge at or after
+    /// the previous window's end, and lasts `window`. The count and the window end are one atomic write, so
+    /// simultaneous charges each see a distinct count. A charge never refuses: the caller compares the count
+    /// with its limit.
+    async fn charge_rate_limit(
+        &self,
+        tenant: &TenantId,
+        bucket: &RateBucket,
+        window: time::Duration,
+        at: OffsetDateTime,
+    ) -> Result<RateCharge, StoreError>;
+    /// Deletes at most `limit` of the tenant's rate-limit windows that ended at or before `at`, and returns how
+    /// many it deleted. A live window is never touched.
+    async fn delete_expired_rate_limits(
+        &self,
+        tenant: &TenantId,
+        at: OffsetDateTime,
+        limit: u32,
+    ) -> Result<u64, StoreError>;
     /// Stores a new session. A disabled user gets no session: the write fails with
     /// [`StoreError::Conflict`] carrying [`USER_DISABLED`], and a missing user fails with
     /// [`StoreError::NotFound`]. Nothing is stored in either case. Both stores enforce this under the user's lock.

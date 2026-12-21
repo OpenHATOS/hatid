@@ -11,9 +11,9 @@ use super::postgres_tls;
 use super::{
     AuditEvent, AuditRow, AuthCodeRow, BootstrapCompletion, CREDENTIAL_REGISTERED, CeremonyRow,
     ClientCheck, ClientCredentialCheck, ClientPatch, ClientRow, CodeBinding, NewUser, PasskeyRow,
-    RefreshTokenRow, Revocation, SecretHash, SessionRow, SigningKeyRow, Store, StoreError,
-    TenantRow, USERNAME_TAKEN, UserRow, VerifiedPasskey, continues, continues_code, new_user_row,
-    now, unique_violation,
+    RateBucket, RateCharge, RefreshTokenRow, Revocation, SecretHash, SessionRow, SigningKeyRow,
+    Store, StoreError, TenantRow, USERNAME_TAKEN, UserRow, VerifiedPasskey, continues,
+    continues_code, new_user_row, now, unique_violation,
 };
 use super::{
     CLIENT_CHANGED, CLIENT_TAKEN, PUBLIC_CLIENT_HAS_NO_SECRET, USER_DISABLED, admits_client,
@@ -2975,6 +2975,56 @@ impl Store for PgStore {
             "DELETE FROM webauthn_ceremonies WHERE id IN (\
              SELECT id FROM webauthn_ceremonies WHERE tenant_id = $1 AND expires_at <= $2 \
              LIMIT $3 FOR UPDATE SKIP LOCKED)",
+        )
+        .bind(tenant.0)
+        .bind(at)
+        .bind(i64::from(limit))
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected())
+    }
+
+    async fn charge_rate_limit(
+        &self,
+        tenant: &TenantId,
+        bucket: &RateBucket,
+        window: time::Duration,
+        at: OffsetDateTime,
+    ) -> Result<RateCharge, StoreError> {
+        // One statement: the insert starts a window, and a conflicting row either advances its live window
+        // or starts a new one when the old one has ended. Concurrent writers serialize on the row lock.
+        let row = sqlx::query(
+            "INSERT INTO rate_limits (tenant_id, scope, bucket, window_end, count) VALUES ($1, $2, $3, $4, 1) \
+             ON CONFLICT (tenant_id, scope, bucket) DO UPDATE SET \
+             window_end = CASE WHEN rate_limits.window_end <= $5 THEN $4 ELSE rate_limits.window_end END, \
+             count = CASE WHEN rate_limits.window_end <= $5 THEN 1 ELSE rate_limits.count + 1 END \
+             RETURNING window_end, count",
+        )
+        .bind(tenant.0)
+        .bind(&bucket.scope)
+        .bind(&bucket.key)
+        .bind(at + window)
+        .bind(at)
+        .fetch_one(&self.pool)
+        .await?;
+        let window_end: OffsetDateTime = row.try_get("window_end")?;
+        let count: i64 = row.try_get("count")?;
+        Ok(RateCharge {
+            count: u32::try_from(count).unwrap_or(u32::MAX),
+            window_end,
+        })
+    }
+
+    async fn delete_expired_rate_limits(
+        &self,
+        tenant: &TenantId,
+        at: OffsetDateTime,
+        limit: u32,
+    ) -> Result<u64, StoreError> {
+        let result = sqlx::query(
+            "DELETE FROM rate_limits WHERE (tenant_id, scope, bucket) IN (\
+             SELECT tenant_id, scope, bucket FROM rate_limits \
+             WHERE tenant_id = $1 AND window_end <= $2 LIMIT $3 FOR UPDATE SKIP LOCKED)",
         )
         .bind(tenant.0)
         .bind(at)
