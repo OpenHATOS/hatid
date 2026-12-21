@@ -742,6 +742,142 @@ async fn sqlite_page_read_searches_the_tenant_time_id_index() {
     );
 }
 
+/// A local wall-clock time, kept as written and read at a fixed whole-hour offset. Its UTC form may fall
+/// outside the years 0000 to 9999.
+fn at_offset(local: OffsetDateTime, hours: i8) -> OffsetDateTime {
+    local.replace_offset(time::UtcOffset::from_hms(hours, 0, 0).expect("a whole-hour offset"))
+}
+
+/// An instant whose UTC form leaves the years 0000 to 9999 is refused as a query bound or a cursor position.
+/// Converting it must not panic. The bound is refused on both sides of the range.
+#[test]
+fn times_whose_utc_form_leaves_years_0000_to_9999_are_refused_without_a_panic() {
+    let before_year_zero = at_offset(datetime!(0000-01-01 00:00:00 UTC), 1);
+    let after_year_9999 = at_offset(datetime!(9999-12-31 23:59:59 UTC), -1);
+    let bounded = |from: Option<OffsetDateTime>, to: Option<OffsetDateTime>| AuditFilter {
+        from,
+        to,
+        ..Default::default()
+    };
+
+    assert!(
+        AuditQuery::new(
+            bounded(Some(before_year_zero), None),
+            None,
+            AuditLimit::default()
+        )
+        .is_err(),
+        "a from bound before year 0000 in UTC is refused"
+    );
+    assert!(
+        AuditQuery::new(
+            bounded(None, Some(after_year_9999)),
+            None,
+            AuditLimit::default()
+        )
+        .is_err(),
+        "a to bound after year 9999 in UTC is refused"
+    );
+    assert!(
+        AuditCursor::new(before_year_zero, uuid(1)).is_err(),
+        "a cursor before year 0000 in UTC is refused"
+    );
+    assert!(
+        AuditCursor::new(after_year_9999, uuid(1)).is_err(),
+        "a cursor after year 9999 in UTC is refused"
+    );
+}
+
+/// The first and last whole microseconds of the UTC years 0000 and 9999 are accepted, and an offset that keeps
+/// them inside the range is accepted too.
+#[test]
+fn utc_years_0000_and_9999_are_accepted_at_their_extremes() {
+    let first = datetime!(0000-01-01 00:00:00 UTC);
+    let last = datetime!(9999-12-31 23:59:59.999999 UTC);
+    // 00:00 at UTC-1 is 01:00 UTC, still in year 0000.
+    let inside = at_offset(first, -1);
+    let filter = AuditFilter {
+        from: Some(inside),
+        to: Some(last),
+        ..Default::default()
+    };
+    let query = AuditQuery::new(filter, None, AuditLimit::default())
+        .expect("the years 0000 and 9999 are in range");
+    assert_eq!(
+        query.filter().from,
+        Some(datetime!(0000-01-01 01:00:00 UTC)),
+        "from is kept in UTC"
+    );
+    assert_eq!(query.filter().to, Some(last));
+    assert!(AuditCursor::new(last, uuid(1)).is_ok());
+}
+
+/// Events at the first and last whole microseconds of the UTC years 0000 and 9999 are stored, read back in
+/// order, and matched by bounds on both sides, on both engines.
+async fn page_reads_the_utc_year_extremes(store: DynStore, db: Db) {
+    let tenant = new_tenant(&store, "default").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await.id;
+    let first = datetime!(0000-01-01 00:00:00 UTC);
+    let last = datetime!(9999-12-31 23:59:59.999999 UTC);
+    db.seed(&[
+        Seed {
+            id: uuid(0x10),
+            tenant: tenant.id.clone(),
+            at: first,
+            actor: Some(alice.clone()),
+            action: "user.signin",
+        },
+        Seed {
+            id: uuid(0x20),
+            tenant: tenant.id.clone(),
+            at: last,
+            actor: Some(alice.clone()),
+            action: "user.signin",
+        },
+    ])
+    .await;
+
+    let all = page(&store, &tenant.id, AuditFilter::default(), None, 50).await;
+    assert_eq!(ids(&all.events), vec![uuid(0x10), uuid(0x20)]);
+    assert_eq!(all.events[0].at, first, "year 0000 reads back as stored");
+    assert_eq!(all.events[1].at, last, "year 9999 reads back as stored");
+
+    let first_only = page(
+        &store,
+        &tenant.id,
+        AuditFilter {
+            from: Some(first),
+            to: Some(last),
+            ..Default::default()
+        },
+        None,
+        50,
+    )
+    .await;
+    assert_eq!(
+        ids(&first_only.events),
+        vec![uuid(0x10)],
+        "to is exclusive at the last microsecond"
+    );
+
+    let last_only = page(
+        &store,
+        &tenant.id,
+        AuditFilter {
+            from: Some(last),
+            ..Default::default()
+        },
+        None,
+        50,
+    )
+    .await;
+    assert_eq!(ids(&last_only.events), vec![uuid(0x20)]);
+
+    let cursor = AuditCursor::new(first, uuid(0x10)).expect("a whole-microsecond time");
+    let rest = page(&store, &tenant.id, AuditFilter::default(), Some(cursor), 50).await;
+    assert_eq!(ids(&rest.events), vec![uuid(0x20)]);
+}
+
 mod sqlite_pages {
     use super::*;
 
@@ -756,6 +892,7 @@ mod sqlite_pages {
         page_sees_a_later_append_once_and_not_an_earlier_insert,
         page_resumes_a_tie_after_the_cursor_id,
         page_from_still_bounds_a_cursor_before_it,
+        page_reads_the_utc_year_extremes,
     );
 }
 
@@ -773,5 +910,6 @@ mod postgres_pages {
         page_sees_a_later_append_once_and_not_an_earlier_insert,
         page_resumes_a_tie_after_the_cursor_id,
         page_from_still_bounds_a_cursor_before_it,
+        page_reads_the_utc_year_extremes,
     );
 }

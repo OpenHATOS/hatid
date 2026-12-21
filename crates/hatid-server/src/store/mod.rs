@@ -1924,6 +1924,9 @@ pub enum AuditQueryError {
     /// The action filter is empty or longer than 64 bytes.
     #[error("the action filter must be from 1 to 64 bytes")]
     Action,
+    /// A time's UTC form is outside the years 0000 to 9999, the range the stored times cover.
+    #[error("audit times must fall in the UTC years 0000 to 9999")]
+    Year,
 }
 
 /// A page size, from 1 to [`AUDIT_PAGE_MAX`]. Only [`AuditLimit::new`] builds one, so no read can ask
@@ -2100,9 +2103,14 @@ pub struct AuditPage {
     pub next: Option<AuditCursor>,
 }
 
-/// Converts `at` to UTC, refusing finer precision than a microsecond.
+/// Converts `at` to UTC. Refuses a UTC form outside the years 0000 to 9999, which the stored times and their
+/// text form cover, and finer precision than a microsecond. The conversion is checked, so an extreme offset
+/// is refused rather than panicking.
 fn whole_micros(at: OffsetDateTime) -> Result<OffsetDateTime, AuditQueryError> {
-    let utc = at.to_offset(time::UtcOffset::UTC);
+    let utc = at
+        .checked_to_offset(time::UtcOffset::UTC)
+        .filter(|utc| (0..=9999).contains(&utc.year()))
+        .ok_or(AuditQueryError::Year)?;
     if utc.nanosecond().is_multiple_of(1_000) {
         Ok(utc)
     } else {

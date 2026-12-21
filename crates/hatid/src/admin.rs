@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
+use uuid::Uuid;
 
 use crate::ids::{ClientId, GroupId, SessionId, UserId};
 
@@ -206,6 +207,52 @@ pub struct RevokeAllSessionsResponse {
     pub access_generation_bumped: bool,
 }
 
+/// One audit event, as an administrator reads it. `actor_id` is the acting user's ID, `null` for an event with
+/// no user (such as key creation at bootstrap). The tenant is the caller's own, so it is not repeated. The
+/// detail holds only the safe public IDs and fixed labels the writer recorded.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditEvent {
+    pub id: Uuid,
+    #[serde(with = "time::serde::rfc3339")]
+    pub at: OffsetDateTime,
+    pub actor_id: Option<UserId>,
+    pub action: String,
+    pub detail: serde_json::Value,
+}
+
+/// `Debug` shows only the event's ID, time and action. The actor and the detail stay out of logs and
+/// diagnostics.
+impl std::fmt::Debug for AuditEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuditEvent")
+            .field("id", &self.id)
+            .field("at", &self.at)
+            .field("action", &self.action)
+            .finish_non_exhaustive()
+    }
+}
+
+/// One page of audit events, oldest first by time and then ID. `next_cursor` is `null` when no further
+/// matching event exists; otherwise it is passed back unchanged to read the next page.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditPage {
+    pub events: Vec<AuditEvent>,
+    pub next_cursor: Option<String>,
+}
+
+/// `Debug` shows the event count and whether a next cursor exists. The cursor itself is redacted.
+impl std::fmt::Debug for AuditPage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuditPage")
+            .field("events", &self.events.len())
+            .field(
+                "next_cursor",
+                &self.next_cursor.as_ref().map(|_| "[redacted]"),
+            )
+            .finish()
+    }
+}
+
 /// Identity of the caller, with the issuer that minted the token.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WhoAmI {
@@ -373,6 +420,34 @@ fn redacted(secret: Option<&str>) -> &'static str {
         "Some([redacted])"
     } else {
         "None"
+    }
+}
+
+#[cfg(test)]
+mod audit_debug_tests {
+    use super::*;
+
+    #[test]
+    fn audit_debug_shows_no_actor_detail_or_cursor() {
+        let event = AuditEvent {
+            id: Uuid::from_u128(1),
+            at: OffsetDateTime::UNIX_EPOCH,
+            actor_id: Some(UserId(Uuid::from_u128(2))),
+            action: "user.signin".to_owned(),
+            detail: serde_json::json!({ "marker": "detail-marker" }),
+        };
+        let page = AuditPage {
+            events: vec![event.clone()],
+            next_cursor: Some("cursor-marker".to_owned()),
+        };
+        let shown = format!("{event:?} {page:?}");
+        assert!(shown.contains("user.signin"));
+        assert!(!shown.contains("detail-marker"), "detail is not in Debug");
+        assert!(
+            !shown.contains(&Uuid::from_u128(2).to_string()),
+            "actor is not in Debug"
+        );
+        assert!(!shown.contains("cursor-marker"), "cursor is redacted");
     }
 }
 
