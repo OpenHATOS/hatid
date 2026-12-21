@@ -306,6 +306,15 @@ impl TestServer {
         self.run_statements(&statements).await;
     }
 
+    /// The stored digest of a canonical user code under the server's user-code key. A fixture uses it to create a
+    /// grant directly with a human code it chose; no test prints the digest.
+    pub fn user_code_digest_for_tests(&self, canonical_code: &str) -> crate::store::SecretHash {
+        self.app_state
+            .user_code_key
+            .hash(canonical_code)
+            .expect("the canonical user code hashes")
+    }
+
     /// Every `(scope, bucket)` pair stored in `rate_limits`, read straight from the database. The
     /// count and window are left out, so a test asserts only what the key table holds.
     pub async fn rate_limit_keys(&self) -> Vec<(String, String)> {
