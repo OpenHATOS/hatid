@@ -1,0 +1,7 @@
+{% if scope == "openid" %} — The app learns a stable account identifier when you sign in.
+{% else if scope == "profile" && has_openid %} — The app can receive your username and optional display name.
+{% else if scope == "email" && has_openid %} — The app can receive your email address if set, even if unverified, and its verification status.
+{% else if scope == "groups" && has_openid %} — The app can receive your current group names.
+{% else if scope == "offline_access" %} — The app can refresh its access without asking you to sign in again.
+{% else if scope == "hatid:admin" %} — The app can perform administrator actions while your current administrator membership permits them.
+{% endif %}

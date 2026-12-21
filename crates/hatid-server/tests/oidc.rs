@@ -1755,9 +1755,8 @@ async fn loopback_registration_roundtrips_any_port(backend: Backend) {
     assert_eq!(issued.status, StatusCode::OK, "{}", issued.body);
 }
 
-/// With `openid` alone, the ID token still names the user, with `preferred_username`, and carries
-/// no groups. Userinfo follows the same scope rule for groups.
-async fn openid_only_token_names_the_user_without_groups(backend: Backend) {
+/// With `openid` alone, neither the ID token nor `UserInfo` includes profile or groups claims.
+async fn openid_only_omits_profile_and_groups(backend: Backend) {
     let Some(server) = start_or_skip(backend).await else {
         return;
     };
@@ -1765,7 +1764,7 @@ async fn openid_only_token_names_the_user_without_groups(backend: Backend) {
 
     let code = code_for(&server, &admin, CLI_CLIENT_ID, REDIRECT, "openid", VERIFIER).await;
     let issued = redeem_as(&server, CLI_CLIENT_ID, REDIRECT, &code, VERIFIER).await;
-    assert_eq!(issued.status, StatusCode::OK, "{}", issued.body);
+    assert!(issued.status == StatusCode::OK, "openid grant succeeds");
     assert!(
         issued.body["refresh_token"].is_null(),
         "no offline_access, no refresh token"
@@ -1773,18 +1772,230 @@ async fn openid_only_token_names_the_user_without_groups(backend: Backend) {
 
     let id_token = issued.body["id_token"].as_str().expect("an ID token");
     let claims = verified_id_claims(&server, id_token).await;
-    assert_eq!(claims["preferred_username"], "alice");
+    assert!(
+        claims.get("preferred_username").is_none(),
+        "username requires profile"
+    );
     assert!(
         claims.get("groups").is_none(),
-        "groups need the groups scope: {claims}"
+        "groups require groups scope"
     );
 
     let access = issued.body["access_token"]
         .as_str()
         .expect("an access token");
     let info = userinfo(&server, Some(&format!("Bearer {access}"))).await;
-    assert_eq!(info.status, StatusCode::OK, "{}", info.body);
-    assert!(info.body.get("groups").is_none(), "{}", info.body);
+    assert!(info.status == StatusCode::OK, "userinfo succeeds");
+    assert!(
+        info.body.get("preferred_username").is_none(),
+        "userinfo username requires profile"
+    );
+    assert!(
+        info.body.get("groups").is_none(),
+        "userinfo groups require groups scope"
+    );
+}
+
+fn assert_scoped_user_claims(
+    claims: &Value,
+    info: &Value,
+    scope: &str,
+    index: i32,
+    address: Option<&str>,
+    verified: bool,
+) {
+    let profile = scope.split_whitespace().any(|word| word == "profile");
+    let email = scope.split_whitespace().any(|word| word == "email");
+    let groups = scope.split_whitespace().any(|word| word == "groups");
+    for value in [claims, info] {
+        if profile {
+            assert!(
+                value.get("preferred_username").and_then(Value::as_str)
+                    == Some(format!("case-{index}").as_str()),
+                "profile includes username"
+            );
+            assert!(
+                value.get("name").and_then(Value::as_str) == Some("Display"),
+                "profile includes display name"
+            );
+        } else {
+            assert!(
+                value.get("preferred_username").is_none(),
+                "username requires profile"
+            );
+            assert!(value.get("name").is_none(), "name requires profile");
+        }
+        if groups {
+            assert!(
+                value.get("groups") == Some(&json!([])),
+                "groups contains current empty membership"
+            );
+        } else {
+            assert!(value.get("groups").is_none(), "groups require groups scope");
+        }
+        if email && address.is_some() {
+            assert!(
+                value.get("email").and_then(Value::as_str) == address,
+                "email includes address"
+            );
+            assert!(
+                value.get("email_verified").and_then(Value::as_bool) == Some(verified),
+                "email includes verification status"
+            );
+        } else {
+            assert!(
+                value.get("email").is_none(),
+                "email omitted without scope or address"
+            );
+            assert!(
+                value.get("email_verified").is_none(),
+                "verification omitted without scope or address"
+            );
+        }
+    }
+}
+
+/// Signed claims and `UserInfo` follow profile and email scopes for all address states.
+async fn scoped_user_claims_and_access_fields(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (_admin, _) = register_admin_with_passkey(&server, "admin").await;
+    for (index, address, verified) in [
+        (0, Some("verified@example.test"), true),
+        (1, Some("unverified@example.test"), false),
+        (2, None, false),
+    ] {
+        let user = server
+            .app_state
+            .store
+            .create_user(
+                &server.app_state.tenant.id,
+                NewUser {
+                    username: format!("case-{index}"),
+                    email: address.map(str::to_owned),
+                    email_verified: verified,
+                    display_name: Some("Display".to_owned()),
+                },
+            )
+            .await
+            .expect("create test user");
+        let mut passkey = enroll_user_passkey(&server, user.id).await;
+        let session = signin(&server, &mut passkey).await;
+        for scope in [
+            "openid",
+            "openid profile",
+            "openid email",
+            "openid groups",
+            "openid profile email groups",
+        ] {
+            let code = code_for(&server, &session, CLI_CLIENT_ID, REDIRECT, scope, VERIFIER).await;
+            let issued = redeem_as(&server, CLI_CLIENT_ID, REDIRECT, &code, VERIFIER).await;
+            assert!(issued.status == StatusCode::OK, "grant succeeds");
+            assert!(
+                issued.body["scope"].as_str() == Some(scope),
+                "approved scope matches request"
+            );
+            let claims =
+                verified_id_claims(&server, issued.body["id_token"].as_str().expect("ID token"))
+                    .await;
+            let access_text = issued.body["access_token"].as_str().expect("access token");
+            let access = verified_id_claims(&server, access_text).await;
+            let info = userinfo(&server, Some(&format!("Bearer {access_text}"))).await;
+            assert!(info.status == StatusCode::OK, "userinfo succeeds");
+            assert!(
+                info.body["sub"] == claims["sub"],
+                "userinfo subject matches ID token"
+            );
+            assert_scoped_user_claims(&claims, &info.body, scope, index, address, verified);
+            for key in [
+                "iss",
+                "sub",
+                "aud",
+                "exp",
+                "iat",
+                "sid",
+                "jti",
+                "client_id",
+                "scope",
+                "access_generation",
+            ] {
+                assert!(access.get(key).is_some(), "access technical claim present");
+            }
+            for key in [
+                "preferred_username",
+                "name",
+                "email",
+                "email_verified",
+                "groups",
+            ] {
+                assert!(access.get(key).is_none(), "access omits user attributes");
+            }
+        }
+        let scope = "profile";
+        let code = code_for(&server, &session, CLI_CLIENT_ID, REDIRECT, scope, VERIFIER).await;
+        let issued = redeem_as(&server, CLI_CLIENT_ID, REDIRECT, &code, VERIFIER).await;
+        assert!(issued.status == StatusCode::OK, "non-openid grant succeeds");
+        assert!(
+            issued.body["scope"].as_str() == Some(scope),
+            "non-openid scope retained"
+        );
+        assert!(
+            issued.body.get("id_token").is_none(),
+            "no ID token without openid"
+        );
+        let access = issued.body["access_token"].as_str().expect("access token");
+        let info = userinfo(&server, Some(&format!("Bearer {access}"))).await;
+        assert!(
+            info.status == StatusCode::FORBIDDEN,
+            "userinfo requires openid"
+        );
+    }
+}
+
+/// Refresh keeps the originally approved scope even when a wider scope is requested.
+async fn refresh_without_profile_does_not_widen(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (session, _) = register_admin_with_passkey(&server, "alice").await;
+    let scope = "openid offline_access";
+    let code = code_for(&server, &session, CLI_CLIENT_ID, REDIRECT, scope, VERIFIER).await;
+    let issued = redeem_as(&server, CLI_CLIENT_ID, REDIRECT, &code, VERIFIER).await;
+    assert!(issued.status == StatusCode::OK, "initial grant succeeds");
+    assert!(
+        issued.body["scope"].as_str() == Some(scope),
+        "initial approved scope"
+    );
+    let refresh = issued.body["refresh_token"]
+        .as_str()
+        .expect("refresh token");
+    let rotated = post_form(
+        &server,
+        "/token",
+        None,
+        &[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh),
+            ("client_id", CLI_CLIENT_ID),
+            ("scope", "openid profile offline_access"),
+        ],
+    )
+    .await;
+    assert!(rotated.status == StatusCode::OK, "refresh succeeds");
+    assert!(
+        rotated.body["scope"].as_str() == Some(scope),
+        "refresh retains approved scope"
+    );
+    let claims = verified_id_claims(
+        &server,
+        rotated.body["id_token"].as_str().expect("ID token"),
+    )
+    .await;
+    assert!(
+        claims.get("preferred_username").is_none(),
+        "refresh does not add profile"
+    );
 }
 
 /// A confidential grant issued without PKCE refuses a verifier without spending the code, and
@@ -2343,7 +2554,9 @@ on_both_backends!(
     authorize_repeats_and_partial_pkce_are_checked,
     authorize_store_failure_redirects_as_server_error,
     token_server_failure_is_a_json_500,
-    openid_only_token_names_the_user_without_groups,
+    openid_only_omits_profile_and_groups,
+    refresh_without_profile_does_not_widen,
+    scoped_user_claims_and_access_fields,
     confidential_client_partial_pkce_is_refused,
     max_age_is_strict_for_existing_sessions,
     signin_completes_the_request_it_was_started_for,

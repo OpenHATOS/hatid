@@ -55,6 +55,7 @@ struct ConsentPage {
     client_id: String,
     client_name: String,
     scopes: Vec<String>,
+    has_openid: bool,
 }
 
 /// The decision the form names.
@@ -129,6 +130,10 @@ async fn show(state: &AppState, headers: &HeaderMap, id: &str) -> Reply {
         action: consent_path(pending),
         client_id: view.client_id,
         client_name: view.client_name,
+        has_openid: view
+            .granted_scope
+            .split_whitespace()
+            .any(|scope| scope == "openid"),
         scopes: view
             .granted_scope
             .split_whitespace()

@@ -560,6 +560,45 @@ async fn public_client_polls_an_approval_once_and_gets_verified_tokens(backend: 
     assert!(!again.is_tokens(), "a second poll issues nothing");
 }
 
+/// Minimal and broader approved grants disclose only claims allowed by their scopes.
+async fn device_claims_follow_approved_scope(backend: Backend) {
+    let Some(server) = start(backend).await else {
+        return;
+    };
+    let user = live_admin(&server, "device-claims").await;
+    for (scope, profile) in [
+        ("openid", false),
+        ("openid hatid:admin", false),
+        ("openid profile hatid:admin", true),
+    ] {
+        let (device, _) = approved(&server, PUBLIC, scope, &user).await;
+        let result = poll(&server, PUBLIC, &device).await;
+        assert!(result.is_tokens(), "approved device grant succeeds");
+        assert!(
+            result.body["scope"].as_str() == Some(scope),
+            "approved scope is retained"
+        );
+        let id = verified(
+            &server,
+            result.body["id_token"].as_str().expect("ID token"),
+            PUBLIC,
+        )
+        .await;
+        assert!(
+            id.get("preferred_username").is_some() == profile,
+            "profile controls username"
+        );
+        assert!(
+            id.get("email").is_none(),
+            "email omitted without email scope"
+        );
+        assert!(
+            id.get("groups").is_none(),
+            "groups omitted without groups scope"
+        );
+    }
+}
+
 /// `offline_access` gives a refresh token that refreshes. A second grant for the same user has its own family: its
 /// refresh survives the replay of the first family's rotated token.
 async fn offline_access_refreshes_and_sibling_grants_stay_independent(backend: Backend) {
@@ -1213,6 +1252,7 @@ macro_rules! on_both_backends {
 
 on_both_backends!(
     public_client_polls_an_approval_once_and_gets_verified_tokens,
+    device_claims_follow_approved_scope,
     offline_access_refreshes_and_sibling_grants_stay_independent,
     pending_then_slow_down_then_expiry,
     denied_grant_is_access_denied_until_expiry,
