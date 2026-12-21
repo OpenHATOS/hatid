@@ -387,7 +387,7 @@ async function securityFacts(S, service) {
   // restrictions must be present, and the size limit too, so a plain tmpfs cannot pass.
   const tmpOpts = String((hc.Tmpfs || {})['/tmp'] || '').split(',');
   const tmpfsOk = ['rw', 'noexec', 'nosuid', 'nodev'].every(o => tmpOpts.includes(o))
-    && tmpOpts.some(o => o === 'size=16m' || o === 'size=16777216');
+    && tmpOpts.some(o => o === 'size=64m' || o === 'size=67108864');
   return {
     service,
     user: info.Config.User,
@@ -796,7 +796,7 @@ async function runStore(store, ctx, browser) {
     if (app.user !== '65532:65532' || !app.readonly || !app.capsOk || !app.noNewPrivileges) {
       throw new Error('hatid hardening check failed (user, read-only rootfs, capabilities or no-new-privileges)');
     }
-    if (!app.tmpfsOk) throw new Error('hatid /tmp is not the bounded tmpfs (rw, noexec, nosuid, nodev, 16m)');
+    if (!app.tmpfsOk) throw new Error('hatid /tmp is not the bounded tmpfs (rw, noexec, nosuid, nodev, 64m)');
     const expectedApp = [{ key: APP_PORT_KEY, ip: '127.0.0.1', port: String(second.port) }];
     if (!sameBindings(app.published, expectedApp)) throw new Error('hatid is not published exactly once on 127.0.0.1');
     if (store === 'postgres') {

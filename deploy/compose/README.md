@@ -74,9 +74,11 @@ name.
 
 The image user is fixed: the container runs as UID and GID `65532`. Its root filesystem is read-only,
 it has no Linux capabilities, and `no-new-privileges` is set. Its writable paths are the data
-volume and a bounded `/tmp`: a 16 MiB in-memory tmpfs with `noexec`, `nosuid` and `nodev`, set in
+volume and a bounded `/tmp`: a 64 MiB in-memory tmpfs with `noexec`, `nosuid` and `nodev`, set in
 the Compose files and in every direct `docker run` example here. Nothing else is writable. The root
-filesystem and the image owner are unchanged.
+filesystem and the image owner are unchanged. The `/tmp` tmpfs is ephemeral: it is erased when the
+container stops, it holds no data and no backups, and the backup helpers never archive it. Your
+data and its backups live only in the named volumes.
 
 ## Secrets and files
 

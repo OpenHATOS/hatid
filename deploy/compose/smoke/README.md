@@ -21,7 +21,7 @@ For each store:
    preexisting credential. For PostgreSQL, `PG_VERSION` must be `17`.
 
 Hardening is checked on the running containers: user 65532, read-only root filesystem, the bounded
-`/tmp` tmpfs (`rw`, `noexec`, `nosuid`, `nodev`, 16 MiB), no capabilities, `no-new-privileges` in
+`/tmp` tmpfs (`rw`, `noexec`, `nosuid`, `nodev`, 64 MiB), no capabilities, `no-new-privileges` in
 the container's security options, and exactly one published
 port bound to `127.0.0.1` on the port the run chose. Under Podman the effective and bounding
 capability sets must both be empty (`top`); under Docker the requested drop list must contain
