@@ -97,7 +97,7 @@ jobs:
           cleanup() { docker rm -f -v "$name" >/dev/null 2>&1 || true; }
           trap cleanup EXIT
           docker run -d --name "$name" \
-            --user 65532:65532 --read-only --cap-drop ALL \
+            --user 65532:65532 --read-only --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m,mode=1777 --cap-drop ALL \
             --security-opt no-new-privileges:true \
             -e HATID_ISSUER=http://localhost:8080 \
             -p 127.0.0.1:18080:8080 \

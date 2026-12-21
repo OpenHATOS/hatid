@@ -383,12 +383,18 @@ async function securityFacts(S, service) {
     for (const b of bindings || []) published.push({ key, ip: b.HostIp, port: String(b.HostPort) });
   }
   const socketReadOnly = (info.Mounts || []).some(m => m.Destination === '/var/run/postgresql' && m.RW === false);
+  // The bounded /tmp: an engine lists the tmpfs options as given, plus its own defaults. All three
+  // restrictions must be present, and the size limit too, so a plain tmpfs cannot pass.
+  const tmpOpts = String((hc.Tmpfs || {})['/tmp'] || '').split(',');
+  const tmpfsOk = ['rw', 'noexec', 'nosuid', 'nodev'].every(o => tmpOpts.includes(o))
+    && tmpOpts.some(o => o === 'size=16m' || o === 'size=16777216');
   return {
     service,
     user: info.Config.User,
     readonly: hc.ReadonlyRootfs === true,
     capsOk,
     noNewPrivileges,
+    tmpfsOk,
     networkMode: hc.NetworkMode,
     published,
     socketReadOnly,
@@ -790,6 +796,7 @@ async function runStore(store, ctx, browser) {
     if (app.user !== '65532:65532' || !app.readonly || !app.capsOk || !app.noNewPrivileges) {
       throw new Error('hatid hardening check failed (user, read-only rootfs, capabilities or no-new-privileges)');
     }
+    if (!app.tmpfsOk) throw new Error('hatid /tmp is not the bounded tmpfs (rw, noexec, nosuid, nodev, 16m)');
     const expectedApp = [{ key: APP_PORT_KEY, ip: '127.0.0.1', port: String(second.port) }];
     if (!sameBindings(app.published, expectedApp)) throw new Error('hatid is not published exactly once on 127.0.0.1');
     if (store === 'postgres') {
@@ -799,7 +806,7 @@ async function runStore(store, ctx, browser) {
       if (!app.socketReadOnly) throw new Error('pgsocket is not mounted read-only on hatid');
       mark(`${store} postgres isolation`, 'network=none no-host-port socket=ro-on-hatid');
     }
-    mark(`${store} hatid hardening`, 'user=65532 read-only-rootfs caps=dropped no-new-privileges loopback-only-exact');
+    mark(`${store} hatid hardening`, 'user=65532 read-only-rootfs tmp=bounded-noexec caps=dropped no-new-privileges loopback-only-exact');
     stage = `${store}:done`;
   } finally {
     if (adminContext) await adminContext.close().catch(() => {});

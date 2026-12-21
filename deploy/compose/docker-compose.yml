@@ -22,7 +22,8 @@
 # example: HATID_PORT=18080 HATID_ISSUER=http://localhost:18080
 #
 # The container runs as UID 65532 with a read-only root filesystem, no capabilities and
-# no-new-privileges. Its only writable path is the hatid-data volume.
+# no-new-privileges. Its writable paths are the hatid-data volume and a bounded in-memory /tmp
+# (16 MiB, noexec, nosuid, nodev). SQLite and its helpers need a writable temporary directory.
 name: hatid
 
 services:
@@ -34,6 +35,8 @@ services:
     restart: unless-stopped
     user: "65532:65532"
     read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m,mode=1777
     cap_drop:
       - ALL
     security_opt:

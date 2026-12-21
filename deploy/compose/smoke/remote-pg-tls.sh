@@ -323,7 +323,7 @@ mark
 STAGE=app-start
 OWN_CONTAINERS+=("$app_ok")
 "$ENGINE" run -d --name "$app_ok" "${LABEL_ARGS[@]}" --pull=never --network "$net" \
-    --user 65532:65532 --read-only --cap-drop ALL --security-opt no-new-privileges:true \
+    --user 65532:65532 --read-only --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m,mode=1777 --cap-drop ALL --security-opt no-new-privileges:true \
     --env-file "$work/app-ok.env" -v "$appdata:/var/lib/hatid" \
     -v "$work/ca-trusted:/run/hatid-ca:ro,Z" -p "127.0.0.1:$app_port:8080" \
     "$APP_IMAGE" >/dev/null 2>&1 || fail app-start
@@ -368,7 +368,7 @@ expect_refusal() {
     log="$work/$1.log"
     OWN_CONTAINERS+=("$name")
     timeout 180 "$ENGINE" run --name "$name" "${LABEL_ARGS[@]}" --pull=never --network "$net" \
-        --user 65532:65532 --read-only --cap-drop ALL --security-opt no-new-privileges:true \
+        --user 65532:65532 --read-only --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m,mode=1777 --cap-drop ALL --security-opt no-new-privileges:true \
         --env-file "$envf" -v "$appdata:/var/lib/hatid" -v "$cadir:/run/hatid-ca:ro,Z" \
         "$APP_IMAGE" >"$log" 2>&1 || rc=$?
     if [ "$rc" -eq 124 ]; then fail startup-timeout; fi

@@ -73,8 +73,10 @@ name.
 4. Run `up -d --no-build`. Compose then runs the same bytes on every start, until you change the pin.
 
 The image user is fixed: the container runs as UID and GID `65532`. Its root filesystem is read-only,
-it has no Linux capabilities, and `no-new-privileges` is set. Its only writable path is the data
-volume. The Compose files do not change those settings.
+it has no Linux capabilities, and `no-new-privileges` is set. Its writable paths are the data
+volume and a bounded `/tmp`: a 16 MiB in-memory tmpfs with `noexec`, `nosuid` and `nodev`, set in
+the Compose files and in every direct `docker run` example here. Nothing else is writable. The root
+filesystem and the image owner are unchanged.
 
 ## Secrets and files
 

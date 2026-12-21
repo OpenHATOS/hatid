@@ -20,8 +20,9 @@ For each store:
    project prints no setup link, `/jwks` is byte-identical, and a fresh passkey sign-in uses the
    preexisting credential. For PostgreSQL, `PG_VERSION` must be `17`.
 
-Hardening is checked on the running containers: user 65532, read-only root filesystem, no
-capabilities, `no-new-privileges` in the container's security options, and exactly one published
+Hardening is checked on the running containers: user 65532, read-only root filesystem, the bounded
+`/tmp` tmpfs (`rw`, `noexec`, `nosuid`, `nodev`, 16 MiB), no capabilities, `no-new-privileges` in
+the container's security options, and exactly one published
 port bound to `127.0.0.1` on the port the run chose. Under Podman the effective and bounding
 capability sets must both be empty (`top`); under Docker the requested drop list must contain
 `ALL`. For PostgreSQL the check is `network=none`, no published port, and the socket mounted
