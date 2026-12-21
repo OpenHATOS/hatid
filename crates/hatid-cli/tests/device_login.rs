@@ -296,7 +296,9 @@ fn prior(access: &str) -> TokenSet {
 /// when it has one, else under the bare profile name. None when the profile has no sign-in.
 fn stored(sandbox: &Sandbox, profile: &str) -> Option<TokenSet> {
     let text = std::fs::read_to_string(sandbox.config_file()).ok()?;
-    let config: toml::Table = toml::from_str(&text).expect("the configuration parses");
+    let Ok(config) = toml::from_str::<toml::Table>(&text) else {
+        panic!("the configuration parses")
+    };
     let entry = config
         .get("profiles")?
         .as_table()?
@@ -376,9 +378,8 @@ fn device_login_saves_the_selected_profile_and_leaves_the_other_unchanged() {
         "stdout is the signed-in line only"
     );
     let stderr = stderr_text(&output);
-    assert_eq!(
-        stderr.matches(USER_CODE).count(),
-        1,
+    assert!(
+        stderr.matches(USER_CODE).count() == 1,
         "the user code is shown exactly once"
     );
     assert!(
@@ -389,8 +390,14 @@ fn device_login_saves_the_selected_profile_and_leaves_the_other_unchanged() {
         !stderr.contains("could not open a browser") && !stderr.contains("Open this link"),
         "no browser is opened or announced"
     );
-    assert!(!stdout_text(&output).contains(USER_CODE));
-    assert!(!stdout_text(&output).contains(DEVICE_CODE));
+    assert!(
+        !stdout_text(&output).contains(USER_CODE),
+        "the user code is not on stdout"
+    );
+    assert!(
+        !stdout_text(&output).contains(DEVICE_CODE),
+        "the device code is not on stdout"
+    );
     assert!(
         !stderr.contains(DEVICE_CODE),
         "the device code is never shown"
@@ -401,8 +408,14 @@ fn device_login_saves_the_selected_profile_and_leaves_the_other_unchanged() {
         saved.access_token == jwt(&issuer.base),
         "the issued access token is saved"
     );
-    assert_eq!(saved.refresh_token.as_deref(), Some("issued-refresh"));
-    assert_eq!(stored_access(&sandbox, "default").as_deref(), Some("kept"));
+    assert!(
+        saved.refresh_token.as_deref() == Some("issued-refresh"),
+        "the issued refresh token is saved"
+    );
+    assert!(
+        stored_access(&sandbox, "default").as_deref() == Some("kept"),
+        "the other profile's sign-in is unchanged"
+    );
     let files = all_file_text(&sandbox.hatid_dir());
     assert!(!files.contains(DEVICE_CODE), "no device code is saved");
     assert!(!files.contains(USER_CODE), "no user code is saved");
@@ -426,9 +439,9 @@ fn the_device_request_asks_for_the_cli_scopes_and_the_poll_uses_the_device_grant
         text.split_whitespace().map(str::to_owned).collect()
     });
     assert_eq!(scopes, expected_scopes(), "the CLI scopes, admin included");
-    assert_eq!(
-        start.get("client_id").map(String::as_str),
-        Some(hatid::CLI_CLIENT_ID)
+    assert!(
+        start.get("client_id").map(String::as_str) == Some(hatid::CLI_CLIENT_ID),
+        "the device request names the CLI client"
     );
     let (_, poll) = posts
         .iter()
@@ -462,8 +475,14 @@ fn device_login_json_prints_only_the_signed_in_result() {
         "the server is the configured one"
     );
     let stdout = stdout_text(&output);
-    assert!(!stdout.contains(USER_CODE) && !stdout.contains(DEVICE_CODE));
-    assert_eq!(stderr_text(&output).matches(USER_CODE).count(), 1);
+    assert!(
+        !stdout.contains(USER_CODE) && !stdout.contains(DEVICE_CODE),
+        "no code is on stdout"
+    );
+    assert!(
+        stderr_text(&output).matches(USER_CODE).count() == 1,
+        "the user code is shown exactly once"
+    );
 }
 
 #[test]
@@ -493,12 +512,18 @@ fn a_denied_device_login_keeps_the_prior_sign_in_and_echoes_no_server_text() {
         "no escape sequence is echoed"
     );
     assert_eq!(issuer.token_posts(), 1, "a denial is not retried");
-    assert_eq!(stored_access(&sandbox, "work").as_deref(), Some("kept"));
+    assert!(
+        stored_access(&sandbox, "work").as_deref() == Some("kept"),
+        "the prior sign-in is kept"
+    );
     assert!(
         std::fs::read(sandbox.config_file()).expect("read the configuration") == config_before,
         "the configuration is untouched"
     );
-    assert!(!all_file_text(&sandbox.hatid_dir()).contains(DEVICE_CODE));
+    assert!(
+        !all_file_text(&sandbox.hatid_dir()).contains(DEVICE_CODE),
+        "no device code is saved"
+    );
 }
 
 #[test]
@@ -518,8 +543,14 @@ fn an_expired_device_login_keeps_the_prior_sign_in() {
         stderr_text(&output).contains("expired before it was approved"),
         "the fixed expiry text is shown"
     );
-    assert_eq!(stored_access(&sandbox, "work").as_deref(), Some("kept"));
-    assert!(!all_file_text(&sandbox.hatid_dir()).contains(DEVICE_CODE));
+    assert!(
+        stored_access(&sandbox, "work").as_deref() == Some("kept"),
+        "the prior sign-in is kept"
+    );
+    assert!(
+        !all_file_text(&sandbox.hatid_dir()).contains(DEVICE_CODE),
+        "no device code is saved"
+    );
 }
 
 #[test]
@@ -539,8 +570,14 @@ fn a_token_from_another_issuer_is_refused_and_the_prior_sign_in_is_kept() {
         stderr_text(&output).contains("was not issued by the server given to --server"),
         "the issuer mismatch is refused"
     );
-    assert_eq!(stored_access(&sandbox, "work").as_deref(), Some("kept"));
-    assert!(!all_file_text(&sandbox.hatid_dir()).contains(DEVICE_CODE));
+    assert!(
+        stored_access(&sandbox, "work").as_deref() == Some("kept"),
+        "the prior sign-in is kept"
+    );
+    assert!(
+        !all_file_text(&sandbox.hatid_dir()).contains(DEVICE_CODE),
+        "no device code is saved"
+    );
 }
 
 #[test]
@@ -560,7 +597,10 @@ fn a_malformed_access_token_is_refused_and_the_prior_sign_in_is_kept() {
         stderr_text(&output).contains("the access token is malformed"),
         "the malformed token is refused"
     );
-    assert_eq!(stored_access(&sandbox, "work").as_deref(), Some("kept"));
+    assert!(
+        stored_access(&sandbox, "work").as_deref() == Some("kept"),
+        "the prior sign-in is kept"
+    );
 }
 
 #[test]
