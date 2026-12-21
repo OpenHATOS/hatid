@@ -1,0 +1,34 @@
+   Compiling hatid v0.1.0 (<repo>/crates/hatid)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.25s
+     Running unittests src/lib.rs (<target>/debug/build/hatid/f05f010d90edb1eb/out/hatid-f05f010d90edb1eb)
+
+running 26 tests
+test client::store::tests::a_directory_that_keeps_no_owner_only_mode_is_refused_before_writing ... ok
+test client::store::tests::a_failed_save_removes_its_temporary_file ... ok
+test client::store::tests::a_token_directory_path_must_end_in_a_name ... ok
+test client::store::tests::a_leaf_in_a_trusted_parent_is_owned_by_us_with_mode_0700 ... ok
+test client::store::tests::a_directory_swapped_for_a_link_after_construction_is_refused_and_its_target_untouched ... ok
+test client::store::tests::a_symlink_leaf_is_refused_in_every_path_form_and_by_every_operation ... ok
+test client::store::tests::a_file_that_keeps_no_owner_only_mode_is_refused_and_the_old_token_is_kept ... ok
+test client::store::tests::a_token_directory_that_others_can_write_to_is_refused ... ok
+test client::store::tests::missing_profiles_load_as_none_and_delete_quietly_everywhere ... ok
+test client::store::tests::a_new_token_directory_is_created_owner_only ... ok
+test client::store::tests::missing_ancestors_are_not_created_below_an_untrusted_directory ... ok
+test client::store::tests::a_leaf_is_not_created_in_a_parent_others_can_write_to ... ok
+test client::store::tests::file_store_refuses_invalid_profiles_and_writes_nothing ... ok
+test client::store::tests::a_taken_temporary_name_is_neither_removed_nor_used ... ok
+test client::store::tests::a_symlinked_token_directory_is_refused_before_writing ... ok
+test client::store::tests::profile_names_must_be_one_plain_component ... ok
+test client::store::tests::scoped_keyring_accounts_are_prefixed_and_their_scopes_are_validated ... ok
+test client::store::tests::the_keyring_is_refused_where_only_the_mock_exists ... ok
+test client::store::tests::predictable_temporary_names_are_neither_followed_nor_truncated ... ok
+test client::store::tests::the_policy_prefers_the_keyring_and_falls_back_to_the_config_directory ... ok
+test client::store::tests::file_store_roundtrip_and_mode_0600 ... ok
+test client::store::tests::special_mode_bits_on_a_trusted_leaf_are_cleared_to_0700 ... ok
+test client::store::tests::without_a_config_directory_every_operation_reports_it ... ok
+test client::store::tests::the_windows_limit_counts_utf16_units ... ok
+test client::store::tests::overlapping_saves_leave_a_valid_token_set_and_no_temporary_files ... ok
+test client::store::tests::a_probe_that_never_answers_counts_as_unavailable ... ok
+
+test result: ok. 26 passed; 0 failed; 0 ignored; 0 measured; 77 filtered out; finished in 0.05s
+

@@ -1,0 +1,4 @@
+    Checking hatid v0.1.0 (<repo>/crates/hatid)
+    Checking hatid-server v0.1.0 (<repo>/crates/hatid-server)
+    Checking hatid-cli v0.1.0 (<repo>/crates/hatid-cli)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 23.49s

@@ -38,7 +38,7 @@ ignore = true
 
 # Duplicate crate versions are reported as warnings and accepted: 36 warnings at this
 # checkpoint, each with its upstream constraint in
-# ../reports/issue-11-cp3-duplicates.md. No allowlist or skip is used for them.
+# docs/dependency-duplicates.md. No allowlist or skip is used for them.
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
