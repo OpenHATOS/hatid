@@ -14,6 +14,7 @@ use serde_json::json;
 use sqlx::Row;
 use sqlx::postgres::PgConnectOptions;
 use time::{Duration, OffsetDateTime};
+use uuid::Uuid;
 
 use super::sqlite::encode_ts;
 use super::{
@@ -26,9 +27,9 @@ use super::contract_tests::{
     create_postgres_schema, new_tenant, new_user_in, sqlite_table_snapshot,
 };
 use super::{
-    CLIENT_CHANGED, ClientCheck, ClientRow, DEVICE_CODE_GRANT, DynStore, NewDeviceGrant,
-    RefreshTokenRow, SecretHash, StoreError, TenantId, USER_CODE_COLLISION, UserId,
-    device_code_hash, normalise_user_code, user_code_hash,
+    AdminAuthority, AuditEvent, CLIENT_CHANGED, ClientCheck, ClientRow, DEVICE_CODE_GRANT,
+    DynStore, NewDeviceGrant, RefreshTokenRow, SecretHash, SessionActor, StoreError, TenantId,
+    USER_CODE_COLLISION, UserId, device_code_hash, normalise_user_code, user_code_hash,
 };
 
 const APP: &str = "device-app";
@@ -1644,6 +1645,482 @@ async fn sqlite_peek_before_approval_then_blind_poll_retries_then_issues_with_pr
 }
 
 /// What happens to an approval between the peek and the poll. Each one must refuse at the poll with no spend.
+/// A backwards clock step, as a fixture (§27): the approving session's start and the approval's stored `auth_time`
+/// both move to an instant after the store's clock. The equality `created_at == auth_time` still holds, so only the
+/// begun-by-now check can refuse it. Written directly, because decide itself refuses a session that has not begun.
+async fn shift_start_into_future(url: &str, session: &SecretHash, code: &str) -> OffsetDateTime {
+    let start = now() + Duration::minutes(30);
+    raw(
+        url,
+        "UPDATE sessions SET created_at = ?1, expires_at = ?2 WHERE id_hash = ?3",
+        vec![
+            encode_ts(start),
+            encode_ts(start + Duration::hours(1)),
+            session.as_str().to_owned(),
+        ],
+    )
+    .await;
+    raw(
+        url,
+        "UPDATE device_grants SET approved_auth_time = ?1 WHERE device_code_hash = ?2",
+        vec![
+            encode_ts(start),
+            device_code_hash(&device_of(code)).as_str().to_owned(),
+        ],
+    )
+    .await;
+    start
+}
+
+/// §27 red fixture, SQLite. An approval whose session has not begun by the store's clock is not live: peek is `None`,
+/// and a poll refuses with `AccessDenied` even when it presents the proof it had before the clock step. It writes
+/// nothing, and decide refuses the same session for a fresh grant.
+async fn sqlite_future_start_refuses_peek_and_poll(requested: &str, code: &str) {
+    let (store, url, _dir) = file_store().await;
+    let (tenant, user, session, _created, granted) =
+        approved_grant_for(&store, &url, code, requested).await;
+    let proof = proof_of(&store, &tenant, code).await;
+    let start = shift_start_into_future(&url, &session, code).await;
+    let before = whole_database(&url).await;
+    assert_eq!(
+        peek(&store, &tenant, code, APP)
+            .await
+            .expect("a peek is an outcome"),
+        None,
+        "a session that has not begun approves nothing"
+    );
+    let refused = poll_with(
+        &store,
+        &tenant,
+        code,
+        APP,
+        Some(proof),
+        Some(successor(&tenant, &user, &granted, start, "future-start")),
+    )
+    .await
+    .expect("a poll is an outcome");
+    assert!(
+        matches!(refused, DevicePoll::AccessDenied),
+        "expected AccessDenied, got {refused:?}"
+    );
+    assert_eq!(
+        whole_database(&url).await,
+        before,
+        "a refused poll writes nothing"
+    );
+    assert_eq!(state_of(&url, code).await, "approved");
+    assert_eq!(refresh_count(&url).await, 0);
+    let other = "CDEF2347";
+    pending(&store, &tenant, other, requested).await;
+    assert!(
+        !matches!(
+            decide(
+                &store,
+                &url,
+                &tenant,
+                &user,
+                other,
+                &session,
+                DeviceDecision::Approve
+            )
+            .await,
+            DeviceDecisionOutcome::Approved { .. }
+        ),
+        "decide already refuses a session that has not begun"
+    );
+}
+
+#[tokio::test]
+async fn sqlite_future_start_approval_is_refused_for_requested_scope() {
+    sqlite_future_start_refuses_peek_and_poll(REQUESTED, "ABCD2345").await;
+}
+
+#[tokio::test]
+async fn sqlite_future_start_approval_is_refused_for_plain_openid() {
+    sqlite_future_start_refuses_peek_and_poll("openid", "BCDE2346").await;
+}
+
+/// An audit event for a lifecycle action, taken by `actor`, as the audited store methods take it.
+fn device_audit(actor: &UserId, action: &str) -> AuditEvent {
+    AuditEvent {
+        actor: Some(actor.clone()),
+        action: action.to_owned(),
+        detail: json!({}),
+    }
+}
+
+/// A label no other session in the test has, so each revoker session is distinct.
+fn revoker_label() -> String {
+    format!("revoker-{}", Uuid::new_v4())
+}
+
+/// The device client as a confidential client that authenticates with the secret whose hash is `secret`.
+fn confidential_row(secret: &SecretHash) -> ClientRow {
+    let mut row = app_row(APP, "Device App", &full_grants());
+    row.client_type = "confidential".to_owned();
+    row.secret_hash = Some(secret.as_str().to_owned());
+    row
+}
+
+/// The client check of a presenter of the device client, with the secret hash it authenticates with, if any.
+fn presenting(secret: Option<&str>) -> ClientCheck<'_> {
+    ClientCheck {
+        client_id: APP,
+        grant: DEVICE_CODE_GRANT,
+        secret_hash: secret,
+    }
+}
+
+/// One peek as a presenter with `secret`. Both engines share this: the store is behind the trait.
+async fn peek_as(
+    store: &DynStore,
+    tenant: &TenantId,
+    code: &str,
+    secret: Option<&str>,
+) -> Result<Option<DeviceIssue>, StoreError> {
+    store
+        .peek_approved_device_grant(
+            tenant,
+            &device_code_hash(&device_of(code)),
+            presenting(secret),
+        )
+        .await
+}
+
+/// One poll as a presenter with `secret`, with an optional proof and successor.
+async fn poll_as(
+    store: &DynStore,
+    tenant: &TenantId,
+    code: &str,
+    secret: Option<&str>,
+    expected: Option<DeviceIssue>,
+    successor: Option<RefreshTokenRow>,
+) -> Result<DevicePoll, StoreError> {
+    store
+        .poll_device_grant(
+            tenant,
+            &device_code_hash(&device_of(code)),
+            presenting(secret),
+            expected,
+            successor,
+        )
+        .await
+}
+
+/// A second administrator of `tenant`, who performs the audited actions of the invalidation cases.
+async fn disabler(store: &DynStore, tenant: &TenantId) -> UserId {
+    let admin = new_user_in(
+        store,
+        tenant,
+        &format!("disabler-{}", Uuid::new_v4().simple()),
+    )
+    .await;
+    let group = store
+        .ensure_group(tenant, hatid::ADMINS_GROUP)
+        .await
+        .expect("the admin group");
+    store
+        .add_member(&group, &admin.id)
+        .await
+        .expect("make the disabler an administrator");
+    admin.id
+}
+
+/// The administrator authority of `admin`, who holds the first access generation and no session of this test.
+fn admin_authority(admin: &UserId) -> AdminAuthority {
+    AdminAuthority {
+        session: None,
+        access: None,
+        admin: admin.clone(),
+        access_generation: 0,
+    }
+}
+
+/// S-rotation (fidelity): a confidential client approves with secret A. Rotating through the audited method to B
+/// refuses the old secret at peek and at poll, with nothing written. The new secret admits the same approval.
+#[tokio::test]
+async fn sqlite_rotated_confidential_secret_refuses_the_old_and_admits_the_new() {
+    let (store, url, _dir) = file_store().await;
+    let code = "ABCD2345";
+    let (tenant, user) = fixture(&store).await;
+    let old = SecretHash::of("hatid:test-client-secret:before");
+    let new = SecretHash::of("hatid:test-client-secret:after");
+    store
+        .upsert_client(&tenant, confidential_row(&old))
+        .await
+        .expect("register the confidential device client");
+    let session = live_session(&store, &tenant, &user, "rotator").await;
+    store
+        .create_device_grant(
+            &tenant,
+            NewDeviceGrant {
+                device_code_hash: device_code_hash(&device_of(code)),
+                user_code_hash: user_hash(code),
+                client: presenting(Some(old.as_str())),
+                requested_scope: REQUESTED.to_owned(),
+            },
+        )
+        .await
+        .expect("create the pending grant");
+    assert_eq!(
+        decide(
+            &store,
+            &url,
+            &tenant,
+            &user,
+            code,
+            &session,
+            DeviceDecision::Approve
+        )
+        .await,
+        DeviceDecisionOutcome::Approved {
+            granted_scope: REQUESTED.to_owned()
+        }
+    );
+    let proof = peek_as(&store, &tenant, code, Some(old.as_str()))
+        .await
+        .expect("a peek is an outcome")
+        .expect("the old secret sees its approval before rotation");
+    store
+        .rotate_client_secret_audited(
+            &tenant,
+            APP,
+            &new,
+            device_audit(&user, "client.secret.rotate"),
+        )
+        .await
+        .expect("rotate the device client's secret");
+    let before = whole_database(&url).await;
+    assert_eq!(
+        peek_as(&store, &tenant, code, Some(old.as_str()))
+            .await
+            .expect("a peek is an outcome"),
+        None,
+        "the rotated-away secret sees nothing"
+    );
+    let token = successor(&tenant, &user, REQUESTED, proof.auth_time, "old-secret");
+    assert_eq!(
+        poll_as(
+            &store,
+            &tenant,
+            code,
+            Some(old.as_str()),
+            Some(proof.clone()),
+            Some(token)
+        )
+        .await
+        .expect("a poll is an outcome"),
+        DevicePoll::ClientRefused
+    );
+    assert_eq!(
+        whole_database(&url).await,
+        before,
+        "a refused secret writes nothing"
+    );
+    assert_eq!(state_of(&url, code).await, "approved");
+    let fresh = peek_as(&store, &tenant, code, Some(new.as_str()))
+        .await
+        .expect("a peek is an outcome")
+        .expect("the new secret admits the same approval");
+    assert_eq!(fresh, proof, "the approval snapshot is unchanged");
+    let token = successor(&tenant, &user, REQUESTED, fresh.auth_time, "new-secret");
+    assert_eq!(
+        poll_as(
+            &store,
+            &tenant,
+            code,
+            Some(new.as_str()),
+            Some(fresh.clone()),
+            Some(token)
+        )
+        .await
+        .expect("a poll is an outcome"),
+        DevicePoll::Issued(fresh)
+    );
+    assert_eq!(state_of(&url, code).await, "consumed");
+}
+
+/// S25: deleting the device client through the audited method cascades to its grants. A poll that presents the
+/// earlier proof is `InvalidGrant` (the code is unknown), and nothing but the deletion's own audit row exists.
+#[tokio::test]
+async fn sqlite_client_deleted_cascades_and_its_poll_is_invalid_grant() {
+    let (store, url, _dir) = file_store().await;
+    let code = "ABCD2345";
+    let (tenant, user, _session, created, granted) = approved_grant(&store, &url, code).await;
+    let proof = proof_of(&store, &tenant, code).await;
+    store
+        .delete_client_audited(&tenant, APP, device_audit(&user, "client.delete"))
+        .await
+        .expect("delete the device client");
+    let mut conn = inspect(&url).await;
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM device_grants")
+        .fetch_one(&mut conn)
+        .await
+        .expect("the grant count");
+    assert_eq!(rows, 0, "the client's grants cascade with it");
+    let before = whole_database(&url).await;
+    assert_eq!(
+        peek(&store, &tenant, code, APP)
+            .await
+            .expect("a peek is an outcome"),
+        None,
+        "a deleted client sees nothing"
+    );
+    let token = successor(&tenant, &user, &granted, created, "deleted");
+    assert_eq!(
+        poll_with(&store, &tenant, code, APP, Some(proof), Some(token))
+            .await
+            .expect("a poll is an outcome"),
+        DevicePoll::InvalidGrant
+    );
+    assert_eq!(
+        whole_database(&url).await,
+        before,
+        "the refusal writes nothing"
+    );
+    assert_eq!(refresh_count(&url).await, 0);
+}
+
+/// S27 at poll: a poll for a tenant B holds no grant of tenant A. Peek and poll answer unknown, and write nothing,
+/// even though tenant B registers the same device client.
+#[tokio::test]
+async fn sqlite_poll_from_another_tenant_is_invalid_grant_and_writes_nothing() {
+    let (store, url, _dir) = file_store().await;
+    let code = "ABCD2345";
+    let (tenant, user, _session, created, granted) = approved_grant(&store, &url, code).await;
+    let proof = proof_of(&store, &tenant, code).await;
+    let elsewhere = new_tenant(&store, "elsewhere").await.id;
+    store
+        .upsert_client(&elsewhere, app_row(APP, "Device App", &full_grants()))
+        .await
+        .expect("register the same client in the other tenant");
+    let before = whole_database(&url).await;
+    assert_eq!(
+        peek(&store, &elsewhere, code, APP)
+            .await
+            .expect("a peek is an outcome"),
+        None,
+        "another tenant sees nothing"
+    );
+    let token = successor(&tenant, &user, &granted, created, "cross-tenant");
+    assert_eq!(
+        poll_with(&store, &elsewhere, code, APP, Some(proof), Some(token))
+            .await
+            .expect("a poll is an outcome"),
+        DevicePoll::InvalidGrant
+    );
+    assert_eq!(
+        whole_database(&url).await,
+        before,
+        "the foreign poll writes nothing"
+    );
+    assert_eq!(state_of(&url, code).await, "approved");
+}
+
+/// S26 at poll: an approval that named `hatid:admin` loses its administrator membership before the poll. Peek is
+/// `None`, and the poll is `InvalidScope`, never a narrowed token (amended policy A3). Nothing is written.
+#[tokio::test]
+async fn sqlite_admin_membership_lost_after_approval_is_invalid_scope() {
+    let (store, url, _dir) = file_store().await;
+    let code = "ABCD2345";
+    let (tenant, user) = fixture(&store).await;
+    rescope(
+        &store,
+        &tenant,
+        &full_grants(),
+        &json!(["openid", "offline_access", ADMIN]),
+    )
+    .await;
+    let root = new_user_in(&store, &tenant, "root").await;
+    let group = store
+        .ensure_group(&tenant, hatid::ADMINS_GROUP)
+        .await
+        .expect("the admin group");
+    store
+        .add_member(&group, &user)
+        .await
+        .expect("make the approver an administrator");
+    store
+        .add_member(&group, &root.id)
+        .await
+        .expect("a second administrator");
+    let session = live_session(&store, &tenant, &user, "admin-approver").await;
+    let requested = "openid offline_access hatid:admin";
+    pending(&store, &tenant, code, requested).await;
+    let granted = match decide(
+        &store,
+        &url,
+        &tenant,
+        &user,
+        code,
+        &session,
+        DeviceDecision::Approve,
+    )
+    .await
+    {
+        DeviceDecisionOutcome::Approved { granted_scope } => granted_scope,
+        other => panic!("expected the approval to succeed, got {other:?}"),
+    };
+    let proof = proof_of(&store, &tenant, code).await;
+    store
+        .set_membership_audited(
+            &tenant,
+            &group,
+            &user,
+            false,
+            &admin_authority(&root.id),
+            device_audit(&root.id, "group.member.remove"),
+        )
+        .await
+        .expect("remove the approver from hatid-admins");
+    let before = whole_database(&url).await;
+    assert_eq!(
+        peek(&store, &tenant, code, APP)
+            .await
+            .expect("a peek is an outcome"),
+        None,
+        "a lost administrator scope approves nothing"
+    );
+    let token = successor(&tenant, &user, &granted, proof.auth_time, "admin-lost");
+    assert_eq!(
+        poll_with(&store, &tenant, code, APP, Some(proof), Some(token))
+            .await
+            .expect("a poll is an outcome"),
+        DevicePoll::InvalidScope
+    );
+    assert_eq!(
+        whole_database(&url).await,
+        before,
+        "the refusal writes nothing"
+    );
+    assert_eq!(state_of(&url, code).await, "approved");
+    assert_eq!(refresh_count(&url).await, 0, "no narrowed token");
+}
+
+/// S30 (type level): the `Debug` output of an issue and of an issued outcome holds no session identifier, no session
+/// hash, no raw user code and no device code hash. The session is redacted by the type; the rest never reaches it.
+#[tokio::test]
+async fn sqlite_debug_output_of_issued_grants_holds_no_session_or_code() {
+    let (store, url, _dir) = file_store().await;
+    let code = "ABCD2345";
+    let (tenant, _user, session, _created, _granted) = approved_grant(&store, &url, code).await;
+    let issue = proof_of(&store, &tenant, code).await;
+    let public = public_id_of(&url, &session).await;
+    let texts = [
+        format!("{issue:?}"),
+        format!("{:?}", DevicePoll::Issued(issue.clone())),
+    ];
+    for text in texts {
+        assert!(!text.contains(&public), "the session public id: {text}");
+        assert!(!text.contains(session.as_str()), "the session hash: {text}");
+        assert!(!text.contains(code), "the user code: {text}");
+        assert!(
+            !text.contains(device_code_hash(&device_of(code)).as_str()),
+            "the device code hash: {text}"
+        );
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Invalidation {
     SessionRevoked,
@@ -1665,12 +2142,20 @@ async fn invalidate(
     let session_hash = session.as_str().to_owned();
     match how {
         Invalidation::SessionRevoked => {
-            raw(
-                url,
-                "UPDATE sessions SET revoked_at = ?1 WHERE id_hash = ?2",
-                vec![encode_ts(now()), session_hash],
-            )
-            .await;
+            // Through the audited revoke, from another live session of the same user, as the account page does.
+            let current = live_session(store, tenant, user, &revoker_label()).await;
+            let public =
+                Uuid::parse_str(&public_id_of(url, session).await).expect("a stored public id");
+            store
+                .revoke_session_audited(
+                    tenant,
+                    user,
+                    public,
+                    SessionActor::SelfSession { current: &current },
+                    device_audit(user, "session.revoke"),
+                )
+                .await
+                .expect("revoke the approving session through the audited method");
         }
         Invalidation::SessionExpired => {
             raw(
@@ -1681,12 +2166,18 @@ async fn invalidate(
             .await;
         }
         Invalidation::UserDisabled => {
-            raw(
-                url,
-                "UPDATE users SET enabled = 0 WHERE id = ?1",
-                vec![user.0.to_string()],
-            )
-            .await;
+            // Through the audited disable, by a second administrator. The disable bumps the access generation itself.
+            let admin = disabler(store, tenant).await;
+            store
+                .set_user_enabled_audited(
+                    tenant,
+                    user,
+                    false,
+                    &admin_authority(&admin),
+                    device_audit(&admin, "user.disable"),
+                )
+                .await
+                .expect("disable the approver through the audited method");
         }
         Invalidation::GenerationBumped => {
             raw(
@@ -2799,6 +3290,13 @@ postgres_device_state_cases!(
     pg_invalidated_after_peek_refuses_at_poll_and_spends_nothing,
     pg_concurrent_polls_with_proof_issue_once,
     pg_poll_waits_for_a_held_user_lock_then_issues,
+    pg_future_start_refused_for_requested_scope,
+    pg_future_start_refused_for_plain_openid,
+    pg_rotated_confidential_secret_refuses_the_old_and_admits_the_new,
+    pg_client_deleted_cascades_and_its_poll_is_invalid_grant,
+    pg_poll_from_another_tenant_is_invalid_grant_and_writes_nothing,
+    pg_admin_membership_lost_after_approval_is_invalid_scope,
+    pg_peek_before_approval_then_blind_poll_retries_then_issues_with_proof,
 );
 
 // PostgreSQL peek and proof-gated poll (issue #22 CP1 parity, reviewer P1 and the 25.1 advice). The same contract as
@@ -3318,6 +3816,444 @@ async fn pg_peek_is_some_only_for_a_live_approval_and_never_writes(
     assert_eq!(pg_state_of(&pool, "ABCD2345").await, "approved");
 }
 
+/// §27 red fixture, PostgreSQL: the same backwards clock step as the SQLite case. The approving session and the stored
+/// `auth_time` move together past the store's clock. Peek is `None`, a poll with the earlier proof is `AccessDenied`,
+/// nothing is written, and decide refuses the same session for a fresh grant.
+async fn pg_future_start_refuses_peek_and_poll(
+    store: DynStore,
+    pool: sqlx::postgres::PgPool,
+    slug: &str,
+    requested: &str,
+    code: &str,
+) {
+    let (tenant, user, session, _created, granted) =
+        pg_approved(&store, &pool, slug, code, requested).await;
+    let proof = pg_proof(&store, &tenant, code).await;
+    let start = now() + Duration::minutes(30);
+    sqlx::query("UPDATE sessions SET created_at = $1, expires_at = $2 WHERE id_hash = $3")
+        .bind(start)
+        .bind(start + Duration::hours(1))
+        .bind(session.as_str())
+        .execute(&pool)
+        .await
+        .expect("move the session start past the clock");
+    sqlx::query("UPDATE device_grants SET approved_auth_time = $1 WHERE user_code_hash = $2")
+        .bind(start)
+        .bind(user_hash(code).as_str())
+        .execute(&pool)
+        .await
+        .expect("move the stored auth_time with it");
+    let before = pg_snapshot(&pool).await;
+    let refresh_before = pg_count(&pool, "SELECT count(*) FROM refresh_tokens").await;
+    assert_eq!(
+        pg_peek(&store, &tenant, code, APP)
+            .await
+            .expect("a peek is an outcome"),
+        None,
+        "a session that has not begun approves nothing"
+    );
+    let refused = pg_poll(
+        &store,
+        &tenant,
+        code,
+        APP,
+        Some(proof),
+        Some(successor(
+            &tenant,
+            &user,
+            &granted,
+            start,
+            "pg-future-start",
+        )),
+    )
+    .await
+    .expect("a poll is an outcome");
+    assert!(
+        matches!(refused, DevicePoll::AccessDenied),
+        "expected AccessDenied, got {refused:?}"
+    );
+    assert_eq!(
+        pg_snapshot(&pool).await,
+        before,
+        "a refused poll writes nothing"
+    );
+    assert_eq!(
+        pg_count(&pool, "SELECT count(*) FROM refresh_tokens").await,
+        refresh_before
+    );
+    assert_eq!(pg_state_of(&pool, code).await, "approved");
+    pending(&store, &tenant, "CDEF2347", requested).await;
+    assert!(
+        !matches!(
+            pg_decide(
+                &store,
+                &pool,
+                &tenant,
+                &user,
+                "CDEF2347",
+                &session,
+                DeviceDecision::Approve
+            )
+            .await,
+            DeviceDecisionOutcome::Approved { .. }
+        ),
+        "decide already refuses a session that has not begun"
+    );
+}
+
+async fn pg_future_start_refused_for_requested_scope(
+    store: DynStore,
+    pool: sqlx::postgres::PgPool,
+) {
+    pg_future_start_refuses_peek_and_poll(store, pool, "future-a", REQUESTED, "ABCD2345").await;
+}
+
+async fn pg_future_start_refused_for_plain_openid(store: DynStore, pool: sqlx::postgres::PgPool) {
+    pg_future_start_refuses_peek_and_poll(store, pool, "future-b", "openid", "BCDE2346").await;
+}
+
+/// The device and audit rows and the refresh count, as one value, for the PostgreSQL "writes nothing" checks.
+async fn pg_writes(pool: &sqlx::postgres::PgPool) -> (Vec<String>, i64) {
+    (
+        pg_snapshot(pool).await,
+        pg_count(pool, "SELECT count(*) FROM refresh_tokens").await,
+    )
+}
+
+/// S-rotation (fidelity), PostgreSQL: the SQLite case on the same contract. The rotation is the audited method.
+async fn pg_rotated_confidential_secret_refuses_the_old_and_admits_the_new(
+    store: DynStore,
+    pool: sqlx::postgres::PgPool,
+) {
+    let code = "ABCD2345";
+    let (tenant, user) = fixture(&store).await;
+    let old = SecretHash::of("hatid:test-client-secret:before");
+    let new = SecretHash::of("hatid:test-client-secret:after");
+    store
+        .upsert_client(&tenant, confidential_row(&old))
+        .await
+        .expect("register the confidential device client");
+    let session = live_session(&store, &tenant, &user, "pg-rotator").await;
+    store
+        .create_device_grant(
+            &tenant,
+            NewDeviceGrant {
+                device_code_hash: device_code_hash(&device_of(code)),
+                user_code_hash: user_hash(code),
+                client: presenting(Some(old.as_str())),
+                requested_scope: REQUESTED.to_owned(),
+            },
+        )
+        .await
+        .expect("create the pending grant");
+    assert_eq!(
+        pg_decide(
+            &store,
+            &pool,
+            &tenant,
+            &user,
+            code,
+            &session,
+            DeviceDecision::Approve
+        )
+        .await,
+        DeviceDecisionOutcome::Approved {
+            granted_scope: REQUESTED.to_owned()
+        }
+    );
+    let proof = peek_as(&store, &tenant, code, Some(old.as_str()))
+        .await
+        .expect("a peek is an outcome")
+        .expect("the old secret sees its approval before rotation");
+    store
+        .rotate_client_secret_audited(
+            &tenant,
+            APP,
+            &new,
+            device_audit(&user, "client.secret.rotate"),
+        )
+        .await
+        .expect("rotate the device client's secret");
+    let before = pg_writes(&pool).await;
+    assert_eq!(
+        peek_as(&store, &tenant, code, Some(old.as_str()))
+            .await
+            .expect("a peek is an outcome"),
+        None,
+        "the rotated-away secret sees nothing"
+    );
+    let token = successor(&tenant, &user, REQUESTED, proof.auth_time, "pg-old-secret");
+    assert_eq!(
+        poll_as(
+            &store,
+            &tenant,
+            code,
+            Some(old.as_str()),
+            Some(proof.clone()),
+            Some(token)
+        )
+        .await
+        .expect("a poll is an outcome"),
+        DevicePoll::ClientRefused
+    );
+    assert_eq!(
+        pg_writes(&pool).await,
+        before,
+        "a refused secret writes nothing"
+    );
+    assert_eq!(pg_state_of(&pool, code).await, "approved");
+    let fresh = peek_as(&store, &tenant, code, Some(new.as_str()))
+        .await
+        .expect("a peek is an outcome")
+        .expect("the new secret admits the same approval");
+    assert_eq!(fresh, proof, "the approval snapshot is unchanged");
+    let token = successor(&tenant, &user, REQUESTED, fresh.auth_time, "pg-new-secret");
+    assert_eq!(
+        poll_as(
+            &store,
+            &tenant,
+            code,
+            Some(new.as_str()),
+            Some(fresh.clone()),
+            Some(token)
+        )
+        .await
+        .expect("a poll is an outcome"),
+        DevicePoll::Issued(fresh)
+    );
+    assert_eq!(pg_state_of(&pool, code).await, "consumed");
+}
+
+/// S25, PostgreSQL: the audited client deletion cascades to the grant. The earlier proof polls as `InvalidGrant`.
+async fn pg_client_deleted_cascades_and_its_poll_is_invalid_grant(
+    store: DynStore,
+    pool: sqlx::postgres::PgPool,
+) {
+    let code = "ABCD2345";
+    let (tenant, user, _session, created, granted) =
+        pg_approved(&store, &pool, "pg-deleted", code, REQUESTED).await;
+    let proof = pg_proof(&store, &tenant, code).await;
+    store
+        .delete_client_audited(&tenant, APP, device_audit(&user, "client.delete"))
+        .await
+        .expect("delete the device client");
+    assert_eq!(
+        pg_count(&pool, "SELECT count(*) FROM device_grants").await,
+        0,
+        "the client's grants cascade with it"
+    );
+    let before = pg_writes(&pool).await;
+    assert_eq!(
+        pg_peek(&store, &tenant, code, APP)
+            .await
+            .expect("a peek is an outcome"),
+        None,
+        "a deleted client sees nothing"
+    );
+    let token = successor(&tenant, &user, &granted, created, "pg-deleted");
+    assert_eq!(
+        pg_poll(&store, &tenant, code, APP, Some(proof), Some(token))
+            .await
+            .expect("a poll is an outcome"),
+        DevicePoll::InvalidGrant
+    );
+    assert_eq!(pg_writes(&pool).await, before, "the refusal writes nothing");
+}
+
+/// S27 at poll, PostgreSQL: a poll for another tenant holds no grant of this one, even with the same client registered.
+async fn pg_poll_from_another_tenant_is_invalid_grant_and_writes_nothing(
+    store: DynStore,
+    pool: sqlx::postgres::PgPool,
+) {
+    let code = "ABCD2345";
+    let (tenant, user, _session, created, granted) =
+        pg_approved(&store, &pool, "pg-home", code, REQUESTED).await;
+    let proof = pg_proof(&store, &tenant, code).await;
+    let elsewhere = new_tenant(&store, "pg-elsewhere").await.id;
+    store
+        .upsert_client(&elsewhere, app_row(APP, "Device App", &full_grants()))
+        .await
+        .expect("register the same client in the other tenant");
+    let before = pg_writes(&pool).await;
+    assert_eq!(
+        pg_peek(&store, &elsewhere, code, APP)
+            .await
+            .expect("a peek is an outcome"),
+        None,
+        "another tenant sees nothing"
+    );
+    let token = successor(&tenant, &user, &granted, created, "pg-cross-tenant");
+    assert_eq!(
+        pg_poll(&store, &elsewhere, code, APP, Some(proof), Some(token))
+            .await
+            .expect("a poll is an outcome"),
+        DevicePoll::InvalidGrant
+    );
+    assert_eq!(
+        pg_writes(&pool).await,
+        before,
+        "the foreign poll writes nothing"
+    );
+    assert_eq!(pg_state_of(&pool, code).await, "approved");
+}
+
+/// S26 at poll, PostgreSQL: the approver loses `hatid-admins` after approving `hatid:admin`. Peek is `None`, and the
+/// poll is `InvalidScope`, never a narrowed token (amended policy A3). Nothing is written.
+async fn pg_admin_membership_lost_after_approval_is_invalid_scope(
+    store: DynStore,
+    pool: sqlx::postgres::PgPool,
+) {
+    let code = "ABCD2345";
+    let (tenant, user) = pg_tenant(&store, "pg-admin-lost").await;
+    rescope(
+        &store,
+        &tenant,
+        &full_grants(),
+        &json!(["openid", "offline_access", ADMIN]),
+    )
+    .await;
+    let root = new_user_in(&store, &tenant, "root").await;
+    let group = store
+        .ensure_group(&tenant, hatid::ADMINS_GROUP)
+        .await
+        .expect("the admin group");
+    store
+        .add_member(&group, &user)
+        .await
+        .expect("make the approver an administrator");
+    store
+        .add_member(&group, &root.id)
+        .await
+        .expect("a second administrator");
+    let session = live_session(&store, &tenant, &user, "pg-admin-approver").await;
+    let requested = "openid offline_access hatid:admin";
+    pending(&store, &tenant, code, requested).await;
+    let granted = match pg_decide(
+        &store,
+        &pool,
+        &tenant,
+        &user,
+        code,
+        &session,
+        DeviceDecision::Approve,
+    )
+    .await
+    {
+        DeviceDecisionOutcome::Approved { granted_scope } => granted_scope,
+        other => panic!("expected the approval to succeed, got {other:?}"),
+    };
+    let proof = pg_proof(&store, &tenant, code).await;
+    store
+        .set_membership_audited(
+            &tenant,
+            &group,
+            &user,
+            false,
+            &admin_authority(&root.id),
+            device_audit(&root.id, "group.member.remove"),
+        )
+        .await
+        .expect("remove the approver from hatid-admins");
+    let before = pg_writes(&pool).await;
+    assert_eq!(
+        pg_peek(&store, &tenant, code, APP)
+            .await
+            .expect("a peek is an outcome"),
+        None,
+        "a lost administrator scope approves nothing"
+    );
+    let token = successor(&tenant, &user, &granted, proof.auth_time, "pg-admin-lost");
+    assert_eq!(
+        pg_poll(&store, &tenant, code, APP, Some(proof), Some(token))
+            .await
+            .expect("a poll is an outcome"),
+        DevicePoll::InvalidScope
+    );
+    assert_eq!(pg_writes(&pool).await, before, "the refusal writes nothing");
+    assert_eq!(pg_state_of(&pool, code).await, "approved");
+}
+
+/// The blind-poll race (reviewer §15–§17), PostgreSQL: the SQLite case. A peek before approval is `None`, a proofless
+/// poll is `Retry` and writes nothing, and the later proof issues once. Counts are taken per scope, one schema each.
+async fn pg_peek_before_approval_then_blind_poll_retries_then_issues_with_proof(
+    store: DynStore,
+    pool: sqlx::postgres::PgPool,
+) {
+    for (index, requested) in SCOPES.into_iter().enumerate() {
+        let code = format!("ABCD23{index:02}");
+        let offline = requested.contains("offline_access");
+        let (tenant, user) = pg_tenant(&store, &format!("race-{index}")).await;
+        let session = live_session(&store, &tenant, &user, &format!("pg-racer-{index}")).await;
+        pending(&store, &tenant, &code, requested).await;
+        assert_eq!(
+            pg_peek(&store, &tenant, &code, APP)
+                .await
+                .expect("a peek is an outcome"),
+            None,
+            "{requested}: a pending grant has no proof"
+        );
+        assert_eq!(
+            pg_decide(
+                &store,
+                &pool,
+                &tenant,
+                &user,
+                &code,
+                &session,
+                DeviceDecision::Approve
+            )
+            .await,
+            DeviceDecisionOutcome::Approved {
+                granted_scope: requested.to_owned()
+            },
+            "{requested}: the approval lands after the peek"
+        );
+        let before = pg_writes(&pool).await;
+        assert_eq!(
+            pg_poll(&store, &tenant, &code, APP, None, None)
+                .await
+                .expect("a poll is an outcome"),
+            DevicePoll::Retry,
+            "{requested}: an approved grant polled without a proof is retried"
+        );
+        assert_eq!(
+            pg_writes(&pool).await,
+            before,
+            "{requested}: the blind poll writes nothing"
+        );
+        assert_eq!(pg_state_of(&pool, &code).await, "approved");
+        let proof = pg_proof(&store, &tenant, &code).await;
+        let issued_before = pg_audit_count(&pool, "token.issued").await;
+        let refresh_before = pg_count(&pool, "SELECT count(*) FROM refresh_tokens").await;
+        let token = offline.then(|| {
+            successor(
+                &tenant,
+                &user,
+                &proof.scope,
+                proof.auth_time,
+                &format!("race-{index}"),
+            )
+        });
+        let outcome = pg_poll(&store, &tenant, &code, APP, Some(proof.clone()), token)
+            .await
+            .expect("a poll is an outcome");
+        assert_eq!(
+            outcome,
+            DevicePoll::Issued(proof),
+            "{requested}: the proof issues"
+        );
+        assert_eq!(pg_state_of(&pool, &code).await, "consumed");
+        assert_eq!(
+            pg_count(&pool, "SELECT count(*) FROM refresh_tokens").await,
+            refresh_before + i64::from(offline)
+        );
+        assert_eq!(
+            pg_audit_count(&pool, "token.issued").await,
+            issued_before + 1
+        );
+    }
+}
+
 /// Peek, then the approval is invalidated through its own path, then a poll with the peeked proof. Each invalidation
 /// refuses with its named outcome and writes nothing.
 async fn pg_invalidated_after_peek_refuses_at_poll_and_spends_nothing(
@@ -3367,12 +4303,24 @@ async fn pg_invalidate(
 ) {
     match how {
         Invalidation::SessionRevoked => {
-            sqlx::query("UPDATE sessions SET revoked_at = $1 WHERE id_hash = $2")
-                .bind(now())
-                .bind(session.as_str())
-                .execute(pool)
+            // Through the audited revoke, from another live session of the same user, as the account page does.
+            let current = live_session(store, tenant, user, &revoker_label()).await;
+            let public: Uuid =
+                sqlx::query_scalar("SELECT public_id FROM sessions WHERE id_hash = $1")
+                    .bind(session.as_str())
+                    .fetch_one(pool)
+                    .await
+                    .expect("the approving session's public id");
+            store
+                .revoke_session_audited(
+                    tenant,
+                    user,
+                    public,
+                    SessionActor::SelfSession { current: &current },
+                    device_audit(user, "session.revoke"),
+                )
                 .await
-                .expect("revoke the session");
+                .expect("revoke the approving session through the audited method");
         }
         Invalidation::SessionExpired => {
             sqlx::query("UPDATE sessions SET expires_at = $1 WHERE id_hash = $2")
@@ -3383,12 +4331,18 @@ async fn pg_invalidate(
                 .expect("expire the session");
         }
         Invalidation::UserDisabled => {
-            sqlx::query("UPDATE users SET enabled = false WHERE tenant_id = $1 AND id = $2")
-                .bind(tenant.0)
-                .bind(user.0)
-                .execute(pool)
+            // Through the audited disable, by a second administrator, as the admin API does.
+            let admin = disabler(store, tenant).await;
+            store
+                .set_user_enabled_audited(
+                    tenant,
+                    user,
+                    false,
+                    &admin_authority(&admin),
+                    device_audit(&admin, "user.disable"),
+                )
                 .await
-                .expect("disable the user");
+                .expect("disable the approver through the audited method");
         }
         Invalidation::GenerationBumped => {
             sqlx::query(

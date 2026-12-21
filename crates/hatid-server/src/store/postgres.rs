@@ -1585,6 +1585,7 @@ async fn approval_is_live_tx(
         && owner.access_generation == generation
         && revoked.is_none()
         && expires > at
+        && created <= at
         && created == auth_time)
 }
 

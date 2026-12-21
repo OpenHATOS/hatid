@@ -1131,7 +1131,8 @@ async fn approval_tx(
 }
 
 /// Whether the approving session is still live for the approving user, at the generation the approval recorded and
-/// with the start time the approval stored: unrevoked, unexpired, enabled.
+/// with the start time the approval stored: unrevoked, unexpired, enabled, and begun by `at` (the canonical
+/// `session_identity_tx` rule, so a backwards clock step cannot make a session that has not begun approve anything).
 async fn approval_is_live_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     tenant: &str,
@@ -1156,11 +1157,13 @@ async fn approval_is_live_tx(
     };
     let enabled: bool = session.try_get("enabled")?;
     let user_generation: i64 = session.try_get("access_generation")?;
+    let begun = col_ts(&session, "created_at")?;
     Ok(enabled
         && user_generation == generation
         && col_opt_ts(&session, "revoked_at")?.is_none()
         && col_ts(&session, "expires_at")? > at
-        && col_ts(&session, "created_at")? == auth_time)
+        && begun <= at
+        && begun == auth_time)
 }
 
 /// Handles a replay inside the caller's write transaction. If the token `token_hash` was rotated
