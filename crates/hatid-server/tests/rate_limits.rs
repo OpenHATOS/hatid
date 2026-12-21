@@ -89,11 +89,9 @@ impl Reply {
     /// Asserts a refusal: 429, a positive whole-second `Retry-After`, `no-store`, and the fixed
     /// body that names no account, limit, token or credential.
     fn assert_refused(&self, context: &str) {
-        assert_eq!(
-            self.status,
-            StatusCode::TOO_MANY_REQUESTS,
-            "{context}: {}",
-            self.text
+        assert!(
+            self.status == StatusCode::TOO_MANY_REQUESTS,
+            "{context}: the refusal is 429"
         );
         let seconds = self
             .retry_seconds()
@@ -101,9 +99,8 @@ impl Reply {
         assert!(seconds >= 1, "{context}: Retry-After is positive");
         assert_eq!(self.cache_control.as_deref(), Some("no-store"), "{context}");
         assert!(!self.set_cookie, "{context}: a refusal sets no cookie");
-        assert_eq!(
-            self.json(),
-            json!({ "error": FIXED_REFUSAL }),
+        assert!(
+            self.json() == json!({ "error": FIXED_REFUSAL }),
             "{context}: the body is the fixed refusal"
         );
     }
@@ -560,8 +557,8 @@ async fn known_and_unknown_accounts_share_one_threshold(backend: Backend) {
     refused_known.assert_refused("the third known-account attempt");
     let refused_unknown = link_start(&client, &server, Flow::Enroll, &unknown_link).await;
     refused_unknown.assert_refused("the third unknown-link attempt");
-    assert_eq!(
-        refused_known.text, refused_unknown.text,
+    assert!(
+        refused_known.text == refused_unknown.text,
         "a refusal does not show whether the account exists"
     );
     assert!(
@@ -600,7 +597,10 @@ async fn link_finish_refusal_keeps_the_ceremony_and_the_link(backend: Backend, f
         StatusCode::OK
     );
     let started = link_start(&client, &server, flow, &token).await;
-    assert_eq!(started.status, StatusCode::OK, "{}", started.text);
+    assert!(
+        started.status == StatusCode::OK,
+        "the first link start is admitted"
+    );
     let started = started.json();
     let mut passkey = TestPasskey::resident();
     let credential = passkey.register(&server.base, &started["options"]);
@@ -617,11 +617,9 @@ async fn link_finish_refusal_keeps_the_ceremony_and_the_link(backend: Backend, f
 
     clock.advance(WINDOW);
     let finished = send(&client, &server, flow.finish_path(), &finish).await;
-    assert_eq!(
-        finished.status,
-        StatusCode::OK,
-        "the same ceremony and link still complete: {}",
-        finished.text
+    assert!(
+        finished.status == StatusCode::OK,
+        "the same ceremony and link still complete"
     );
     assert_eq!(
         link_start(&client, &server, flow, &token).await.status,
@@ -648,10 +646,13 @@ async fn signin_finish_refusal_keeps_the_ceremony_and_mints_no_session(backend: 
 
     // The first sign-in is the account's one charge in the window.
     let first = signin_attempt(&server, &mut passkey, "/", UserHandle::Owner).await;
-    assert_eq!(first.1, StatusCode::OK, "the first sign-in: {}", first.2);
+    assert!(first.1 == StatusCode::OK, "the first sign-in succeeds");
 
     let started = signin_start(&client, &server).await;
-    assert_eq!(started.status, StatusCode::OK, "{}", started.text);
+    assert!(
+        started.status == StatusCode::OK,
+        "the sign-in start is admitted"
+    );
     let started = started.json();
     let assertion = passkey.sign_in(&server.base, &started["options"], UserHandle::Owner);
     let finish = json!({
@@ -667,11 +668,9 @@ async fn signin_finish_refusal_keeps_the_ceremony_and_mints_no_session(backend: 
 
     clock.advance(WINDOW);
     let finished = send(&client, &server, "/signin/passkey/finish", &finish).await;
-    assert_eq!(
-        finished.status,
-        StatusCode::OK,
-        "the same ceremony signs in once the window ends: {}",
-        finished.text
+    assert!(
+        finished.status == StatusCode::OK,
+        "the same ceremony signs in once the window ends"
     );
     assert!(finished.set_cookie, "the sign-in sets its session cookie");
 }
@@ -724,9 +723,8 @@ fn assert_failed_closed(reply: &Reply, context: &str) {
         "{context}"
     );
     assert!(!reply.set_cookie, "{context}: no cookie is set");
-    assert_eq!(
-        reply.json(),
-        json!({ "error": INTERNAL_MESSAGE }),
+    assert!(
+        reply.json() == json!({ "error": INTERNAL_MESSAGE }),
         "{context}: the body is the generic failure"
     );
 }
@@ -760,7 +758,10 @@ async fn unstored_passkey(server: &TestServer, name: &str) -> (TestPasskey, Stri
     let user = bare_user(server, name).await;
     let token = issue_enrollment(server, &user).await;
     let started = link_start(&plain_client(), server, Flow::Enroll, &token).await;
-    assert_eq!(started.status, StatusCode::OK, "{}", started.text);
+    assert!(
+        started.status == StatusCode::OK,
+        "the enrollment start is admitted"
+    );
     let mut passkey = TestPasskey::resident();
     let credential = passkey.register(&server.base, &started.json()["options"]);
     let id = credential["id"].as_str().expect("a credential has an ID");
@@ -774,7 +775,10 @@ async fn signin_reply(
     passkey: &mut TestPasskey,
 ) -> Reply {
     let started = signin_start(client, server).await;
-    assert_eq!(started.status, StatusCode::OK, "{}", started.text);
+    assert!(
+        started.status == StatusCode::OK,
+        "the sign-in start is admitted"
+    );
     let started = started.json();
     let assertion = passkey.sign_in(&server.base, &started["options"], UserHandle::Owner);
     send(
@@ -849,7 +853,10 @@ async fn setup_finish_refusal_keeps_the_ceremony_and_the_token(backend: Backend)
         &json!({ "token": token, "username": "amelia", "display_name": "Amelia" }),
     )
     .await;
-    assert_eq!(started.status, StatusCode::OK, "{}", started.text);
+    assert!(
+        started.status == StatusCode::OK,
+        "the setup start is admitted"
+    );
     let started = started.json();
     let mut passkey = TestPasskey::resident();
     let credential = passkey.register(&server.base, &started["options"]);
@@ -885,13 +892,14 @@ async fn setup_finish_refusal_keeps_the_ceremony_and_the_token(backend: Backend)
 
     clock.advance(WINDOW);
     let finished = send(&client, &server, "/setup/passkey/finish", &finish).await;
-    assert_eq!(
-        finished.status,
-        StatusCode::OK,
-        "the same ceremony and setup token complete once the window ends: {}",
-        finished.text
+    assert!(
+        finished.status == StatusCode::OK,
+        "the same ceremony and setup token complete once the window ends"
     );
-    assert_eq!(finished.json()["redirect"], "/");
+    assert!(
+        finished.json()["redirect"] == "/",
+        "the setup redirects home"
+    );
     assert_eq!(passkey_count(&server).await, passkeys + 1);
 }
 
@@ -909,7 +917,10 @@ async fn setup_finish_charge_failure_fails_closed_and_keeps_the_ceremony(backend
         &json!({ "token": token, "username": "amelia", "display_name": "Amelia" }),
     )
     .await;
-    assert_eq!(started.status, StatusCode::OK, "{}", started.text);
+    assert!(
+        started.status == StatusCode::OK,
+        "the setup start is admitted"
+    );
     let started = started.json();
     let mut passkey = TestPasskey::resident();
     let credential = passkey.register(&server.base, &started["options"]);
@@ -928,11 +939,9 @@ async fn setup_finish_charge_failure_fails_closed_and_keeps_the_ceremony(backend
     server.clear_rate_limit_faults().await;
 
     let finished = send(&client, &server, "/setup/passkey/finish", &finish).await;
-    assert_eq!(
-        finished.status,
-        StatusCode::OK,
-        "the same ceremony and token still complete after the charge recovers: {}",
-        finished.text
+    assert!(
+        finished.status == StatusCode::OK,
+        "the same ceremony and token still complete after the charge recovers"
     );
 }
 
@@ -947,7 +956,10 @@ async fn account_add_finish_refusal_keeps_the_ceremony_and_checks_origin_first(b
     // The first start is charge one. A finish with a foreign Origin is refused before it is charged,
     // so the second start below still fits in the budget of two.
     let first = account_add_start(&alice, &server, &origin).await;
-    assert_eq!(first.status, StatusCode::OK, "{}", first.text);
+    assert!(
+        first.status == StatusCode::OK,
+        "the first start is admitted"
+    );
     let first = first.json();
     let mut unused = TestPasskey::resident();
     let unused_credential = unused.register(&server.base, &first["options"]);
@@ -959,7 +971,10 @@ async fn account_add_finish_refusal_keeps_the_ceremony_and_checks_origin_first(b
         &unused_credential,
     )
     .await;
-    assert_ne!(foreign.status, StatusCode::OK, "{}", foreign.text);
+    assert!(
+        foreign.status != StatusCode::OK,
+        "the foreign-Origin finish is refused"
+    );
     assert_ne!(
         foreign.status,
         StatusCode::TOO_MANY_REQUESTS,
@@ -967,11 +982,9 @@ async fn account_add_finish_refusal_keeps_the_ceremony_and_checks_origin_first(b
     );
 
     let second = account_add_start(&alice, &server, &origin).await;
-    assert_eq!(
-        second.status,
-        StatusCode::OK,
-        "the second start is still inside the budget: {}",
-        second.text
+    assert!(
+        second.status == StatusCode::OK,
+        "the second start is still inside the budget"
     );
     let second = second.json();
     let mut passkey = TestPasskey::resident();
@@ -1004,11 +1017,9 @@ async fn account_add_finish_refusal_keeps_the_ceremony_and_checks_origin_first(b
         &credential,
     )
     .await;
-    assert_eq!(
-        finished.status,
-        StatusCode::OK,
-        "the same ceremony completes once the window ends: {}",
-        finished.text
+    assert!(
+        finished.status == StatusCode::OK,
+        "the same ceremony completes once the window ends"
     );
     assert_eq!(passkey_count(&server).await, passkeys + 1);
 }
@@ -1021,7 +1032,10 @@ async fn account_charge_failure_fails_closed_and_spends_no_ceremony(backend: Bac
     let client = plain_client();
     let (_erin, passkey) = user_with_passkey(&server, "erin").await;
     let started = signin_start(&client, &server).await;
-    assert_eq!(started.status, StatusCode::OK, "{}", started.text);
+    assert!(
+        started.status == StatusCode::OK,
+        "the sign-in start is admitted"
+    );
     let started = started.json();
     let assertion = passkey.sign_in(&server.base, &started["options"], UserHandle::Owner);
     let finish = json!({
@@ -1047,11 +1061,9 @@ async fn account_charge_failure_fails_closed_and_spends_no_ceremony(backend: Bac
     server.clear_rate_limit_faults().await;
 
     let finished = send(&client, &server, "/signin/passkey/finish", &finish).await;
-    assert_eq!(
-        finished.status,
-        StatusCode::OK,
-        "the same ceremony still signs in once the charge recovers: {}",
-        finished.text
+    assert!(
+        finished.status == StatusCode::OK,
+        "the same ceremony still signs in once the charge recovers"
     );
     assert!(finished.set_cookie, "the sign-in sets its session cookie");
 }
@@ -1083,11 +1095,9 @@ async fn cleanup_failure_neither_refuses_nor_miscounts(backend: Backend) {
     );
     for attempt in 1..=3 {
         let reply = signin_start(&client, &server).await;
-        assert_eq!(
-            reply.status,
-            StatusCode::OK,
-            "attempt {attempt} of the fresh window is admitted despite the failed cleanup: {}",
-            reply.text
+        assert!(
+            reply.status == StatusCode::OK,
+            "attempt {attempt} of the fresh window is admitted despite the failed cleanup"
         );
     }
     signin_start(&client, &server)
@@ -1114,11 +1124,9 @@ async fn unknown_credential_signin_shares_one_threshold_with_known_accounts(back
     // Two attempts with a credential the server does not hold are the normal unknown answer.
     for attempt in 1..=2 {
         let reply = signin_reply(&client, &server, &mut stranger).await;
-        assert_eq!(
-            reply.status,
-            StatusCode::UNAUTHORIZED,
-            "unknown credential attempt {attempt} is the normal refusal: {}",
-            reply.text
+        assert!(
+            reply.status == StatusCode::UNAUTHORIZED,
+            "unknown credential attempt {attempt} is the normal refusal"
         );
         assert!(!reply.set_cookie, "a failed sign-in sets no cookie");
     }
@@ -1128,11 +1136,10 @@ async fn unknown_credential_signin_shares_one_threshold_with_known_accounts(back
 
     // A known account has its own bucket on the same address, so the unknown shard does not affect it.
     let (_judy, mut judy) = user_with_passkey(&server, "judy").await;
-    let (_, status, body) = signin_attempt(&server, &mut judy, "/", UserHandle::Owner).await;
-    assert_eq!(
-        status,
-        StatusCode::OK,
-        "a known account is not blocked by the unknown shard: {body}"
+    let (_, status, _) = signin_attempt(&server, &mut judy, "/", UserHandle::Owner).await;
+    assert!(
+        status == StatusCode::OK,
+        "a known account is not blocked by the unknown shard"
     );
     assert_eq!(
         signin_reply(&client, &server, &mut judy).await.status,
@@ -1151,8 +1158,11 @@ async fn stored_keys_are_bounded_shapes_with_no_secret(backend: Backend) {
     };
     let client = plain_client();
     let (gwen, mut gwen_key) = user_with_passkey(&server, "gwen-secret-name").await;
-    let (_, status, body) = signin_attempt(&server, &mut gwen_key, "/", UserHandle::Owner).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, status, _) = signin_attempt(&server, &mut gwen_key, "/", UserHandle::Owner).await;
+    assert!(
+        status == StatusCode::OK,
+        "the first sign-in for gwen succeeds"
+    );
     let (mut stranger, credential_id, token) = unstored_passkey(&server, "hank-private").await;
     assert_eq!(
         signin_reply(&client, &server, &mut stranger).await.status,
@@ -1170,7 +1180,10 @@ async fn stored_keys_are_bounded_shapes_with_no_secret(backend: Backend) {
         ],
     )
     .await;
-    assert_eq!(known.status, StatusCode::BAD_REQUEST, "{}", known.text);
+    assert!(
+        known.status == StatusCode::BAD_REQUEST,
+        "the known-client refresh is refused"
+    );
     post_form(
         &server,
         "/token",
@@ -1277,11 +1290,9 @@ async fn throttling_leaves_a_live_session_readable(backend: Backend) {
             .expect("send the request"),
     )
     .await;
-    assert_eq!(
-        page.status,
-        StatusCode::OK,
-        "the account page is not charged: {}",
-        page.text
+    assert!(
+        page.status == StatusCode::OK,
+        "the account page is not charged"
     );
 }
 

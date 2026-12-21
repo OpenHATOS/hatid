@@ -93,20 +93,17 @@ impl Reply {
     /// Asserts a refusal: 429, a positive whole-second `Retry-After`, `no-store`, and the fixed OAuth
     /// body that names no client, account, limit or token.
     fn assert_refused(&self, context: &str) {
-        assert_eq!(
-            self.status,
-            StatusCode::TOO_MANY_REQUESTS,
-            "{context}: {}",
-            self.body
+        assert!(
+            self.status == StatusCode::TOO_MANY_REQUESTS,
+            "{context}: the refusal is 429"
         );
         let seconds = self
             .retry_seconds()
             .unwrap_or_else(|| panic!("{context}: Retry-After is whole seconds"));
         assert!(seconds >= 1, "{context}: Retry-After is positive");
         assert_eq!(self.cache_control.as_deref(), Some("no-store"), "{context}");
-        assert_eq!(
-            self.body,
-            json!({ "error": REFUSAL_CODE, "error_description": FIXED_REFUSAL }),
+        assert!(
+            self.body == json!({ "error": REFUSAL_CODE, "error_description": FIXED_REFUSAL }),
             "{context}: the body is the fixed refusal"
         );
     }
@@ -276,7 +273,7 @@ async fn revoke(server: &TestServer, token: &str) -> Reply {
 fn field(body: &Value, name: &str) -> String {
     body[name]
         .as_str()
-        .unwrap_or_else(|| panic!("the response carries {name}: {body}"))
+        .unwrap_or_else(|| panic!("the response carries {name}"))
         .to_owned()
 }
 
@@ -374,7 +371,7 @@ async fn known_and_unknown_clients_share_one_threshold(backend: Backend) {
     let known = [("client_id", "grafana"), ("client_secret", "wrong")];
     let unknown = [("client_id", "no-such-client"), ("client_secret", "wrong")];
     let mut unthrottled = Vec::new();
-    for pair in [known, unknown] {
+    for (label, pair) in [("a known client", known), ("an unknown client", unknown)] {
         let mut form = vec![
             ("grant_type", "authorization_code"),
             ("code", "no-such-code"),
@@ -383,14 +380,20 @@ async fn known_and_unknown_clients_share_one_threshold(backend: Backend) {
         form.extend_from_slice(&pair);
         let first = post_form(&server, "/token", None, &form).await;
         let second = post_form(&server, "/token", None, &form).await;
-        assert_eq!(first.status, StatusCode::UNAUTHORIZED, "{pair:?}");
-        assert_eq!(second.status, StatusCode::UNAUTHORIZED, "{pair:?}");
+        assert!(
+            first.status == StatusCode::UNAUTHORIZED,
+            "{label}: the first attempt is refused"
+        );
+        assert!(
+            second.status == StatusCode::UNAUTHORIZED,
+            "{label}: the second attempt is refused"
+        );
         unthrottled.push(first.body);
         let refused = post_form(&server, "/token", None, &form).await;
-        refused.assert_refused(&format!("the third attempt for {pair:?}"));
+        refused.assert_refused(&format!("the third attempt for {label}"));
     }
-    assert_eq!(
-        unthrottled[0], unthrottled[1],
+    assert!(
+        unthrottled[0] == unthrottled[1],
         "an unthrottled refusal does not show whether the client exists"
     );
 }
@@ -430,7 +433,10 @@ async fn code_is_not_spent_when_the_client_is_throttled(backend: Backend) {
     // When the window ends the same code still redeems: the refusal spent nothing.
     clock.advance(WINDOW);
     let issued = redeem(&server, &code, None).await;
-    assert_eq!(issued.status, StatusCode::OK, "{}", issued.body);
+    assert!(
+        issued.status == StatusCode::OK,
+        "the code redeems once the window ends"
+    );
 }
 
 async fn refresh_is_not_rotated_when_the_client_is_throttled(backend: Backend) {
@@ -440,11 +446,17 @@ async fn refresh_is_not_rotated_when_the_client_is_throttled(backend: Backend) {
     };
     let (admin, _passkey) = register_admin_with_passkey(&server, "alice").await;
     let issued = redeem(&server, &cli_code(&server, &admin).await, None).await;
-    assert_eq!(issued.status, StatusCode::OK, "{}", issued.body);
+    assert!(
+        issued.status == StatusCode::OK,
+        "the first redemption succeeds"
+    );
     let first = field(&issued.body, "refresh_token");
 
     let rotated = refresh(&server, &first).await;
-    assert_eq!(rotated.status, StatusCode::OK, "{}", rotated.body);
+    assert!(
+        rotated.status == StatusCode::OK,
+        "the first refresh succeeds"
+    );
     let current = field(&rotated.body, "refresh_token");
 
     // The third charge is over the limit. The current token must not rotate.
@@ -454,11 +466,9 @@ async fn refresh_is_not_rotated_when_the_client_is_throttled(backend: Backend) {
 
     clock.advance(WINDOW);
     let after = refresh(&server, &current).await;
-    assert_eq!(
-        after.status,
-        StatusCode::OK,
-        "the current refresh token still rotates: {}",
-        after.body
+    assert!(
+        after.status == StatusCode::OK,
+        "the current refresh token still rotates"
     );
 }
 
@@ -469,9 +479,15 @@ async fn revoke_leaves_the_family_unchanged_when_the_client_is_throttled(backend
     };
     let (admin, _passkey) = register_admin_with_passkey(&server, "alice").await;
     let first = redeem(&server, &cli_code(&server, &admin).await, None).await;
-    assert_eq!(first.status, StatusCode::OK, "{}", first.body);
+    assert!(
+        first.status == StatusCode::OK,
+        "the first redemption succeeds"
+    );
     let second = redeem(&server, &cli_code(&server, &admin).await, None).await;
-    assert_eq!(second.status, StatusCode::OK, "{}", second.body);
+    assert!(
+        second.status == StatusCode::OK,
+        "the second redemption succeeds"
+    );
     let target = field(&first.body, "refresh_token");
 
     // The third charge is over the limit, so the revocation is refused and must end nothing.
@@ -481,11 +497,9 @@ async fn revoke_leaves_the_family_unchanged_when_the_client_is_throttled(backend
 
     clock.advance(WINDOW);
     let after = refresh(&server, &target).await;
-    assert_eq!(
-        after.status,
-        StatusCode::OK,
-        "the refused revocation left the family usable: {}",
-        after.body
+    assert!(
+        after.status == StatusCode::OK,
+        "the refused revocation left the family usable"
     );
 }
 
