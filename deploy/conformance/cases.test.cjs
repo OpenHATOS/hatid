@@ -64,3 +64,68 @@ test('interaction routes every request and rejects unsafe destinations without e
     ['invalid SYNTHETIC_SECRET_MARKER', false, false],
   ]) await exercise(target, navigation, allowed);
 });
+
+test('wall deadline stops a trickling response and successful requests clear the timer', async () => {
+  const { EventEmitter } = require('node:events');
+  const { request } = require('./cases.cjs')._test;
+  let destroyed = false; let interval;
+  const transport = { request: (_, __, callback) => {
+    const req = new EventEmitter(); req.destroy = () => { destroyed = true; clearInterval(interval); };
+    req.end = () => { const res = new EventEmitter(); res.statusCode = 200; res.destroy = () => clearInterval(interval); callback(res); interval = setInterval(() => res.emit('data', Buffer.from(' ')), 2); };
+    return req;
+  } };
+  await assert.rejects(request(suite, Buffer.from('x'), '/', 'GET', undefined, undefined, transport, 30));
+  assert.equal(destroyed, true);
+  const success = { request: (_, __, callback) => {
+    const req = new EventEmitter(); req.destroy = () => { destroyed = true; };
+    req.end = () => { const res = new EventEmitter(); res.statusCode = 200; res.destroy = () => {}; callback(res); res.emit('end'); }; return req;
+  } };
+  destroyed = false;
+  const originalSetTimeout = global.setTimeout; const originalClearTimeout = global.clearTimeout;
+  let requestTimer; const cleared = [];
+  global.setTimeout = (...args) => { requestTimer = originalSetTimeout(...args); return requestTimer; };
+  global.clearTimeout = handle => { cleared.push(handle); return originalClearTimeout(handle); };
+  try {
+    assert.equal(await request(suite, Buffer.from('x'), '/', 'GET', undefined, undefined, success, 20), null);
+    assert.ok(requestTimer);
+    assert.ok(cleared.includes(requestTimer));
+  } finally { global.setTimeout = originalSetTimeout; global.clearTimeout = originalClearTimeout; }
+  await new Promise(resolve => setTimeout(resolve, 40));
+  assert.equal(destroyed, false);
+});
+
+test('abort interrupts requests and pauses and prevents starting a pre-aborted run', async () => {
+  const { EventEmitter } = require('node:events');
+  const { request, pause } = require('./cases.cjs')._test;
+  const controller = new AbortController(); let destroyed = false;
+  const transport = { request: () => { const req = new EventEmitter(); req.end = () => {}; req.destroy = () => { destroyed = true; }; return req; } };
+  const pending = request(suite, Buffer.from('x'), '/', 'GET', undefined, controller.signal, transport);
+  controller.abort(); await assert.rejects(pending); assert.equal(destroyed, true);
+  await assert.rejects(pause(100, controller.signal));
+  await assert.rejects(runCases({ suite, issuer, ca: Buffer.from('x'), page: {}, clientId: client, clientSecret: 'synthetic', signal: controller.signal }));
+});
+
+test('known warning and review remain completed non-passes', () => {
+  const spec = CASES[0]; const known = 'OIDCCCheckDiscEndpointClaimsSupported';
+  for (const result of ['WARNING', 'REVIEW']) assert.equal(classify(info(spec, result), [log(known, result)], spec), false);
+});
+
+test('interrupt during polling prevents the next case', async () => {
+  const https = require('node:https'); const { EventEmitter } = require('node:events');
+  const original = https.request; const controller = new AbortController(); let calls = 0;
+  https.request = (url, options, callback) => {
+    calls++;
+    const req = new EventEmitter(); req.destroy = () => {};
+    req.end = () => queueMicrotask(() => {
+      const res = new EventEmitter(); res.statusCode = 200; res.destroy = () => {}; callback(res);
+      const value = calls === 1 ? { id: 'plan', name: CASES[0].plan, modules: [{ testModule: CASES[0].module }] } : calls === 2 ? { id: 'test', name: CASES[0].module } : { ...info(CASES[0]), status: 'RUNNING' };
+      res.emit('data', Buffer.from(JSON.stringify(value))); res.emit('end');
+      if (calls === 3) controller.abort();
+    });
+    return req;
+  };
+  try {
+    await assert.rejects(runCases({ suite, issuer, ca: Buffer.from('x'), page: {}, clientId: client, clientSecret: 'synthetic', signal: controller.signal }));
+    assert.equal(calls, 3);
+  } finally { https.request = original; }
+});

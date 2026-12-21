@@ -66,7 +66,8 @@ function requestSuite(origin, ca) {
       res.on('end', () => resolve(res.statusCode));
       res.on('error', reject);
     });
-    req.setTimeout(3000, () => req.destroy());
+    const timer = setTimeout(() => req.destroy(new Error('readiness timeout')), 3000);
+    req.on('close', () => clearTimeout(timer));
     req.on('error', reject);
   });
 }
@@ -91,10 +92,21 @@ async function writeStorePasswords(tmp, exposed) {
     { mode: 0o600, flag: 'wx' });
   return passwordFile;
 }
+function mongoArgs(name, token, file) {
+  return ['run', '-d', '--pull=never', '--log-driver=none', '--name', name, '--label', `${LABEL}=${token}`, '--tmpfs', '/data/db:rw,size=384m', '--tmpfs', '/data/configdb:rw,size=32m', '-p', '127.0.0.1::27017', '-v', `${file}:/run/run-local-pin:ro,Z`, '-e', 'MONGO_INITDB_ROOT_USERNAME=conformance', '-e', 'MONGO_INITDB_ROOT_PASSWORD_FILE=/dev/shm/init-pin', '--entrypoint', '/bin/sh', MONGO, '-ec', 'install -m 0400 -o mongodb /run/run-local-pin /dev/shm/init-pin && exec /usr/local/bin/docker-entrypoint.sh mongod'];
+}
 async function main() {
   process.umask(0o077);
   let signal = null;
-  const signalHandler = s => { if (!signal) signal = s; };
+  const controller = new AbortController();
+  let closeBrowser = null;
+  const signalHandler = s => {
+    if (!signal) {
+      signal = s;
+      controller.abort();
+      if (closeBrowser) void closeBrowser().catch(() => {});
+    }
+  };
   const onInt = () => signalHandler('SIGINT');
   const onTerm = () => signalHandler('SIGTERM');
   process.on('SIGINT', onInt);
@@ -127,6 +139,9 @@ async function main() {
     const exposed = path.join(tmp, 'suite-tls');
     await fs.mkdir(exposed, { mode: 0o700 });
     const passwordFile = await writeStorePasswords(tmp, exposed);
+    const mongoPassword = crypto.randomBytes(32).toString('hex');
+    const mongoPasswordFile = path.join(tmp, 'mongo-password');
+    await fs.writeFile(mongoPasswordFile, `${mongoPassword}\n`, { mode: 0o600, flag: 'wx' });
     const suiteKey = path.join(tmp, 'suite.key');
     const suiteCsr = path.join(tmp, 'suite.csr');
     const suiteCert = path.join(tmp, 'suite.pem');
@@ -172,12 +187,13 @@ async function main() {
     check();
     phase = 'mongo';
     own(() => removeContainer(mongo, token, command, env));
-    await command('podman', ['run', '-d', '--pull=never', '--log-driver=none', '--name', mongo, '--label', `${LABEL}=${token}`, '--tmpfs', '/data/db:rw,size=384m', '--tmpfs', '/data/configdb:rw,size=32m', '-p', '127.0.0.1::27017', MONGO], env, 60000);
+    await command('podman', mongoArgs(mongo, token, mongoPasswordFile), env, 60000);
     const mongoPort = suitePort(await command('podman', ['port', mongo, '27017/tcp'], env));
     check();
     phase = 'suite';
     own(() => removeContainer(suiteName, token, command, env));
-    const java = [`-Djava.net.preferIPv4Stack=true`, '-Dserver.address=127.0.0.1', `-Dserver.port=${suiteTlsPort}`, '-Dserver.ssl.enabled=true', '-Dserver.ssl.key-store=file:/tls/local.p12', '@/tls/java-passwords.args', '-Dserver.ssl.key-store-type=PKCS12', '-Djavax.net.ssl.trustStore=/tls/trust.p12', '-Djavax.net.ssl.trustStoreType=PKCS12', '-Dfintechlabs.startredir=false', `-Dspring.mongodb.uri=mongodb://127.0.0.1:${mongoPort}/test_suite`, '-Xmx1200m'].join(' ');
+    await fs.appendFile(path.join(exposed, 'java-passwords.args'), `-Dspring.mongodb.uri=mongodb://conformance:${mongoPassword}@127.0.0.1:${mongoPort}/test_suite?authSource=admin\n`);
+    const java = [`-Djava.net.preferIPv4Stack=true`, '-Dserver.address=127.0.0.1', `-Dserver.port=${suiteTlsPort}`, '-Dserver.ssl.enabled=true', '-Dserver.ssl.key-store=file:/tls/local.p12', '@/tls/java-passwords.args', '-Dserver.ssl.key-store-type=PKCS12', '-Djavax.net.ssl.trustStore=/tls/trust.p12', '-Djavax.net.ssl.trustStoreType=PKCS12', '-Dfintechlabs.startredir=false', '-Xmx1200m'].join(' ');
     await command('podman', ['run', '-d', '--pull=never', '--log-driver=none', '--name', suiteName, '--label', `${LABEL}=${token}`, '--network=host', '-v', `${exposed}:/tls:ro,Z`, '-e', `BASE_URL=${suite}`, '-e', `BASE_MTLS_URL=${suite}`, '-e', 'SPRING_PROFILES_ACTIVE=dev', '-e', 'OIDC_GOOGLE_CLIENTID=google-client', '-e', 'OIDC_GOOGLE_SECRET=google-secret', '-e', 'OIDC_GITLAB_CLIENTID=gitlab-client', '-e', 'OIDC_GITLAB_SECRET=gitlab-secret', '-e', `JAVA_EXTRA_ARGS=${java}`, SUITE], env, 60000);
     await waitFor(async () => (await requestSuite(suite, tls.caPem)) === 200, () => signal);
     diagnostic('suite ready');
@@ -189,7 +205,10 @@ async function main() {
     await fs.mkdir(runtimeDir, { mode: 0o700 });
     const { chromium } = require('playwright');
     const browser = await chromium.launch({ executablePath: chrome, env: safeEnv({ HOME: home, XDG_CONFIG_HOME: path.join(home, '.config'), XDG_DATA_HOME: path.join(home, '.local/share'), XDG_CACHE_HOME: path.join(home, '.cache'), DBUS_SESSION_BUS_ADDRESS: 'disabled:', XDG_RUNTIME_DIR: runtimeDir, TMPDIR: tmp }) });
-    own(() => browser.close());
+    let browserClosePromise;
+    closeBrowser = () => browserClosePromise ||= browser.close();
+    own(() => closeBrowser());
+    if (signal) { await closeBrowser(); check(); }
     const admin = await L.passkeyContext(browser);
     const browserProbe = await admin.page.goto(`${suite}/api/plan?length=1`, { timeout: 30000 });
     if (!browserProbe || browserProbe.status() !== 200) throw new Error('browser trust failed');
@@ -211,7 +230,7 @@ async function main() {
     phase = 'cases';
     diagnostic('cases');
     const { runCases } = require('./cases.cjs');
-    ok = await runCases({ suite, issuer: S.issuer, ca: S.ca, page: admin.page, clientId, clientSecret });
+    ok = await runCases({ suite, issuer: S.issuer, ca: S.ca, page: admin.page, clientId, clientSecret, signal: controller.signal });
     if (typeof ok !== 'boolean') throw new Error('invalid case result');
     check();
   } catch (_) { failed = true; }
@@ -227,4 +246,4 @@ async function main() {
   return ok ? 0 : 1;
 }
 if (require.main === module) main().then(code => { process.exitCode = code; }, () => { diagnostic('failure'); process.exitCode = 2; });
-module.exports = { diagnostic, safeEnv, ownedLabel, removeContainer, suitePort, waitFor, writeStorePasswords, main };
+module.exports = { diagnostic, safeEnv, ownedLabel, removeContainer, suitePort, waitFor, writeStorePasswords, mongoArgs, main };

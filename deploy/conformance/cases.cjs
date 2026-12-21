@@ -8,7 +8,14 @@ const CASES = [
 ];
 const KNOWN = new Set(['OIDCCCheckDiscEndpointIdTokenSigningAlgValuesSupported', 'OIDCCCheckDiscEndpointClaimsSupported']);
 const fail = () => { throw new Error('conformance harness failure'); };
-const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+const checkAbort = signal => { if (signal?.aborted) fail(); };
+const pause = (ms, signal) => new Promise((resolve, reject) => {
+  if (signal?.aborted) return reject(new Error('interrupted'));
+  const done = () => { clearTimeout(timer); signal?.removeEventListener('abort', abort); };
+  const abort = () => { done(); reject(new Error('interrupted')); };
+  const timer = setTimeout(() => { done(); resolve(); }, ms);
+  signal?.addEventListener('abort', abort, { once: true });
+});
 function origin(value) {
   const u = new URL(value);
   if (u.protocol !== 'https:' || u.origin !== value || u.username || u.password) fail();
@@ -18,19 +25,33 @@ function identifier(value) {
   if (typeof value !== 'string' || !/^[a-zA-Z0-9]{1,64}$/.test(value)) fail();
   return value;
 }
-function request(suite, ca, path, method = 'GET', body) {
+function request(suite, ca, path, method = 'GET', body, signal, transport = https, budget = 10000) {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(new Error('interrupted'));
     const data = body === undefined ? undefined : JSON.stringify(body);
-    const req = https.request(new URL(path, suite), { method, ca, timeout: 10000, headers: { 'content-type': 'application/json', ...(data === undefined ? {} : { 'content-length': Buffer.byteLength(data) }) } }, res => {
-      let chunks = []; let size = 0;
-      res.on('data', chunk => { size += chunk.length; if (size > 4 * 1024 * 1024) req.destroy(); else chunks.push(chunk); });
-      res.on('error', reject);
-      res.on('end', () => {
-        if (res.statusCode < 200 || res.statusCode >= 300) return reject(new Error('request failed'));
-        try { resolve(size ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : null); } catch { reject(new Error('invalid response')); }
+    let req; let res; let settled = false;
+    const finish = (err, value) => {
+      if (settled) return;
+      settled = true; clearTimeout(timer); signal?.removeEventListener('abort', abort);
+      if (err) { res?.destroy(); req?.destroy(); reject(new Error('request failed')); }
+      else resolve(value);
+    };
+    const abort = () => finish(true);
+    const timer = setTimeout(abort, budget);
+    signal?.addEventListener('abort', abort, { once: true });
+    try {
+      req = transport.request(new URL(path, suite), { method, ca, headers: { 'content-type': 'application/json', ...(data === undefined ? {} : { 'content-length': Buffer.byteLength(data) }) } }, response => {
+        res = response; let chunks = []; let size = 0;
+        res.on('data', chunk => { size += chunk.length; if (size > 4 * 1024 * 1024) finish(true); else chunks.push(chunk); });
+        res.on('error', () => finish(true));
+        res.on('aborted', () => finish(true));
+        res.on('end', () => {
+          if (res.statusCode < 200 || res.statusCode >= 300) return finish(true);
+          try { finish(false, size ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : null); } catch { finish(true); }
+        });
       });
-    });
-    req.on('timeout', () => req.destroy()); req.on('error', reject); req.end(data);
+      req.on('error', () => finish(true)); req.end(data);
+    } catch { finish(true); }
   });
 }
 function checkAuthorization(value, issuer, suite, clientId) {
@@ -91,29 +112,32 @@ async function interact(page, url, suite, issuer) {
   } finally { page.off('request', onRequest); await page.unroute('**/*', guard); }
 }
 async function one(spec, ctx) {
+  checkAbort(ctx.signal);
+  const call = (path, method, body) => request(ctx.suite, ctx.ca, path, method, body, ctx.signal);
   ctx.phase = `${spec.label} plan-create`;
   const params = new URLSearchParams({ planName: spec.plan, variant: JSON.stringify(spec.variant) });
   // Static client algorithm preferences are not consumed by this OP test's signature verifier;
   // it verifies the token's actual JWS algorithm against the discovered JWKS.
   const config = { alias: spec.alias, server: { discoveryUrl: `${ctx.issuer}/.well-known/openid-configuration` }, client: { client_id: ctx.clientId, client_secret: ctx.clientSecret } };
-  const created = await request(ctx.suite, ctx.ca, `/api/plan?${params}`, 'POST', config);
+  const created = await call(`/api/plan?${params}`, 'POST', config);
   const planId = identifier(created?.id);
   const modules = created?.modules;
   if (created?.name !== spec.plan || !Array.isArray(modules) || modules.filter(x => x.testModule === spec.module).length !== 1) fail();
   ctx.phase = `${spec.label} runner-create`;
   const testParams = new URLSearchParams({ test: spec.module, plan: planId });
-  const test = await request(ctx.suite, ctx.ca, `/api/runner?${testParams}`, 'POST');
+  const test = await call(`/api/runner?${testParams}`, 'POST');
   if (test?.name !== spec.module) fail();
   const id = identifier(test.id); let visited = false;
   const deadline = Date.now() + 120000;
   while (Date.now() < deadline) {
+    checkAbort(ctx.signal);
     ctx.phase = `${spec.label} info`;
-    const info = await request(ctx.suite, ctx.ca, `/api/info/${id}`);
+    const info = await call(`/api/info/${id}`);
     if (info?.testName !== spec.module || !info.variant || Object.entries(spec.expected).some(([k, v]) => info.variant[k] !== v)) fail();
     if (info.status === 'FINISHED') {
       if (spec.label === 'basic' && info.result === 'PASSED' && !visited) fail();
       ctx.phase = `${spec.label} log-classify`;
-      const logs = await request(ctx.suite, ctx.ca, `/api/log/${id}`);
+      const logs = await call(`/api/log/${id}`);
       const result = classify(info, logs, spec);
       if (result) console.log(`conformance ${spec.label} PASSED`);
       return result;
@@ -121,16 +145,18 @@ async function one(spec, ctx) {
     if (!['NOT_YET_CREATED', 'CREATED', 'CONFIGURED', 'RUNNING', 'WAITING'].includes(info.status)) fail();
     if (spec.label === 'basic' && info.status === 'WAITING' && !visited) {
       ctx.phase = `${spec.label} browser`;
-      const browser = await request(ctx.suite, ctx.ca, `/api/runner/browser/${id}`);
+      const browser = await call(`/api/runner/browser/${id}`);
       if (!Array.isArray(browser?.urls) || browser.urls.length > 1) fail();
       if (browser.urls.length === 1) {
         const url = checkAuthorization(browser.urls[0], ctx.issuer, ctx.suite, ctx.clientId);
+        checkAbort(ctx.signal);
         await interact(ctx.page, url, ctx.suite, ctx.issuer);
-        await request(ctx.suite, ctx.ca, `/api/runner/browser/${id}/visit?${new URLSearchParams({ url })}`, 'POST');
+        checkAbort(ctx.signal);
+        await call(`/api/runner/browser/${id}/visit?${new URLSearchParams({ url })}`, 'POST');
         visited = true;
       }
     }
-    await pause(250);
+    await pause(250, ctx.signal);
   }
   fail();
 }
@@ -140,8 +166,8 @@ async function runCases(input) {
     origin(ctx.suite); origin(ctx.issuer);
     if (!Buffer.isBuffer(ctx.ca) || !ctx.ca.length || !ctx.page || typeof ctx.clientId !== 'string' || !ctx.clientId || typeof ctx.clientSecret !== 'string' || !ctx.clientSecret) fail();
     let ok = true;
-    for (const spec of CASES) { const result = await one(spec, ctx); ok = result && ok; }
+    for (const spec of CASES) { checkAbort(ctx.signal); const result = await one(spec, ctx); ok = result && ok; }
     return ok;
   } catch { console.log(`conformance harness failure ${ctx.phase}`); throw new Error('conformance harness failure'); }
 }
-module.exports = { runCases, _test: { CASES, checkAuthorization, classify, origin, interact } };
+module.exports = { runCases, _test: { CASES, checkAuthorization, classify, origin, interact, request, pause } };
