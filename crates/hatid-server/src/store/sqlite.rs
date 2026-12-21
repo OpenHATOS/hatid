@@ -19,9 +19,9 @@ use super::sqlite_file;
 use super::{
     AuditEvent, AuditRow, AuthCodeRow, BootstrapCompletion, CREDENTIAL_REGISTERED, CeremonyRow,
     ClientCheck, ClientCredentialCheck, ClientPatch, ClientRow, CodeBinding, GroupRow, NewUser,
-    PasskeyRow, RateBucket, RateCharge, RefreshTokenRow, Revocation, SecretHash, SessionRow,
-    SigningKeyRow, Store, StoreError, TenantRow, USERNAME_TAKEN, UserRow, VerifiedPasskey,
-    continues, continues_code, new_user_row, now, unique_violation,
+    PasskeyRow, RateBucket, RateCharge, RateClock, RefreshTokenRow, Revocation, SecretHash,
+    SessionRow, SigningKeyRow, Store, StoreError, TenantRow, USERNAME_TAKEN, UserRow,
+    VerifiedPasskey, continues, continues_code, new_user_row, now, unique_violation,
 };
 use super::{
     CLIENT_CHANGED, CLIENT_TAKEN, PUBLIC_CLIENT_HAS_NO_SECRET, USER_DISABLED, admits_client,
@@ -382,6 +382,52 @@ async fn migrations_pending(pool: &SqlitePool, migrator: &sqlx::migrate::Migrato
 
 fn decode_err(err: impl std::error::Error + Send + Sync + 'static) -> sqlx::Error {
     sqlx::Error::Decode(Box::new(err))
+}
+
+/// The window arithmetic for one charge, run while the caller holds the write lock.
+async fn charge_locked(
+    conn: &mut sqlx::SqliteConnection,
+    tenant: &TenantId,
+    bucket: &RateBucket,
+    window: time::Duration,
+    cap: u32,
+    clock: &RateClock,
+) -> Result<RateCharge, StoreError> {
+    let row = sqlx::query(
+        "SELECT window_end, count FROM rate_limits WHERE tenant_id = ?1 AND scope = ?2 AND bucket = ?3",
+    )
+    .bind(tenant.0.to_string())
+    .bind(bucket.scope)
+    .bind(&bucket.key)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let now = clock();
+    let (window_end, count) = match row {
+        Some(row) => {
+            let stored_end = decode_ts(&row.try_get::<String, _>("window_end")?)?;
+            let stored: i64 = row.try_get("count")?;
+            if stored_end <= now {
+                (now + window, 1)
+            } else {
+                let next = u32::try_from(stored.saturating_add(1)).unwrap_or(u32::MAX);
+                (stored_end, next.min(cap.max(1)))
+            }
+        }
+        None => (now + window, 1),
+    };
+    sqlx::query(
+        "INSERT INTO rate_limits (tenant_id, scope, bucket, window_end, count) VALUES (?1, ?2, ?3, ?4, ?5) \
+         ON CONFLICT (tenant_id, scope, bucket) DO UPDATE SET \
+         window_end = excluded.window_end, count = excluded.count",
+    )
+    .bind(tenant.0.to_string())
+    .bind(bucket.scope)
+    .bind(&bucket.key)
+    .bind(encode_ts(window_end))
+    .bind(i64::from(count))
+    .execute(&mut *conn)
+    .await?;
+    Ok(RateCharge { count, window_end })
 }
 
 fn encode_ts(at: OffsetDateTime) -> String {
@@ -2997,36 +3043,23 @@ impl Store for SqliteStore {
         tenant: &TenantId,
         bucket: &RateBucket,
         window: time::Duration,
-        at: OffsetDateTime,
+        cap: u32,
+        clock: &RateClock,
     ) -> Result<RateCharge, StoreError> {
-        // One statement: the insert starts a window, and a conflicting row either advances its live window
-        // or starts a new one when the old one has ended. Concurrent writers serialize on the row.
-        let row = sqlx::query(
-            "INSERT INTO rate_limits (tenant_id, scope, bucket, window_end, count) VALUES (?1, ?2, ?3, ?4, 1) \
-             ON CONFLICT (tenant_id, scope, bucket) DO UPDATE SET \
-             window_end = CASE WHEN rate_limits.window_end <= ?5 THEN ?4 ELSE rate_limits.window_end END, \
-             count = CASE WHEN rate_limits.window_end <= ?5 THEN 1 ELSE rate_limits.count + 1 END \
-             RETURNING window_end, count",
-        )
-        .bind(tenant.0.to_string())
-        .bind(&bucket.scope)
-        .bind(&bucket.key)
-        .bind(encode_ts(at + window))
-        .bind(encode_ts(at))
-        .fetch_one(&self.pool)
-        .await?;
-        let window_end: String = row.try_get("window_end")?;
-        let count: i64 = row.try_get("count")?;
-        Ok(RateCharge {
-            count: u32::try_from(count).unwrap_or(u32::MAX),
-            window_end: decode_ts(&window_end)?,
-        })
+        // BEGIN IMMEDIATE takes the write lock before the clock is read, so a charge that waited for
+        // another writer judges its window at the time it actually runs. The guard rolls back on drop,
+        // so a cancelled or failed charge never leaves the connection in an open transaction.
+        let mut conn = self.pool.acquire().await?;
+        let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
+        let charge = charge_locked(&mut tx, tenant, bucket, window, cap, clock).await?;
+        tx.commit().await?;
+        Ok(charge)
     }
 
     async fn delete_expired_rate_limits(
         &self,
         tenant: &TenantId,
-        at: OffsetDateTime,
+        clock: &RateClock,
         limit: u32,
     ) -> Result<u64, StoreError> {
         let result = sqlx::query(
@@ -3034,7 +3067,7 @@ impl Store for SqliteStore {
              SELECT rowid FROM rate_limits WHERE tenant_id = ?1 AND window_end <= ?2 LIMIT ?3)",
         )
         .bind(tenant.0.to_string())
-        .bind(encode_ts(at))
+        .bind(encode_ts(clock()))
         .bind(i64::from(limit))
         .execute(&self.pool)
         .await?;

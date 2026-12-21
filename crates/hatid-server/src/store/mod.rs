@@ -529,21 +529,75 @@ pub struct PasskeyRow {
     pub last_used_at: Option<OffsetDateTime>,
 }
 
-/// One rate-limit bucket: a scope such as `ip` or `account`, and the bucket's key within it. Keys
-/// are never raw credentials, tokens or secret hashes.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Longest key a rate-limit bucket may carry, in bytes. Keys are public identifiers, so a bounded
+/// length keeps index entries bounded.
+pub const RATE_BUCKET_KEY_MAX: usize = 64;
+
+/// The time a rate-limit charge is judged against. The store calls it after the bucket is locked, so
+/// a charge that waited for a lock uses the time it runs at, not the time it was requested.
+pub type RateClock = Arc<dyn Fn() -> OffsetDateTime + Send + Sync>;
+
+/// One rate-limit bucket: a fixed scope label and a public key within it. A key is an IP address, a
+/// user ID or a similar stable identifier, never a raw username, token, code, secret or credential.
+#[derive(Clone, PartialEq, Eq)]
 pub struct RateBucket {
-    /// The dimension the bucket counts, such as `ip` or `account`.
-    pub scope: String,
-    /// The bucket's key within the scope, such as a user ID or a client address.
-    pub key: String,
+    scope: &'static str,
+    key: String,
+}
+
+impl RateBucket {
+    /// Builds a bucket. The scope must be a short lowercase label, and the key 1 to
+    /// [`RATE_BUCKET_KEY_MAX`] bytes of ASCII letters, digits, `:`, `.`, `-` or `_`. Returns `None`
+    /// for anything else. The check bounds length and alphabet only: it cannot tell a public ID from a
+    /// secret that happens to fit. Callers must build keys only from public identifiers, through the
+    /// one central request policy, and never from raw tokens, codes, secrets or credential IDs.
+    #[must_use]
+    pub fn new(scope: &'static str, key: &str) -> Option<Self> {
+        let scope_ok = !scope.is_empty()
+            && scope.len() <= 16
+            && scope.bytes().all(|b| b.is_ascii_lowercase() || b == b'-');
+        let key_ok = !key.is_empty()
+            && key.len() <= RATE_BUCKET_KEY_MAX
+            && key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'.' | b'-' | b'_'));
+        (scope_ok && key_ok).then(|| Self {
+            scope,
+            key: key.to_owned(),
+        })
+    }
+
+    /// The scope label, such as `ip` or `account`.
+    #[must_use]
+    pub fn scope(&self) -> &str {
+        self.scope
+    }
+
+    /// The key within the scope. Only for storage; diagnostics use the redacted `Debug` form.
+    #[must_use]
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+}
+
+// The key is public, but it is still kept out of logs and panic messages by default.
+impl fmt::Debug for RateBucket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RateBucket")
+            .field("scope", &self.scope)
+            .field("key", &"[redacted]")
+            .finish()
+    }
 }
 
 /// A bucket after one charge: how many attempts its current window has counted, and when that
-/// window ends.
+/// window ends. `count` includes this charge and never exceeds the cap the caller passed. Callers pass
+/// `cap = limit.saturating_add(1)`, so a caller over its limit sees `count > limit` and the stored count
+/// stays bounded. A limit of `u32::MAX` would saturate the cap and make over-limit unreachable, so the
+/// policy rejects it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RateCharge {
-    /// Attempts charged in the current window, including this one.
+    /// Attempts charged in the current window, including this one, capped at the caller's cap.
     pub count: u32,
     /// When the current window ends. A charge at or after this instant starts a new window.
     pub window_end: OffsetDateTime,
@@ -996,23 +1050,25 @@ pub trait Store: Send + Sync {
         id: Uuid,
     ) -> Result<Option<CeremonyRow>, StoreError>;
 
-    /// Charges one attempt to a rate-limit bucket. The bucket's window starts at the first charge at or after
-    /// the previous window's end, and lasts `window`. The count and the window end are one atomic write, so
-    /// simultaneous charges each see a distinct count. A charge never refuses: the caller compares the count
-    /// with its limit.
+    /// Charges one attempt to a bucket. Under the bucket's lock the store reads `clock`, and then either
+    /// advances the live window or starts a new one of length `window` when the old one has ended. The
+    /// count is capped at `cap`. A charge never refuses: the caller compares the count with its limit.
+    /// Simultaneous first charges and charges that waited for a lock are each judged once, against the
+    /// time they run at.
     async fn charge_rate_limit(
         &self,
         tenant: &TenantId,
         bucket: &RateBucket,
         window: time::Duration,
-        at: OffsetDateTime,
+        cap: u32,
+        clock: &RateClock,
     ) -> Result<RateCharge, StoreError>;
-    /// Deletes at most `limit` of the tenant's rate-limit windows that ended at or before `at`, and returns how
-    /// many it deleted. A live window is never touched.
+    /// Deletes at most `limit` of the tenant's rate-limit windows that ended at or before `clock()`, and
+    /// returns how many it deleted. A live window is never touched, and a limit of 0 deletes nothing.
     async fn delete_expired_rate_limits(
         &self,
         tenant: &TenantId,
-        at: OffsetDateTime,
+        clock: &RateClock,
         limit: u32,
     ) -> Result<u64, StoreError>;
     /// Stores a new session. A disabled user gets no session: the write fails with

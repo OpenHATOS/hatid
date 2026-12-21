@@ -11,9 +11,9 @@ use super::postgres_tls;
 use super::{
     AuditEvent, AuditRow, AuthCodeRow, BootstrapCompletion, CREDENTIAL_REGISTERED, CeremonyRow,
     ClientCheck, ClientCredentialCheck, ClientPatch, ClientRow, CodeBinding, NewUser, PasskeyRow,
-    RateBucket, RateCharge, RefreshTokenRow, Revocation, SecretHash, SessionRow, SigningKeyRow,
-    Store, StoreError, TenantRow, USERNAME_TAKEN, UserRow, VerifiedPasskey, continues,
-    continues_code, new_user_row, now, unique_violation,
+    RateBucket, RateCharge, RateClock, RefreshTokenRow, Revocation, SecretHash, SessionRow,
+    SigningKeyRow, Store, StoreError, TenantRow, USERNAME_TAKEN, UserRow, VerifiedPasskey,
+    continues, continues_code, new_user_row, now, unique_violation,
 };
 use super::{
     CLIENT_CHANGED, CLIENT_TAKEN, PUBLIC_CLIENT_HAS_NO_SECRET, USER_DISABLED, admits_client,
@@ -2989,48 +2989,75 @@ impl Store for PgStore {
         tenant: &TenantId,
         bucket: &RateBucket,
         window: time::Duration,
-        at: OffsetDateTime,
+        cap: u32,
+        clock: &RateClock,
     ) -> Result<RateCharge, StoreError> {
-        // One statement: the insert starts a window, and a conflicting row either advances its live window
-        // or starts a new one when the old one has ended. Concurrent writers serialize on the row lock.
+        // READ COMMITTED is pinned. The upsert locks the bucket's row in one statement, creating it as an
+        // expired placeholder if absent, so no purge can remove it between the insert and the lock. The
+        // clock is read only after that lock is held.
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .execute(&mut *tx)
+            .await?;
         let row = sqlx::query(
-            "INSERT INTO rate_limits (tenant_id, scope, bucket, window_end, count) VALUES ($1, $2, $3, $4, 1) \
-             ON CONFLICT (tenant_id, scope, bucket) DO UPDATE SET \
-             window_end = CASE WHEN rate_limits.window_end <= $5 THEN $4 ELSE rate_limits.window_end END, \
-             count = CASE WHEN rate_limits.window_end <= $5 THEN 1 ELSE rate_limits.count + 1 END \
+            "INSERT INTO rate_limits (tenant_id, scope, bucket, window_end, count) \
+             VALUES ($1, $2, $3, 'epoch', 0) \
+             ON CONFLICT (tenant_id, scope, bucket) DO UPDATE SET count = rate_limits.count \
              RETURNING window_end, count",
         )
         .bind(tenant.0)
-        .bind(&bucket.scope)
-        .bind(&bucket.key)
-        .bind(at + window)
-        .bind(at)
-        .fetch_one(&self.pool)
+        .bind(bucket.scope())
+        .bind(bucket.key())
+        .fetch_one(&mut *tx)
         .await?;
-        let window_end: OffsetDateTime = row.try_get("window_end")?;
-        let count: i64 = row.try_get("count")?;
-        Ok(RateCharge {
-            count: u32::try_from(count).unwrap_or(u32::MAX),
-            window_end,
-        })
+        let now = clock();
+        let stored_end: OffsetDateTime = row.try_get("window_end")?;
+        let stored: i64 = row.try_get("count")?;
+        let (window_end, count) = if stored_end <= now {
+            (now + window, 1)
+        } else {
+            let next = u32::try_from(stored.saturating_add(1)).unwrap_or(u32::MAX);
+            (stored_end, next.min(cap.max(1)))
+        };
+        sqlx::query(
+            "UPDATE rate_limits SET window_end = $4, count = $5 \
+             WHERE tenant_id = $1 AND scope = $2 AND bucket = $3",
+        )
+        .bind(tenant.0)
+        .bind(bucket.scope())
+        .bind(bucket.key())
+        .bind(window_end)
+        .bind(i64::from(count))
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(RateCharge { count, window_end })
     }
 
     async fn delete_expired_rate_limits(
         &self,
         tenant: &TenantId,
-        at: OffsetDateTime,
+        clock: &RateClock,
         limit: u32,
     ) -> Result<u64, StoreError> {
+        // READ COMMITTED is pinned, as for charges, so cleanup never runs under a stricter default that could
+        // abort it. The time is read once, before the delete: an earlier instant only keeps more rows.
+        let now = clock();
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .execute(&mut *tx)
+            .await?;
         let result = sqlx::query(
             "DELETE FROM rate_limits WHERE (tenant_id, scope, bucket) IN (\
              SELECT tenant_id, scope, bucket FROM rate_limits \
              WHERE tenant_id = $1 AND window_end <= $2 LIMIT $3 FOR UPDATE SKIP LOCKED)",
         )
         .bind(tenant.0)
-        .bind(at)
+        .bind(now)
         .bind(i64::from(limit))
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(result.rows_affected())
     }
 

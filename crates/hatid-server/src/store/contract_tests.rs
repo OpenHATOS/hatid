@@ -17,9 +17,9 @@ use super::{
     AccountChange, AdminAuthority, AuditEvent, AuditRow, AuthCodeRow, BootstrapCompletion,
     CREDENTIAL_REGISTERED, CeremonyRow, ClientCheck, ClientRow, CodeBinding, DynStore,
     EnrollmentCompletion, EnrollmentIssue, NewEnrollment, NewUser, PasskeyRemoval, PasskeyRow,
-    RateBucket, RecentSession, RefreshTokenRow, ResetCompletion, ResetIssue, SecretHash,
-    SessionRow, SigningKeyRow, StoreError, TenantRow, USERNAME_TAKEN, UserRow, VerifiedPasskey,
-    hash_secret, now,
+    RATE_BUCKET_KEY_MAX, RateBucket, RateCharge, RateClock, RecentSession, RefreshTokenRow,
+    ResetCompletion, ResetIssue, SecretHash, SessionRow, SigningKeyRow, StoreError, TenantRow,
+    USERNAME_TAKEN, UserRow, VerifiedPasskey, hash_secret, now,
 };
 use super::{
     GroupDelete, GroupWrite, Membership, Revocation, UserDelete, UserPatch, UserState, UserWrite,
@@ -10749,11 +10749,29 @@ async fn postgres_revocation_rows_hold_only_domain_separated_hashes() {
 // Rate-limit buckets. A charge adds one to its bucket's window and reports the count; the policy in
 // the server decides whether that count is over the limit.
 
-fn bucket(scope: &str, key: &str) -> RateBucket {
-    RateBucket {
-        scope: scope.to_owned(),
-        key: key.to_owned(),
-    }
+/// The cap the tests pass when the limit is not what they measure.
+const RATE_CAP: u32 = 1_000;
+
+fn bucket(scope: &'static str, key: &str) -> RateBucket {
+    RateBucket::new(scope, key).expect("a valid test bucket")
+}
+
+fn fixed_clock(at: OffsetDateTime) -> RateClock {
+    Arc::new(move || at)
+}
+
+async fn charge_at(
+    store: &DynStore,
+    tenant: &TenantId,
+    key: &RateBucket,
+    window: Duration,
+    cap: u32,
+    at: OffsetDateTime,
+) -> RateCharge {
+    store
+        .charge_rate_limit(tenant, key, window, cap, &fixed_clock(at))
+        .await
+        .expect("charge")
 }
 
 async fn rate_limit_counts_each_charge_in_its_window(store: DynStore) {
@@ -10761,10 +10779,15 @@ async fn rate_limit_counts_each_charge_in_its_window(store: DynStore) {
     let at = now();
     let window = Duration::minutes(15);
     for expected in 1..=4 {
-        let charge = store
-            .charge_rate_limit(&tenant.id, &bucket("ip", "192.0.2.1"), window, at)
-            .await
-            .expect("charge");
+        let charge = charge_at(
+            &store,
+            &tenant.id,
+            &bucket("ip", "192.0.2.1"),
+            window,
+            RATE_CAP,
+            at,
+        )
+        .await;
         assert_eq!(charge.count, expected, "each charge adds one");
         assert_eq!(
             charge.window_end,
@@ -10780,23 +10803,22 @@ async fn rate_limit_window_resets_at_its_end(store: DynStore) {
     let window = Duration::minutes(15);
     let key = bucket("account", "user-1");
     for _ in 0..3 {
-        store
-            .charge_rate_limit(&tenant.id, &key, window, at)
-            .await
-            .expect("charge");
+        charge_at(&store, &tenant.id, &key, window, RATE_CAP, at).await;
     }
-    let inside = store
-        .charge_rate_limit(&tenant.id, &key, window, at + window - Duration::seconds(1))
-        .await
-        .expect("charge just before the end");
+    let inside = charge_at(
+        &store,
+        &tenant.id,
+        &key,
+        window,
+        RATE_CAP,
+        at + window - Duration::seconds(1),
+    )
+    .await;
     assert_eq!(
         inside.count, 4,
         "one second before the window ends it still counts"
     );
-    let after = store
-        .charge_rate_limit(&tenant.id, &key, window, at + window)
-        .await
-        .expect("charge at the end");
+    let after = charge_at(&store, &tenant.id, &key, window, RATE_CAP, at + window).await;
     assert_eq!(after.count, 1, "at the window end a new window starts");
     assert_eq!(after.window_end, at + window + window);
 }
@@ -10807,21 +10829,56 @@ async fn rate_limit_buckets_are_independent_per_tenant(store: DynStore) {
     let at = now();
     let window = Duration::minutes(15);
     for _ in 0..2 {
-        store
-            .charge_rate_limit(&tenant.id, &bucket("ip", "192.0.2.1"), window, at)
-            .await
-            .expect("charge");
+        charge_at(
+            &store,
+            &tenant.id,
+            &bucket("ip", "192.0.2.1"),
+            window,
+            RATE_CAP,
+            at,
+        )
+        .await;
     }
-    let other_scope = store
-        .charge_rate_limit(&tenant.id, &bucket("account", "192.0.2.1"), window, at)
-        .await
-        .expect("charge another scope");
+    let other_scope = charge_at(
+        &store,
+        &tenant.id,
+        &bucket("account", "192.0.2.1"),
+        window,
+        RATE_CAP,
+        at,
+    )
+    .await;
     assert_eq!(other_scope.count, 1, "scopes never share a count");
-    let other_tenant = store
-        .charge_rate_limit(&other.id, &bucket("ip", "192.0.2.1"), window, at)
-        .await
-        .expect("charge another tenant");
+    let other_tenant = charge_at(
+        &store,
+        &other.id,
+        &bucket("ip", "192.0.2.1"),
+        window,
+        RATE_CAP,
+        at,
+    )
+    .await;
     assert_eq!(other_tenant.count, 1, "tenants never share a count");
+}
+
+async fn rate_limit_count_is_capped_at_the_callers_cap(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let at = now();
+    let window = Duration::minutes(15);
+    let key = bucket("ip", "198.51.100.8");
+    let mut counts = Vec::new();
+    for _ in 0..5 {
+        counts.push(
+            charge_at(&store, &tenant.id, &key, window, 3, at)
+                .await
+                .count,
+        );
+    }
+    assert_eq!(
+        counts,
+        vec![1, 2, 3, 3, 3],
+        "the stored count never passes the cap"
+    );
 }
 
 async fn expired_rate_limit_windows_are_purged_within_the_limit(store: DynStore) {
@@ -10830,33 +10887,35 @@ async fn expired_rate_limit_windows_are_purged_within_the_limit(store: DynStore)
     let window = Duration::minutes(15);
     let old = now() - Duration::hours(1);
     for index in 0..5 {
-        store
-            .charge_rate_limit(
-                &tenant.id,
-                &bucket("ip", &format!("old-{index}")),
-                window,
-                old,
-            )
-            .await
-            .expect("charge an old window");
+        charge_at(
+            &store,
+            &tenant.id,
+            &bucket("ip", &format!("old-{index}")),
+            window,
+            RATE_CAP,
+            old,
+        )
+        .await;
     }
-    store
-        .charge_rate_limit(&other.id, &bucket("ip", "old-0"), window, old)
-        .await
-        .expect("charge another tenant");
+    charge_at(
+        &store,
+        &other.id,
+        &bucket("ip", "old-0"),
+        window,
+        RATE_CAP,
+        old,
+    )
+    .await;
     let live = bucket("ip", "live");
-    store
-        .charge_rate_limit(&tenant.id, &live, window, now())
-        .await
-        .expect("charge a live window");
+    charge_at(&store, &tenant.id, &live, window, RATE_CAP, now()).await;
 
     let first = store
-        .delete_expired_rate_limits(&tenant.id, now(), 3)
+        .delete_expired_rate_limits(&tenant.id, &fixed_clock(now()), 3)
         .await
         .expect("first purge");
     assert_eq!(first, 3, "one call removes at most the limit");
     let second = store
-        .delete_expired_rate_limits(&tenant.id, now(), 3)
+        .delete_expired_rate_limits(&tenant.id, &fixed_clock(now()), 3)
         .await
         .expect("second purge");
     assert_eq!(
@@ -10864,23 +10923,68 @@ async fn expired_rate_limit_windows_are_purged_within_the_limit(store: DynStore)
         "the next call removes the rest of this tenant's expired windows"
     );
     let third = store
-        .delete_expired_rate_limits(&tenant.id, now(), 3)
+        .delete_expired_rate_limits(&tenant.id, &fixed_clock(now()), 3)
         .await
         .expect("third purge");
     assert_eq!(third, 0);
-    let kept = store
-        .charge_rate_limit(&tenant.id, &live, window, now())
-        .await
-        .expect("charge the live window again");
+    let kept = charge_at(&store, &tenant.id, &live, window, RATE_CAP, now()).await;
     assert_eq!(kept.count, 2, "a live window is never purged");
-    let foreign = store
-        .charge_rate_limit(&other.id, &bucket("ip", "old-0"), window, now())
-        .await
-        .expect("charge the other tenant's expired bucket");
+    let foreign = charge_at(
+        &store,
+        &other.id,
+        &bucket("ip", "old-0"),
+        window,
+        RATE_CAP,
+        now(),
+    )
+    .await;
     assert_eq!(
         foreign.count, 1,
-        "the other tenant's expired window was not purged by this tenant"
+        "this tenant's purge never reaches another tenant"
     );
+}
+
+async fn rate_limit_cap_edges_are_clamped_not_overflowed(store: DynStore) {
+    // A cap of 0 is clamped to 1, so a stored count is never 0 for a live window, and a cap of 1 (a zero
+    // limit) keeps every count at 1, which is over a zero limit.
+    let tenant = new_tenant(&store, "default").await;
+    let at = now();
+    let window = Duration::minutes(15);
+    let clamped = charge_at(&store, &tenant.id, &bucket("ip", "cap-zero"), window, 0, at).await;
+    assert_eq!(clamped.count, 1);
+    let mut zero_limit = Vec::new();
+    for _ in 0..3 {
+        zero_limit.push(
+            charge_at(&store, &tenant.id, &bucket("ip", "cap-one"), window, 1, at)
+                .await
+                .count,
+        );
+    }
+    assert_eq!(
+        zero_limit,
+        vec![1, 1, 1],
+        "with a zero limit every attempt is over the limit"
+    );
+}
+
+async fn rate_limit_zero_limit_purge_deletes_nothing(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let window = Duration::minutes(15);
+    let old = now() - Duration::hours(1);
+    charge_at(
+        &store,
+        &tenant.id,
+        &bucket("ip", "expired"),
+        window,
+        RATE_CAP,
+        old,
+    )
+    .await;
+    let removed = store
+        .delete_expired_rate_limits(&tenant.id, &fixed_clock(now()), 0)
+        .await
+        .expect("purge with a zero limit");
+    assert_eq!(removed, 0, "a zero cleanup limit removes nothing");
 }
 
 async fn concurrent_rate_limit_charges_count_each_attempt_once(store: DynStore) {
@@ -10893,7 +10997,11 @@ async fn concurrent_rate_limit_charges_count_each_attempt_once(store: DynStore) 
             let store = Arc::clone(&store);
             let tenant = tenant.id.clone();
             let key = key.clone();
-            tokio::spawn(async move { store.charge_rate_limit(&tenant, &key, window, at).await })
+            tokio::spawn(async move {
+                store
+                    .charge_rate_limit(&tenant, &key, window, RATE_CAP, &fixed_clock(at))
+                    .await
+            })
         })
         .collect();
     let mut counts = Vec::new();
@@ -10905,6 +11013,21 @@ async fn concurrent_rate_limit_charges_count_each_attempt_once(store: DynStore) 
         counts,
         (1..=16).collect::<Vec<u32>>(),
         "simultaneous charges each see a distinct count, so none is lost or double-counted"
+    );
+}
+
+#[test]
+fn rate_bucket_keys_are_bounded_and_debug_is_redacted() {
+    assert!(RateBucket::new("ip", "2001:db8::1").is_some());
+    assert!(RateBucket::new("account", "0b6f8f1e-2c3d-4e5f-8a9b-0c1d2e3f4a5b").is_some());
+    assert!(RateBucket::new("ip", "").is_none());
+    assert!(RateBucket::new("ip", &"a".repeat(RATE_BUCKET_KEY_MAX + 1)).is_none());
+    assert!(RateBucket::new("ip", "has space").is_none());
+    assert!(RateBucket::new("Bad Scope", "x").is_none());
+    let shown = format!("{:?}", bucket("ip", "203.0.113.9"));
+    assert!(
+        !shown.contains("203.0.113.9"),
+        "the key is redacted in Debug: {shown}"
     );
 }
 
@@ -11046,6 +11169,9 @@ macro_rules! contract_cases {
             rate_limit_window_resets_at_its_end,
             rate_limit_buckets_are_independent_per_tenant,
             expired_rate_limit_windows_are_purged_within_the_limit,
+            rate_limit_count_is_capped_at_the_callers_cap,
+            rate_limit_zero_limit_purge_deletes_nothing,
+            rate_limit_cap_edges_are_clamped_not_overflowed,
             concurrent_rate_limit_charges_count_each_attempt_once,
             redeem_binds_client_redirect_and_challenge,
             unchallenged_code_refuses_a_verifier,
