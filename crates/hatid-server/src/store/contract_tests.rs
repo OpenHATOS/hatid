@@ -4024,9 +4024,12 @@ async fn sqlite_failed_enrollment_write_releases_the_write_lock() {
     let dir = tempfile::tempdir().expect("temp dir");
     let url = format!("sqlite://{}/hatid.db?mode=rwc", dir.path().display());
     let store: DynStore = Arc::new(
-        super::sqlite::SqliteStore::open(&url)
-            .await
-            .expect("open SQLite store"),
+        super::sqlite::SqliteStore::open_probed(
+            &url,
+            Arc::new(super::sqlite::StatementProbe::default()),
+        )
+        .await
+        .expect("open SQLite store"),
     );
     let tenant = new_tenant(&store, "default").await;
     let admin = new_user_in(&store, &tenant.id, "alice").await;
@@ -4054,11 +4057,14 @@ async fn sqlite_failed_enrollment_write_releases_the_write_lock() {
         .await;
     assert!(matches!(failed, Err(StoreError::Db(_))), "{failed:?}");
     assert!(
-        store
-            .peek_enrollment(&tenant.id, &SecretHash::of("link-kept"))
-            .await
-            .expect("peek")
-            .is_some(),
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            store.peek_enrollment(&tenant.id, &SecretHash::of("link-kept")),
+        )
+        .await
+        .expect("rollback barrier timed out")
+        .expect("peek")
+        .is_some(),
         "the failed reissue revoked nothing"
     );
     assert_write_lock_is_free(&url).await;
@@ -4076,6 +4082,14 @@ async fn sqlite_failed_enrollment_write_releases_the_write_lock() {
         )
         .await;
     assert!(matches!(clash, Err(StoreError::Conflict(_))), "{clash:?}");
+    // A read on the sole pooled connection queues behind its rollback before the zero-busy probe.
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        store.peek_enrollment(&tenant.id, &SecretHash::of("link-kept")),
+    )
+    .await
+    .expect("rollback barrier timed out")
+    .expect("rollback barrier read");
     assert_write_lock_is_free(&url).await;
 }
 

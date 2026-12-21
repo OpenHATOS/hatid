@@ -22,6 +22,7 @@ todo = "warn"
 undocumented_unsafe_blocks = "warn"
 
 [workspace.dependencies]
+tower = { version = "0.5", features = ["util"] }
 # CLI
 clap = { version = "4", features = ["derive", "env"] }
 comfy-table = "8"

@@ -52,6 +52,7 @@ webauthn-rs-proto.workspace = true
 rustix = { version = "1", features = ["fs", "process"] }
 
 [dev-dependencies]
+tower.workspace = true
 # Integration tests run against the test helpers, so the crate enables its own feature.
 hatid-server = { path = ".", features = ["test-support", "test-support-client"] }
 # The client library's tests drive the sign-in and admin client; only test builds compile it.
