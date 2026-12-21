@@ -24,7 +24,9 @@ final `PASS` or `FAIL` line.
 
 ### Run
 
-From the repository root, with the pinned image already pulled and Playwright 1.62.1 on `NODE_PATH`:
+The host needs Podman, podman-compose, Node.js with the SQLite module, Chromium, Playwright 1.62.1,
+`openssl`, and `certutil` (from `nss-tools` or `libnss3-tools`). From the repository root, with the pinned
+image already pulled and Playwright on `NODE_PATH`:
 
 ```sh
 HATID_IMAGE=ghcr.io/openhatos/hatid@sha256:319b8a49a4ad6dc1a67079ea1a2cff607c075a1a3ca7adaac6ae1c4352fee93a \
@@ -56,7 +58,7 @@ and started with `--pull=never`, so the image must be present before the run.
   unmapped user (no group) with no role and no `dashboards:create`. Negative checks: the Viewer gets no org user
   list as JSON and no server-admin list as JSON.
 - CP4 (`--cp4`, about 12 minutes for each store): refresh after natural access-token expiry, refusal of a disabled user
-  and a revoked refresh family, fresh sign-in after re-enable, logout. Not passed as one combined run yet, see the result.
+  and a revoked refresh family, fresh sign-in after re-enable, logout. The full run passed on both stores.
 - CP5 (`--cp5`, about 2 minutes for each store): recovery through the RP. Runs alone, without the CP4 wait.
 
 ### Run
@@ -69,7 +71,8 @@ NODE_PATH=/path/to/node_modules \
 node deploy/compose/rp/grafana-rp.cjs --store sqlite,postgres --cp5
 ```
 
-`--cp4` and `--cp5` cannot be combined. The CP4 state (a disabled user, a revoked family) would break CP5.
+Replace `--cp5` with `--cp4` in the command to run the complete refresh and logout checks.
+Run the two stages separately so recovery starts with live users and grants.
 Output is stage markers and one final `PASS` or `FAIL` line. No link, token, code, password, cookie, email or response
 body is printed.
 
@@ -110,16 +113,26 @@ configuration used here, with the keys that matter:
 - Client: confidential, with the `refresh_token` grant and the redirect URI `<grafana>/login/generic_oauth`.
 - Sign-out: `signout_redirect_url` points at Hatid's `/end_session` with the client id and the post-logout redirect.
 
-### Logout, refresh and revocation (what is and is not shown)
+### Measured results
 
-- Refresh: Grafana sent `refresh_token` requests with HTTP 200 after natural access-token expiry (CP4 run r4, both
-  stores). A disabled user's refresh gets HTTP 400, and so does a revoked family's.
-- Logout: the admin's Hatid session is ended by the logout check. The old local Grafana cookie is refused after that
-  (logout-only runs 3 and 4, both stores). Hatid's refusal alone does not clear a local Grafana session. It takes effect
-  at Grafana's next check, not instantly. This is the measured behaviour, not a guarantee of it.
-- HTML endpoint: the org user list endpoint answers a Viewer with HTTP 200 HTML, not a JSON 403. The check is that the
-  Viewer gets no user list as JSON, not that a 403 is returned.
-- Not shown: the Viewer's and unmapped user's refresh and logout as a combined run (CP4 not passed as one run).
+The complete CP4 run at `3df4240` passed all eight lifecycle checks on SQLite (723.6 s) and PostgreSQL
+(727.5 s). CP5 passed on SQLite (121.0 s) and PostgreSQL (108.9 s). These runs used the pinned published
+Hatid image and Grafana OSS 13.0.2 under rootless Podman.
+
+- Refresh: after the 600-second access lifetime, Grafana successfully refreshed the enabled administrator's token.
+  Hatid returned HTTP 400 for the disabled viewer and enabled user with a revoked family. Grafana returned 401 for
+  their local requests. The viewer could sign in again after re-enable, and the enabled user could obtain a new
+  session. The test parks browser pages during the expiry wait and observes grant types and statuses only.
+- Logout: Grafana's sign-out redirect and Hatid's confirmation ended the administrator's specific session and
+  preserved the unrelated session. The linked Hatid token and replayed old Grafana cookie were refused (401).
+  An IdP refusal takes effect at Grafana's next refresh or authentication check, so local sessions may remain usable
+  before that check.
+- Recovery: both original user passkeys worked through fresh Grafana callbacks after restart and fresh-project
+  Hatid restore, preserving verified subjects, Grafana IDs, roles and byte-identical JWKS.
+- Compatibility: the tested Grafana UserInfo HTTP client needed the private CA in `SSL_CERT_FILE` in addition to
+  `tls_client_ca`. The bootstrap administrator needed a verified email. Viewer requests to the legacy dashboard
+  mutation and org-users endpoints returned HTTP 200 HTML, so the test relies on the role and permission listings
+  and absence of a JSON user list; the HTML response alone cannot demonstrate mutation authorization.
 
 ### Limits
 
