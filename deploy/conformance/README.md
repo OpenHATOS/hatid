@@ -63,7 +63,7 @@ In both runs, Config `oidcc-discovery-endpoint-verification` finished **FAILED**
 
 ## Running the spike
 
-Use Linux with rootless Podman configured for loopback port publishing, Node.js and a resolvable `playwright` package, Chromium, OpenSSL, `certutil` from NSS tools and Java `keytool`. Install these through your normal trusted package channels. The runner uses local TLS and a virtual authenticator. It starts isolated temporary services and does not require a hosted tester.
+Use Linux with rootless Podman configured for loopback port publishing, Node.js and a resolvable `playwright` package, Chromium, OpenSSL, `certutil` from NSS tools and Java `keytool`. Install these through your normal trusted package channels. The runner uses local TLS and a virtual authenticator. It starts temporary services and does not require a hosted tester. Use only a trusted single-user or disposable test runner. The suite development API is unauthenticated and listens on host loopback, so never run this spike where local processes are untrusted. Use synthetic data only and never use real data. The disposable Mongo database uses fresh per-run authentication. These measures do not protect the suite API from other local processes.
 
 Pull the exact images before running. The runner uses `--pull=never`.
 
@@ -90,7 +90,7 @@ From the repository root, point to the production server binary and Chromium. Se
 )
 ```
 
-Adjust the binary path if `CARGO_TARGET_DIR` is set. Both `HATID_SERVER_BIN` and `CHROME_BIN` are required. Exit 0 means both cases passed, 1 means a completed provider failure, and 2 means infrastructure, unexpected state or cleanup failure. Interrupts return 130 or 143 unless cleanup fails. Successful cleanup is required. The runner removes its own containers, temporary data and keys. If interrupted, check for any owned resources left behind before removing the private directory.
+Adjust the binary path if `CARGO_TARGET_DIR` is set. Both `HATID_SERVER_BIN` and `CHROME_BIN` are required. For the two selected modules, exit 0 means both cases passed. Exit 1 means a completed known non-pass, including FAILED, WARNING or REVIEW. Exit 2 means a runner, infrastructure, unexpected state or cleanup failure. Interrupts return 130 or 143 unless cleanup fails. Successful cleanup is required. The runner removes its own containers, temporary data and keys. If interrupted, check for any owned resources left behind before removing the private directory.
 
 The observed 22 seconds for each run used pre-pulled images and an existing debug build. The release build above is a reproduction option. A full static Basic run is estimated at 3–6 minutes sequentially plus 1–2 minutes for suite startup. Image pulls and the production build are additional and were not measured for this estimate. Re-measure in [#32](https://github.com/OpenHATOS/hatid/issues/32).
 
