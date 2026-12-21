@@ -35,4 +35,21 @@
   <p class="warning" role="alert">Sign in again to change your passkeys. Changes need a sign-in from the last five minutes.</p>
   <p><a href="/signin?return_to=%2Faccount">Sign in again</a></p>
   {% endif %}
+  <h2>Your sessions</h2>
+  <p>Each session is one browser that signed in. Ending a session signs that browser out.</p>
+  <ul class="sessions">
+  {% for session in sessions %}
+    <li data-session="{{ session.id }}" data-state="{{ session.status }}" data-current="{{ session.current }}">
+      {% if session.current %}<strong>This browser</strong>{% else %}<strong>Another browser</strong>{% endif %}
+      <span>Signed in {{ session.created }}</span>
+      {% if session.active %}<span>Active until {{ session.expires }}</span>{% else %}<span>Expired {{ session.expires }}, still holding access until it is ended</span>{% endif %}
+      {% if session.current %}
+      <form method="post" action="/signout"><button type="submit">Sign out</button></form>
+      {% else %}
+      <form method="post" action="/account/sessions/{{ session.id }}/revoke"><button type="submit">End this session</button></form>
+      {% endif %}
+    </li>
+  {% endfor %}
+  </ul>
+  <form method="post" action="/account/sessions/revoke-all"><button type="submit">End all sessions</button></form>
 {% endblock %}

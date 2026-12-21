@@ -9,7 +9,10 @@ use hatid::oidc::OAuthError;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::{AccessClaims, access_is_current, has_scope, no_store, user_claims};
+use super::{
+    AccessClaims, access_identity, access_is_current, access_is_revoked, has_scope, no_store,
+    user_claims,
+};
 use crate::AppState;
 
 /// Handles `GET /userinfo` with a bearer access token. An ID token is refused, because it is not an
@@ -36,6 +39,30 @@ pub async fn userinfo(State(state): State<AppState>, headers: HeaderMap) -> Resp
         Ok(_) => return unauthorized(Some("invalid_token")),
         Err(err) => return crate::web::internal_error(err),
     };
+    // The token's own JTI, and its family's grant when it names one, must not be revoked. A malformed grant is refused.
+    let Some(identity) = access_identity(&claims) else {
+        return unauthorized(Some("invalid_token"));
+    };
+    match access_is_revoked(&state, &user_id, &identity).await {
+        Ok(false) => {}
+        Ok(true) => return unauthorized(Some("invalid_token")),
+        Err(err) => return crate::web::internal_error(err),
+    }
+    // A token minted in a session is refused once that session is explicitly revoked, whatever its expiry.
+    if let Some(sid) = &claims.sid {
+        let Ok(session) = Uuid::parse_str(sid) else {
+            return unauthorized(Some("invalid_token"));
+        };
+        match state
+            .store
+            .session_not_revoked(&state.tenant.id, &user_id, session)
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => return unauthorized(Some("invalid_token")),
+            Err(err) => return crate::web::internal_error(err),
+        }
+    }
     if !has_scope(&claims.scope, "openid") {
         return no_store(error(
             StatusCode::FORBIDDEN,

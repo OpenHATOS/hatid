@@ -1,0 +1,10 @@
+{% extends "base.html" %}
+{% block title %}Sign out{% endblock %}
+{% block content %}
+  <h1>Sign out of this browser?</h1>
+  <p>This ends the session this browser is using. Your other sessions stay signed in.</p>
+  <form method="post" action="/signout">
+    <button type="submit">Sign out</button>
+  </form>
+  <p><a href="/account">Back to your account</a></p>
+{% endblock %}

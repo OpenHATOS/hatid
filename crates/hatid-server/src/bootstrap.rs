@@ -192,6 +192,7 @@ async fn ensure_cli_client(store: &DynStore, tenant: &TenantId) -> Result<(), St
                 grant_types_json: json_array(&CLI_GRANT_TYPES),
                 scopes_json: json_array(&CLI_SCOPES),
                 skip_consent: true,
+                post_logout_redirect_uris_json: "[]".to_owned(),
             },
         )
         .await

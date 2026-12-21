@@ -6,7 +6,7 @@ pub mod client;
 pub mod ids;
 pub mod oidc;
 
-pub use ids::{ClientId, GroupId, TenantId, UserId};
+pub use ids::{ClientId, GroupId, SessionId, TenantId, UserId};
 
 /// Scope a bearer access token must carry to call the admin API.
 pub const ADMIN_SCOPE: &str = "hatid:admin";

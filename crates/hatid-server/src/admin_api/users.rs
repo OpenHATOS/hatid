@@ -382,7 +382,7 @@ async fn set_enabled(
 }
 
 /// The user ID named by a path segment. A segment that is not a UUID is a bad request.
-fn user_id_from(path: Result<Path<Uuid>, PathRejection>) -> Result<UserId, Failure> {
+pub(super) fn user_id_from(path: Result<Path<Uuid>, PathRejection>) -> Result<UserId, Failure> {
     let Path(id) = path.map_err(|rejection| Failure::invalid_request(&rejection.body_text()))?;
     Ok(UserId(id))
 }

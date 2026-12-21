@@ -14,8 +14,8 @@ use url::Url;
 
 use super::pkce::Pkce;
 use super::{
-    ClientError, HttpClients, TokenSet, check_base, http_client, is_loopback, issuer_text,
-    join_path, random_token, unsafe_url,
+    ClientError, HTTP_TIMEOUT, HttpClients, TokenSet, check_base, http_client, is_loopback,
+    issuer_text, join_path, random_token, unsafe_url,
 };
 use crate::oidc::{Discovery, OAuthError, TokenResponse};
 
@@ -115,6 +115,86 @@ pub async fn refresh(
     Ok(renewed)
 }
 
+/// Asks the server to revoke a refresh token, as RFC 7009 describes, and reports whether it confirmed it.
+///
+/// The request is bounded by the HTTP timeout, from discovery to the answer. Discovery is checked as
+/// [`refresh`] checks it, and the revocation endpoint is checked here only, so an older or malformed
+/// optional field never stops a sign-in or a refresh. The token is sent to that endpoint and to no
+/// other URL, and no redirect is followed. Nothing is refreshed first.
+///
+/// # Errors
+/// Returns [`ClientError::UnsafeUrl`] or [`ClientError::Discovery`] when the issuer, its endpoints or
+/// the revocation endpoint break the rules (no request carries the token). Returns
+/// [`ClientError::RevocationNotConfirmed`] when the server answers anything but HTTP 200, or the
+/// deadline passes. Transport failures are [`ClientError::Http`].
+pub async fn revoke_refresh_token(
+    issuer: &Url,
+    client_id: &str,
+    refresh_token: &str,
+) -> Result<(), ClientError> {
+    revoke_until(
+        issuer,
+        client_id,
+        refresh_token,
+        tokio::time::sleep(HTTP_TIMEOUT),
+    )
+    .await
+}
+
+/// [`revoke_refresh_token`], ending with [`ClientError::RevocationNotConfirmed`] when `deadline`
+/// completes first. Tests pass a deadline they complete themselves.
+pub(super) async fn revoke_until(
+    issuer: &Url,
+    client_id: &str,
+    refresh_token: &str,
+    deadline: impl Future<Output = ()>,
+) -> Result<(), ClientError> {
+    tokio::select! {
+        biased;
+        () = deadline => Err(ClientError::RevocationNotConfirmed(
+            "the request did not finish in time",
+        )),
+        result = revoke_once(issuer, client_id, refresh_token) => result,
+    }
+}
+
+async fn revoke_once(
+    issuer: &Url,
+    client_id: &str,
+    refresh_token: &str,
+) -> Result<(), ClientError> {
+    let http = http_client()?;
+    let document = fetch_discovery(&http, issuer).await?;
+    // The same checks as a sign-in or a refresh, then the revocation endpoint alone.
+    validate_discovery(issuer, &document)?;
+    if document.revocation_endpoint.is_empty() {
+        return Err(ClientError::RevocationNotConfirmed(
+            "the server advertises no revocation endpoint",
+        ));
+    }
+    let endpoint = endpoint(&document.revocation_endpoint, issuer, "revocation endpoint")?;
+    let body = form_body(&[
+        ("token", refresh_token),
+        ("token_type_hint", "refresh_token"),
+        ("client_id", client_id),
+    ]);
+    let response = http
+        .for_url(&endpoint)
+        .post(endpoint.clone())
+        .header(CONTENT_TYPE, FORM)
+        .body(body)
+        .send()
+        .await?;
+    // Only an exact 200 confirms. The body is not read: it is never shown or logged.
+    if response.status() == reqwest::StatusCode::OK {
+        Ok(())
+    } else {
+        Err(ClientError::RevocationNotConfirmed(
+            "the revocation endpoint did not answer 200",
+        ))
+    }
+}
+
 /// The sign-in, ending with [`ClientError::Timeout`] when `deadline` completes first.
 ///
 /// `login_loopback` passes a five-minute sleep. Tests pass a future they complete themselves, so
@@ -189,6 +269,12 @@ struct Endpoints {
 /// Fetches the discovery document and validates it. Nothing is sent to an advertised endpoint
 /// until this returns.
 async fn discover(http: &HttpClients, issuer: &Url) -> Result<Endpoints, ClientError> {
+    let document = fetch_discovery(http, issuer).await?;
+    validate_discovery(issuer, &document)
+}
+
+/// Fetches the discovery document for `issuer`, unvalidated. Only the transport rules apply here.
+async fn fetch_discovery(http: &HttpClients, issuer: &Url) -> Result<Discovery, ClientError> {
     let url = join_path(
         issuer,
         "issuer URL",
@@ -207,8 +293,7 @@ async fn discover(http: &HttpClients, issuer: &Url) -> Result<Endpoints, ClientE
     if !status.is_success() {
         return Err(ClientError::Discovery(format!("HTTP {status}")));
     }
-    let document: Discovery = serde_json::from_str(&response.text().await?)?;
-    validate_discovery(issuer, &document)
+    Ok(serde_json::from_str(&response.text().await?)?)
 }
 
 /// Checks a discovery document against the configured issuer: the issuer must match exactly, and
@@ -440,6 +525,14 @@ fn token_set_from(
     })
 }
 
+/// The `application/x-www-form-urlencoded` body for `pairs`. Built in its own scope: the serializer
+/// is not `Send`, so it must not live across an await.
+fn form_body(pairs: &[(&str, &str)]) -> String {
+    let mut form = url::form_urlencoded::Serializer::new(String::new());
+    form.extend_pairs(pairs);
+    form.finish()
+}
+
 /// POSTs a form to a token endpoint and decodes the token response.
 async fn token_request(
     http: &HttpClients,
@@ -448,11 +541,7 @@ async fn token_request(
 ) -> Result<TokenResponse, ClientError> {
     // The form is encoded in its own scope: the serializer is not `Send`, so it must not live
     // across the await below, or no future that calls this can be spawned.
-    let body = {
-        let mut form = url::form_urlencoded::Serializer::new(String::new());
-        form.extend_pairs(pairs);
-        form.finish()
-    };
+    let body = form_body(pairs);
     if endpoint.scheme() != "https" && !(endpoint.scheme() == "http" && is_loopback(endpoint)) {
         return Err(unsafe_url(
             "token endpoint",
@@ -538,6 +627,9 @@ mod tests {
             id_token_signing_alg_values_supported: Vec::new(),
             token_endpoint_auth_methods_supported: Vec::new(),
             subject_types_supported: Vec::new(),
+            revocation_endpoint: format!("{issuer}/revoke"),
+            revocation_endpoint_auth_methods_supported: Vec::new(),
+            end_session_endpoint: None,
         }
     }
 

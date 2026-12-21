@@ -134,21 +134,7 @@ impl Keyring {
         audience: Option<&str>,
         now: f64,
     ) -> Result<C, SigningError> {
-        let header = jsonwebtoken::decode_header(token)?;
-        let kid = header.kid.ok_or(SigningError::UnknownKey)?;
-        let key = self
-            .keys
-            .iter()
-            .find(|key| key.kid == kid)
-            .ok_or(SigningError::UnknownKey)?;
-
-        let mut validation = Validation::new(Algorithm::ES256);
-        validation.leeway = 0;
-        // Expiry is checked below, because the library refuses only once `exp` is in the past.
-        validation.validate_exp = false;
-        validation.set_required_spec_claims(&["exp"]);
-        validation.validate_aud = false;
-        let claims = jsonwebtoken::decode::<Value>(token, &key.decoding, &validation)?.claims;
+        let claims = self.decode_signed(token)?;
 
         let exp = claims
             .get("exp")
@@ -172,6 +158,51 @@ impl Keyring {
         }
         serde_json::from_value(claims)
             .map_err(|_| SigningError::InvalidClaims("claims do not match the expected type"))
+    }
+
+    /// Verifies the signature of an ID token hint, and nothing else that depends on time or audience: the
+    /// key, the algorithm, a numeric `exp`, and an `iss` equal to `issuer`. It does not check whether `exp`
+    /// has passed, and it does not check `aud`. The logout endpoint decides both, from its own rules for hints
+    /// and the session they name. This is the only verification that accepts an expired token, so it is
+    /// never used for an access token.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SigningError::UnknownKey`] for an unknown key, [`SigningError::InvalidClaims`] for a missing
+    /// `exp` or a wrong `iss`, and [`SigningError::Jwt`] for a bad signature or algorithm.
+    pub(crate) fn verify_id_hint(&self, token: &str, issuer: &str) -> Result<Value, SigningError> {
+        let claims = self.decode_signed(token)?;
+        if claims.get("exp").and_then(Value::as_f64).is_none() {
+            return Err(SigningError::InvalidClaims(
+                "exp must be a number of seconds",
+            ));
+        }
+        if claims.get("iss").and_then(Value::as_str) != Some(issuer) {
+            return Err(SigningError::InvalidClaims(
+                "iss must be a string equal to the issuer",
+            ));
+        }
+        Ok(claims)
+    }
+
+    /// Checks the key, the algorithm, and the signature of `token`, and returns its claims as JSON. Expiry and
+    /// audience are left to the caller.
+    fn decode_signed(&self, token: &str) -> Result<Value, SigningError> {
+        let header = jsonwebtoken::decode_header(token)?;
+        let kid = header.kid.ok_or(SigningError::UnknownKey)?;
+        let key = self
+            .keys
+            .iter()
+            .find(|key| key.kid == kid)
+            .ok_or(SigningError::UnknownKey)?;
+
+        let mut validation = Validation::new(Algorithm::ES256);
+        validation.leeway = 0;
+        // Expiry is checked by the caller, because the library refuses only once `exp` is in the past.
+        validation.validate_exp = false;
+        validation.set_required_spec_claims(&["exp"]);
+        validation.validate_aud = false;
+        Ok(jsonwebtoken::decode::<Value>(token, &key.decoding, &validation)?.claims)
     }
 
     /// The public keys as a JSON Web Key Set, `{"keys": [...]}`. Private members are never included.

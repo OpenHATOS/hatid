@@ -81,6 +81,8 @@ pub struct NewClient<'a> {
     pub scopes: Option<&'a [String]>,
     /// Whether the consent screen is skipped.
     pub skip_consent: bool,
+    /// The post-logout redirect URIs, or `None` for none. An empty list is allowed.
+    pub post_logout_redirect_uris: Option<&'a [String]>,
 }
 
 /// A registration that passed every check, with the lists as the JSON the store keeps.
@@ -98,6 +100,8 @@ pub struct ValidClient {
     pub scopes_json: String,
     /// Whether the consent screen is skipped.
     pub skip_consent: bool,
+    /// The post-logout redirect URIs as a JSON array. `[]` when none are registered.
+    pub post_logout_redirect_uris_json: String,
 }
 
 /// An update. A `None` field is left as it is. Naming the client's current type is allowed; naming another
@@ -116,6 +120,8 @@ pub struct ClientUpdate<'a> {
     pub scopes: Option<&'a [String]>,
     /// A new consent setting.
     pub skip_consent: Option<bool>,
+    /// A new list of post-logout redirect URIs. An explicit empty list clears it.
+    pub post_logout_redirect_uris: Option<&'a [String]>,
 }
 
 /// Checks a new registration. Every failing field is returned.
@@ -136,12 +142,17 @@ pub fn validate_new(input: &NewClient<'_>) -> Result<ValidClient, Vec<FieldError
         Some(scopes) => check_scopes(scopes, &mut errors),
         None => check_scopes(&owned(&DEFAULT_SCOPES), &mut errors),
     };
+    let post_logout_redirect_uris_json = match input.post_logout_redirect_uris {
+        Some(uris) => check_post_logout(uris, &mut errors),
+        None => Some("[]".to_owned()),
+    };
     match (
         name,
         client_type,
         redirect_uris_json,
         grant_types_json,
         scopes_json,
+        post_logout_redirect_uris_json,
     ) {
         (
             Some(name),
@@ -149,6 +160,7 @@ pub fn validate_new(input: &NewClient<'_>) -> Result<ValidClient, Vec<FieldError
             Some(redirect_uris_json),
             Some(grant_types_json),
             Some(scopes_json),
+            Some(post_logout_redirect_uris_json),
         ) if errors.is_empty() => Ok(ValidClient {
             name,
             client_type,
@@ -156,6 +168,7 @@ pub fn validate_new(input: &NewClient<'_>) -> Result<ValidClient, Vec<FieldError
             grant_types_json,
             scopes_json,
             skip_consent: input.skip_consent,
+            post_logout_redirect_uris_json,
         }),
         _ => Err(errors),
     }
@@ -176,7 +189,8 @@ pub fn validate_update(
         || update.redirect_uris.is_some()
         || update.grant_types.is_some()
         || update.scopes.is_some()
-        || update.skip_consent.is_some();
+        || update.skip_consent.is_some()
+        || update.post_logout_redirect_uris.is_some();
     if !changes_something {
         errors.push(FieldError::new(
             "update",
@@ -202,6 +216,9 @@ pub fn validate_update(
     let scopes_json = update
         .scopes
         .and_then(|scopes| check_scopes(scopes, &mut errors));
+    let post_logout_redirect_uris_json = update
+        .post_logout_redirect_uris
+        .and_then(|uris| check_post_logout(uris, &mut errors));
     if !errors.is_empty() {
         return Err(errors);
     }
@@ -211,6 +228,7 @@ pub fn validate_update(
         grant_types_json,
         scopes_json,
         skip_consent: update.skip_consent,
+        post_logout_redirect_uris_json,
     })
 }
 
@@ -337,6 +355,42 @@ fn check_redirects(uris: &[String], errors: &mut Vec<FieldError>) -> Option<Stri
     list_or_problems("redirect_uris", json!(uris).to_string(), &problems, errors)
 }
 
+/// The post-logout redirect list as JSON, or `None` after a `post_logout_redirect_uris` error. An empty list is
+/// allowed: it means none are registered. Each URI is checked by the same rules as a sign-in redirect and is kept
+/// exactly as written. Matching is exact, so no loopback port wildcard applies to these.
+fn check_post_logout(uris: &[String], errors: &mut Vec<FieldError>) -> Option<String> {
+    let mut problems = Vec::new();
+    if uris.len() > MAX_REDIRECT_URIS {
+        problems.push(format!(
+            "at most {MAX_REDIRECT_URIS} post-logout redirect URIs are allowed"
+        ));
+        return list_or_problems(
+            "post_logout_redirect_uris",
+            json!(uris).to_string(),
+            &problems,
+            errors,
+        );
+    }
+    let mut seen = HashSet::new();
+    for (index, uri) in uris.iter().enumerate() {
+        if let Err(why) = validate_redirect_uri(uri) {
+            problems.push(format!("post-logout redirect URI {} {why}", index + 1));
+        }
+        if !seen.insert(uri.as_str()) {
+            problems.push(format!(
+                "post-logout redirect URI {} is listed more than once",
+                index + 1
+            ));
+        }
+    }
+    list_or_problems(
+        "post_logout_redirect_uris",
+        json!(uris).to_string(),
+        &problems,
+        errors,
+    )
+}
+
 /// The grant type list as JSON, or `None` after a `grant_types` error.
 fn check_grants(grants: &[String], errors: &mut Vec<FieldError>) -> Option<String> {
     let mut problems = Vec::new();
@@ -422,6 +476,7 @@ mod tests {
             grant_types: None,
             scopes: None,
             skip_consent: false,
+            post_logout_redirect_uris: None,
         }
     }
 
@@ -679,6 +734,7 @@ mod tests {
             redirect_uris: &empty,
             grant_types: None,
             scopes: None,
+            post_logout_redirect_uris: None,
             skip_consent: false,
         };
         assert_eq!(
@@ -791,6 +847,151 @@ mod tests {
         )
         .expect_err("refused");
         assert_eq!(fields(&errors), ["redirect_uris", "grant_types"]);
+    }
+
+    #[test]
+    fn post_logout_redirects_are_stored_exactly_as_written_in_the_given_order() {
+        let redirects = uris(&["https://app.example/cb"]);
+        let post = uris(&[
+            "https://app.example/bye",
+            "http://127.0.0.1:53817/bye",
+            "http://[::1]/bye",
+        ]);
+        let valid = validate_new(&NewClient {
+            post_logout_redirect_uris: Some(&post),
+            ..new_app(&redirects)
+        })
+        .expect("valid registration with post-logout redirects");
+        assert_eq!(
+            valid.post_logout_redirect_uris_json,
+            json!([
+                "https://app.example/bye",
+                "http://127.0.0.1:53817/bye",
+                "http://[::1]/bye"
+            ])
+            .to_string()
+        );
+        assert_eq!(
+            valid.redirect_uris_json,
+            json!(["https://app.example/cb"]).to_string(),
+            "the authorization redirects are unchanged"
+        );
+    }
+
+    #[test]
+    fn post_logout_redirects_default_to_empty_and_an_empty_list_is_allowed() {
+        let redirects = uris(&["https://app.example/cb"]);
+        let omitted =
+            validate_new(&new_app(&redirects)).expect("valid without post-logout redirects");
+        assert_eq!(omitted.post_logout_redirect_uris_json, "[]");
+
+        let empty: Vec<String> = Vec::new();
+        let explicit = validate_new(&NewClient {
+            post_logout_redirect_uris: Some(&empty),
+            ..new_app(&redirects)
+        })
+        .expect("an empty post-logout list is a valid choice");
+        assert_eq!(explicit.post_logout_redirect_uris_json, "[]");
+    }
+
+    #[test]
+    fn post_logout_redirects_follow_the_redirect_rules_and_name_their_field() {
+        let redirects = uris(&["https://app.example/cb"]);
+        for bad in [
+            "http://localhost/bye",
+            "https://app.example/bye#fragment",
+            "https://*.example/bye",
+            "https://user@app.example/bye",
+            "https://app.example:0/bye",
+            "myapp://bye",
+            "https://app.example/bye/../x",
+            " https://app.example/bye",
+        ] {
+            let post = uris(&[bad]);
+            let errors = validate_new(&NewClient {
+                post_logout_redirect_uris: Some(&post),
+                ..new_app(&redirects)
+            })
+            .expect_err("a bad post-logout redirect is refused");
+            assert_eq!(
+                fields(&errors),
+                ["post_logout_redirect_uris"],
+                "{bad} is refused under its own field"
+            );
+        }
+    }
+
+    #[test]
+    fn post_logout_redirects_refuse_duplicates_and_oversized_lists() {
+        let redirects = uris(&["https://app.example/cb"]);
+        let duplicate = uris(&["https://app.example/bye", "https://app.example/bye"]);
+        let errors = validate_new(&NewClient {
+            post_logout_redirect_uris: Some(&duplicate),
+            ..new_app(&redirects)
+        })
+        .expect_err("a duplicate is refused");
+        assert_eq!(fields(&errors), ["post_logout_redirect_uris"]);
+        assert!(
+            errors[0]
+                .message
+                .contains("redirect URI 2 is listed more than once")
+        );
+
+        let too_many: Vec<String> = (0..=MAX_REDIRECT_URIS)
+            .map(|index| format!("https://app.example/bye{index}"))
+            .collect();
+        let errors = validate_new(&NewClient {
+            post_logout_redirect_uris: Some(&too_many),
+            ..new_app(&redirects)
+        })
+        .expect_err("one more than the limit is refused");
+        assert_eq!(fields(&errors), ["post_logout_redirect_uris"]);
+    }
+
+    #[test]
+    fn update_keeps_post_logout_redirects_when_omitted_and_clears_them_when_empty() {
+        let kept = validate_update(
+            "public",
+            &ClientUpdate {
+                name: Some("Renamed"),
+                ..ClientUpdate::default()
+            },
+        )
+        .expect("valid");
+        assert!(
+            kept.post_logout_redirect_uris_json.is_none(),
+            "omitted keeps the list"
+        );
+
+        let empty: Vec<String> = Vec::new();
+        let cleared = validate_update(
+            "public",
+            &ClientUpdate {
+                post_logout_redirect_uris: Some(&empty),
+                ..ClientUpdate::default()
+            },
+        )
+        .expect("an empty list is an update that changes something");
+        assert_eq!(
+            cleared.post_logout_redirect_uris_json.as_deref(),
+            Some("[]"),
+            "an explicit empty list clears the stored list"
+        );
+        assert!(cleared.redirect_uris_json.is_none());
+    }
+
+    #[test]
+    fn update_checks_post_logout_redirects_under_their_own_field() {
+        let bad = uris(&["http://example.test/bye"]);
+        let errors = validate_update(
+            "public",
+            &ClientUpdate {
+                post_logout_redirect_uris: Some(&bad),
+                ..ClientUpdate::default()
+            },
+        )
+        .expect_err("a non-loopback cleartext post-logout redirect is refused");
+        assert_eq!(fields(&errors), ["post_logout_redirect_uris"]);
     }
 
     #[test]

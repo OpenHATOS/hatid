@@ -21,7 +21,9 @@ use super::{
     SigningKeyRow, StoreError, TenantRow, USERNAME_TAKEN, UserRow, VerifiedPasskey, hash_secret,
     now,
 };
-use super::{GroupDelete, GroupWrite, Membership, UserDelete, UserPatch, UserState, UserWrite};
+use super::{
+    GroupDelete, GroupWrite, Membership, Revocation, UserDelete, UserPatch, UserState, UserWrite,
+};
 
 fn past() -> OffsetDateTime {
     now() - Duration::hours(1)
@@ -80,6 +82,7 @@ async fn new_app_client(store: &DynStore, tenant: &TenantId) {
                 redirect_uris_json: json!(["https://app.example/cb"]).to_string(),
                 grant_types_json: json!(["authorization_code", "refresh_token"]).to_string(),
                 scopes_json: json!(["openid", "offline_access"]).to_string(),
+                post_logout_redirect_uris_json: "[]".to_owned(),
                 skip_consent: true,
             },
         )
@@ -99,6 +102,7 @@ async fn new_client(store: &DynStore, tenant: &TenantId, client_id: &str) {
                 redirect_uris_json: "[\"http://127.0.0.1/callback\"]".to_owned(),
                 grant_types_json: "[\"authorization_code\",\"refresh_token\"]".to_owned(),
                 scopes_json: "[\"openid\",\"offline_access\"]".to_owned(),
+                post_logout_redirect_uris_json: "[]".to_owned(),
                 skip_consent: true,
             },
         )
@@ -113,6 +117,7 @@ fn auth_code(
     expires_at: OffsetDateTime,
 ) -> AuthCodeRow {
     AuthCodeRow {
+        session_public_id: None,
         code_hash: hash_secret(code),
         tenant_id: tenant.clone(),
         client_id: "hatid-cli".to_owned(),
@@ -401,6 +406,7 @@ async fn token_rejects_client_from_other_tenant(store: DynStore) {
 
     let refreshed = store
         .create_refresh_token(RefreshTokenRow {
+            session_public_id: None,
             token_hash: hash_secret("refresh-b-client"),
             tenant_id: a.id.clone(),
             client_id: "b-only".to_owned(),
@@ -744,6 +750,7 @@ async fn refresh_token_rotates(store: DynStore) {
     let hash = hash_secret("refresh-1");
     store
         .create_refresh_token(RefreshTokenRow {
+            session_public_id: None,
             token_hash: hash.clone(),
             tenant_id: tenant.id.clone(),
             client_id: "hatid-cli".to_owned(),
@@ -1084,6 +1091,7 @@ async fn complete_bootstrap_refuses_spent_token(store: DynStore) {
 
 fn refresh_token(tenant: &TenantId, user: &UserId, raw: &str) -> RefreshTokenRow {
     RefreshTokenRow {
+        session_public_id: None,
         token_hash: hash_secret(raw),
         tenant_id: tenant.clone(),
         client_id: "hatid-cli".to_owned(),
@@ -1344,6 +1352,7 @@ async fn redeem_failure_keeps_the_code(store: DynStore) {
 /// auth time as the code, with a fresh token value and expiry.
 fn code_continuation(origin: &AuthCodeRow, raw: &str) -> RefreshTokenRow {
     RefreshTokenRow {
+        session_public_id: None,
         token_hash: hash_secret(raw),
         tenant_id: origin.tenant_id.clone(),
         client_id: origin.client_id.clone(),
@@ -1496,6 +1505,7 @@ async fn redeem_successor_must_continue_the_code(store: DynStore) {
 /// a fresh token value and expiry.
 fn continuation(origin: &RefreshTokenRow, raw: &str) -> RefreshTokenRow {
     RefreshTokenRow {
+        session_public_id: None,
         token_hash: hash_secret(raw),
         tenant_id: origin.tenant_id.clone(),
         client_id: origin.client_id.clone(),
@@ -3936,6 +3946,7 @@ async fn enrolled_with_live_tokens(
     new_app_client(store, tenant).await;
     store
         .create_refresh_token(RefreshTokenRow {
+            session_public_id: None,
             token_hash: hash_secret(&format!("refresh-{name}")),
             tenant_id: tenant.clone(),
             client_id: "app".to_owned(),
@@ -3957,6 +3968,7 @@ async fn enrolled_with_live_tokens(
 
 fn auth_code_row(tenant: &TenantId, user: &UserId, raw: &str) -> AuthCodeRow {
     AuthCodeRow {
+        session_public_id: None,
         code_hash: hash_secret(raw),
         tenant_id: tenant.clone(),
         client_id: "app".to_owned(),
@@ -4089,6 +4101,13 @@ async fn reset_replaces_credentials_and_ends_every_session_and_token(store: DynS
     assert_eq!(outcome.revoked_sessions, 1);
     assert_eq!(outcome.revoked_refresh_tokens, 1);
     assert_eq!(outcome.revoked_auth_codes, 1);
+    assert_eq!(
+        user_row(&store, &tenant.id, &carol.id)
+            .await
+            .access_generation,
+        carol.access_generation + 1,
+        "a successful reset bumps the generation once"
+    );
 
     let passkeys = store
         .passkeys_for_user(&tenant.id, &carol.id)
@@ -4989,6 +5008,7 @@ fn public_client(id: &str, name: &str) -> ClientRow {
         redirect_uris_json: json!([APP_REDIRECT]).to_string(),
         grant_types_json: json!(["authorization_code", "refresh_token"]).to_string(),
         scopes_json: json!(["openid", "profile", "offline_access"]).to_string(),
+        post_logout_redirect_uris_json: "[]".to_owned(),
         skip_consent: true,
     }
 }
@@ -6421,6 +6441,207 @@ async fn client_list_is_ordered_and_tenant_scoped(store: DynStore) {
     assert_eq!(client_of(&store, &one.id, "a-app").await.name, "Alpha");
 }
 
+/// The registered post-logout redirect list is stored exactly, read back through every read path, and changed
+/// only by the fields a patch names. An omitted list is kept, an explicit empty list clears it, and a new list
+/// replaces it. Consent and the redirect list are not touched by a post-logout change.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one case states the stored list, each patch kind and the upsert in order"
+)]
+async fn client_post_logout_redirects_are_stored_and_patched_independently(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let admin = new_user_in(&store, &tenant.id, "admin").await;
+    let registered = json!(["https://app.example/bye", "http://127.0.0.1:53817/bye"]).to_string();
+    store
+        .create_client_audited(
+            &tenant.id,
+            ClientRow {
+                post_logout_redirect_uris_json: registered.clone(),
+                ..public_client("pl-app", "Grafana")
+            },
+            client_audit(&admin.id, "client.create", "pl-app"),
+        )
+        .await
+        .expect("register with post-logout redirects");
+    assert_eq!(
+        client_of(&store, &tenant.id, "pl-app")
+            .await
+            .post_logout_redirect_uris_json,
+        registered,
+        "the list is read back exactly as it was written"
+    );
+    let listed = store
+        .list_clients(&tenant.id)
+        .await
+        .expect("list")
+        .into_iter()
+        .find(|client| client.id == "pl-app")
+        .expect("the client is listed");
+    assert_eq!(
+        listed.post_logout_redirect_uris_json, registered,
+        "listing reads it too"
+    );
+
+    let renamed = store
+        .update_client_audited(
+            &tenant.id,
+            "pl-app",
+            ClientPatch {
+                name: Some("Renamed".to_owned()),
+                ..ClientPatch::default()
+            },
+            client_audit(&admin.id, "client.update", "pl-app"),
+        )
+        .await
+        .expect("rename only");
+    assert_eq!(
+        renamed.post_logout_redirect_uris_json, registered,
+        "an omitted list is kept"
+    );
+
+    let replaced = json!(["https://app.example/gone"]).to_string();
+    update_client(
+        &store,
+        &tenant.id,
+        &admin.id,
+        "pl-app",
+        ClientPatch {
+            post_logout_redirect_uris_json: Some(replaced.clone()),
+            ..ClientPatch::default()
+        },
+    )
+    .await;
+    let after = client_of(&store, &tenant.id, "pl-app").await;
+    assert_eq!(
+        after.post_logout_redirect_uris_json, replaced,
+        "a new list replaces the old"
+    );
+    assert_eq!(after.name, "Renamed", "the earlier rename is kept");
+
+    update_client(
+        &store,
+        &tenant.id,
+        &admin.id,
+        "pl-app",
+        ClientPatch {
+            post_logout_redirect_uris_json: Some("[]".to_owned()),
+            ..ClientPatch::default()
+        },
+    )
+    .await;
+    let cleared = client_of(&store, &tenant.id, "pl-app").await;
+    assert_eq!(
+        cleared.post_logout_redirect_uris_json, "[]",
+        "an explicit empty list clears the stored list"
+    );
+    assert_eq!(
+        cleared.redirect_uris_json,
+        json!([APP_REDIRECT]).to_string(),
+        "authorization redirects untouched"
+    );
+    assert!(cleared.skip_consent, "consent untouched");
+
+    store
+        .upsert_client(
+            &tenant.id,
+            ClientRow {
+                post_logout_redirect_uris_json: replaced.clone(),
+                ..public_client("pl-app", "Renamed")
+            },
+        )
+        .await
+        .expect("upsert writes the post-logout list it is given");
+    assert_eq!(
+        client_of(&store, &tenant.id, "pl-app")
+            .await
+            .post_logout_redirect_uris_json,
+        replaced,
+        "the unguarded upsert writes the list too"
+    );
+}
+
+/// A PostgreSQL database written before 0010 gains the post-logout list as `[]` for every existing client. A
+/// writer from before 0010 that omits the column still inserts, and its row reads as `[]`.
+#[tokio::test]
+async fn postgres_0010_upgrade_gives_existing_clients_an_empty_post_logout_list() {
+    let Ok(url) = std::env::var("HATID_TEST_POSTGRES_URL") else {
+        eprintln!("skipping PostgreSQL upgrade test: HATID_TEST_POSTGRES_URL is not set");
+        return;
+    };
+    let schema = create_postgres_schema(&url).await;
+    let options = PgConnectOptions::from_str(&url)
+        .expect("valid test PostgreSQL URL")
+        .options([("search_path", schema.as_str())]);
+    let tenant = Uuid::new_v4();
+    let legacy = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(options.clone())
+        .await
+        .expect("connect");
+    sqlx::migrate!("migrations/postgres")
+        .run_to(9, &legacy)
+        .await
+        .expect("migrate to 0009");
+    sqlx::query("INSERT INTO tenants (id, slug, issuer, created_at) VALUES ($1, 'default', 'https://issuer.example.test', now())")
+        .bind(tenant)
+        .execute(&legacy)
+        .await
+        .expect("tenant");
+    sqlx::query(
+        "INSERT INTO clients (id, tenant_id, name, client_type, secret_hash, redirect_uris_json, \
+         grant_types_json, scopes_json, skip_consent) VALUES ('legacy-app', $1, 'Legacy', 'public', NULL, \
+         '[\"https://app.example/cb\"]', '[\"authorization_code\"]', '[\"openid\"]', true)",
+    )
+    .bind(tenant)
+    .execute(&legacy)
+    .await
+    .expect("a 0009 writer inserts a client");
+    legacy.close().await;
+
+    let upgraded = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .expect("connect");
+    sqlx::migrate!("migrations/postgres")
+        .run(&upgraded)
+        .await
+        .expect("upgrade to 0010");
+    let stored: String = sqlx::query_scalar(
+        "SELECT post_logout_redirect_uris_json FROM clients WHERE id = 'legacy-app'",
+    )
+    .fetch_one(&upgraded)
+    .await
+    .expect("read the upgraded client");
+    assert_eq!(
+        stored, "[]",
+        "an existing client keeps no post-logout redirects"
+    );
+
+    sqlx::query(
+        "INSERT INTO clients (id, tenant_id, name, client_type, secret_hash, redirect_uris_json, \
+         grant_types_json, scopes_json, skip_consent) VALUES ('old-writer', $1, 'Old', 'public', NULL, \
+         '[\"https://app.example/cb\"]', '[\"authorization_code\"]', '[\"openid\"]', true)",
+    )
+    .bind(tenant)
+    .execute(&upgraded)
+    .await
+    .expect("a writer from before 0010 omits the column and still inserts");
+    let defaulted: String = sqlx::query_scalar(
+        "SELECT post_logout_redirect_uris_json FROM clients WHERE id = 'old-writer'",
+    )
+    .fetch_one(&upgraded)
+    .await
+    .expect("read the defaulted client");
+    assert_eq!(defaulted, "[]");
+    let recorded: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations WHERE version = 10 AND success")
+            .fetch_one(&upgraded)
+            .await
+            .expect("count migration 0010");
+    assert_eq!(recorded, 1, "migration 0010 is recorded once");
+}
+
 /// Debug output shows a client's secret hash only as present or absent, never its value.
 #[test]
 fn client_debug_output_never_shows_a_secret_hash() {
@@ -6509,6 +6730,7 @@ async fn code_issue_refuses_a_client_changed_since_the_request(store: DynStore) 
     let (carol, admin) = reset_fixture(&store, &tenant.id).await;
     let live = hash_secret("session-carol");
     let original = ClientPatch {
+        post_logout_redirect_uris_json: None,
         grant_types_json: Some(json!(["authorization_code", "refresh_token"]).to_string()),
         redirect_uris_json: Some(json!(["https://app.example/cb"]).to_string()),
         scopes_json: Some(json!(["openid", "offline_access"]).to_string()),
@@ -6675,10 +6897,3876 @@ async fn redeem_refuses_a_removed_redirect_or_scope_and_keeps_the_code(store: Dy
     );
 }
 
+/// Lists `user`'s sessions as seen from the cookie whose ID is `current_raw`.
+async fn listed(
+    store: &DynStore,
+    tenant: &TenantId,
+    user: &UserId,
+    current_raw: &str,
+) -> Vec<super::SessionSummary> {
+    store
+        .list_sessions(tenant, user, Some(&hash_secret(current_raw)))
+        .await
+        .expect("list sessions")
+}
+
+/// The public ID of the session that `current_raw` names, as the list marks it current.
+async fn current_session_of(
+    store: &DynStore,
+    tenant: &TenantId,
+    user: &UserId,
+    current_raw: &str,
+) -> Uuid {
+    listed(store, tenant, user, current_raw)
+        .await
+        .into_iter()
+        .find(|session| session.current)
+        .expect("the cookie's session is listed as current")
+        .public_id
+}
+
+/// The public ID of the one listed session that is not `current_raw`.
+async fn other_public_id(
+    store: &DynStore,
+    tenant: &TenantId,
+    user: &UserId,
+    current_raw: &str,
+) -> Uuid {
+    listed(store, tenant, user, current_raw)
+        .await
+        .into_iter()
+        .find(|session| !session.current)
+        .expect("a second session is listed")
+        .public_id
+}
+
+async fn session_public_ids_are_listed_stable_and_not_the_cookie_hash(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    store
+        .create_session(session_row(&tenant.id, &alice.id, "cookie-a"))
+        .await
+        .expect("session a");
+    store
+        .create_session(session_row(&tenant.id, &alice.id, "cookie-b"))
+        .await
+        .expect("session b");
+
+    let first = listed(&store, &tenant.id, &alice.id, "cookie-a").await;
+    let second = listed(&store, &tenant.id, &alice.id, "cookie-a").await;
+    assert_eq!(first.len(), 2, "both unexpired sessions are listed");
+    assert_eq!(
+        first.iter().filter(|session| session.current).count(),
+        1,
+        "exactly one listed session is the cookie's"
+    );
+    assert_ne!(
+        first[0].public_id, first[1].public_id,
+        "public IDs are unique"
+    );
+    let mut ids: Vec<Uuid> = first.iter().map(|session| session.public_id).collect();
+    let mut again: Vec<Uuid> = second.iter().map(|session| session.public_id).collect();
+    ids.sort();
+    again.sort();
+    assert_eq!(ids, again, "public IDs are stable across reads");
+    let rendered = format!("{first:?}");
+    assert!(
+        !rendered.contains(hash_secret("cookie-a").as_str())
+            && !rendered.contains(hash_secret("cookie-b").as_str()),
+        "a listing never carries a session's stored hash"
+    );
+}
+
+async fn session_revoke_by_owner_ends_only_that_session(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    store
+        .create_session(session_row(&tenant.id, &alice.id, "cookie-a"))
+        .await
+        .expect("session a");
+    store
+        .create_session(session_row(&tenant.id, &alice.id, "cookie-b"))
+        .await
+        .expect("session b");
+    let target = other_public_id(&store, &tenant.id, &alice.id, "cookie-a").await;
+
+    let outcome = store
+        .revoke_session_audited(
+            &tenant.id,
+            &alice.id,
+            target,
+            super::SessionActor::SelfSession {
+                current: &hash_secret("cookie-a"),
+            },
+            lifecycle_audit(
+                &alice.id,
+                "session.revoke",
+                json!({ "session": target.to_string() }),
+            ),
+        )
+        .await
+        .expect("revoke own session");
+    assert!(
+        matches!(outcome, super::SessionRevocation::Revoked(_)),
+        "{outcome:?}"
+    );
+    assert!(
+        store
+            .get_session(&tenant.id, &hash_secret("cookie-b"))
+            .await
+            .expect("get session b")
+            .is_none(),
+        "the revoked session no longer authenticates"
+    );
+    assert!(
+        store
+            .get_session(&tenant.id, &hash_secret("cookie-a"))
+            .await
+            .expect("get session a")
+            .is_some(),
+        "the acting session stays live"
+    );
+    let remaining = listed(&store, &tenant.id, &alice.id, "cookie-a").await;
+    assert_eq!(
+        remaining.len(),
+        1,
+        "the revoked session is no longer listed"
+    );
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "one case states each refusal and its ended-cookie sequence in order"
+)]
+async fn session_revoke_refuses_other_users_tenants_and_ended_cookies(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    let bob = new_user_in(&store, &tenant.id, "bob").await;
+    store
+        .create_session(session_row(&tenant.id, &alice.id, "cookie-a"))
+        .await
+        .expect("alice a");
+    store
+        .create_session(session_row(&tenant.id, &alice.id, "cookie-c"))
+        .await
+        .expect("alice c");
+    store
+        .create_session(session_row(&tenant.id, &bob.id, "bob-cookie"))
+        .await
+        .expect("bob");
+    let bobs = listed(&store, &tenant.id, &bob.id, "bob-cookie").await[0].public_id;
+    let alices_other = other_public_id(&store, &tenant.id, &alice.id, "cookie-a").await;
+
+    let cross_user = store
+        .revoke_session_audited(
+            &tenant.id,
+            &alice.id,
+            bobs,
+            super::SessionActor::SelfSession {
+                current: &hash_secret("cookie-a"),
+            },
+            lifecycle_audit(&alice.id, "session.revoke", json!({})),
+        )
+        .await
+        .expect("cross-user attempt");
+    assert_eq!(
+        cross_user,
+        super::SessionRevocation::NotFound,
+        "another user's session is not found"
+    );
+    assert!(
+        store
+            .get_session(&tenant.id, &hash_secret("bob-cookie"))
+            .await
+            .expect("get bob")
+            .is_some(),
+        "bob's session is untouched"
+    );
+
+    let other_tenant = new_tenant(&store, "other").await;
+    let mallory = new_user_in(&store, &other_tenant.id, "mallory").await;
+    store
+        .create_session(session_row(&other_tenant.id, &mallory.id, "mallory-cookie"))
+        .await
+        .expect("mallory");
+    let mallorys =
+        listed(&store, &other_tenant.id, &mallory.id, "mallory-cookie").await[0].public_id;
+    let cross_tenant = store
+        .revoke_session_audited(
+            &tenant.id,
+            &alice.id,
+            mallorys,
+            super::SessionActor::SelfSession {
+                current: &hash_secret("cookie-a"),
+            },
+            lifecycle_audit(&alice.id, "session.revoke", json!({})),
+        )
+        .await
+        .expect("cross-tenant attempt");
+    assert_eq!(cross_tenant, super::SessionRevocation::NotFound);
+    assert!(
+        store
+            .get_session(&other_tenant.id, &hash_secret("mallory-cookie"))
+            .await
+            .expect("get mallory")
+            .is_some(),
+        "the other tenant's session is untouched"
+    );
+
+    // The acting cookie ends its own session. A concurrent request that still holds that cookie must
+    // not act afterwards.
+    let alices_own = listed(&store, &tenant.id, &alice.id, "cookie-a")
+        .await
+        .into_iter()
+        .find(|session| session.current)
+        .expect("the acting session is listed")
+        .public_id;
+    let own = store
+        .revoke_session_audited(
+            &tenant.id,
+            &alice.id,
+            alices_own,
+            super::SessionActor::SelfSession {
+                current: &hash_secret("cookie-a"),
+            },
+            lifecycle_audit(&alice.id, "session.revoke", json!({})),
+        )
+        .await
+        .expect("end the acting cookie's own session");
+    assert!(
+        matches!(own, super::SessionRevocation::Revoked(_)),
+        "the acting session revokes itself: {own:?}"
+    );
+    let ended_cookie = store
+        .revoke_session_audited(
+            &tenant.id,
+            &alice.id,
+            alices_other,
+            super::SessionActor::SelfSession {
+                current: &hash_secret("cookie-a"),
+            },
+            lifecycle_audit(&alice.id, "session.revoke", json!({})),
+        )
+        .await
+        .expect("revoke with an ended cookie");
+    assert_eq!(
+        ended_cookie,
+        super::SessionRevocation::Refused,
+        "an ended acting cookie revokes nothing"
+    );
+    assert!(
+        store
+            .get_session(&tenant.id, &hash_secret("cookie-c"))
+            .await
+            .expect("get session c")
+            .is_some(),
+        "the other session survives an ended acting cookie"
+    );
+}
+
+async fn session_revoke_twice_is_already_ended_and_audited_once(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    store
+        .create_session(session_row(&tenant.id, &alice.id, "cookie-a"))
+        .await
+        .expect("session a");
+    store
+        .create_session(session_row(&tenant.id, &alice.id, "cookie-b"))
+        .await
+        .expect("session b");
+    let target = other_public_id(&store, &tenant.id, &alice.id, "cookie-a").await;
+    let actor = super::SessionActor::SelfSession {
+        current: &hash_secret("cookie-a"),
+    };
+    let audit = || {
+        lifecycle_audit(
+            &alice.id,
+            "session.revoke",
+            json!({ "session": target.to_string() }),
+        )
+    };
+
+    let first = store
+        .revoke_session_audited(&tenant.id, &alice.id, target, actor, audit())
+        .await
+        .expect("first revoke");
+    assert!(
+        matches!(first, super::SessionRevocation::Revoked(_)),
+        "{first:?}"
+    );
+    let second = store
+        .revoke_session_audited(&tenant.id, &alice.id, target, actor, audit())
+        .await
+        .expect("second revoke");
+    assert_eq!(second, super::SessionRevocation::AlreadyEnded);
+
+    let events = store.list_audit(&tenant.id).await.expect("list audit");
+    let revocations = events
+        .iter()
+        .filter(|event| event.action == "session.revoke")
+        .count();
+    assert_eq!(revocations, 1, "a repeated revoke records no second event");
+}
+
+async fn session_revoke_spends_linked_auth_code(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    new_client(&store, &tenant.id, "hatid-cli").await;
+    store
+        .create_session(session_row(&tenant.id, &alice.id, "cookie-a"))
+        .await
+        .expect("session a");
+    store
+        .create_session(session_row(&tenant.id, &alice.id, "cookie-b"))
+        .await
+        .expect("session b");
+    let linked = store
+        .create_auth_code_for_session(
+            auth_code(&tenant.id, &alice.id, "code-b", future()),
+            &hash_secret("cookie-b"),
+        )
+        .await
+        .expect("code for session b");
+    assert!(linked, "a live session takes a code");
+    let target = other_public_id(&store, &tenant.id, &alice.id, "cookie-a").await;
+
+    let outcome = store
+        .revoke_session_audited(
+            &tenant.id,
+            &alice.id,
+            target,
+            super::SessionActor::SelfSession {
+                current: &hash_secret("cookie-a"),
+            },
+            lifecycle_audit(&alice.id, "session.revoke", json!({})),
+        )
+        .await
+        .expect("revoke");
+    let super::SessionRevocation::Revoked(end) = outcome else {
+        panic!("session b is revoked: {outcome:?}");
+    };
+    assert_eq!(end.auth_codes, 1, "the linked unused code is counted");
+    assert!(
+        store
+            .peek_auth_code(&tenant.id, &hash_secret("code-b"))
+            .await
+            .expect("peek code")
+            .is_none(),
+        "a code linked to a revoked session can no longer be redeemed"
+    );
+}
+
+async fn session_revoke_revokes_linked_family_and_keeps_unlinked(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    new_client(&store, &tenant.id, "hatid-cli").await;
+    store
+        .create_session(session_row(&tenant.id, &alice.id, "cookie-a"))
+        .await
+        .expect("session a");
+    store
+        .create_session(session_row(&tenant.id, &alice.id, "cookie-b"))
+        .await
+        .expect("session b");
+    assert!(
+        store
+            .create_auth_code_for_session(
+                auth_code(&tenant.id, &alice.id, "code-b", future()),
+                &hash_secret("cookie-b"),
+            )
+            .await
+            .expect("code for session b"),
+    );
+    let binding = CodeBinding {
+        client_id: "hatid-cli",
+        grant: "authorization_code",
+        secret_hash: None,
+        redirect_uri: "http://127.0.0.1/callback",
+        challenge: Some("challenge-1"),
+    };
+    let code = store
+        .peek_auth_code(&tenant.id, &hash_secret("code-b"))
+        .await
+        .expect("peek the linked code")
+        .expect("the linked code is live");
+    let linked_family = RefreshTokenRow {
+        session_public_id: None,
+        token_hash: hash_secret("refresh-linked"),
+        tenant_id: tenant.id.clone(),
+        client_id: "hatid-cli".to_owned(),
+        user_id: alice.id.clone(),
+        family_id: "family-linked".to_owned(),
+        scope: code.scope.clone(),
+        auth_time: code.auth_time,
+        expires_at: future(),
+        revoked_at: None,
+    };
+    let redeemed = store
+        .redeem_auth_code(
+            &tenant.id,
+            &hash_secret("code-b"),
+            binding,
+            Some(linked_family),
+            lifecycle_audit(&alice.id, "token.issued", json!({})),
+        )
+        .await
+        .expect("redeem the linked code");
+    assert!(redeemed.is_some(), "the linked code redeems once");
+    store
+        .create_refresh_token(RefreshTokenRow {
+            family_id: "family-legacy".to_owned(),
+            ..refresh_token(&tenant.id, &alice.id, "refresh-legacy")
+        })
+        .await
+        .expect("unlinked legacy family");
+    let target = other_public_id(&store, &tenant.id, &alice.id, "cookie-a").await;
+
+    let outcome = store
+        .revoke_session_audited(
+            &tenant.id,
+            &alice.id,
+            target,
+            super::SessionActor::SelfSession {
+                current: &hash_secret("cookie-a"),
+            },
+            lifecycle_audit(&alice.id, "session.revoke", json!({})),
+        )
+        .await
+        .expect("revoke");
+    let super::SessionRevocation::Revoked(end) = outcome else {
+        panic!("session b is revoked: {outcome:?}");
+    };
+    assert_eq!(end.refresh_tokens, 1, "the linked current token is revoked");
+    assert!(
+        store
+            .peek_refresh_token(&tenant.id, &hash_secret("refresh-linked"))
+            .await
+            .expect("peek linked")
+            .is_none(),
+        "a refresh token of a revoked session is no longer current"
+    );
+    assert!(
+        store
+            .peek_refresh_token(&tenant.id, &hash_secret("refresh-legacy"))
+            .await
+            .expect("peek legacy")
+            .is_some(),
+        "an unlinked legacy grant is not touched by a single-session revoke"
+    );
+}
+
+async fn revoke_all_ends_every_grant_including_current_and_bumps_generation(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    new_client(&store, &tenant.id, "hatid-cli").await;
+    store
+        .create_session(session_row(&tenant.id, &alice.id, "cookie-a"))
+        .await
+        .expect("session a");
+    store
+        .create_session(session_row(&tenant.id, &alice.id, "cookie-b"))
+        .await
+        .expect("session b");
+    assert!(
+        store
+            .create_auth_code_for_session(
+                auth_code(&tenant.id, &alice.id, "code-b", future()),
+                &hash_secret("cookie-b"),
+            )
+            .await
+            .expect("code for session b"),
+    );
+    store
+        .create_refresh_token(refresh_token(&tenant.id, &alice.id, "refresh-legacy"))
+        .await
+        .expect("unlinked refresh");
+    let before = user_row(&store, &tenant.id, &alice.id).await;
+
+    let end = store
+        .revoke_user_sessions_audited(
+            &tenant.id,
+            &alice.id,
+            super::SessionActor::SelfSession {
+                current: &hash_secret("cookie-a"),
+            },
+            lifecycle_audit(&alice.id, "session.revoke_all", json!({})),
+        )
+        .await
+        .expect("revoke all")
+        .expect("the acting session is live");
+    assert_eq!(end.sessions, 2, "the acting session is among those revoked");
+    assert_eq!(end.auth_codes, 1);
+    assert_eq!(
+        end.refresh_tokens, 1,
+        "unlinked refresh tokens are revoked too"
+    );
+    assert!(
+        store
+            .get_session(&tenant.id, &hash_secret("cookie-a"))
+            .await
+            .expect("get a")
+            .is_none(),
+        "the acting session is ended as well"
+    );
+    let after = user_row(&store, &tenant.id, &alice.id).await;
+    assert_eq!(
+        after.access_generation,
+        before.access_generation + 1,
+        "revoke-all bumps the generation"
+    );
+}
+
+async fn admin_session_revoke_refuses_stale_authority(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let root = new_user_in(&store, &tenant.id, "root").await;
+    make_enrolled_admin(&store, &tenant.id, &root.id, "cred-root").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    store
+        .create_session(session_row(&tenant.id, &alice.id, "cookie-a"))
+        .await
+        .expect("alice");
+    let target = listed(&store, &tenant.id, &alice.id, "cookie-a").await[0].public_id;
+    let stale = AdminAuthority {
+        session: None,
+        access: None,
+        admin: root.id.clone(),
+        access_generation: 99,
+    };
+
+    let refused = store
+        .revoke_session_audited(
+            &tenant.id,
+            &alice.id,
+            target,
+            super::SessionActor::Admin(&stale),
+            lifecycle_audit(&root.id, "session.revoke", json!({})),
+        )
+        .await;
+    assert!(
+        matches!(refused, Err(StoreError::Forbidden)),
+        "a stale administrator is refused, got {refused:?}"
+    );
+    assert!(
+        store
+            .get_session(&tenant.id, &hash_secret("cookie-a"))
+            .await
+            .expect("get alice")
+            .is_some(),
+        "a refused administrator revokes nothing"
+    );
+}
+
+/// A session that lapses three seconds from now. A test links grants while it is live, then waits for it to
+/// lapse, so the lapsed session keeps its linked grants.
+async fn lapsing_session(
+    store: &DynStore,
+    tenant: &TenantId,
+    user: &UserId,
+    raw: &str,
+) -> OffsetDateTime {
+    let expires_at = now() + Duration::seconds(3);
+    store
+        .create_session(SessionRow {
+            expires_at,
+            ..session_row(tenant, user, raw)
+        })
+        .await
+        .expect("a session that lapses soon");
+    expires_at
+}
+
+/// Links a code to the live session `session_raw`, redeems it, and returns the refresh token the redemption
+/// starts. The link comes from the code, so no test supplies it by hand.
+async fn redeem_linked_code(
+    store: &DynStore,
+    tenant: &TenantId,
+    user: &UserId,
+    session_raw: &str,
+    code_raw: &str,
+    refresh_raw: &str,
+) -> RefreshTokenRow {
+    assert!(
+        store
+            .create_auth_code_for_session(
+                auth_code(tenant, user, code_raw, future()),
+                &hash_secret(session_raw),
+            )
+            .await
+            .expect("link the code"),
+        "a live session takes the code"
+    );
+    let code = store
+        .peek_auth_code(tenant, &hash_secret(code_raw))
+        .await
+        .expect("peek the code")
+        .expect("the code is live");
+    let binding = CodeBinding {
+        client_id: "hatid-cli",
+        grant: "authorization_code",
+        secret_hash: None,
+        redirect_uri: REDIRECT,
+        challenge: Some("challenge-1"),
+    };
+    store
+        .redeem_auth_code(
+            tenant,
+            &hash_secret(code_raw),
+            binding,
+            Some(code_continuation(&code, refresh_raw)),
+            issued_audit(user),
+        )
+        .await
+        .expect("redeem")
+        .expect("the linked code redeems");
+    stored_refresh(store, tenant, refresh_raw).await
+}
+
+/// Self-service revoke of `public_id` by the cookie `acting`, with `audit_actor` on the event.
+async fn self_revoke(
+    store: &DynStore,
+    tenant: &TenantId,
+    user: &UserId,
+    public_id: Uuid,
+    acting: &str,
+    audit_actor: &UserId,
+) -> Result<super::SessionRevocation, StoreError> {
+    let current = hash_secret(acting);
+    store
+        .revoke_session_audited(
+            tenant,
+            user,
+            public_id,
+            super::SessionActor::SelfSession { current: &current },
+            lifecycle_audit(audit_actor, "session.revoke", json!({})),
+        )
+        .await
+}
+
+/// Administrator revoke of `public_id`, authorized by `by`, with `audit_actor` on the event.
+async fn admin_revoke(
+    store: &DynStore,
+    tenant: &TenantId,
+    user: &UserId,
+    public_id: Uuid,
+    by: &AdminAuthority,
+    audit_actor: &UserId,
+) -> Result<super::SessionRevocation, StoreError> {
+    store
+        .revoke_session_audited(
+            tenant,
+            user,
+            public_id,
+            super::SessionActor::Admin(by),
+            lifecycle_audit(audit_actor, "session.revoke", json!({})),
+        )
+        .await
+}
+
+/// The owner and the administrator see the same lapsed sessions differently: a session whose linked grant is
+/// still live after it lapses is listed inactive and never current. A lapsed session with no grant, a revoked
+/// session, another user's session and another tenant's sessions are all omitted.
+#[expect(
+    clippy::too_many_lines,
+    reason = "a case states each step of one sequence in order"
+)]
+async fn session_list_shows_lapsed_grant_sessions_and_omits_the_rest(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    let bob = new_user_in(&store, &tenant.id, "bob").await;
+    let root = new_user_in(&store, &tenant.id, "root").await;
+    make_enrolled_admin(&store, &tenant.id, &root.id, "cred-root").await;
+    new_client(&store, &tenant.id, "hatid-cli").await;
+    store
+        .create_session(session_row(&tenant.id, &alice.id, "cookie-live"))
+        .await
+        .expect("live");
+    store
+        .create_session(session_row(&tenant.id, &bob.id, "bob-live"))
+        .await
+        .expect("bob");
+    store
+        .create_session(session_row(&tenant.id, &alice.id, "cookie-ended"))
+        .await
+        .expect("ended");
+    let ended = other_public_id(&store, &tenant.id, &alice.id, "cookie-live").await;
+    let revoked = self_revoke(
+        &store,
+        &tenant.id,
+        &alice.id,
+        ended,
+        "cookie-live",
+        &alice.id,
+    )
+    .await
+    .expect("revoke");
+    assert!(
+        matches!(revoked, super::SessionRevocation::Revoked(_)),
+        "{revoked:?}"
+    );
+    store
+        .create_session(SessionRow {
+            expires_at: past(),
+            ..session_row(&tenant.id, &alice.id, "cookie-bare")
+        })
+        .await
+        .expect("a lapsed session with no grant");
+    let code_lapses = lapsing_session(&store, &tenant.id, &alice.id, "cookie-code").await;
+    assert!(
+        store
+            .create_auth_code_for_session(
+                auth_code(&tenant.id, &alice.id, "code-lapsing", future()),
+                &hash_secret("cookie-code"),
+            )
+            .await
+            .expect("link the code"),
+        "a live session takes the code"
+    );
+    let refresh_lapses = lapsing_session(&store, &tenant.id, &alice.id, "cookie-refresh").await;
+    redeem_linked_code(
+        &store,
+        &tenant.id,
+        &alice.id,
+        "cookie-refresh",
+        "code-redeemed",
+        "refresh-lapsing",
+    )
+    .await;
+    wait_past_expiry(code_lapses).await;
+    wait_past_expiry(refresh_lapses).await;
+
+    let own = listed(&store, &tenant.id, &alice.id, "cookie-live").await;
+    assert_eq!(
+        own.len(),
+        3,
+        "the live session and the two lapsed sessions holding grants are listed"
+    );
+    assert_eq!(
+        own.iter().filter(|session| session.current).count(),
+        1,
+        "exactly one session is current"
+    );
+    assert_eq!(
+        own.iter().filter(|session| session.active).count(),
+        1,
+        "only the live session is active"
+    );
+    assert!(
+        own.iter()
+            .filter(|session| !session.active)
+            .all(|session| !session.current),
+        "a lapsed session is never current"
+    );
+
+    let admin_view = store
+        .list_sessions(&tenant.id, &alice.id, None)
+        .await
+        .expect("administrator listing");
+    assert_eq!(admin_view.len(), 3, "the administrator sees the same three");
+    assert!(
+        admin_view.iter().all(|session| !session.current),
+        "an administrator's listing marks no session current"
+    );
+    let lapsed_cookie = store
+        .list_sessions(&tenant.id, &alice.id, Some(&hash_secret("cookie-code")))
+        .await
+        .expect("listing from a lapsed cookie");
+    assert_eq!(
+        lapsed_cookie
+            .iter()
+            .filter(|session| session.current)
+            .count(),
+        0,
+        "a lapsed cookie's session is not current"
+    );
+    let bob_view = listed(&store, &tenant.id, &bob.id, "bob-live").await;
+    assert_eq!(bob_view.len(), 1, "bob lists only his own session");
+    assert!(bob_view[0].current && bob_view[0].active);
+    // A real user of another tenant with a live session. Listing them under this tenant must find nothing,
+    // and listing them under their own tenant must find exactly their session.
+    let other_tenant = new_tenant(&store, "other").await;
+    let mallory = new_user_in(&store, &other_tenant.id, "mallory").await;
+    store
+        .create_session(session_row(&other_tenant.id, &mallory.id, "mallory-cookie"))
+        .await
+        .expect("mallory");
+    let mallory_listed = listed(&store, &other_tenant.id, &mallory.id, "mallory-cookie").await;
+    assert_eq!(
+        mallory_listed.len(),
+        1,
+        "a real user lists their own session in their own tenant"
+    );
+    assert!(mallory_listed[0].current && mallory_listed[0].active);
+    assert!(
+        store
+            .list_sessions(&tenant.id, &mallory.id, None)
+            .await
+            .expect("wrong tenant listing")
+            .is_empty(),
+        "a real user of another tenant lists nothing in this tenant"
+    );
+    assert_eq!(
+        listed(&store, &tenant.id, &alice.id, "cookie-live")
+            .await
+            .len(),
+        3,
+        "alice's listing has her own three sessions and no other tenant's"
+    );
+
+    // Each lapsed session, once ended by an administrator, reports the grant it held: one ends a refresh
+    // token and the other ends a code. Which is which follows from the counts, not from the ID order.
+    let by = authority(&root.id);
+    let mut ends = Vec::new();
+    for session in own.iter().filter(|session| !session.active) {
+        let outcome = admin_revoke(
+            &store,
+            &tenant.id,
+            &alice.id,
+            session.public_id,
+            &by,
+            &root.id,
+        )
+        .await
+        .expect("an administrator ends a lapsed session");
+        let super::SessionRevocation::Revoked(end) = outcome else {
+            panic!("a lapsed session that holds a grant is revoked: {outcome:?}");
+        };
+        ends.push((end.auth_codes, end.refresh_tokens));
+    }
+    ends.sort_unstable();
+    assert_eq!(
+        ends,
+        [(0, 1), (1, 0)],
+        "each lapsed session ends the grant it held"
+    );
+    assert!(!code_is_unspent(&store, &tenant.id, "code-lapsing").await);
+    assert!(!token_is_current(&store, &tenant.id, "refresh-lapsing").await);
+    assert_eq!(
+        listed(&store, &tenant.id, &alice.id, "cookie-live")
+            .await
+            .len(),
+        1,
+        "once ended, the lapsed sessions are no longer listed"
+    );
+}
+
+/// An expired browser session does not stop its refresh token rotating. The successor inherits the link, so an
+/// administrator who then ends the lapsed session ends the successor too.
+async fn lapsed_session_refresh_rotates_and_successor_keeps_the_link(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let root = new_user_in(&store, &tenant.id, "root").await;
+    make_enrolled_admin(&store, &tenant.id, &root.id, "cred-root").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    new_client(&store, &tenant.id, "hatid-cli").await;
+    let lapses = lapsing_session(&store, &tenant.id, &alice.id, "cookie-a").await;
+    redeem_linked_code(
+        &store,
+        &tenant.id,
+        &alice.id,
+        "cookie-a",
+        "code-a",
+        "refresh-a1",
+    )
+    .await;
+    wait_past_expiry(lapses).await;
+
+    rotate_to(&store, &tenant.id, &alice.id, "refresh-a1", "refresh-a2").await;
+    assert!(
+        token_is_current(&store, &tenant.id, "refresh-a2").await,
+        "the successor is current"
+    );
+    assert!(
+        !token_is_current(&store, &tenant.id, "refresh-a1").await,
+        "the rotated token is no longer current"
+    );
+    let held = store
+        .list_sessions(&tenant.id, &alice.id, None)
+        .await
+        .expect("list");
+    assert_eq!(held.len(), 1, "the lapsed session still holds a live grant");
+    assert!(!held[0].active);
+
+    let by = authority(&root.id);
+    let outcome = admin_revoke(
+        &store,
+        &tenant.id,
+        &alice.id,
+        held[0].public_id,
+        &by,
+        &root.id,
+    )
+    .await
+    .expect("revoke the lapsed session");
+    let super::SessionRevocation::Revoked(end) = outcome else {
+        panic!("a lapsed session is ended by its administrator: {outcome:?}");
+    };
+    assert_eq!(
+        (end.auth_codes, end.refresh_tokens),
+        (0, 1),
+        "the successor inherited the link"
+    );
+    assert!(
+        !token_is_current(&store, &tenant.id, "refresh-a2").await,
+        "ending the lapsed session ends the successor"
+    );
+}
+
+/// Revoking one session ends its own linked successor and its unspent linked code. Another session's linked
+/// grants and unlinked legacy grants stay live.
+async fn revoke_ends_only_its_own_linked_successor_and_code(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    new_client(&store, &tenant.id, "hatid-cli").await;
+    store
+        .create_session(session_row(&tenant.id, &alice.id, "cookie-a"))
+        .await
+        .expect("a");
+    store
+        .create_session(session_row(&tenant.id, &alice.id, "cookie-b"))
+        .await
+        .expect("b");
+    redeem_linked_code(
+        &store,
+        &tenant.id,
+        &alice.id,
+        "cookie-a",
+        "code-a-done",
+        "refresh-a1",
+    )
+    .await;
+    rotate_to(&store, &tenant.id, &alice.id, "refresh-a1", "refresh-a2").await;
+    redeem_linked_code(
+        &store,
+        &tenant.id,
+        &alice.id,
+        "cookie-b",
+        "code-b-done",
+        "refresh-b1",
+    )
+    .await;
+    rotate_to(&store, &tenant.id, &alice.id, "refresh-b1", "refresh-b2").await;
+    for (session, code) in [("cookie-a", "code-a-open"), ("cookie-b", "code-b-open")] {
+        assert!(
+            store
+                .create_auth_code_for_session(
+                    auth_code(&tenant.id, &alice.id, code, future()),
+                    &hash_secret(session),
+                )
+                .await
+                .expect("link the code"),
+            "a live session takes the code"
+        );
+    }
+    store
+        .create_auth_code(auth_code(&tenant.id, &alice.id, "code-legacy", future()))
+        .await
+        .expect("legacy code");
+    store
+        .create_refresh_token(refresh_token(&tenant.id, &alice.id, "refresh-legacy"))
+        .await
+        .expect("legacy refresh token");
+
+    let target = other_public_id(&store, &tenant.id, &alice.id, "cookie-a").await;
+    let outcome = self_revoke(&store, &tenant.id, &alice.id, target, "cookie-a", &alice.id)
+        .await
+        .expect("revoke b");
+    let super::SessionRevocation::Revoked(end) = outcome else {
+        panic!("session b is revoked: {outcome:?}");
+    };
+    assert_eq!(
+        (end.auth_codes, end.refresh_tokens),
+        (1, 1),
+        "b's open code and b's successor"
+    );
+    assert!(!code_is_unspent(&store, &tenant.id, "code-b-open").await);
+    assert!(!token_is_current(&store, &tenant.id, "refresh-b2").await);
+    assert!(
+        code_is_unspent(&store, &tenant.id, "code-a-open").await,
+        "a's open code survives"
+    );
+    assert!(
+        token_is_current(&store, &tenant.id, "refresh-a2").await,
+        "a's successor survives"
+    );
+    assert!(
+        code_is_unspent(&store, &tenant.id, "code-legacy").await,
+        "an unlinked legacy code survives"
+    );
+    assert!(
+        token_is_current(&store, &tenant.id, "refresh-legacy").await,
+        "an unlinked legacy refresh token survives"
+    );
+}
+
+/// Each successful revoke-all bumps the user's access generation and writes its own audit event, even when the
+/// second call has nothing left to end.
+async fn repeated_revoke_all_bumps_generation_and_audits_each_call(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let root = new_user_in(&store, &tenant.id, "root").await;
+    make_enrolled_admin(&store, &tenant.id, &root.id, "cred-root").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    new_client(&store, &tenant.id, "hatid-cli").await;
+    store
+        .create_session(session_row(&tenant.id, &alice.id, "cookie-a"))
+        .await
+        .expect("session");
+    store
+        .create_refresh_token(refresh_token(&tenant.id, &alice.id, "refresh-legacy"))
+        .await
+        .expect("refresh token");
+    let before = user_row(&store, &tenant.id, &alice.id)
+        .await
+        .access_generation;
+    let by = authority(&root.id);
+    let revoke_all = || {
+        let audit = lifecycle_audit(&root.id, "session.revoke_all", json!({}));
+        let store = store.clone();
+        let tenant = tenant.id.clone();
+        let alice = alice.id.clone();
+        let by = by.clone();
+        async move {
+            store
+                .revoke_user_sessions_audited(
+                    &tenant,
+                    &alice,
+                    super::SessionActor::Admin(&by),
+                    audit,
+                )
+                .await
+                .expect("revoke all")
+                .expect("an administrator's call is not refused")
+        }
+    };
+    let first = revoke_all().await;
+    assert_eq!(
+        (first.sessions, first.auth_codes, first.refresh_tokens),
+        (1, 0, 1)
+    );
+    let second = revoke_all().await;
+    assert_eq!(
+        (second.sessions, second.auth_codes, second.refresh_tokens),
+        (0, 0, 0),
+        "nothing is left to end"
+    );
+    assert_eq!(
+        user_row(&store, &tenant.id, &alice.id)
+            .await
+            .access_generation,
+        before + 2,
+        "each call bumps the generation"
+    );
+    assert_eq!(
+        audit_count(&store, &tenant.id, "session.revoke_all").await,
+        2,
+        "each successful call is audited"
+    );
+}
+
+/// A refused revoke-all changes nothing. A stale administrator is Forbidden, and a self actor whose cookie
+/// belongs to another user gets `None`. Neither bumps the generation nor writes an event.
+async fn refused_revoke_all_bumps_nothing_and_writes_no_event(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let root = new_user_in(&store, &tenant.id, "root").await;
+    make_enrolled_admin(&store, &tenant.id, &root.id, "cred-root").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    let bob = new_user_in(&store, &tenant.id, "bob").await;
+    store
+        .create_session(session_row(&tenant.id, &alice.id, "cookie-a"))
+        .await
+        .expect("alice");
+    store
+        .create_session(session_row(&tenant.id, &bob.id, "bob-cookie"))
+        .await
+        .expect("bob");
+    let before = user_row(&store, &tenant.id, &alice.id)
+        .await
+        .access_generation;
+
+    let stale = AdminAuthority {
+        session: None,
+        access: None,
+        admin: root.id.clone(),
+        access_generation: 99,
+    };
+    let stale_outcome = store
+        .revoke_user_sessions_audited(
+            &tenant.id,
+            &alice.id,
+            super::SessionActor::Admin(&stale),
+            lifecycle_audit(&root.id, "session.revoke_all", json!({})),
+        )
+        .await;
+    assert!(
+        matches!(stale_outcome, Err(StoreError::Forbidden)),
+        "{stale_outcome:?}"
+    );
+    let foreign = store
+        .revoke_user_sessions_audited(
+            &tenant.id,
+            &alice.id,
+            super::SessionActor::SelfSession {
+                current: &hash_secret("bob-cookie"),
+            },
+            lifecycle_audit(&alice.id, "session.revoke_all", json!({})),
+        )
+        .await
+        .expect("a refused self actor is not an error");
+    assert_eq!(foreign, None, "another user's cookie is refused");
+    assert_eq!(
+        user_row(&store, &tenant.id, &alice.id)
+            .await
+            .access_generation,
+        before,
+        "a refusal does not bump the generation"
+    );
+    assert_eq!(
+        audit_count(&store, &tenant.id, "session.revoke_all").await,
+        0,
+        "a refusal writes no event"
+    );
+    assert!(
+        store
+            .get_session(&tenant.id, &hash_secret("cookie-a"))
+            .await
+            .expect("get alice")
+            .is_some(),
+        "alice's session is untouched"
+    );
+}
+
+/// A self actor is checked before the target is looked up. A cookie that is revoked, lapsed, not yet begun,
+/// unknown or another user's is Refused even for a target that does not exist. A live actor whose audit names
+/// someone else is Forbidden. A disabled user's cookie is Refused. No refusal writes an event.
+#[expect(
+    clippy::too_many_lines,
+    reason = "a case states each step of one sequence in order"
+)]
+async fn self_actor_is_refused_before_the_target_is_looked_up(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let root = new_user_in(&store, &tenant.id, "root").await;
+    make_enrolled_admin(&store, &tenant.id, &root.id, "cred-root").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    let bob = new_user_in(&store, &tenant.id, "bob").await;
+    store
+        .create_session(session_row(&tenant.id, &alice.id, "cookie-a"))
+        .await
+        .expect("a");
+    store
+        .create_session(session_row(&tenant.id, &alice.id, "cookie-ended"))
+        .await
+        .expect("ended");
+    let ended = other_public_id(&store, &tenant.id, &alice.id, "cookie-a").await;
+    let ended_outcome = self_revoke(&store, &tenant.id, &alice.id, ended, "cookie-a", &alice.id)
+        .await
+        .expect("end one session");
+    assert!(
+        matches!(ended_outcome, super::SessionRevocation::Revoked(_)),
+        "{ended_outcome:?}"
+    );
+    store
+        .create_session(session_row(&tenant.id, &alice.id, "cookie-c"))
+        .await
+        .expect("c");
+    store
+        .create_session(SessionRow {
+            expires_at: past(),
+            ..session_row(&tenant.id, &alice.id, "cookie-lapsed")
+        })
+        .await
+        .expect("lapsed");
+    store
+        .create_session(SessionRow {
+            created_at: now() + Duration::hours(1),
+            ..session_row(&tenant.id, &alice.id, "cookie-future")
+        })
+        .await
+        .expect("not yet begun");
+    store
+        .create_session(session_row(&tenant.id, &bob.id, "bob-cookie"))
+        .await
+        .expect("bob");
+    let valid = other_public_id(&store, &tenant.id, &alice.id, "cookie-a").await;
+    let missing = Uuid::new_v4();
+
+    let contrast = self_revoke(
+        &store, &tenant.id, &alice.id, missing, "cookie-a", &alice.id,
+    )
+    .await
+    .expect("a live actor");
+    assert_eq!(
+        contrast,
+        super::SessionRevocation::NotFound,
+        "a live actor reaches the lookup, which finds nothing"
+    );
+    for cookie in [
+        "bob-cookie",
+        "cookie-ended",
+        "cookie-lapsed",
+        "cookie-future",
+        "cookie-ghost",
+    ] {
+        let refused = self_revoke(&store, &tenant.id, &alice.id, missing, cookie, &alice.id)
+            .await
+            .expect("a refused actor is not an error");
+        assert_eq!(
+            refused,
+            super::SessionRevocation::Refused,
+            "{cookie} is refused before the target is looked up"
+        );
+    }
+    let mismatch = self_revoke(&store, &tenant.id, &alice.id, valid, "cookie-a", &bob.id).await;
+    assert!(
+        matches!(mismatch, Err(StoreError::Forbidden)),
+        "an audit naming another user is refused: {mismatch:?}"
+    );
+    assert_eq!(
+        audit_count(&store, &tenant.id, "session.revoke").await,
+        1,
+        "only the first revoke wrote an event"
+    );
+    assert!(
+        store
+            .get_session(&tenant.id, &hash_secret("cookie-c"))
+            .await
+            .expect("get c")
+            .is_some(),
+        "no refusal ended a session"
+    );
+
+    store
+        .set_user_enabled_audited(
+            &tenant.id,
+            &alice.id,
+            false,
+            &authority(&root.id),
+            lifecycle_audit(&root.id, "user.disable", json!({})),
+        )
+        .await
+        .expect("disable alice");
+    let disabled = self_revoke(
+        &store, &tenant.id, &alice.id, missing, "cookie-c", &alice.id,
+    )
+    .await
+    .expect("a refused actor is not an error");
+    assert_eq!(
+        disabled,
+        super::SessionRevocation::Refused,
+        "a disabled user's cookie is refused"
+    );
+}
+
+/// An administrator is checked before the target is looked up. A stale generation, a demoted administrator, a
+/// disabled administrator and an audit naming someone else are each Forbidden for a target that does not exist.
+/// An administrator still reaches a disabled user's sessions: disabling ended them, so the answer is `AlreadyEnded`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "a case states each step of one sequence in order"
+)]
+async fn admin_actor_is_refused_before_the_target_is_looked_up(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let root = new_user_in(&store, &tenant.id, "root").await;
+    make_enrolled_admin(&store, &tenant.id, &root.id, "cred-root").await;
+    let helper = new_user_in(&store, &tenant.id, "helper").await;
+    make_enrolled_admin(&store, &tenant.id, &helper.id, "cred-helper").await;
+    let third = new_user_in(&store, &tenant.id, "third").await;
+    make_enrolled_admin(&store, &tenant.id, &third.id, "cred-third").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    store
+        .create_session(session_row(&tenant.id, &alice.id, "cookie-a"))
+        .await
+        .expect("alice");
+    let live = other_public_id(&store, &tenant.id, &alice.id, "cookie-x").await;
+    let missing = Uuid::new_v4();
+
+    let stale = AdminAuthority {
+        session: None,
+        access: None,
+        admin: third.id.clone(),
+        access_generation: 99,
+    };
+    let stale_outcome =
+        admin_revoke(&store, &tenant.id, &alice.id, missing, &stale, &third.id).await;
+    assert!(
+        matches!(stale_outcome, Err(StoreError::Forbidden)),
+        "a stale administrator: {stale_outcome:?}"
+    );
+
+    let admins = admins_group(&store, &tenant.id).await;
+    store
+        .set_membership_audited(
+            &tenant.id,
+            &admins,
+            &root.id,
+            false,
+            &authority(&helper.id),
+            lifecycle_audit(&helper.id, "group.membership", json!({})),
+        )
+        .await
+        .expect("helper demotes root");
+    assert!(
+        !store
+            .is_member(&tenant.id, ADMINS_GROUP, &root.id)
+            .await
+            .expect("membership"),
+        "root is demoted"
+    );
+    let root_authority = authority(&root.id);
+    let demoted = admin_revoke(
+        &store,
+        &tenant.id,
+        &alice.id,
+        missing,
+        &root_authority,
+        &root.id,
+    )
+    .await;
+    assert!(
+        matches!(demoted, Err(StoreError::Forbidden)),
+        "a demoted administrator: {demoted:?}"
+    );
+
+    let mismatch = admin_revoke(
+        &store,
+        &tenant.id,
+        &alice.id,
+        live,
+        &authority(&helper.id),
+        &third.id,
+    )
+    .await;
+    assert!(
+        matches!(mismatch, Err(StoreError::Forbidden)),
+        "an audit naming another administrator is refused: {mismatch:?}"
+    );
+
+    store
+        .set_user_enabled_audited(
+            &tenant.id,
+            &helper.id,
+            false,
+            &authority(&third.id),
+            lifecycle_audit(&third.id, "user.disable", json!({})),
+        )
+        .await
+        .expect("third disables helper");
+    let helper_generation = user_row(&store, &tenant.id, &helper.id)
+        .await
+        .access_generation;
+    let disabled_admin = AdminAuthority {
+        session: None,
+        access: None,
+        admin: helper.id.clone(),
+        access_generation: helper_generation,
+    };
+    let disabled = admin_revoke(
+        &store,
+        &tenant.id,
+        &alice.id,
+        missing,
+        &disabled_admin,
+        &helper.id,
+    )
+    .await;
+    assert!(
+        matches!(disabled, Err(StoreError::Forbidden)),
+        "a disabled administrator, even at the current generation: {disabled:?}"
+    );
+    assert_eq!(
+        audit_count(&store, &tenant.id, "session.revoke").await,
+        0,
+        "no refusal writes an event"
+    );
+    assert!(
+        store
+            .get_session(&tenant.id, &hash_secret("cookie-a"))
+            .await
+            .expect("get alice")
+            .is_some(),
+        "alice's session survives every refusal"
+    );
+
+    store
+        .set_user_enabled_audited(
+            &tenant.id,
+            &alice.id,
+            false,
+            &authority(&third.id),
+            lifecycle_audit(&third.id, "user.disable", json!({})),
+        )
+        .await
+        .expect("disable alice");
+    let third_authority = authority(&third.id);
+    let ended = admin_revoke(
+        &store,
+        &tenant.id,
+        &alice.id,
+        live,
+        &third_authority,
+        &third.id,
+    )
+    .await
+    .expect("an administrator reaches a disabled user's session");
+    assert_eq!(
+        ended,
+        super::SessionRevocation::AlreadyEnded,
+        "disabling ended the session, and the target is still found"
+    );
+    let before = user_row(&store, &tenant.id, &alice.id)
+        .await
+        .access_generation;
+    let all = store
+        .revoke_user_sessions_audited(
+            &tenant.id,
+            &alice.id,
+            super::SessionActor::Admin(&third_authority),
+            lifecycle_audit(&third.id, "session.revoke_all", json!({})),
+        )
+        .await
+        .expect("revoke all of a disabled user")
+        .expect("an administrator's call is not refused");
+    assert_eq!(all.sessions, 0, "disabling already ended every session");
+    assert_eq!(
+        user_row(&store, &tenant.id, &alice.id)
+            .await
+            .access_generation,
+        before + 1,
+        "revoke-all still bumps the disabled user's generation"
+    );
+}
+
+/// The liveness check for a session behind a bearer token: it is false only when the session was explicitly
+/// revoked. Expiry is never read, so a lapsed, never-revoked session is still not revoked. A missing, foreign or
+/// revoked session is false.
+#[expect(
+    clippy::too_many_lines,
+    reason = "a case states each step of one sequence in order"
+)]
+async fn session_not_revoked_ignores_expiry_and_is_false_for_missing_foreign_or_revoked(
+    store: DynStore,
+) {
+    let tenant = new_tenant(&store, "default").await;
+    let root = new_user_in(&store, &tenant.id, "root").await;
+    make_enrolled_admin(&store, &tenant.id, &root.id, "cred-root").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    let bob = new_user_in(&store, &tenant.id, "bob").await;
+    new_client(&store, &tenant.id, "hatid-cli").await;
+    store
+        .create_session(session_row(&tenant.id, &alice.id, "cookie-live"))
+        .await
+        .expect("live");
+    store
+        .create_session(session_row(&tenant.id, &alice.id, "cookie-ended"))
+        .await
+        .expect("ended");
+    store
+        .create_session(session_row(&tenant.id, &bob.id, "bob-cookie"))
+        .await
+        .expect("bob");
+    let live = listed(&store, &tenant.id, &alice.id, "cookie-live")
+        .await
+        .into_iter()
+        .find(|session| session.current)
+        .expect("the acting session is listed")
+        .public_id;
+    let ended = other_public_id(&store, &tenant.id, &alice.id, "cookie-live").await;
+    let bobs = listed(&store, &tenant.id, &bob.id, "bob-cookie").await[0].public_id;
+    self_revoke(
+        &store,
+        &tenant.id,
+        &alice.id,
+        ended,
+        "cookie-live",
+        &alice.id,
+    )
+    .await
+    .expect("end one session");
+
+    let lapses = lapsing_session(&store, &tenant.id, &alice.id, "cookie-lapsing").await;
+    assert!(
+        store
+            .create_auth_code_for_session(
+                auth_code(&tenant.id, &alice.id, "code-lapsing", future()),
+                &hash_secret("cookie-lapsing"),
+            )
+            .await
+            .expect("link the code"),
+        "a live session takes the code"
+    );
+    let lapsing = other_public_id(&store, &tenant.id, &alice.id, "cookie-live").await;
+    wait_past_expiry(lapses).await;
+
+    let check = |user: &UserId, id: Uuid| {
+        let store = store.clone();
+        let tenant = tenant.id.clone();
+        let user = user.clone();
+        async move {
+            store
+                .session_not_revoked(&tenant, &user, id)
+                .await
+                .expect("check")
+        }
+    };
+    assert!(
+        check(&alice.id, lapsing).await,
+        "a lapsed, never-revoked session is not revoked"
+    );
+    assert!(
+        check(&alice.id, live).await,
+        "a live session is not revoked"
+    );
+    assert!(
+        !check(&alice.id, ended).await,
+        "a revoked session is revoked"
+    );
+    assert!(
+        !check(&alice.id, bobs).await,
+        "another user's session is not this user's"
+    );
+    assert!(
+        !check(&alice.id, Uuid::new_v4()).await,
+        "a missing session is revoked"
+    );
+    assert!(
+        check(&bob.id, bobs).await,
+        "bob's own session is not revoked"
+    );
+    let other_tenant = new_tenant(&store, "other").await;
+    let mallory = new_user_in(&store, &other_tenant.id, "mallory").await;
+    store
+        .create_session(session_row(&other_tenant.id, &mallory.id, "mallory-cookie"))
+        .await
+        .expect("mallory");
+    let mallorys =
+        listed(&store, &other_tenant.id, &mallory.id, "mallory-cookie").await[0].public_id;
+    assert!(
+        store
+            .session_not_revoked(&other_tenant.id, &mallory.id, mallorys)
+            .await
+            .expect("check"),
+        "a live session of another tenant is not revoked for its own user"
+    );
+    assert!(
+        !store
+            .session_not_revoked(&tenant.id, &mallory.id, mallorys)
+            .await
+            .expect("check"),
+        "another tenant's user is not found in this tenant"
+    );
+    assert!(
+        !store
+            .session_not_revoked(&tenant.id, &alice.id, mallorys)
+            .await
+            .expect("check"),
+        "another tenant's session is not alice's in this tenant"
+    );
+
+    let by = authority(&root.id);
+    let outcome = admin_revoke(&store, &tenant.id, &alice.id, lapsing, &by, &root.id)
+        .await
+        .expect("end the lapsed session");
+    assert!(
+        matches!(outcome, super::SessionRevocation::Revoked(_)),
+        "{outcome:?}"
+    );
+    assert!(
+        !check(&alice.id, lapsing).await,
+        "an explicitly ended lapsed session is revoked"
+    );
+}
+
+/// Deleting a user removes the grants linked to their sessions before the sessions. The delete succeeds, leaves
+/// no session, code or refresh token behind, and keeps its audit event.
+async fn delete_user_with_linked_grants_removes_them_and_keeps_the_audit(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let root = new_user_in(&store, &tenant.id, "root").await;
+    make_enrolled_admin(&store, &tenant.id, &root.id, "cred-root").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    new_client(&store, &tenant.id, "hatid-cli").await;
+    store
+        .create_session(session_row(&tenant.id, &alice.id, "cookie-a"))
+        .await
+        .expect("a");
+    store
+        .create_session(session_row(&tenant.id, &alice.id, "cookie-b"))
+        .await
+        .expect("b");
+    redeem_linked_code(
+        &store,
+        &tenant.id,
+        &alice.id,
+        "cookie-a",
+        "code-a-done",
+        "refresh-a1",
+    )
+    .await;
+    assert!(
+        store
+            .create_auth_code_for_session(
+                auth_code(&tenant.id, &alice.id, "code-b-open", future()),
+                &hash_secret("cookie-b"),
+            )
+            .await
+            .expect("link the code"),
+    );
+    store
+        .create_refresh_token(refresh_token(&tenant.id, &alice.id, "refresh-legacy"))
+        .await
+        .expect("legacy refresh token");
+
+    let by = authority(&root.id);
+    store
+        .delete_user_audited(
+            &tenant.id,
+            &alice.id,
+            &by,
+            lifecycle_audit(&root.id, "user.delete", json!({})),
+        )
+        .await
+        .expect("delete alice with linked grants");
+    assert!(
+        store
+            .get_user(&tenant.id, &alice.id)
+            .await
+            .expect("get")
+            .is_none(),
+        "alice is gone"
+    );
+    for session in ["cookie-a", "cookie-b"] {
+        assert!(
+            store
+                .get_session(&tenant.id, &hash_secret(session))
+                .await
+                .expect("get")
+                .is_none(),
+            "{session} is gone"
+        );
+    }
+    assert!(!token_is_current(&store, &tenant.id, "refresh-a1").await);
+    assert!(!token_is_current(&store, &tenant.id, "refresh-legacy").await);
+    assert!(!code_is_unspent(&store, &tenant.id, "code-b-open").await);
+    assert_eq!(
+        audit_count(&store, &tenant.id, "user.delete").await,
+        1,
+        "the delete is audited"
+    );
+}
+
+/// Installs the injected audit failure on SQLite, then runs the shared case.
+#[tokio::test]
+async fn sqlite_session_revocation_rolls_back_when_audit_fails() {
+    let store = super::sqlite::SqliteStore::in_memory()
+        .await
+        .expect("open in-memory SQLite");
+    sqlx::query(SQLITE_AUDIT_FAILURE)
+        .execute(store.pool_for_tests())
+        .await
+        .expect("install the audit failure");
+    session_revocation_rolls_back_when_its_audit_fails(Arc::new(store)).await;
+}
+
+/// Installs the injected audit failure on PostgreSQL, then runs the shared case.
+#[tokio::test]
+async fn postgres_session_revocation_rolls_back_when_audit_fails() {
+    let app = format!("hatid-session-audit-{}", Uuid::new_v4().simple());
+    let Some((store, options)) = pg_lock_fixture(&app).await else {
+        return;
+    };
+    let mut conn = PgConnection::connect_with(&options)
+        .await
+        .expect("connection for the audit failure");
+    for statement in [POSTGRES_AUDIT_FAILURE_FUNCTION, POSTGRES_AUDIT_FAILURE] {
+        sqlx::query(statement)
+            .execute(&mut conn)
+            .await
+            .expect("install the audit failure");
+    }
+    session_revocation_rolls_back_when_its_audit_fails(store).await;
+}
+
+/// A session revocation, single or all, whose audit event cannot be stored changes nothing: the session, the
+/// linked code and refresh token, the generation and the audit log are as they were. The same revocations then
+/// succeed. Each backend installs the failure before calling this.
+#[expect(
+    clippy::too_many_lines,
+    reason = "a case states each step of one sequence in order"
+)]
+async fn session_revocation_rolls_back_when_its_audit_fails(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    new_client(&store, &tenant.id, "hatid-cli").await;
+    store
+        .create_session(session_row(&tenant.id, &alice.id, "cookie-a"))
+        .await
+        .expect("a");
+    store
+        .create_session(session_row(&tenant.id, &alice.id, "cookie-b"))
+        .await
+        .expect("b");
+    redeem_linked_code(
+        &store,
+        &tenant.id,
+        &alice.id,
+        "cookie-b",
+        "code-b-done",
+        "refresh-b1",
+    )
+    .await;
+    assert!(
+        store
+            .create_auth_code_for_session(
+                auth_code(&tenant.id, &alice.id, "code-b-open", future()),
+                &hash_secret("cookie-b"),
+            )
+            .await
+            .expect("link the code"),
+    );
+    store
+        .create_refresh_token(refresh_token(&tenant.id, &alice.id, "refresh-legacy"))
+        .await
+        .expect("legacy refresh token");
+    let target = other_public_id(&store, &tenant.id, &alice.id, "cookie-a").await;
+    let generation = user_row(&store, &tenant.id, &alice.id)
+        .await
+        .access_generation;
+    let audits = store.list_audit(&tenant.id).await.expect("audit").len();
+    let acting = hash_secret("cookie-a");
+    let injected = || lifecycle_audit(&alice.id, INJECTED_FAILURE, json!({}));
+
+    let single = store
+        .revoke_session_audited(
+            &tenant.id,
+            &alice.id,
+            target,
+            super::SessionActor::SelfSession { current: &acting },
+            injected(),
+        )
+        .await;
+    assert!(
+        matches!(single, Err(StoreError::Db(_)))
+            && format!("{single:?}").contains("injected audit failure"),
+        "the injected trigger, not another error, refuses a single revoke: {single:?}"
+    );
+    let all = store
+        .revoke_user_sessions_audited(
+            &tenant.id,
+            &alice.id,
+            super::SessionActor::SelfSession { current: &acting },
+            injected(),
+        )
+        .await;
+    assert!(
+        matches!(all, Err(StoreError::Db(_)))
+            && format!("{all:?}").contains("injected audit failure"),
+        "the injected trigger, not another error, refuses revoke-all: {all:?}"
+    );
+
+    assert!(
+        store
+            .get_session(&tenant.id, &acting)
+            .await
+            .expect("get a")
+            .is_some(),
+        "the acting session is still live"
+    );
+    assert!(
+        store
+            .get_session(&tenant.id, &hash_secret("cookie-b"))
+            .await
+            .expect("get b")
+            .is_some(),
+        "the target session is still live"
+    );
+    assert!(code_is_unspent(&store, &tenant.id, "code-b-open").await);
+    assert!(token_is_current(&store, &tenant.id, "refresh-b1").await);
+    assert!(token_is_current(&store, &tenant.id, "refresh-legacy").await);
+    assert_eq!(
+        user_row(&store, &tenant.id, &alice.id)
+            .await
+            .access_generation,
+        generation,
+        "the generation is not bumped by a rolled-back revoke-all"
+    );
+    assert_eq!(
+        store.list_audit(&tenant.id).await.expect("audit").len(),
+        audits,
+        "no event was stored"
+    );
+
+    let revoked = self_revoke(&store, &tenant.id, &alice.id, target, "cookie-a", &alice.id)
+        .await
+        .expect("retry the single revoke");
+    let super::SessionRevocation::Revoked(end) = revoked else {
+        panic!("the retry ends session b: {revoked:?}");
+    };
+    assert_eq!((end.auth_codes, end.refresh_tokens), (1, 1));
+    assert!(!code_is_unspent(&store, &tenant.id, "code-b-open").await);
+    assert!(!token_is_current(&store, &tenant.id, "refresh-b1").await);
+    let retried = store
+        .revoke_user_sessions_audited(
+            &tenant.id,
+            &alice.id,
+            super::SessionActor::SelfSession { current: &acting },
+            lifecycle_audit(&alice.id, "session.revoke_all", json!({})),
+        )
+        .await
+        .expect("retry revoke-all")
+        .expect("the acting session is live");
+    assert_eq!(
+        (retried.sessions, retried.auth_codes, retried.refresh_tokens),
+        (1, 0, 1),
+        "the retry ends the acting session and the legacy refresh token"
+    );
+    assert_eq!(
+        user_row(&store, &tenant.id, &alice.id)
+            .await
+            .access_generation,
+        generation + 1,
+        "the retried revoke-all bumps the generation once"
+    );
+}
+
+/// Revoke-all ends every grant of one user together: a live linked code, a rotated chain's live successor,
+/// an unlinked code and an unlinked refresh token, across both of the user's sessions. Another user's
+/// sessions, grants and generation are untouched.
+#[expect(
+    clippy::too_many_lines,
+    reason = "a case states each step of one sequence in order"
+)]
+async fn revoke_all_ends_mixed_linked_and_unlinked_grants_and_spares_other_users(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    let bob = new_user_in(&store, &tenant.id, "bob").await;
+    new_client(&store, &tenant.id, "hatid-cli").await;
+    store
+        .create_session(session_row(&tenant.id, &alice.id, "cookie-a"))
+        .await
+        .expect("a");
+    store
+        .create_session(session_row(&tenant.id, &alice.id, "cookie-b"))
+        .await
+        .expect("b");
+    store
+        .create_session(session_row(&tenant.id, &bob.id, "bob-cookie"))
+        .await
+        .expect("bob");
+    redeem_linked_code(
+        &store,
+        &tenant.id,
+        &alice.id,
+        "cookie-b",
+        "code-b-done",
+        "refresh-b1",
+    )
+    .await;
+    rotate_to(&store, &tenant.id, &alice.id, "refresh-b1", "refresh-b2").await;
+    redeem_linked_code(
+        &store,
+        &tenant.id,
+        &bob.id,
+        "bob-cookie",
+        "code-bob-done",
+        "refresh-bob1",
+    )
+    .await;
+    rotate_to(&store, &tenant.id, &bob.id, "refresh-bob1", "refresh-bob2").await;
+    for (user, session, code) in [
+        (&alice.id, "cookie-a", "code-a-open"),
+        (&alice.id, "cookie-b", "code-b-open"),
+        (&bob.id, "bob-cookie", "code-bob-open"),
+    ] {
+        assert!(
+            store
+                .create_auth_code_for_session(
+                    auth_code(&tenant.id, user, code, future()),
+                    &hash_secret(session),
+                )
+                .await
+                .expect("link the code"),
+            "a live session takes the code"
+        );
+    }
+    store
+        .create_auth_code(auth_code(&tenant.id, &alice.id, "code-legacy", future()))
+        .await
+        .expect("alice's unlinked code");
+    store
+        .create_refresh_token(refresh_token(&tenant.id, &alice.id, "refresh-legacy"))
+        .await
+        .expect("alice's unlinked refresh token");
+    store
+        .create_refresh_token(refresh_token(&tenant.id, &bob.id, "refresh-bob-legacy"))
+        .await
+        .expect("bob's unlinked refresh token");
+    let alice_before = user_row(&store, &tenant.id, &alice.id)
+        .await
+        .access_generation;
+    let bob_before = user_row(&store, &tenant.id, &bob.id)
+        .await
+        .access_generation;
+
+    let acting = hash_secret("cookie-a");
+    let end = store
+        .revoke_user_sessions_audited(
+            &tenant.id,
+            &alice.id,
+            super::SessionActor::SelfSession { current: &acting },
+            lifecycle_audit(&alice.id, "session.revoke_all", json!({})),
+        )
+        .await
+        .expect("revoke all")
+        .expect("the acting session is live");
+    assert_eq!(
+        (end.sessions, end.auth_codes, end.refresh_tokens),
+        (2, 3, 2),
+        "two sessions, three unspent codes (linked and unlinked), two current refresh tokens"
+    );
+    for session in ["cookie-a", "cookie-b"] {
+        assert!(
+            store
+                .get_session(&tenant.id, &hash_secret(session))
+                .await
+                .expect("get")
+                .is_none(),
+            "{session} is ended"
+        );
+    }
+    for code in ["code-a-open", "code-b-open", "code-legacy"] {
+        assert!(
+            !code_is_unspent(&store, &tenant.id, code).await,
+            "{code} is spent"
+        );
+    }
+    for token in ["refresh-b2", "refresh-legacy"] {
+        assert!(
+            !token_is_current(&store, &tenant.id, token).await,
+            "{token} is revoked"
+        );
+    }
+    assert_eq!(
+        user_row(&store, &tenant.id, &alice.id)
+            .await
+            .access_generation,
+        alice_before + 1,
+        "alice's generation is bumped once"
+    );
+
+    assert!(
+        store
+            .get_session(&tenant.id, &hash_secret("bob-cookie"))
+            .await
+            .expect("get bob")
+            .is_some(),
+        "bob's session is untouched"
+    );
+    assert!(
+        code_is_unspent(&store, &tenant.id, "code-bob-open").await,
+        "bob's linked code is unspent"
+    );
+    assert!(
+        token_is_current(&store, &tenant.id, "refresh-bob2").await,
+        "bob's successor is current"
+    );
+    assert!(
+        token_is_current(&store, &tenant.id, "refresh-bob-legacy").await,
+        "bob's unlinked refresh token is current"
+    );
+    assert_eq!(
+        user_row(&store, &tenant.id, &bob.id)
+            .await
+            .access_generation,
+        bob_before,
+        "bob's generation is unchanged"
+    );
+}
+
+// ---- Access token and refresh family revocation (issue #16, RFC 7009) ----
+
+/// A revocation request for `client_id`, a public client, with no secret.
+fn public_cred(client_id: &str) -> super::ClientCredentialCheck<'_> {
+    super::ClientCredentialCheck {
+        client_id,
+        secret_hash: None,
+    }
+}
+
+/// An access token's own expiry in these cases: far away, so the tombstone bound is what ends it.
+fn long_lived() -> OffsetDateTime {
+    now() + Duration::hours(1)
+}
+
+/// The public grant reference of the family that `refresh_token(raw)` starts.
+fn family_ref_of(raw: &str) -> String {
+    super::grant_ref(&format!("family-{raw}"))
+}
+
+/// Whether a live tombstone revokes `jti` of `user` at `client_id`, with no grant reference.
+async fn access_revoked(
+    store: &DynStore,
+    tenant: &TenantId,
+    user: &UserId,
+    client_id: &str,
+    jti: &str,
+) -> bool {
+    store
+        .access_token_revoked(tenant, user, client_id, jti, None, now())
+        .await
+        .expect("access state")
+}
+
+/// Whether a live tombstone revokes an access token of `user` whose grant reference is `grant`.
+async fn grant_revoked(
+    store: &DynStore,
+    tenant: &TenantId,
+    user: &UserId,
+    client_id: &str,
+    grant: &str,
+) -> bool {
+    store
+        .access_token_revoked(tenant, user, client_id, "unrelated-jti", Some(grant), now())
+        .await
+        .expect("access state")
+}
+
+/// Revoking an access token records one JTI tombstone, is idempotent, and leaves the refresh family live.
+async fn access_revocation_is_precise_and_audited_once(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    new_client(&store, &tenant.id, "hatid-cli").await;
+    store
+        .create_refresh_token(refresh_token(&tenant.id, &alice.id, "unrelated"))
+        .await
+        .expect("an unrelated refresh family");
+
+    let first = store
+        .revoke_access_token(
+            &tenant.id,
+            &alice.id,
+            public_cred("hatid-cli"),
+            "jti-one",
+            long_lived(),
+        )
+        .await
+        .expect("revoke an access token");
+    assert_eq!(
+        first,
+        Revocation::Revoked,
+        "the first revocation is recorded"
+    );
+    assert!(
+        access_revoked(&store, &tenant.id, &alice.id, "hatid-cli", "jti-one").await,
+        "the revoked JTI is dead"
+    );
+    assert!(
+        !access_revoked(&store, &tenant.id, &alice.id, "hatid-cli", "jti-two").await,
+        "another JTI of the same user is untouched"
+    );
+    let again = store
+        .revoke_access_token(
+            &tenant.id,
+            &alice.id,
+            public_cred("hatid-cli"),
+            "jti-one",
+            long_lived(),
+        )
+        .await
+        .expect("revoke again");
+    assert_eq!(
+        again,
+        Revocation::Unchanged,
+        "a second revocation changes nothing"
+    );
+    assert_eq!(
+        audit_count(&store, &tenant.id, "token.access_revoked").await,
+        1,
+        "one audit event for the one change"
+    );
+    assert!(
+        store
+            .peek_refresh_token(&tenant.id, &hash_secret("unrelated"))
+            .await
+            .expect("peek")
+            .is_some(),
+        "an access revocation leaves the refresh family live"
+    );
+}
+
+/// A JTI tombstone matches only its own user, client and tenant.
+async fn access_revocation_is_scoped_to_its_owner_client_and_tenant(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let other_tenant = new_tenant(&store, "other").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    let bob = new_user_in(&store, &tenant.id, "bob").await;
+    new_client(&store, &tenant.id, "hatid-cli").await;
+    new_client(&store, &tenant.id, "second-cli").await;
+    store
+        .revoke_access_token(
+            &tenant.id,
+            &alice.id,
+            public_cred("hatid-cli"),
+            "jti-a",
+            long_lived(),
+        )
+        .await
+        .expect("revoke alice's token");
+
+    assert!(
+        !access_revoked(&store, &tenant.id, &bob.id, "hatid-cli", "jti-a").await,
+        "another user's token with the same JTI is not revoked"
+    );
+    assert!(
+        !access_revoked(&store, &tenant.id, &alice.id, "second-cli", "jti-a").await,
+        "another client's token is not revoked"
+    );
+    assert!(
+        !store
+            .access_token_revoked(
+                &other_tenant.id,
+                &alice.id,
+                "hatid-cli",
+                "jti-a",
+                None,
+                now()
+            )
+            .await
+            .expect("state"),
+        "another tenant is not revoked"
+    );
+}
+
+/// The access revocation authenticates the current credential, but the grant may have been removed.
+async fn access_revocation_needs_the_current_credential_but_not_the_grant(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let admin = new_user_in(&store, &tenant.id, "admin").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    store
+        .create_client_audited(
+            &tenant.id,
+            confidential_client("app-s", "old-s"),
+            client_audit(&admin.id, "client.create", "app-s"),
+        )
+        .await
+        .expect("register");
+    let old = hash_secret("old-s");
+    let new = hash_secret("new-s");
+    store
+        .rotate_client_secret_audited(
+            &tenant.id,
+            "app-s",
+            &new,
+            client_audit(&admin.id, "client.secret.rotate", "app-s"),
+        )
+        .await
+        .expect("rotate the secret");
+
+    let stale = store
+        .revoke_access_token(
+            &tenant.id,
+            &alice.id,
+            super::ClientCredentialCheck {
+                client_id: "app-s",
+                secret_hash: Some(old.as_str()),
+            },
+            "jti-s",
+            long_lived(),
+        )
+        .await
+        .expect("a stale credential is answered");
+    assert_eq!(
+        stale,
+        Revocation::ClientRefused,
+        "a stale secret is refused"
+    );
+    assert!(
+        !access_revoked(&store, &tenant.id, &alice.id, "app-s", "jti-s").await,
+        "a refused revocation records nothing"
+    );
+    assert_eq!(
+        audit_count(&store, &tenant.id, "token.access_revoked").await,
+        0,
+        "a refused revocation writes no audit event"
+    );
+
+    // The client no longer allows the grant, but its current secret still revokes.
+    store
+        .upsert_client(
+            &tenant.id,
+            ClientRow {
+                grant_types_json: "[\"authorization_code\"]".to_owned(),
+                secret_hash: Some(new.as_str().to_owned()),
+                ..confidential_client("app-s", "new-s")
+            },
+        )
+        .await
+        .expect("remove the refresh grant");
+    let granted_away = store
+        .revoke_access_token(
+            &tenant.id,
+            &alice.id,
+            super::ClientCredentialCheck {
+                client_id: "app-s",
+                secret_hash: Some(new.as_str()),
+            },
+            "jti-s",
+            long_lived(),
+        )
+        .await
+        .expect("revoke with the current secret");
+    assert_eq!(
+        granted_away,
+        Revocation::Revoked,
+        "a removed grant does not stop a revocation by the current credential"
+    );
+}
+
+/// Revoking a rotated, unexpired token ends its whole family and the family's access tokens.
+async fn family_revocation_ends_current_and_rotated_tokens_and_their_access(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    new_client(&store, &tenant.id, "hatid-cli").await;
+    store
+        .create_refresh_token(refresh_token(&tenant.id, &alice.id, "chain-1"))
+        .await
+        .expect("create refresh token");
+    rotate_to(&store, &tenant.id, &alice.id, "chain-1", "chain-2").await;
+    let current = rotate_to(&store, &tenant.id, &alice.id, "chain-2", "chain-3").await;
+    store
+        .create_refresh_token(refresh_token(&tenant.id, &alice.id, "unrelated"))
+        .await
+        .expect("an unrelated family");
+
+    let outcome = store
+        .revoke_refresh_family(
+            &tenant.id,
+            public_cred("hatid-cli"),
+            &hash_secret("chain-1"),
+        )
+        .await
+        .expect("revoke by a rotated token");
+    assert_eq!(
+        outcome,
+        Revocation::Revoked,
+        "a rotated, unexpired token names its family"
+    );
+    for raw in ["chain-1", "chain-2", "chain-3"] {
+        assert!(
+            store
+                .peek_refresh_token(&tenant.id, &hash_secret(raw))
+                .await
+                .expect("peek")
+                .is_none(),
+            "{raw} is not current after its family was revoked"
+        );
+    }
+    assert!(
+        store
+            .peek_refresh_token(&tenant.id, &hash_secret("unrelated"))
+            .await
+            .expect("peek")
+            .is_some(),
+        "an unrelated family stays live"
+    );
+    assert_eq!(
+        super::grant_ref(&current.family_id),
+        family_ref_of("chain-1"),
+        "the successor has the same public grant reference across rotation"
+    );
+    assert!(
+        grant_revoked(
+            &store,
+            &tenant.id,
+            &alice.id,
+            "hatid-cli",
+            &family_ref_of("chain-1")
+        )
+        .await,
+        "the family's access tokens are dead"
+    );
+    assert!(
+        !grant_revoked(
+            &store,
+            &tenant.id,
+            &alice.id,
+            "hatid-cli",
+            &family_ref_of("unrelated")
+        )
+        .await,
+        "the unrelated family's access tokens are untouched"
+    );
+    assert_eq!(
+        audit_count(&store, &tenant.id, "token.family_revoked").await,
+        1,
+        "the family revocation is audited once"
+    );
+}
+
+/// A repeated, unknown, foreign-client or expired token changes nothing and writes no audit event.
+async fn family_revocation_is_idempotent_and_a_no_op_for_unknown_foreign_and_expired(
+    store: DynStore,
+) {
+    let tenant = new_tenant(&store, "default").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    new_client(&store, &tenant.id, "hatid-cli").await;
+    new_client(&store, &tenant.id, "second-cli").await;
+    store
+        .create_refresh_token(refresh_token(&tenant.id, &alice.id, "chain-1"))
+        .await
+        .expect("create refresh token");
+    rotate_to(&store, &tenant.id, &alice.id, "chain-1", "chain-2").await;
+    store
+        .create_refresh_token(client_refresh(
+            &tenant.id,
+            &alice.id,
+            "second-cli",
+            "second-1",
+            "openid offline_access",
+        ))
+        .await
+        .expect("another client's token");
+    let mut expired = refresh_token(&tenant.id, &alice.id, "expired-1");
+    expired.expires_at = past();
+    store
+        .create_refresh_token(expired)
+        .await
+        .expect("an expired token");
+
+    assert_eq!(
+        revoke_family(&store, &tenant.id, "hatid-cli", "chain-1").await,
+        Revocation::Revoked
+    );
+    assert_eq!(
+        revoke_family(&store, &tenant.id, "hatid-cli", "chain-1").await,
+        Revocation::Unchanged,
+        "an already ended family is unchanged"
+    );
+    assert_eq!(
+        revoke_family(&store, &tenant.id, "hatid-cli", "never-issued").await,
+        Revocation::Unchanged,
+        "an unknown token is unchanged"
+    );
+    assert_eq!(
+        revoke_family(&store, &tenant.id, "hatid-cli", "second-1").await,
+        Revocation::Unchanged,
+        "another client's token is unchanged"
+    );
+    assert!(
+        store
+            .peek_refresh_token(&tenant.id, &hash_secret("second-1"))
+            .await
+            .expect("peek")
+            .is_some(),
+        "another client's family stays live"
+    );
+    assert_eq!(
+        revoke_family(&store, &tenant.id, "hatid-cli", "expired-1").await,
+        Revocation::Unchanged,
+        "an expired token is unchanged"
+    );
+    assert!(
+        !grant_revoked(
+            &store,
+            &tenant.id,
+            &alice.id,
+            "hatid-cli",
+            &family_ref_of("expired-1")
+        )
+        .await,
+        "an expired token records no grant tombstone"
+    );
+    assert_eq!(
+        audit_count(&store, &tenant.id, "token.family_revoked").await,
+        1,
+        "only the change is audited"
+    );
+}
+
+/// Revoke a family by `raw` for `client_id`, with no secret.
+async fn revoke_family(
+    store: &DynStore,
+    tenant: &TenantId,
+    client_id: &str,
+    raw: &str,
+) -> Revocation {
+    store
+        .revoke_refresh_family(tenant, public_cred(client_id), &hash_secret(raw))
+        .await
+        .expect("revoke family")
+}
+
+/// A stale client secret refuses a family revocation; the family stays live until the current secret asks.
+async fn family_revocation_refuses_a_stale_credential_and_keeps_the_family(store: DynStore) {
+    let (tenant, _admin) = chain_with_rotated_secret(&store).await;
+    let old = hash_secret("old-r");
+    let new = hash_secret("new-r");
+
+    let stale = store
+        .revoke_refresh_family(
+            &tenant,
+            super::ClientCredentialCheck {
+                client_id: "app-r",
+                secret_hash: Some(old.as_str()),
+            },
+            &hash_secret("chain-r2"),
+        )
+        .await
+        .expect("a stale credential is answered");
+    assert_eq!(
+        stale,
+        Revocation::ClientRefused,
+        "a stale secret is refused"
+    );
+    assert!(
+        store
+            .peek_refresh_token(&tenant, &hash_secret("chain-r2"))
+            .await
+            .expect("peek")
+            .is_some(),
+        "the family stays live after a refused revocation"
+    );
+    let current = store
+        .revoke_refresh_family(
+            &tenant,
+            super::ClientCredentialCheck {
+                client_id: "app-r",
+                secret_hash: Some(new.as_str()),
+            },
+            &hash_secret("chain-r2"),
+        )
+        .await
+        .expect("the current secret revokes");
+    assert_eq!(
+        current,
+        Revocation::Revoked,
+        "the current secret revokes the family"
+    );
+}
+
+/// A replay ends the family's access tokens, audited only as reuse, and a second replay adds nothing.
+async fn replay_ends_the_family_access_without_a_second_audit(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    new_client(&store, &tenant.id, "hatid-cli").await;
+    store
+        .create_refresh_token(refresh_token(&tenant.id, &alice.id, "chain-1"))
+        .await
+        .expect("create refresh token");
+    rotate_to(&store, &tenant.id, &alice.id, "chain-1", "chain-2").await;
+    rotate_to(&store, &tenant.id, &alice.id, "chain-2", "chain-3").await;
+
+    let replayed = store
+        .replay_refresh_token(
+            &tenant.id,
+            &hash_secret("chain-1"),
+            refresh_check("hatid-cli"),
+        )
+        .await
+        .expect("replay the first token");
+    assert!(replayed, "the replay revokes the family");
+    assert!(
+        grant_revoked(
+            &store,
+            &tenant.id,
+            &alice.id,
+            "hatid-cli",
+            &family_ref_of("chain-1")
+        )
+        .await,
+        "the replayed family's access tokens are dead"
+    );
+    assert_eq!(
+        audit_count(&store, &tenant.id, "token.family_revoked").await,
+        0,
+        "the replay adds no family-revocation audit event"
+    );
+    assert_eq!(
+        audit_count(&store, &tenant.id, "token.reuse_detected").await,
+        1,
+        "the replay is audited once, as reuse"
+    );
+
+    let again = store
+        .replay_refresh_token(
+            &tenant.id,
+            &hash_secret("chain-1"),
+            refresh_check("hatid-cli"),
+        )
+        .await
+        .expect("replay again");
+    assert!(!again, "a second replay finds no current token");
+    assert_eq!(
+        audit_count(&store, &tenant.id, "token.reuse_detected").await,
+        1,
+        "a second replay writes no event"
+    );
+}
+
+/// An administrator whose access token was precisely revoked is refused under the actor lock.
+async fn admin_authority_is_refused_once_its_access_token_is_revoked(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let root = new_user_in(&store, &tenant.id, "root").await;
+    make_enrolled_admin(&store, &tenant.id, &root.id, "cred-root").await;
+    let dave = new_user_in(&store, &tenant.id, "dave").await;
+    let eve = new_user_in(&store, &tenant.id, "eve").await;
+    new_client(&store, &tenant.id, "hatid-cli").await;
+    let authority = AdminAuthority {
+        admin: root.id.clone(),
+        access_generation: 0,
+        session: None,
+        access: Some(super::AccessIdentity {
+            client_id: "hatid-cli".to_owned(),
+            jti: "jti-admin".to_owned(),
+            grant_ref: None,
+            expires_at: long_lived(),
+        }),
+    };
+    set_enabled_as(
+        store.clone(),
+        tenant.id.clone(),
+        dave.id.clone(),
+        false,
+        authority.clone(),
+    )
+    .await
+    .expect("control: a live access authority acts");
+
+    store
+        .revoke_access_token(
+            &tenant.id,
+            &root.id,
+            public_cred("hatid-cli"),
+            "jti-admin",
+            long_lived(),
+        )
+        .await
+        .expect("revoke the administrator's token");
+    let refused = set_enabled_as(
+        store.clone(),
+        tenant.id.clone(),
+        eve.id.clone(),
+        false,
+        authority,
+    )
+    .await;
+    assert_eq!(
+        outcome_kind(&refused),
+        "Forbidden",
+        "a revoked access token refuses the mutation: {refused:?}"
+    );
+    assert!(
+        user_is_enabled(&store, &tenant.id, &eve.id).await,
+        "eve stays enabled"
+    );
+}
+
+/// An administrator whose refresh family was revoked is refused under the actor lock.
+async fn admin_authority_is_refused_once_its_grant_is_revoked(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let root = new_user_in(&store, &tenant.id, "root").await;
+    make_enrolled_admin(&store, &tenant.id, &root.id, "cred-root").await;
+    let frank = new_user_in(&store, &tenant.id, "frank").await;
+    new_client(&store, &tenant.id, "hatid-cli").await;
+    store
+        .create_refresh_token(refresh_token(&tenant.id, &root.id, "root-chain"))
+        .await
+        .expect("the administrator's refresh token");
+    let authority = AdminAuthority {
+        admin: root.id.clone(),
+        access_generation: 0,
+        session: None,
+        access: Some(super::AccessIdentity {
+            client_id: "hatid-cli".to_owned(),
+            jti: "jti-grant".to_owned(),
+            grant_ref: Some(family_ref_of("root-chain")),
+            expires_at: long_lived(),
+        }),
+    };
+    let ended = revoke_family(&store, &tenant.id, "hatid-cli", "root-chain").await;
+    assert_eq!(ended, Revocation::Revoked, "the family is revoked");
+
+    let refused = set_enabled_as(
+        store.clone(),
+        tenant.id.clone(),
+        frank.id.clone(),
+        false,
+        authority,
+    )
+    .await;
+    assert_eq!(
+        outcome_kind(&refused),
+        "Forbidden",
+        "a revoked grant refuses the mutation: {refused:?}"
+    );
+    assert!(
+        user_is_enabled(&store, &tenant.id, &frank.id).await,
+        "frank stays enabled"
+    );
+}
+
+/// Expired tombstones are deleted in bounded batches, and no earlier than the access lifetime ends.
+async fn revocation_tombstones_expire_within_the_access_lifetime_and_cleanup_is_bounded(
+    store: DynStore,
+) {
+    let tenant = new_tenant(&store, "default").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    new_client(&store, &tenant.id, "hatid-cli").await;
+    store
+        .create_refresh_token(refresh_token(&tenant.id, &alice.id, "fam-x"))
+        .await
+        .expect("refresh token");
+    for jti in ["jti-1", "jti-2"] {
+        store
+            .revoke_access_token(
+                &tenant.id,
+                &alice.id,
+                public_cred("hatid-cli"),
+                jti,
+                long_lived(),
+            )
+            .await
+            .expect("revoke");
+    }
+    assert_eq!(
+        revoke_family(&store, &tenant.id, "hatid-cli", "fam-x").await,
+        Revocation::Revoked
+    );
+
+    let early = now() + Duration::minutes(9);
+    assert_eq!(
+        store
+            .purge_revocation_tombstones(early, 100)
+            .await
+            .expect("purge early"),
+        0,
+        "no tombstone is deleted before the access lifetime ends"
+    );
+    let late = now() + Duration::minutes(11);
+    assert_eq!(
+        store
+            .purge_revocation_tombstones(late, 1)
+            .await
+            .expect("purge once"),
+        2,
+        "one call deletes at most one row per table: one JTI row and one grant row"
+    );
+    assert_eq!(
+        store
+            .purge_revocation_tombstones(late, 1)
+            .await
+            .expect("purge again"),
+        1,
+        "the second JTI row waits for the next batch"
+    );
+    assert_eq!(
+        store
+            .purge_revocation_tombstones(late, 1)
+            .await
+            .expect("purge the rest"),
+        0,
+        "nothing is left to delete"
+    );
+}
+
+/// Deleting a user or a client removes that owner's tombstones and leaves every other owner's in place.
+async fn deleting_a_user_or_client_removes_only_its_tombstones(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let root = new_user_in(&store, &tenant.id, "root").await;
+    make_enrolled_admin(&store, &tenant.id, &root.id, "cred-root").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    let bob = new_user_in(&store, &tenant.id, "bob").await;
+    new_client(&store, &tenant.id, "hatid-cli").await;
+    new_client(&store, &tenant.id, "second-cli").await;
+    store
+        .revoke_access_token(
+            &tenant.id,
+            &alice.id,
+            public_cred("hatid-cli"),
+            "jti-a",
+            long_lived(),
+        )
+        .await
+        .expect("alice's tombstone");
+    store
+        .revoke_access_token(
+            &tenant.id,
+            &bob.id,
+            public_cred("hatid-cli"),
+            "jti-b",
+            long_lived(),
+        )
+        .await
+        .expect("bob's tombstone");
+    store
+        .revoke_access_token(
+            &tenant.id,
+            &bob.id,
+            public_cred("second-cli"),
+            "jti-c",
+            long_lived(),
+        )
+        .await
+        .expect("bob's second-client tombstone");
+
+    let authority = AdminAuthority {
+        admin: root.id.clone(),
+        access_generation: 0,
+        session: None,
+        access: None,
+    };
+    store
+        .delete_user_audited(
+            &tenant.id,
+            &alice.id,
+            &authority,
+            AuditEvent {
+                actor: Some(root.id.clone()),
+                action: "user.delete".to_owned(),
+                detail: json!({ "user_id": alice.id.0.to_string() }),
+            },
+        )
+        .await
+        .expect("delete alice");
+    store
+        .delete_client_audited(
+            &tenant.id,
+            "second-cli",
+            AuditEvent {
+                actor: Some(root.id.clone()),
+                action: "client.delete".to_owned(),
+                detail: json!({ "client_id": "second-cli" }),
+            },
+        )
+        .await
+        .expect("delete second-cli");
+
+    assert!(
+        access_revoked(&store, &tenant.id, &bob.id, "hatid-cli", "jti-b").await,
+        "bob's tombstone survives both deletions"
+    );
+    assert!(
+        access_revoked(&store, &tenant.id, &bob.id, "second-cli", "jti-c").await,
+        "deleting a client neither revives nor discards its live revocation"
+    );
+    assert_eq!(
+        store
+            .purge_revocation_tombstones(now() + Duration::minutes(11), 100)
+            .await
+            .expect("purge"),
+        2,
+        "alice's tombstone cascaded with her; bob's two remain until they expire"
+    );
+}
+
+/// An administrator whose own access token has expired by the time the mutation holds the lock is refused,
+/// even though nothing revoked the token. A token still inside its expiry is accepted.
+async fn admin_authority_is_refused_once_its_access_token_expires(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let root = new_user_in(&store, &tenant.id, "root").await;
+    make_enrolled_admin(&store, &tenant.id, &root.id, "cred-root").await;
+    let gina = new_user_in(&store, &tenant.id, "gina").await;
+    let hugo = new_user_in(&store, &tenant.id, "hugo").await;
+    new_client(&store, &tenant.id, "hatid-cli").await;
+    let identity = |expires_at| super::AccessIdentity {
+        client_id: "hatid-cli".to_owned(),
+        jti: "jti-expiring".to_owned(),
+        grant_ref: None,
+        expires_at,
+    };
+    let authority = |expires_at| AdminAuthority {
+        admin: root.id.clone(),
+        access_generation: 0,
+        session: None,
+        access: Some(identity(expires_at)),
+    };
+
+    let expired = set_enabled_as(
+        store.clone(),
+        tenant.id.clone(),
+        gina.id.clone(),
+        false,
+        authority(now() - Duration::seconds(1)),
+    )
+    .await;
+    assert_eq!(
+        outcome_kind(&expired),
+        "Forbidden",
+        "an access token past its expiry refuses the mutation: {expired:?}"
+    );
+    assert!(
+        user_is_enabled(&store, &tenant.id, &gina.id).await,
+        "gina stays enabled"
+    );
+    set_enabled_as(
+        store.clone(),
+        tenant.id.clone(),
+        hugo.id.clone(),
+        false,
+        authority(long_lived()),
+    )
+    .await
+    .expect("control: a token inside its expiry acts");
+}
+
+/// A family revoked through one tenant never ends a token of another tenant with the same hash.
+async fn family_revocation_never_reaches_another_tenant(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let other = new_tenant(&store, "other").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    new_client(&store, &tenant.id, "hatid-cli").await;
+    new_client(&store, &other.id, "hatid-cli").await;
+    store
+        .create_refresh_token(refresh_token(&tenant.id, &alice.id, "t1"))
+        .await
+        .expect("refresh token");
+
+    assert_eq!(
+        revoke_family(&store, &other.id, "hatid-cli", "t1").await,
+        Revocation::Unchanged,
+        "another tenant's revocation finds no token"
+    );
+    assert!(
+        store
+            .peek_refresh_token(&tenant.id, &hash_secret("t1"))
+            .await
+            .expect("peek")
+            .is_some(),
+        "the token stays live in its own tenant"
+    );
+    assert_eq!(
+        revoke_family(&store, &tenant.id, "hatid-cli", "t1").await,
+        Revocation::Revoked,
+        "the owning tenant revokes it"
+    );
+}
+
+/// The public grant reference is a stable domain-separated digest that carries neither the legacy family
+/// prefix nor the token hash it embeds.
+#[test]
+fn grant_ref_hides_the_legacy_family_and_is_stable() {
+    let token_hash = hash_secret("some-token").as_str().to_owned();
+    let family = format!("legacy:{token_hash}");
+    let reference = super::grant_ref(&family);
+    assert_eq!(
+        reference.len(),
+        64,
+        "a grant reference is 64 hex characters"
+    );
+    assert!(
+        !reference.contains(&token_hash),
+        "the reference does not carry the legacy token hash"
+    );
+    assert!(
+        !reference.contains("legacy"),
+        "the reference does not carry the legacy prefix"
+    );
+    assert_eq!(
+        reference,
+        super::grant_ref(&family),
+        "the reference is stable"
+    );
+    assert_ne!(
+        reference,
+        hash_secret(&family).as_str(),
+        "the reference is domain separated from a plain digest of the family"
+    );
+    assert_ne!(
+        reference,
+        super::grant_ref("legacy:other"),
+        "distinct families get distinct references"
+    );
+}
+
+/// The JTI and the grant reference never appear in the debug output of an access identity.
+#[test]
+fn access_identity_debug_redacts_the_jti_and_the_grant() {
+    let identity = super::AccessIdentity {
+        client_id: "hatid-cli".to_owned(),
+        jti: "jti-secret-1".to_owned(),
+        grant_ref: Some("ab".repeat(32)),
+        expires_at: long_lived(),
+    };
+    let shown = format!("{identity:?}");
+    assert!(shown.contains("hatid-cli"), "the client stays visible");
+    assert!(!shown.contains("jti-secret-1"), "the JTI is redacted");
+    assert!(
+        !shown.contains(&"ab".repeat(32)),
+        "the grant reference is redacted"
+    );
+}
+
+/// A stored authorization code's debug output shows its safe fields and never the session ID, nonce or PKCE
+/// challenge, which are shown only as present or absent.
+#[test]
+fn auth_code_row_debug_redacts_session_nonce_and_challenge() {
+    let session = Uuid::from_u128(0x5e55_1011_0000_0000_0000_0000_0000_0042);
+    let code = AuthCodeRow {
+        code_hash: hash_secret("code-secret-debug"),
+        tenant_id: TenantId(Uuid::from_u128(1)),
+        client_id: "hatid-cli".to_owned(),
+        user_id: UserId(Uuid::from_u128(2)),
+        redirect_uri: "http://127.0.0.1/callback".to_owned(),
+        scope: "openid".to_owned(),
+        nonce: Some("nonce-secret-debug".to_owned()),
+        code_challenge: Some("challenge-secret-debug".to_owned()),
+        auth_time: long_lived(),
+        expires_at: long_lived(),
+        used_at: None,
+        session_public_id: Some(session),
+    };
+    let shown = format!("{code:?}");
+    assert!(shown.contains("hatid-cli"), "the client stays visible");
+    assert!(shown.contains("openid"), "the scope stays visible");
+    assert!(
+        shown.contains("session_public_id: \"Some([redacted])\""),
+        "the session is shown only as present"
+    );
+    assert!(
+        shown.contains("nonce: \"Some([redacted])\"")
+            && shown.contains("code_challenge: \"Some([redacted])\""),
+        "the nonce and challenge are shown only as present"
+    );
+    for secret in [
+        session.to_string(),
+        "nonce-secret-debug".to_owned(),
+        "challenge-secret-debug".to_owned(),
+        hash_secret("code-secret-debug").as_str().to_owned(),
+    ] {
+        assert!(!shown.contains(&secret), "debug output leaks a secret");
+    }
+    let absent = AuthCodeRow {
+        nonce: None,
+        code_challenge: None,
+        session_public_id: None,
+        ..code
+    };
+    let shown = format!("{absent:?}");
+    assert!(
+        shown.contains("session_public_id: \"None\"") && shown.contains("nonce: \"None\""),
+        "absent values are shown as absent"
+    );
+}
+
+/// A stored refresh token's debug output never shows its family ID or session ID.
+#[test]
+fn refresh_token_row_debug_redacts_family_and_session() {
+    let session = Uuid::from_u128(0x5e55_1011_0000_0000_0000_0000_0000_0043);
+    let token = RefreshTokenRow {
+        token_hash: hash_secret("refresh-secret-debug"),
+        tenant_id: TenantId(Uuid::from_u128(1)),
+        client_id: "hatid-cli".to_owned(),
+        user_id: UserId(Uuid::from_u128(2)),
+        family_id: "family-secret-debug".to_owned(),
+        scope: "openid offline_access".to_owned(),
+        auth_time: long_lived(),
+        expires_at: long_lived(),
+        revoked_at: None,
+        session_public_id: Some(session),
+    };
+    let shown = format!("{token:?}");
+    assert!(shown.contains("hatid-cli"), "the client stays visible");
+    assert!(
+        shown.contains("family_id: \"[redacted]\""),
+        "the family is redacted"
+    );
+    assert!(
+        shown.contains("session_public_id: \"Some([redacted])\""),
+        "the session is shown only as present"
+    );
+    for secret in [
+        session.to_string(),
+        "family-secret-debug".to_owned(),
+        hash_secret("refresh-secret-debug").as_str().to_owned(),
+    ] {
+        assert!(!shown.contains(&secret), "debug output leaks a secret");
+    }
+}
+
+/// Whether a live tombstone revokes `jti` of `user` at `client_id` when read at `at`.
+async fn revoked_at(
+    store: &DynStore,
+    tenant: &TenantId,
+    user: &UserId,
+    client_id: &str,
+    jti: &str,
+    at: OffsetDateTime,
+) -> bool {
+    store
+        .access_token_revoked(tenant, user, client_id, jti, None, at)
+        .await
+        .expect("access state")
+}
+
+/// Whether a live grant tombstone of `grant` covers `user` at `client_id` when read at `at`.
+async fn grant_revoked_at(
+    store: &DynStore,
+    tenant: &TenantId,
+    user: &UserId,
+    grant: &str,
+    at: OffsetDateTime,
+) -> bool {
+    store
+        .access_token_revoked(tenant, user, "hatid-cli", "unrelated-jti", Some(grant), at)
+        .await
+        .expect("access state")
+}
+
+/// The confidential `rfc-cli` client's credential, presenting `hash`.
+fn confidential_cred(hash: &SecretHash) -> super::ClientCredentialCheck<'_> {
+    super::ClientCredentialCheck {
+        client_id: "rfc-cli",
+        secret_hash: Some(hash.as_str()),
+    }
+}
+
+/// A confidential client deleted and recreated under the same ID keeps the JTI and grant tombstones of its
+/// earlier revocations until they expire. Deleting it neither discards nor revives them. A revocation
+/// while it is gone writes nothing, and the old secret is refused after the recreate.
+#[expect(
+    clippy::too_many_lines,
+    reason = "a case states each step of one delete and recreate sequence in order"
+)]
+async fn client_delete_and_recreate_keeps_its_tombstones(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    let old = hash_secret("secret-one");
+    let new = hash_secret("secret-two");
+    store
+        .create_client_audited(
+            &tenant.id,
+            confidential_client("rfc-cli", "secret-one"),
+            client_audit(&alice.id, "client.create", "rfc-cli"),
+        )
+        .await
+        .expect("register the confidential client");
+    store
+        .create_refresh_token(client_refresh(
+            &tenant.id,
+            &alice.id,
+            "rfc-cli",
+            "fam-r",
+            "openid offline_access",
+        ))
+        .await
+        .expect("a family of the client");
+    assert_eq!(
+        store
+            .revoke_access_token(
+                &tenant.id,
+                &alice.id,
+                confidential_cred(&old),
+                "jti-keep",
+                long_lived()
+            )
+            .await
+            .expect("revoke a JTI"),
+        Revocation::Revoked
+    );
+    assert_eq!(
+        store
+            .revoke_refresh_family(&tenant.id, confidential_cred(&old), &hash_secret("fam-r"))
+            .await
+            .expect("revoke the family"),
+        Revocation::Revoked
+    );
+
+    store
+        .delete_client_audited(
+            &tenant.id,
+            "rfc-cli",
+            client_audit(&alice.id, "client.delete", "rfc-cli"),
+        )
+        .await
+        .expect("delete the client");
+    assert!(
+        access_revoked(&store, &tenant.id, &alice.id, "rfc-cli", "jti-keep").await,
+        "deleting the client keeps its JTI tombstone"
+    );
+    assert!(
+        grant_revoked(
+            &store,
+            &tenant.id,
+            &alice.id,
+            "rfc-cli",
+            &family_ref_of("fam-r")
+        )
+        .await,
+        "deleting the client keeps its grant tombstone"
+    );
+    assert!(
+        store
+            .peek_refresh_token(&tenant.id, &hash_secret("fam-r"))
+            .await
+            .expect("peek")
+            .is_none(),
+        "the family's rows went with the client"
+    );
+    assert_eq!(
+        store
+            .revoke_access_token(
+                &tenant.id,
+                &alice.id,
+                confidential_cred(&old),
+                "jti-gone",
+                long_lived()
+            )
+            .await
+            .expect("revoke while the client is gone"),
+        Revocation::Unchanged,
+        "a revocation for a deleted client writes nothing"
+    );
+    assert!(
+        !access_revoked(&store, &tenant.id, &alice.id, "rfc-cli", "jti-gone").await,
+        "no tombstone is written for a deleted client"
+    );
+
+    store
+        .create_client_audited(
+            &tenant.id,
+            confidential_client("rfc-cli", "secret-two"),
+            client_audit(&alice.id, "client.create", "rfc-cli"),
+        )
+        .await
+        .expect("recreate the client under the same ID");
+    assert_eq!(
+        store
+            .revoke_access_token(
+                &tenant.id,
+                &alice.id,
+                confidential_cred(&old),
+                "jti-after",
+                long_lived()
+            )
+            .await
+            .expect("the old secret against the new client"),
+        Revocation::ClientRefused,
+        "the recreated client refuses the old secret"
+    );
+    assert!(
+        !access_revoked(&store, &tenant.id, &alice.id, "rfc-cli", "jti-after").await,
+        "a refused revocation writes nothing"
+    );
+    assert_eq!(
+        store
+            .revoke_access_token(
+                &tenant.id,
+                &alice.id,
+                confidential_cred(&new),
+                "jti-after",
+                long_lived()
+            )
+            .await
+            .expect("the new secret"),
+        Revocation::Revoked
+    );
+    assert!(
+        access_revoked(&store, &tenant.id, &alice.id, "rfc-cli", "jti-keep").await,
+        "the recreated client still refuses the revoked JTI"
+    );
+    assert!(
+        grant_revoked(
+            &store,
+            &tenant.id,
+            &alice.id,
+            "rfc-cli",
+            &family_ref_of("fam-r")
+        )
+        .await,
+        "the recreated client still refuses the revoked grant"
+    );
+    assert!(
+        !access_revoked(&store, &tenant.id, &alice.id, "rfc-cli", "jti-sibling").await,
+        "an unrevoked sibling is not tombstoned by the earlier revocations"
+    );
+    assert_eq!(
+        audit_count(&store, &tenant.id, "token.access_revoked").await,
+        2,
+        "one audit event per recorded JTI revocation"
+    );
+    assert_eq!(
+        audit_count(&store, &tenant.id, "token.family_revoked").await,
+        1,
+        "one audit event for the family revocation"
+    );
+}
+
+/// A family whose client lost its refresh grant is still revoked by its current secret, because revocation
+/// checks the credential and not the grant. Once the client is deleted, its families are gone: a revocation
+/// finds nothing and writes nothing, and the tombstone of an earlier family survives the deletion.
+#[expect(
+    clippy::too_many_lines,
+    reason = "a case states each step of one grant removal and deletion sequence in order"
+)]
+async fn grant_removed_client_still_revokes_and_a_deleted_client_has_no_family(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    new_client(&store, &tenant.id, "second-cli").await;
+    store
+        .create_refresh_token(client_refresh(
+            &tenant.id,
+            &alice.id,
+            "second-cli",
+            "g-fam",
+            "openid offline_access",
+        ))
+        .await
+        .expect("a family issued while the refresh grant existed");
+    store
+        .update_client_audited(
+            &tenant.id,
+            "second-cli",
+            ClientPatch {
+                post_logout_redirect_uris_json: None,
+                name: None,
+                redirect_uris_json: None,
+                grant_types_json: Some(json!(["authorization_code"]).to_string()),
+                scopes_json: None,
+                skip_consent: None,
+            },
+            client_audit(&alice.id, "client.update", "second-cli"),
+        )
+        .await
+        .expect("drop the refresh grant");
+    assert_eq!(
+        revoke_family(&store, &tenant.id, "second-cli", "g-fam").await,
+        Revocation::Revoked,
+        "the current secret revokes a family whose grant was removed"
+    );
+    assert!(
+        grant_revoked(
+            &store,
+            &tenant.id,
+            &alice.id,
+            "second-cli",
+            &family_ref_of("g-fam")
+        )
+        .await,
+        "the family's access is dead"
+    );
+
+    store
+        .create_refresh_token(client_refresh(
+            &tenant.id,
+            &alice.id,
+            "second-cli",
+            "d-fam",
+            "openid offline_access",
+        ))
+        .await
+        .expect("a family of the client to be deleted");
+    store
+        .delete_client_audited(
+            &tenant.id,
+            "second-cli",
+            client_audit(&alice.id, "client.delete", "second-cli"),
+        )
+        .await
+        .expect("delete the client");
+    assert_eq!(
+        revoke_family(&store, &tenant.id, "second-cli", "d-fam").await,
+        Revocation::Unchanged,
+        "a family of a deleted client is gone, so nothing is revoked"
+    );
+    assert!(
+        !grant_revoked(
+            &store,
+            &tenant.id,
+            &alice.id,
+            "second-cli",
+            &family_ref_of("d-fam")
+        )
+        .await,
+        "a deleted client's family gets no new grant tombstone"
+    );
+    assert_eq!(
+        store
+            .revoke_access_token(
+                &tenant.id,
+                &alice.id,
+                public_cred("second-cli"),
+                "jti-deleted",
+                long_lived()
+            )
+            .await
+            .expect("revoke for a deleted client"),
+        Revocation::Unchanged,
+        "a deleted client revokes no access token"
+    );
+    assert!(
+        !access_revoked(&store, &tenant.id, &alice.id, "second-cli", "jti-deleted").await,
+        "no JTI tombstone is written for a deleted client"
+    );
+    assert!(
+        grant_revoked(
+            &store,
+            &tenant.id,
+            &alice.id,
+            "second-cli",
+            &family_ref_of("g-fam")
+        )
+        .await,
+        "the earlier grant tombstone survives the client's deletion"
+    );
+    assert_eq!(
+        audit_count(&store, &tenant.id, "token.family_revoked").await,
+        1,
+        "only the one real family revocation is audited"
+    );
+}
+
+/// The stored expiry of each tombstone is the token's own expiry, capped at the access lifetime. A JTI with
+/// a shorter token expiry is dead at its own expiry, and a long-lived one is dead at the cap. A family's
+/// grant tombstone lasts the access lifetime. Purge deletes each row only once it has expired.
+#[expect(
+    clippy::too_many_lines,
+    reason = "a case states each expiry boundary and purge step of one sequence in order"
+)]
+async fn revocation_expiry_follows_the_token_and_the_access_lifetime(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    new_client(&store, &tenant.id, "hatid-cli").await;
+    store
+        .create_refresh_token(refresh_token(&tenant.id, &alice.id, "fam-e"))
+        .await
+        .expect("refresh token");
+    let short_exp = now() + Duration::minutes(2);
+    assert_eq!(
+        store
+            .revoke_access_token(
+                &tenant.id,
+                &alice.id,
+                public_cred("hatid-cli"),
+                "jti-short",
+                short_exp
+            )
+            .await
+            .expect("revoke the short token"),
+        Revocation::Revoked
+    );
+    assert_eq!(
+        store
+            .revoke_access_token(
+                &tenant.id,
+                &alice.id,
+                public_cred("hatid-cli"),
+                "jti-long",
+                long_lived()
+            )
+            .await
+            .expect("revoke the long token"),
+        Revocation::Revoked
+    );
+    assert_eq!(
+        revoke_family(&store, &tenant.id, "hatid-cli", "fam-e").await,
+        Revocation::Revoked
+    );
+
+    let at = |minutes: i64| now() + Duration::minutes(minutes);
+    assert!(
+        revoked_at(
+            &store,
+            &tenant.id,
+            &alice.id,
+            "hatid-cli",
+            "jti-short",
+            at(1)
+        )
+        .await,
+        "the short token is dead only from its own expiry"
+    );
+    assert!(
+        !revoked_at(
+            &store,
+            &tenant.id,
+            &alice.id,
+            "hatid-cli",
+            "jti-short",
+            at(3)
+        )
+        .await,
+        "the short token's tombstone expires at the token's expiry, not later"
+    );
+    assert!(
+        revoked_at(
+            &store,
+            &tenant.id,
+            &alice.id,
+            "hatid-cli",
+            "jti-long",
+            at(9)
+        )
+        .await,
+        "the long token is dead inside the access lifetime"
+    );
+    assert!(
+        !revoked_at(
+            &store,
+            &tenant.id,
+            &alice.id,
+            "hatid-cli",
+            "jti-long",
+            at(11)
+        )
+        .await,
+        "the long token's tombstone is capped at the 10 minute access lifetime"
+    );
+    let grant = family_ref_of("fam-e");
+    assert!(
+        grant_revoked_at(&store, &tenant.id, &alice.id, &grant, at(9)).await,
+        "the family's grant is dead inside the access lifetime"
+    );
+    assert!(
+        !grant_revoked_at(&store, &tenant.id, &alice.id, &grant, at(11)).await,
+        "the family's grant tombstone expires at the access lifetime"
+    );
+    assert_eq!(
+        store
+            .purge_revocation_tombstones(at(3), 100)
+            .await
+            .expect("purge at 3 minutes"),
+        1,
+        "only the short token's tombstone has expired by 3 minutes"
+    );
+    assert_eq!(
+        store
+            .purge_revocation_tombstones(at(11), 100)
+            .await
+            .expect("purge at 11 minutes"),
+        2,
+        "the long token and the grant have expired by 11 minutes"
+    );
+    assert_eq!(
+        store
+            .purge_revocation_tombstones(at(11), 100)
+            .await
+            .expect("purge again"),
+        0,
+        "nothing is left to delete"
+    );
+}
+
+/// An access token already past its expiry is refused without a write or an audit event. A zero purge limit
+/// deletes nothing, even expired rows, and live rows are never deleted by purge.
+async fn expired_revocations_and_a_zero_limit_change_nothing(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    new_client(&store, &tenant.id, "hatid-cli").await;
+    store
+        .create_refresh_token(refresh_token(&tenant.id, &alice.id, "fam-z"))
+        .await
+        .expect("refresh token");
+
+    assert_eq!(
+        store
+            .revoke_access_token(
+                &tenant.id,
+                &alice.id,
+                public_cred("hatid-cli"),
+                "jti-past",
+                now() - Duration::seconds(1)
+            )
+            .await
+            .expect("revoke an expired token"),
+        Revocation::Unchanged,
+        "an access token past its expiry is unchanged"
+    );
+    assert!(
+        !access_revoked(&store, &tenant.id, &alice.id, "hatid-cli", "jti-past").await,
+        "an expired token writes no tombstone"
+    );
+    assert_eq!(
+        audit_count(&store, &tenant.id, "token.access_revoked").await,
+        0,
+        "an expired token writes no audit event"
+    );
+    assert_eq!(
+        store
+            .revoke_access_token(
+                &tenant.id,
+                &alice.id,
+                public_cred("hatid-cli"),
+                "jti-live",
+                long_lived()
+            )
+            .await
+            .expect("revoke a live token"),
+        Revocation::Revoked
+    );
+    assert_eq!(
+        revoke_family(&store, &tenant.id, "hatid-cli", "fam-z").await,
+        Revocation::Revoked
+    );
+
+    let far = now() + Duration::hours(1);
+    assert_eq!(
+        store
+            .purge_revocation_tombstones(far, 0)
+            .await
+            .expect("purge with a zero limit"),
+        0,
+        "a zero limit deletes nothing, even rows that have expired"
+    );
+    assert!(
+        access_revoked(&store, &tenant.id, &alice.id, "hatid-cli", "jti-live").await,
+        "the live JTI row survives a zero-limit purge"
+    );
+    assert_eq!(
+        store
+            .purge_revocation_tombstones(now(), 100)
+            .await
+            .expect("purge live rows"),
+        0,
+        "purge never deletes a live row"
+    );
+    assert!(
+        grant_revoked(
+            &store,
+            &tenant.id,
+            &alice.id,
+            "hatid-cli",
+            &family_ref_of("fam-z")
+        )
+        .await,
+        "the live grant row survives purge"
+    );
+    assert_eq!(
+        store
+            .purge_revocation_tombstones(far, 100)
+            .await
+            .expect("purge expired rows"),
+        2,
+        "the expired JTI and grant rows are deleted once the limit allows it"
+    );
+    assert_eq!(
+        audit_count(&store, &tenant.id, "token.access_revoked").await,
+        1,
+        "only the live revocation is audited"
+    );
+}
+
+/// The token and family revocations that a failing audit event must roll back. A replay ends the family
+/// too, so it is included. Each backend installs the failure first.
+const SQLITE_TOKEN_AUDIT_FAILURE: &str = "CREATE TRIGGER fail_injected_token_audit BEFORE INSERT ON audit_events \
+     WHEN NEW.action IN ('token.access_revoked', 'token.family_revoked', 'token.reuse_detected') \
+     BEGIN SELECT RAISE(ABORT, 'injected audit failure'); END";
+const POSTGRES_TOKEN_AUDIT_FAILURE: &str = "CREATE TRIGGER fail_injected_token_audit BEFORE INSERT ON audit_events \
+     FOR EACH ROW WHEN (NEW.action IN ('token.access_revoked', 'token.family_revoked', 'token.reuse_detected')) \
+     EXECUTE FUNCTION fail_injected_audit()";
+
+/// With the token audit failure installed, each revocation and a replay return an error and change nothing:
+/// no JTI or grant tombstone, and the family is still live. Returns the tenant and user for the retry.
+async fn token_audit_failures_change_nothing(store: DynStore) -> (TenantId, UserId) {
+    let tenant = new_tenant(&store, "default").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    new_client(&store, &tenant.id, "hatid-cli").await;
+    store
+        .create_refresh_token(refresh_token(&tenant.id, &alice.id, "rb-1"))
+        .await
+        .expect("refresh token");
+    rotate_to(&store, &tenant.id, &alice.id, "rb-1", "rb-2").await;
+
+    assert!(
+        store
+            .revoke_access_token(
+                &tenant.id,
+                &alice.id,
+                public_cred("hatid-cli"),
+                "jti-rb",
+                long_lived()
+            )
+            .await
+            .is_err(),
+        "the JTI revocation fails when its audit event cannot be stored"
+    );
+    assert!(
+        !access_revoked(&store, &tenant.id, &alice.id, "hatid-cli", "jti-rb").await,
+        "the failed JTI revocation leaves no tombstone"
+    );
+    assert!(
+        store
+            .revoke_refresh_family(&tenant.id, public_cred("hatid-cli"), &hash_secret("rb-1"))
+            .await
+            .is_err(),
+        "the family revocation fails when its audit event cannot be stored"
+    );
+    assert!(
+        !grant_revoked(
+            &store,
+            &tenant.id,
+            &alice.id,
+            "hatid-cli",
+            &family_ref_of("rb-1")
+        )
+        .await,
+        "the failed family revocation leaves no grant tombstone"
+    );
+    assert!(
+        store
+            .replay_refresh_token(&tenant.id, &hash_secret("rb-1"), refresh_check("hatid-cli"))
+            .await
+            .is_err(),
+        "a replay that ends the family fails when its audit event cannot be stored"
+    );
+    assert!(
+        store
+            .peek_refresh_token(&tenant.id, &hash_secret("rb-2"))
+            .await
+            .expect("peek")
+            .is_some(),
+        "the successor is still live: the failed replay ended nothing"
+    );
+    assert!(
+        !grant_revoked(
+            &store,
+            &tenant.id,
+            &alice.id,
+            "hatid-cli",
+            &family_ref_of("rb-1")
+        )
+        .await,
+        "the failed replay leaves no grant tombstone"
+    );
+    assert_eq!(
+        audit_count(&store, &tenant.id, "token.reuse_detected").await,
+        0,
+        "the failed replay leaves no reuse-detected audit event"
+    );
+    (tenant.id, alice.id)
+}
+
+/// After the audit failure is removed, the same revocations succeed and each is audited once.
+async fn token_revocations_succeed_after_the_audit_recovers(
+    store: DynStore,
+    tenant: &TenantId,
+    alice: &UserId,
+) {
+    assert_eq!(
+        store
+            .revoke_access_token(
+                tenant,
+                alice,
+                public_cred("hatid-cli"),
+                "jti-rb",
+                long_lived()
+            )
+            .await
+            .expect("retry the JTI revocation"),
+        Revocation::Revoked
+    );
+    assert!(
+        access_revoked(&store, tenant, alice, "hatid-cli", "jti-rb").await,
+        "the retried JTI is revoked"
+    );
+    assert_eq!(
+        revoke_family(&store, tenant, "hatid-cli", "rb-1").await,
+        Revocation::Revoked,
+        "the retried family revocation ends the rotated family"
+    );
+    assert!(
+        store
+            .peek_refresh_token(tenant, &hash_secret("rb-2"))
+            .await
+            .expect("peek")
+            .is_none(),
+        "the successor is ended by the retried revocation"
+    );
+    assert_eq!(
+        audit_count(&store, tenant, "token.access_revoked").await,
+        1,
+        "the retried JTI revocation is audited once"
+    );
+    assert_eq!(
+        audit_count(&store, tenant, "token.family_revoked").await,
+        1,
+        "the retried family revocation is audited once"
+    );
+}
+
+/// The rolled-back revocations on SQLite, with the audit failure installed on the in-memory store.
+#[tokio::test]
+async fn sqlite_token_revocations_roll_back_when_their_audit_fails() {
+    let concrete = Arc::new(
+        super::sqlite::SqliteStore::in_memory()
+            .await
+            .expect("open in-memory SQLite"),
+    );
+    sqlx::query(SQLITE_TOKEN_AUDIT_FAILURE)
+        .execute(concrete.pool_for_tests())
+        .await
+        .expect("install the audit failure");
+    let store: DynStore = concrete.clone();
+    let (tenant, alice) = token_audit_failures_change_nothing(store.clone()).await;
+    sqlx::query("DROP TRIGGER fail_injected_token_audit")
+        .execute(concrete.pool_for_tests())
+        .await
+        .expect("remove the audit failure");
+    token_revocations_succeed_after_the_audit_recovers(store, &tenant, &alice).await;
+}
+
+/// The rolled-back revocations on PostgreSQL, with the audit failure installed in the test schema.
+#[tokio::test]
+async fn postgres_token_revocations_roll_back_when_their_audit_fails() {
+    let app = format!("hatid-token-audit-{}", Uuid::new_v4().simple());
+    let Some((store, options)) = pg_lock_fixture(&app).await else {
+        return;
+    };
+    let mut conn = PgConnection::connect_with(&options)
+        .await
+        .expect("connection for the audit failure");
+    for statement in [
+        POSTGRES_AUDIT_FAILURE_FUNCTION,
+        POSTGRES_TOKEN_AUDIT_FAILURE,
+    ] {
+        sqlx::query(statement)
+            .execute(&mut conn)
+            .await
+            .expect("install the audit failure");
+    }
+    let (tenant, alice) = token_audit_failures_change_nothing(store.clone()).await;
+    sqlx::query("DROP TRIGGER fail_injected_token_audit ON audit_events")
+        .execute(&mut conn)
+        .await
+        .expect("remove the audit failure");
+    token_revocations_succeed_after_the_audit_recovers(store, &tenant, &alice).await;
+}
+
+/// Asserts that the stored revocation rows hold no raw JTI and no legacy family ID or token hash, and that
+/// they hold the domain-separated JTI hash and grant reference. `jti_rows` and `grant_rows` are the rows as
+/// text, one string per row.
+fn assert_rows_are_hashed(jti_rows: &[String], grant_rows: &[String]) {
+    let legacy_family = format!("legacy:{}", hash_secret("legacy-raw").as_str());
+    let stored = format!("{}\n{}", jti_rows.join("\n"), grant_rows.join("\n"));
+    for secret in [
+        "jti-raw-secret",
+        "legacy-raw",
+        legacy_family.as_str(),
+        hash_secret("legacy-raw").as_str(),
+        hash_secret("jti-raw-secret").as_str(),
+    ] {
+        assert!(
+            !stored.contains(secret),
+            "a stored row holds a raw secret or a legacy family ID"
+        );
+    }
+    assert_ne!(
+        super::jti_hash("jti-raw-secret"),
+        hash_secret("jti-raw-secret").as_str(),
+        "the JTI hash is domain separated from a plain digest"
+    );
+    assert_eq!(jti_rows.len(), 1, "one JTI row");
+    assert!(
+        jti_rows[0].contains(&super::jti_hash("jti-raw-secret")),
+        "the JTI row holds the domain-separated hash"
+    );
+    assert_eq!(grant_rows.len(), 1, "one grant row");
+    assert!(
+        grant_rows[0].contains(&super::grant_ref(&legacy_family)),
+        "the grant row holds the public grant reference"
+    );
+}
+
+/// Revokes a JTI and a legacy-format family, for the raw row checks. Both names carry the raw secret.
+async fn revoke_for_raw_check(store: &DynStore) {
+    let tenant = new_tenant(store, "default").await;
+    let alice = new_user_in(store, &tenant.id, "alice").await;
+    new_client(store, &tenant.id, "hatid-cli").await;
+    let legacy_family = format!("legacy:{}", hash_secret("legacy-raw").as_str());
+    store
+        .create_refresh_token(RefreshTokenRow {
+            family_id: legacy_family,
+            ..refresh_token(&tenant.id, &alice.id, "legacy-raw")
+        })
+        .await
+        .expect("a legacy-format family");
+    assert_eq!(
+        store
+            .revoke_access_token(
+                &tenant.id,
+                &alice.id,
+                public_cred("hatid-cli"),
+                "jti-raw-secret",
+                long_lived()
+            )
+            .await
+            .expect("revoke a JTI"),
+        Revocation::Revoked
+    );
+    assert_eq!(
+        revoke_family(store, &tenant.id, "hatid-cli", "legacy-raw").await,
+        Revocation::Revoked
+    );
+}
+
+/// The stored rows of the SQLite revocation tables, as text, for the raw row check.
+#[tokio::test]
+async fn sqlite_revocation_rows_hold_only_domain_separated_hashes() {
+    let concrete = Arc::new(
+        super::sqlite::SqliteStore::in_memory()
+            .await
+            .expect("open in-memory SQLite"),
+    );
+    let store: DynStore = concrete.clone();
+    revoke_for_raw_check(&store).await;
+    let pool = concrete.pool_for_tests();
+    let jti_rows: Vec<String> = sqlx::query_scalar(
+        "SELECT tenant_id || '|' || user_id || '|' || client_id || '|' || jti_hash || '|' || expires_at || '|' || revoked_at FROM access_token_revocations",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("read the JTI rows");
+    let grant_rows: Vec<String> = sqlx::query_scalar(
+        "SELECT tenant_id || '|' || user_id || '|' || client_id || '|' || grant_ref || '|' || expires_at || '|' || revoked_at FROM grant_revocations",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("read the grant rows");
+    assert_rows_are_hashed(&jti_rows, &grant_rows);
+}
+
+/// The stored rows of the PostgreSQL revocation tables, as text, for the raw row check.
+#[tokio::test]
+async fn postgres_revocation_rows_hold_only_domain_separated_hashes() {
+    let app = format!("hatid-raw-rows-{}", Uuid::new_v4().simple());
+    let Some((store, options)) = pg_lock_fixture(&app).await else {
+        return;
+    };
+    revoke_for_raw_check(&store).await;
+    let mut conn = PgConnection::connect_with(&options)
+        .await
+        .expect("connection for the raw rows");
+    let jti_rows: Vec<String> = sqlx::query_scalar(
+        "SELECT concat_ws('|', tenant_id::text, user_id::text, client_id, jti_hash, expires_at::text, revoked_at::text) FROM access_token_revocations",
+    )
+    .fetch_all(&mut conn)
+    .await
+    .expect("read the JTI rows");
+    let grant_rows: Vec<String> = sqlx::query_scalar(
+        "SELECT concat_ws('|', tenant_id::text, user_id::text, client_id, grant_ref, expires_at::text, revoked_at::text) FROM grant_revocations",
+    )
+    .fetch_all(&mut conn)
+    .await
+    .expect("read the grant rows");
+    assert_rows_are_hashed(&jti_rows, &grant_rows);
+}
+
 macro_rules! contract_cases {
     ($fresh:ident) => {
         contract_cases!(@each $fresh;
             users_are_tenant_scoped,
+            access_revocation_is_precise_and_audited_once,
+            access_revocation_is_scoped_to_its_owner_client_and_tenant,
+            access_revocation_needs_the_current_credential_but_not_the_grant,
+            family_revocation_ends_current_and_rotated_tokens_and_their_access,
+            family_revocation_is_idempotent_and_a_no_op_for_unknown_foreign_and_expired,
+            family_revocation_refuses_a_stale_credential_and_keeps_the_family,
+            replay_ends_the_family_access_without_a_second_audit,
+            admin_authority_is_refused_once_its_access_token_is_revoked,
+            admin_authority_is_refused_once_its_grant_is_revoked,
+            admin_authority_is_refused_once_its_access_token_expires,
+            revocation_tombstones_expire_within_the_access_lifetime_and_cleanup_is_bounded,
+            deleting_a_user_or_client_removes_only_its_tombstones,
+            family_revocation_never_reaches_another_tenant,
+            client_delete_and_recreate_keeps_its_tombstones,
+            grant_removed_client_still_revokes_and_a_deleted_client_has_no_family,
+            revocation_expiry_follows_the_token_and_the_access_lifetime,
+            expired_revocations_and_a_zero_limit_change_nothing,
             duplicate_username_is_conflict,
             create_user_audited_writes_user_and_event,
             create_user_audited_rolls_back_when_audit_fails,
@@ -6717,6 +10805,7 @@ macro_rules! contract_cases {
             client_lifecycle_is_tenant_scoped,
             client_mutations_roll_back_on_audit_failure,
             client_list_is_ordered_and_tenant_scoped,
+            client_post_logout_redirects_are_stored_and_patched_independently,
             code_issue_refuses_a_client_changed_since_the_request,
             code_issue_refuses_a_deleted_client,
             redeem_refuses_a_removed_redirect_or_scope_and_keeps_the_code,
@@ -6725,6 +10814,26 @@ macro_rules! contract_cases {
             setup_token_single_use,
             setup_token_expired,
             session_expired_is_none,
+            session_public_ids_are_listed_stable_and_not_the_cookie_hash,
+            session_revoke_by_owner_ends_only_that_session,
+            session_revoke_refuses_other_users_tenants_and_ended_cookies,
+            session_revoke_twice_is_already_ended_and_audited_once,
+            session_revoke_spends_linked_auth_code,
+            session_revoke_revokes_linked_family_and_keeps_unlinked,
+            revoke_all_ends_every_grant_including_current_and_bumps_generation,
+            admin_session_revoke_refuses_stale_authority,
+            linked_grants_read_back_their_session,
+            admin_authority_session_must_be_live_and_its_own,
+            session_list_shows_lapsed_grant_sessions_and_omits_the_rest,
+            lapsed_session_refresh_rotates_and_successor_keeps_the_link,
+            revoke_ends_only_its_own_linked_successor_and_code,
+            repeated_revoke_all_bumps_generation_and_audits_each_call,
+            revoke_all_ends_mixed_linked_and_unlinked_grants_and_spares_other_users,
+            refused_revoke_all_bumps_nothing_and_writes_no_event,
+            self_actor_is_refused_before_the_target_is_looked_up,
+            admin_actor_is_refused_before_the_target_is_looked_up,
+            session_not_revoked_ignores_expiry_and_is_false_for_missing_foreign_or_revoked,
+            delete_user_with_linked_grants_removes_them_and_keeps_the_audit,
             ceremony_take_removes_it,
             user_update_changes_details_and_audits_changed_fields_only,
             user_update_refuses_verifying_without_an_address,
@@ -7075,6 +11184,7 @@ async fn postgres_code_expiry_is_rechecked_after_waiting_for_the_row_lock() {
     let hash = hash_secret("code-expiring-pg");
     store
         .create_auth_code(AuthCodeRow {
+            session_public_id: None,
             code_hash: hash.clone(),
             tenant_id: tenant.id.clone(),
             client_id: "hatid-cli".to_owned(),
@@ -7169,6 +11279,7 @@ async fn postgres_session_expiry_is_rechecked_after_waiting_for_the_client_lock(
     new_client(&store, &tenant.id, "hatid-cli").await;
 
     let code_for = |raw: &str| AuthCodeRow {
+        session_public_id: None,
         code_hash: hash_secret(raw),
         tenant_id: tenant.id.clone(),
         client_id: "hatid-cli".to_owned(),
@@ -7474,6 +11585,8 @@ fn enrollment_for(raw: &str) -> NewEnrollment {
 /// The authority of an administrator who has never been disabled, so holds the first access generation.
 fn authority(admin: &UserId) -> AdminAuthority {
     AdminAuthority {
+        session: None,
+        access: None,
         admin: admin.clone(),
         access_generation: 0,
     }
@@ -9926,10 +14039,14 @@ async fn lifecycle_refuses_every_actor_that_is_not_a_current_enabled_administrat
     let frank_now = user_row(&store, &tenant.id, &frank.id).await;
     assert!(frank_now.enabled, "frank is enabled again");
     let stale = AdminAuthority {
+        session: None,
+        access: None,
         admin: frank.id.clone(),
         access_generation: 0,
     };
     let current = AdminAuthority {
+        session: None,
+        access: None,
         admin: frank.id.clone(),
         access_generation: frank_now.access_generation,
     };
@@ -9941,6 +14058,8 @@ async fn lifecycle_refuses_every_actor_that_is_not_a_current_enabled_administrat
     let audits_before = store.list_audit(&tenant.id).await.expect("audit").len();
     let unknown = UserId(Uuid::new_v4());
     let unknown_by = AdminAuthority {
+        session: None,
+        access: None,
         admin: unknown.clone(),
         access_generation: 0,
     };
@@ -10356,6 +14475,574 @@ async fn rival_holds_tenant_lock(
         .execute(&mut **tx)
         .await
         .expect("the rival takes the lifecycle lock");
+}
+
+/// The populated tables of a release before 0009, each row as PostgreSQL renders it, in key order.
+const POPULATED_TABLES: [&str; 5] = [
+    "SELECT row_to_json(t)::text FROM users t ORDER BY id",
+    "SELECT row_to_json(t)::text FROM sessions t ORDER BY id_hash",
+    "SELECT row_to_json(t)::text FROM auth_codes t ORDER BY code_hash",
+    "SELECT row_to_json(t)::text FROM refresh_tokens t ORDER BY token_hash",
+    "SELECT row_to_json(t)::text FROM audit_events t ORDER BY id",
+];
+
+async fn populated_images(pool: &sqlx::PgPool) -> Vec<Vec<String>> {
+    let mut images = Vec::new();
+    for sql in POPULATED_TABLES {
+        images.push(
+            sqlx::query_scalar::<_, String>(sql)
+                .fetch_all(pool)
+                .await
+                .expect("read populated rows"),
+        );
+    }
+    images
+}
+
+/// A schema written through 0008 with populated rows (a linked session, code and refresh family, a user and an
+/// audit row) keeps every row exactly through 0009. Version 9 is recorded once, and the family written before the
+/// upgrade is revocable afterwards.
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one upgrade case states the populated rows, the exact preserved values and the revocation in order"
+)]
+async fn postgres_0009_upgrade_keeps_populated_rows_and_records_version_nine_once() {
+    let Ok(url) = std::env::var("HATID_TEST_POSTGRES_URL") else {
+        eprintln!("skipping PostgreSQL upgrade test: HATID_TEST_POSTGRES_URL is not set");
+        return;
+    };
+    let schema = create_postgres_schema(&url).await;
+    let options = PgConnectOptions::from_str(&url)
+        .expect("valid test PostgreSQL URL")
+        .options([("search_path", schema.as_str())]);
+    let (tenant, alice) = (TenantId(Uuid::new_v4()), UserId(Uuid::new_v4()));
+    let session = Uuid::new_v4();
+    let legacy = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(options.clone())
+        .await
+        .expect("connect");
+    sqlx::migrate!("migrations/postgres")
+        .run_to(8, &legacy)
+        .await
+        .expect("migrate to 0008");
+    sqlx::query("INSERT INTO tenants (id, slug, issuer, created_at) VALUES ($1, 'default', 'https://issuer.example.test', now())")
+        .bind(tenant.0)
+        .execute(&legacy)
+        .await
+        .expect("tenant");
+    sqlx::query(
+        "INSERT INTO principals (id, tenant_id, kind, created_at) VALUES ($1, $2, 'user', now())",
+    )
+    .bind(alice.0)
+    .bind(tenant.0)
+    .execute(&legacy)
+    .await
+    .expect("principal");
+    sqlx::query(
+        "INSERT INTO users (id, tenant_id, username, created_at) VALUES ($1, $2, 'alice', now())",
+    )
+    .bind(alice.0)
+    .bind(tenant.0)
+    .execute(&legacy)
+    .await
+    .expect("user");
+    sqlx::query(
+        "INSERT INTO clients (id, tenant_id, name, client_type, secret_hash, redirect_uris_json, \
+         grant_types_json, scopes_json, skip_consent) \
+         VALUES ('hatid-cli', $1, 'CLI', 'public', NULL, '[]', '[]', '[]', FALSE)",
+    )
+    .bind(tenant.0)
+    .execute(&legacy)
+    .await
+    .expect("client");
+    // 0008 gives session IDs no default, so each session insert names its own.
+    sqlx::query(
+        "INSERT INTO sessions (id_hash, tenant_id, user_id, created_at, expires_at, public_id) \
+         VALUES ($1, $2, $3, now(), now() + interval '1 hour', $4)",
+    )
+    .bind(hash_secret("legacy-session").as_str())
+    .bind(tenant.0)
+    .bind(alice.0)
+    .bind(session)
+    .execute(&legacy)
+    .await
+    .expect("session");
+    sqlx::query(
+        "INSERT INTO auth_codes (code_hash, tenant_id, client_id, user_id, redirect_uri, scope, nonce, \
+         code_challenge, auth_time, expires_at, used_at, session_public_id) \
+         VALUES ($1, $2, 'hatid-cli', $3, 'http://127.0.0.1/callback', 'openid', 'nonce-1', \
+         'challenge-1', now(), now() + interval '10 minutes', NULL, $4)",
+    )
+    .bind(hash_secret("legacy-code").as_str())
+    .bind(tenant.0)
+    .bind(alice.0)
+    .bind(session)
+    .execute(&legacy)
+    .await
+    .expect("code linked to the session");
+    sqlx::query(
+        "INSERT INTO refresh_tokens (token_hash, tenant_id, client_id, user_id, family_id, scope, \
+         auth_time, expires_at, revoked_at, rotated_at, session_public_id) \
+         VALUES ($1, $2, 'hatid-cli', $3, 'legacy:one', 'openid offline_access', now(), \
+         now() + interval '1 day', NULL, NULL, $4)",
+    )
+    .bind(hash_secret("legacy-refresh").as_str())
+    .bind(tenant.0)
+    .bind(alice.0)
+    .bind(session)
+    .execute(&legacy)
+    .await
+    .expect("refresh family linked to the session");
+    sqlx::query(
+        "INSERT INTO audit_events (id, tenant_id, at, actor_principal_id, action, detail_json) \
+         VALUES ($1, $2, now(), $3, 'user.create', '{\"username\":\"alice\"}')",
+    )
+    .bind(Uuid::new_v4())
+    .bind(tenant.0)
+    .bind(alice.0)
+    .execute(&legacy)
+    .await
+    .expect("audit row");
+    let before = populated_images(&legacy).await;
+    assert!(
+        before.iter().all(|rows| !rows.is_empty()),
+        "every populated table holds a row before the upgrade"
+    );
+    legacy.close().await;
+
+    let store: DynStore = Arc::new(
+        super::postgres::PgStore::connect_with(options.clone())
+            .await
+            .expect("open upgrades to 0009"),
+    );
+    let observed = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(options.clone())
+        .await
+        .expect("connect after the upgrade");
+    assert_eq!(
+        populated_images(&observed).await,
+        before,
+        "migration 0009 leaves every populated row exactly as 0008 wrote it"
+    );
+    let recorded: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations WHERE version = 9 AND success")
+            .fetch_one(&observed)
+            .await
+            .expect("count version 9");
+    assert_eq!(recorded, 1, "version 9 is recorded exactly once");
+
+    let ended = store
+        .revoke_refresh_family(
+            &tenant,
+            public_cred("hatid-cli"),
+            &hash_secret("legacy-refresh"),
+        )
+        .await
+        .expect("revoke the pre-upgrade family");
+    assert!(
+        matches!(ended, Revocation::Revoked),
+        "a family written before 0009 is revocable after it"
+    );
+    assert!(
+        store
+            .access_token_revoked(
+                &tenant,
+                &alice,
+                "hatid-cli",
+                "unrelated-jti",
+                Some(super::grant_ref("legacy:one").as_str()),
+                now(),
+            )
+            .await
+            .expect("grant state"),
+        "the pre-upgrade family's access tokens are revoked by its grant"
+    );
+}
+
+/// PostgreSQL: an administrator's lifecycle write queued behind the tenant's lifecycle lock is refused once the
+/// administrator's own access token JTI is revoked while the write waits. The token path takes no lifecycle lock,
+/// so the revoke commits first. The queued write then changes and audits nothing, while a different JTI of the same
+/// administrator still acts.
+#[tokio::test]
+async fn postgres_admin_mutation_queued_behind_lifecycle_refuses_a_jti_revoked_while_waiting() {
+    let app = format!("hatid-admin-jti-{}", Uuid::new_v4().simple());
+    let Some((store, options)) = pg_lock_fixture(&app).await else {
+        return;
+    };
+    let (tenant, root, _carol) = two_administrators(&store).await;
+    let dave = new_user_in(&store, &tenant, "dave").await.id;
+    let eve = new_user_in(&store, &tenant, "eve").await.id;
+    new_client(&store, &tenant, "hatid-cli").await;
+    let authority = |jti: &str| AdminAuthority {
+        admin: root.clone(),
+        access_generation: 0,
+        session: None,
+        access: Some(super::AccessIdentity {
+            client_id: "hatid-cli".to_owned(),
+            jti: jti.to_owned(),
+            grant_ref: None,
+            expires_at: long_lived(),
+        }),
+    };
+
+    let mut rival = PgConnection::connect_with(&options)
+        .await
+        .expect("rival connection");
+    let mut observer = PgConnection::connect_with(&options)
+        .await
+        .expect("observer connection");
+    let mut rival_tx = rival.begin().await.expect("begin rival transaction");
+    rival_holds_tenant_lock(&mut rival_tx, &tenant).await;
+    let audits_before = audit_total(&store, &tenant).await;
+    let queued = tokio::spawn(set_enabled_as(
+        store.clone(),
+        tenant.clone(),
+        dave.clone(),
+        false,
+        authority("jti-root"),
+    ));
+    wait_for_lock_waiters(&mut observer, &app, 1).await;
+    store
+        .revoke_access_token(
+            &tenant,
+            &root,
+            public_cred("hatid-cli"),
+            "jti-root",
+            long_lived(),
+        )
+        .await
+        .expect("revoke the administrator's JTI while its write waits");
+    rival_tx.commit().await.expect("release the lifecycle lock");
+
+    let outcome = queued.await.expect("join the queued disable");
+    assert_eq!(
+        outcome_kind(&outcome),
+        "Forbidden",
+        "the queued write refuses the JTI revoked while it waited: {outcome:?}"
+    );
+    assert!(
+        user_is_enabled(&store, &tenant, &dave).await,
+        "dave stays enabled"
+    );
+    assert_eq!(
+        audit_total(&store, &tenant).await,
+        audits_before + 1,
+        "only the revocation's own audit event is written"
+    );
+    assert!(
+        !audit_actions(&store, &tenant)
+            .await
+            .iter()
+            .any(|action| action == "user.disable"),
+        "the refused write audits nothing"
+    );
+    let other = set_enabled_as(
+        store.clone(),
+        tenant.clone(),
+        eve.clone(),
+        false,
+        authority("jti-root-other"),
+    )
+    .await;
+    assert_eq!(
+        outcome_kind(&other),
+        "Ok",
+        "a different JTI of the same administrator still acts"
+    );
+}
+
+/// A family revoke and a rotation of the same family, both queued behind the owner's row lock. Either order ends
+/// the family: a rotation queued behind the revoke finds its origin ended, and a rotation that ran first has its
+/// successor ended by the revoke. No successor survives.
+async fn family_revoke_races_rotation_on_the_user_lock(app: &str, revoke_first: bool) {
+    let Some((store, options)) = pg_lock_fixture(app).await else {
+        return;
+    };
+    let tenant = new_tenant(&store, "default").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    alice_with_two_linked_sessions(&store, &tenant.id, &alice.id).await;
+    let origin = stored_refresh(&store, &tenant.id, "refresh-b1").await;
+    let successor = continuation(&origin, "refresh-b2");
+
+    let mut rival = PgConnection::connect_with(&options)
+        .await
+        .expect("rival connection");
+    let mut observer = PgConnection::connect_with(&options)
+        .await
+        .expect("observer connection");
+    let mut rival_tx = rival.begin().await.expect("begin rival transaction");
+    rival_locks_user(&mut rival_tx, &tenant.id, &alice.id).await;
+    let spawn_family_revoke = |store: &DynStore, tenant: &TenantId| {
+        let (store, tenant) = (store.clone(), tenant.clone());
+        tokio::spawn(async move {
+            store
+                .revoke_refresh_family(
+                    &tenant,
+                    public_cred("hatid-cli"),
+                    &hash_secret("refresh-b1"),
+                )
+                .await
+        })
+    };
+    let (revoke, rotation) = if revoke_first {
+        let revoke = spawn_family_revoke(&store, &tenant.id);
+        wait_for_lock_waiters(&mut observer, app, 1).await;
+        let rotation = spawn_rotate(&store, &tenant.id, &alice.id, "refresh-b1", successor);
+        wait_for_lock_waiters(&mut observer, app, 2).await;
+        (revoke, rotation)
+    } else {
+        let rotation = spawn_rotate(&store, &tenant.id, &alice.id, "refresh-b1", successor);
+        wait_for_lock_waiters(&mut observer, app, 1).await;
+        let revoke = spawn_family_revoke(&store, &tenant.id);
+        wait_for_lock_waiters(&mut observer, app, 2).await;
+        (revoke, rotation)
+    };
+    rival_tx.commit().await.expect("release the user");
+
+    let rotated = rotation.await.expect("join rotation").expect("rotate");
+    let revoked = revoke.await.expect("join revoke").expect("revoke");
+    assert!(
+        matches!(revoked, Revocation::Revoked),
+        "the family revoke ends the family"
+    );
+    if revoke_first {
+        assert!(
+            rotated.is_none(),
+            "a rotation queued behind the revoke finds its origin ended"
+        );
+    } else {
+        assert!(rotated.is_some(), "the rotation runs first");
+    }
+    assert!(
+        !token_is_current(&store, &tenant.id, "refresh-b1").await,
+        "the origin is ended"
+    );
+    assert!(
+        !token_is_current(&store, &tenant.id, "refresh-b2").await,
+        "no successor survives the family revoke"
+    );
+    assert!(
+        token_is_current(&store, &tenant.id, "refresh-a1").await,
+        "another session's family survives"
+    );
+}
+
+#[tokio::test]
+async fn postgres_family_revoke_queued_before_rotation_leaves_no_successor() {
+    let app = format!("hatid-family-revoke-{}", Uuid::new_v4().simple());
+    family_revoke_races_rotation_on_the_user_lock(&app, true).await;
+}
+
+#[tokio::test]
+async fn postgres_rotation_queued_before_family_revoke_leaves_no_successor() {
+    let app = format!("hatid-family-rotate-{}", Uuid::new_v4().simple());
+    family_revoke_races_rotation_on_the_user_lock(&app, false).await;
+}
+
+/// A revocation that authenticated with a confidential client's old secret, queued behind a rival holding the
+/// client's row. Once it gets the lock it judges the client as it now is. A secret rotation or a delete that
+/// commits first refuses it (`ClientRefused`) or leaves it `Unchanged`, and writes neither a tombstone nor an audit
+/// event. A revoke that commits first keeps its tombstone through the later rotation or delete.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one race states both queue orders, the write, the revoke and the tombstone and audit checks in turn"
+)]
+async fn client_credential_races_revoke(app: &str, delete: bool, revoke_first: bool) {
+    let Some((store, options)) = pg_lock_fixture(app).await else {
+        return;
+    };
+    let tenant = new_tenant(&store, "default").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    store
+        .upsert_client(&tenant.id, confidential_client("rfc-cli", "old-secret"))
+        .await
+        .expect("register the confidential client");
+
+    let mut rival = PgConnection::connect_with(&options)
+        .await
+        .expect("rival connection");
+    let mut observer = PgConnection::connect_with(&options)
+        .await
+        .expect("observer connection");
+    let mut rival_tx = rival.begin().await.expect("begin rival transaction");
+    rival_locks_client(&mut rival_tx, &tenant.id, "rfc-cli", true).await;
+    let spawn_revoke = |store: &DynStore, tenant: &TenantId, user: &UserId| {
+        let (store, tenant, user) = (store.clone(), tenant.clone(), user.clone());
+        tokio::spawn(async move {
+            let old = hash_secret("old-secret");
+            store
+                .revoke_access_token(
+                    &tenant,
+                    &user,
+                    confidential_cred(&old),
+                    "jti-client",
+                    long_lived(),
+                )
+                .await
+        })
+    };
+    let spawn_write = move |store: &DynStore, tenant: &TenantId, user: &UserId| {
+        let (store, tenant, user) = (store.clone(), tenant.clone(), user.clone());
+        tokio::spawn(async move {
+            if delete {
+                store
+                    .delete_client_audited(
+                        &tenant,
+                        "rfc-cli",
+                        lifecycle_audit(&user, "client.delete", json!({})),
+                    )
+                    .await
+            } else {
+                store
+                    .rotate_client_secret_audited(
+                        &tenant,
+                        "rfc-cli",
+                        &hash_secret("new-secret"),
+                        lifecycle_audit(&user, "client.secret.rotate", json!({})),
+                    )
+                    .await
+                    .map(|_| ())
+            }
+        })
+    };
+    let (write, revoke) = if revoke_first {
+        let revoke = spawn_revoke(&store, &tenant.id, &alice.id);
+        wait_for_lock_waiters(&mut observer, app, 1).await;
+        let write = spawn_write(&store, &tenant.id, &alice.id);
+        wait_for_lock_waiters(&mut observer, app, 2).await;
+        (write, revoke)
+    } else {
+        let write = spawn_write(&store, &tenant.id, &alice.id);
+        wait_for_lock_waiters(&mut observer, app, 1).await;
+        let revoke = spawn_revoke(&store, &tenant.id, &alice.id);
+        wait_for_lock_waiters(&mut observer, app, 2).await;
+        (write, revoke)
+    };
+    rival_tx.commit().await.expect("release the client");
+
+    write
+        .await
+        .expect("join the client write")
+        .expect("the client write commits");
+    let outcome = revoke.await.expect("join revoke").expect("revoke");
+    let kind = match outcome {
+        Revocation::Revoked => "Revoked",
+        Revocation::Unchanged => "Unchanged",
+        Revocation::ClientRefused => "ClientRefused",
+    };
+    let (want, tombstoned) = match (revoke_first, delete) {
+        (true, _) => ("Revoked", true),
+        (false, true) => ("Unchanged", false),
+        (false, false) => ("ClientRefused", false),
+    };
+    assert_eq!(kind, want, "the revocation's outcome");
+    assert_eq!(
+        access_revoked(&store, &tenant.id, &alice.id, "rfc-cli", "jti-client").await,
+        tombstoned,
+        "the tombstone exists only when the revoke committed first"
+    );
+    assert_eq!(
+        audit_actions(&store, &tenant.id)
+            .await
+            .iter()
+            .any(|action| action == "token.access_revoked"),
+        tombstoned,
+        "the revoke audits only when it committed"
+    );
+}
+
+#[tokio::test]
+async fn postgres_secret_rotation_queued_before_revoke_refuses_the_stale_secret() {
+    let app = format!("hatid-rotate-revoke-{}", Uuid::new_v4().simple());
+    client_credential_races_revoke(&app, false, false).await;
+}
+
+#[tokio::test]
+async fn postgres_client_delete_queued_before_revoke_leaves_the_revoke_unchanged() {
+    let app = format!("hatid-delete-revoke-{}", Uuid::new_v4().simple());
+    client_credential_races_revoke(&app, true, false).await;
+}
+
+#[tokio::test]
+async fn postgres_revoke_queued_before_secret_rotation_keeps_its_tombstone() {
+    let app = format!("hatid-revoke-rotate-{}", Uuid::new_v4().simple());
+    client_credential_races_revoke(&app, false, true).await;
+}
+
+#[tokio::test]
+async fn postgres_revoke_queued_before_client_delete_keeps_its_tombstone() {
+    let app = format!("hatid-revoke-client-delete-{}", Uuid::new_v4().simple());
+    client_credential_races_revoke(&app, true, true).await;
+}
+
+/// SQLite: a revocation pinned behind a held write lock checks the client's credential only after the lock. A rival
+/// that rotates the client's secret and commits while the revoke waits makes the revoke `ClientRefused`, and it writes
+/// neither a tombstone nor an audit event.
+#[tokio::test]
+async fn sqlite_revoke_pinned_behind_the_write_lock_refuses_a_secret_rotated_while_it_waits() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let url = format!("sqlite://{}/hatid.db?mode=rwc", dir.path().display());
+    let store: DynStore = Arc::new(
+        super::sqlite::SqliteStore::open(&url)
+            .await
+            .expect("open SQLite store"),
+    );
+    let tenant = new_tenant(&store, "default").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    store
+        .upsert_client(&tenant.id, confidential_client("rfc-cli", "old-secret"))
+        .await
+        .expect("register the confidential client");
+
+    let mut rival = sqlx::SqliteConnection::connect(&url)
+        .await
+        .expect("rival connection");
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut rival)
+        .await
+        .expect("rival takes the write lock");
+    let old = hash_secret("old-secret");
+    let mut revoke = Box::pin(store.revoke_access_token(
+        &tenant.id,
+        &alice.id,
+        confidential_cred(&old),
+        "jti-pinned",
+        long_lived(),
+    ));
+    assert!(
+        first_poll_is_pending(&mut revoke).await,
+        "the revoke's first poll waits behind the rival's write lock"
+    );
+    sqlx::query("UPDATE clients SET secret_hash = ?1 WHERE tenant_id = ?2 AND id = 'rfc-cli'")
+        .bind(hash_secret("new-secret").as_str())
+        .bind(tenant.id.0.to_string())
+        .execute(&mut rival)
+        .await
+        .expect("the rival rotates the secret");
+    sqlx::query("COMMIT")
+        .execute(&mut rival)
+        .await
+        .expect("rival releases the write lock");
+
+    let outcome = revoke.await.expect("revoke");
+    assert!(
+        matches!(outcome, Revocation::ClientRefused),
+        "the revoke judges the rotated secret once it holds the lock"
+    );
+    assert!(
+        !access_revoked(&store, &tenant.id, &alice.id, "rfc-cli", "jti-pinned").await,
+        "a refused revoke writes no tombstone"
+    );
+    assert!(
+        !audit_actions(&store, &tenant.id)
+            .await
+            .iter()
+            .any(|action| action == "token.access_revoked"),
+        "a refused revoke audits nothing"
+    );
 }
 
 mod sqlite {
@@ -11886,6 +16573,7 @@ async fn failed_reset_leaves_every_prior_state_and_the_link(store: DynStore) {
     let (carol, admin) = reset_fixture(&store, &tenant.id).await;
     let dave = enrolled_with_live_tokens(&store, &tenant.id, "dave", "cred-dave").await;
     reset_issue_outcome(&store, &tenant.id, &admin, &carol.id, "failing-link").await;
+    let generation = carol.access_generation;
     assert!(
         store
             .complete_reset(
@@ -11928,6 +16616,13 @@ async fn failed_reset_leaves_every_prior_state_and_the_link(store: DynStore) {
         .map(|p| p.credential_id)
         .collect();
     assert_eq!(ids, ["cred-carol-old"], "the passkey survives");
+    assert_eq!(
+        user_row(&store, &tenant.id, &carol.id)
+            .await
+            .access_generation,
+        generation,
+        "a failed reset leaves the generation unchanged"
+    );
     assert!(
         store
             .get_session(&tenant.id, &hash_secret("session-carol"))
@@ -12782,8 +17477,8 @@ async fn raw_session(options: &PgConnectOptions, tenant: &TenantId, user: &UserI
         .await
         .expect("raw connection");
     sqlx::query(
-        "INSERT INTO sessions (id_hash, tenant_id, user_id, created_at, expires_at) \
-         VALUES ($1, $2, $3, now(), now() + interval '1 day')",
+        "INSERT INTO sessions (id_hash, tenant_id, user_id, created_at, expires_at, public_id) \
+         VALUES ($1, $2, $3, now(), now() + interval '1 day', gen_random_uuid())",
     )
     .bind(hash_secret(raw).as_str())
     .bind(tenant.0)
@@ -12897,6 +17592,956 @@ async fn postgres_0007_upgrade_keeps_legacy_accounts_enabled_with_their_details(
         matches!(clash, Err(StoreError::Conflict(_))),
         "username uniqueness survives the upgrade: {clash:?}"
     );
+}
+
+/// A refresh token's expiry, auth time, family, revoked instant and rotated instant, as one row.
+type RefreshInstants = (
+    OffsetDateTime,
+    OffsetDateTime,
+    String,
+    Option<OffsetDateTime>,
+    Option<OffsetDateTime>,
+);
+
+/// Migration 0008 on PostgreSQL, from a schema written through 0007. A live and an expired session, a spent and
+/// an open code, and a current, a rotated and a revoked refresh token all keep their instants and flags. Each
+/// session gains its own public ID and no legacy grant is linked. A single-session revoke leaves the legacy
+/// grants live, and the composite key refuses a link to another user's session.
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one upgrade case states each preserved row and its check in order"
+)]
+async fn postgres_0008_upgrade_keeps_sessions_grants_and_flags() {
+    let Ok(url) = std::env::var("HATID_TEST_POSTGRES_URL") else {
+        eprintln!("skipping PostgreSQL upgrade test: HATID_TEST_POSTGRES_URL is not set");
+        return;
+    };
+    let schema = create_postgres_schema(&url).await;
+    let options = PgConnectOptions::from_str(&url)
+        .expect("valid test PostgreSQL URL")
+        .options([("search_path", schema.as_str())]);
+    let (tenant, alice, bob) = (
+        TenantId(Uuid::new_v4()),
+        UserId(Uuid::new_v4()),
+        UserId(Uuid::new_v4()),
+    );
+    let legacy = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(options.clone())
+        .await
+        .expect("connect");
+    sqlx::migrate!("migrations/postgres")
+        .run_to(7, &legacy)
+        .await
+        .expect("migrate to 0007");
+    sqlx::query("INSERT INTO tenants (id, slug, issuer, created_at) VALUES ($1, 'default', 'https://issuer.example.test', now())")
+        .bind(tenant.0)
+        .execute(&legacy)
+        .await
+        .expect("tenant");
+    for (id, name) in [(alice.0, "alice"), (bob.0, "bob")] {
+        sqlx::query(
+            "INSERT INTO principals (id, tenant_id, kind, created_at) VALUES ($1, $2, 'user', now())",
+        )
+        .bind(id)
+        .bind(tenant.0)
+        .execute(&legacy)
+        .await
+        .expect("principal");
+        sqlx::query(
+            "INSERT INTO users (id, tenant_id, username, created_at) VALUES ($1, $2, $3, now())",
+        )
+        .bind(id)
+        .bind(tenant.0)
+        .bind(name)
+        .execute(&legacy)
+        .await
+        .expect("legacy user");
+    }
+    sqlx::query(
+        "INSERT INTO clients (id, tenant_id, name, client_type, secret_hash, redirect_uris_json, \
+         grant_types_json, scopes_json, skip_consent) \
+         VALUES ('hatid-cli', $1, 'CLI', 'public', NULL, '[]', '[]', '[]', FALSE)",
+    )
+    .bind(tenant.0)
+    .execute(&legacy)
+    .await
+    .expect("client");
+    for (raw, lifetime) in [("legacy-live", "1 hour"), ("legacy-expired", "-1 hour")] {
+        sqlx::query(
+            "INSERT INTO sessions (id_hash, tenant_id, user_id, created_at, expires_at) \
+             VALUES ($1, $2, $3, now(), now() + $4::interval)",
+        )
+        .bind(hash_secret(raw).as_str())
+        .bind(tenant.0)
+        .bind(alice.0)
+        .bind(lifetime)
+        .execute(&legacy)
+        .await
+        .expect("legacy session");
+    }
+    let live_expiry: OffsetDateTime =
+        sqlx::query_scalar("SELECT expires_at FROM sessions WHERE id_hash = $1")
+            .bind(hash_secret("legacy-live").as_str())
+            .fetch_one(&legacy)
+            .await
+            .expect("legacy expiry");
+    for (raw, spent) in [("legacy-code", false), ("legacy-spent", true)] {
+        let used_at: Option<OffsetDateTime> = spent.then(now);
+        sqlx::query(
+            "INSERT INTO auth_codes (code_hash, tenant_id, client_id, user_id, redirect_uri, scope, nonce, \
+             code_challenge, auth_time, expires_at, used_at) \
+             VALUES ($1, $2, 'hatid-cli', $3, 'http://127.0.0.1/callback', 'openid', NULL, NULL, now(), \
+             now() + interval '10 minutes', $4)",
+        )
+        .bind(hash_secret(raw).as_str())
+        .bind(tenant.0)
+        .bind(alice.0)
+        .bind(used_at)
+        .execute(&legacy)
+        .await
+        .expect("legacy code");
+    }
+    for (raw, family, revoked, rotated) in [
+        ("legacy-refresh", "legacy:one", false, false),
+        ("legacy-rotated", "legacy:two", true, true),
+        ("legacy-revoked", "legacy:three", true, false),
+    ] {
+        // A rotated token that the rotation also ended carries one instant in both columns, as SQLite's does.
+        let stamp = now();
+        let revoked_at: Option<OffsetDateTime> = revoked.then_some(stamp);
+        let rotated_at: Option<OffsetDateTime> = rotated.then_some(stamp);
+        sqlx::query(
+            "INSERT INTO refresh_tokens (token_hash, tenant_id, client_id, user_id, family_id, scope, \
+             auth_time, expires_at, revoked_at, rotated_at) \
+             VALUES ($1, $2, 'hatid-cli', $3, $4, 'openid offline_access', now(), now() + interval '1 day', $5, $6)",
+        )
+        .bind(hash_secret(raw).as_str())
+        .bind(tenant.0)
+        .bind(alice.0)
+        .bind(family)
+        .bind(revoked_at)
+        .bind(rotated_at)
+        .execute(&legacy)
+        .await
+        .expect("legacy refresh token");
+    }
+    let mut legacy_refresh: Vec<(&str, RefreshInstants)> = Vec::new();
+    for raw in ["legacy-refresh", "legacy-rotated", "legacy-revoked"] {
+        let row: RefreshInstants = sqlx::query_as(
+            "SELECT expires_at, auth_time, family_id, revoked_at, rotated_at FROM refresh_tokens \
+             WHERE token_hash = $1",
+        )
+        .bind(hash_secret(raw).as_str())
+        .fetch_one(&legacy)
+        .await
+        .expect("legacy refresh row");
+        legacy_refresh.push((raw, row));
+    }
+    let mut legacy_codes = Vec::new();
+    for raw in ["legacy-code", "legacy-spent"] {
+        let row: (OffsetDateTime, OffsetDateTime) =
+            sqlx::query_as("SELECT expires_at, auth_time FROM auth_codes WHERE code_hash = $1")
+                .bind(hash_secret(raw).as_str())
+                .fetch_one(&legacy)
+                .await
+                .expect("legacy code row");
+        legacy_codes.push((raw, row));
+    }
+    legacy.close().await;
+
+    let store: DynStore = Arc::new(
+        super::postgres::PgStore::connect_with(options.clone())
+            .await
+            .expect("open upgrades to 0008"),
+    );
+    let mut conn = PgConnection::connect_with(&options)
+        .await
+        .expect("raw connection");
+
+    let (public, expires, revoked): (Uuid, OffsetDateTime, Option<OffsetDateTime>) =
+        sqlx::query_as("SELECT public_id, expires_at, revoked_at FROM sessions WHERE id_hash = $1")
+            .bind(hash_secret("legacy-live").as_str())
+            .fetch_one(&mut conn)
+            .await
+            .expect("legacy live session survives");
+    assert_eq!(expires, live_expiry, "a legacy expiry instant is unchanged");
+    assert!(revoked.is_none(), "an upgrade revokes nothing");
+    assert_eq!(public.get_version_num(), 4, "public ID is a version 4 UUID");
+    let expired_public: Uuid =
+        sqlx::query_scalar("SELECT public_id FROM sessions WHERE id_hash = $1")
+            .bind(hash_secret("legacy-expired").as_str())
+            .fetch_one(&mut conn)
+            .await
+            .expect("legacy expired session survives");
+    assert_ne!(
+        public, expired_public,
+        "each legacy session gets its own public ID"
+    );
+    assert!(
+        store
+            .get_session(&tenant, &hash_secret("legacy-live"))
+            .await
+            .expect("get live")
+            .is_some(),
+        "a legacy cookie still signs in after the upgrade"
+    );
+    assert!(
+        store
+            .get_session(&tenant, &hash_secret("legacy-expired"))
+            .await
+            .expect("get expired")
+            .is_none(),
+        "an expired legacy cookie still does not sign in"
+    );
+
+    let (link, used): (Option<Uuid>, Option<OffsetDateTime>) =
+        sqlx::query_as("SELECT session_public_id, used_at FROM auth_codes WHERE code_hash = $1")
+            .bind(hash_secret("legacy-spent").as_str())
+            .fetch_one(&mut conn)
+            .await
+            .expect("spent legacy code survives");
+    assert!(
+        link.is_none(),
+        "a legacy code is not guessed onto a session"
+    );
+    assert!(used.is_some(), "a spent legacy code stays spent");
+    assert!(
+        code_is_unspent(&store, &tenant, "legacy-code").await,
+        "an open legacy code stays unspent"
+    );
+
+    for (raw, want_revoked, want_rotated) in [
+        ("legacy-refresh", false, false),
+        ("legacy-rotated", true, true),
+        ("legacy-revoked", true, false),
+    ] {
+        let (revoked_at, rotated_at, link): (
+            Option<OffsetDateTime>,
+            Option<OffsetDateTime>,
+            Option<Uuid>,
+        ) = sqlx::query_as(
+            "SELECT revoked_at, rotated_at, session_public_id FROM refresh_tokens WHERE token_hash = $1",
+        )
+        .bind(hash_secret(raw).as_str())
+        .fetch_one(&mut conn)
+        .await
+        .expect("legacy refresh token survives");
+        assert_eq!(
+            revoked_at.is_some(),
+            want_revoked,
+            "{raw}: revoked_at is kept"
+        );
+        assert_eq!(
+            rotated_at.is_some(),
+            want_rotated,
+            "{raw}: rotated_at is kept"
+        );
+        assert!(
+            link.is_none(),
+            "{raw}: a legacy refresh token is not guessed onto a session"
+        );
+    }
+    for (raw, before) in &legacy_refresh {
+        let after: RefreshInstants = sqlx::query_as(
+            "SELECT expires_at, auth_time, family_id, revoked_at, rotated_at FROM refresh_tokens \
+             WHERE token_hash = $1",
+        )
+        .bind(hash_secret(raw).as_str())
+        .fetch_one(&mut conn)
+        .await
+        .expect("upgraded refresh row");
+        assert_eq!(
+            &after, before,
+            "{raw}: expiry, auth time, family and both end instants are unchanged"
+        );
+    }
+    for (raw, before) in &legacy_codes {
+        let after: (OffsetDateTime, OffsetDateTime) =
+            sqlx::query_as("SELECT expires_at, auth_time FROM auth_codes WHERE code_hash = $1")
+                .bind(hash_secret(raw).as_str())
+                .fetch_one(&mut conn)
+                .await
+                .expect("upgraded code row");
+        assert_eq!(&after, before, "{raw}: expiry and auth time are unchanged");
+    }
+    assert!(
+        token_is_current(&store, &tenant, "legacy-refresh").await,
+        "the current legacy refresh token is still current"
+    );
+
+    // A session of bob's cannot take a code of alice's: the composite key names the user too.
+    raw_session(&options, &tenant, &bob, "bob-cookie").await;
+    let bob_session: Uuid = sqlx::query_scalar("SELECT public_id FROM sessions WHERE id_hash = $1")
+        .bind(hash_secret("bob-cookie").as_str())
+        .fetch_one(&mut conn)
+        .await
+        .expect("bob's session");
+    let cross = sqlx::query(
+        "INSERT INTO auth_codes (code_hash, tenant_id, client_id, user_id, redirect_uri, scope, nonce, \
+         code_challenge, auth_time, expires_at, used_at, session_public_id) \
+         VALUES ($1, $2, 'hatid-cli', $3, 'http://127.0.0.1/callback', 'openid', NULL, NULL, now(), \
+         now() + interval '10 minutes', NULL, $4)",
+    )
+    .bind(hash_secret("cross-code").as_str())
+    .bind(tenant.0)
+    .bind(alice.0)
+    .bind(bob_session)
+    .execute(&mut conn)
+    .await;
+    let err = cross.expect_err("a link to another user's session is refused");
+    assert!(
+        err.to_string().contains("auth_codes_session_fkey"),
+        "refused by the composite key, not an unrelated error: {err}"
+    );
+
+    store
+        .create_session(session_row(&tenant, &alice, "cookie-target"))
+        .await
+        .expect("target session");
+    let target: Uuid = sqlx::query_scalar("SELECT public_id FROM sessions WHERE id_hash = $1")
+        .bind(hash_secret("cookie-target").as_str())
+        .fetch_one(&mut conn)
+        .await
+        .expect("target public ID");
+    let current = hash_secret("legacy-live");
+    let outcome = store
+        .revoke_session_audited(
+            &tenant,
+            &alice,
+            target,
+            super::SessionActor::SelfSession { current: &current },
+            lifecycle_audit(&alice, "session.revoke", json!({})),
+        )
+        .await
+        .expect("revoke the target");
+    assert!(
+        matches!(outcome, super::SessionRevocation::Revoked(_)),
+        "the target is revoked: {outcome:?}"
+    );
+    assert!(
+        code_is_unspent(&store, &tenant, "legacy-code").await,
+        "an unlinked legacy code survives a single-session revoke"
+    );
+    assert!(
+        token_is_current(&store, &tenant, "legacy-refresh").await,
+        "an unlinked legacy refresh token survives a single-session revoke"
+    );
+}
+
+/// Migration 0008 on PostgreSQL, the old-writer case: a binary from before 0008 names no public ID, so its
+/// session insert is refused by NOT NULL, while its grant insert, which names no link, still stores.
+#[tokio::test]
+async fn postgres_0008_old_writer_session_insert_is_refused_grants_still_store() {
+    let Ok(url) = std::env::var("HATID_TEST_POSTGRES_URL") else {
+        eprintln!("skipping PostgreSQL old-writer test: HATID_TEST_POSTGRES_URL is not set");
+        return;
+    };
+    let schema = create_postgres_schema(&url).await;
+    let options = PgConnectOptions::from_str(&url)
+        .expect("valid test PostgreSQL URL")
+        .options([("search_path", schema.as_str())]);
+    let store: DynStore = Arc::new(
+        super::postgres::PgStore::connect_with(options.clone())
+            .await
+            .expect("open PostgreSQL store"),
+    );
+    let tenant = new_tenant(&store, "default").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    new_client(&store, &tenant.id, "hatid-cli").await;
+    let mut conn = PgConnection::connect_with(&options)
+        .await
+        .expect("raw connection");
+
+    let refused = sqlx::query(
+        "INSERT INTO sessions (id_hash, tenant_id, user_id, created_at, expires_at) \
+         VALUES ($1, $2, $3, now(), now() + interval '1 hour')",
+    )
+    .bind(hash_secret("old-writer-cookie").as_str())
+    .bind(tenant.id.0)
+    .bind(alice.id.0)
+    .execute(&mut conn)
+    .await;
+    let err = refused.expect_err("an old-writer session insert with no public ID is refused");
+    assert!(
+        err.to_string().contains("public_id"),
+        "refused by the public ID, not an unrelated error: {err}"
+    );
+    let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE tenant_id = $1")
+        .bind(tenant.id.0)
+        .fetch_one(&mut conn)
+        .await
+        .expect("count sessions");
+    assert_eq!(stored, 0, "nothing was stored by the refused insert");
+
+    sqlx::query(
+        "INSERT INTO auth_codes (code_hash, tenant_id, client_id, user_id, redirect_uri, scope, nonce, \
+         code_challenge, auth_time, expires_at, used_at) \
+         VALUES ($1, $2, 'hatid-cli', $3, 'http://127.0.0.1/callback', 'openid', NULL, NULL, now(), \
+         now() + interval '10 minutes', NULL)",
+    )
+    .bind(hash_secret("old-writer-code").as_str())
+    .bind(tenant.id.0)
+    .bind(alice.id.0)
+    .execute(&mut conn)
+    .await
+    .expect("an old-writer grant without a link still stores");
+    assert!(
+        code_is_unspent(&store, &tenant.id, "old-writer-code").await,
+        "the unlinked grant is unspent"
+    );
+    sqlx::query(
+        "INSERT INTO refresh_tokens (token_hash, tenant_id, client_id, user_id, family_id, scope, auth_time, \
+         expires_at, revoked_at, rotated_at) \
+         VALUES ($1, $2, 'hatid-cli', $3, 'old-writer-family', 'openid offline_access', now(), \
+         now() + interval '1 day', NULL, NULL)",
+    )
+    .bind(hash_secret("old-writer-refresh").as_str())
+    .bind(tenant.id.0)
+    .bind(alice.id.0)
+    .execute(&mut conn)
+    .await
+    .expect("an old-writer refresh token without a link still stores");
+    assert!(
+        token_is_current(&store, &tenant.id, "old-writer-refresh").await,
+        "the unlinked refresh token is current"
+    );
+}
+
+/// Holds one user's row lock in a rival transaction. Session, grant and reset writes take that lock first.
+async fn rival_locks_user(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tenant: &TenantId,
+    user: &UserId,
+) {
+    sqlx::query("SELECT id FROM users WHERE tenant_id = $1 AND id = $2 FOR UPDATE")
+        .bind(tenant.0)
+        .bind(user.0)
+        .fetch_one(&mut **tx)
+        .await
+        .expect("the rival locks the user");
+}
+
+/// Alice with two live sessions: `cookie-a` acts and `cookie-b` is the target. Each holds a linked redeemed
+/// refresh token, `refresh-a1` and `refresh-b1`. Returns the target's public ID.
+async fn alice_with_two_linked_sessions(
+    store: &DynStore,
+    tenant: &TenantId,
+    user: &UserId,
+) -> Uuid {
+    new_client(store, tenant, "hatid-cli").await;
+    for cookie in ["cookie-a", "cookie-b"] {
+        store
+            .create_session(session_row(tenant, user, cookie))
+            .await
+            .expect("session");
+    }
+    redeem_linked_code(store, tenant, user, "cookie-a", "code-a", "refresh-a1").await;
+    redeem_linked_code(store, tenant, user, "cookie-b", "code-b", "refresh-b1").await;
+    other_public_id(store, tenant, user, "cookie-a").await
+}
+
+/// A self revoke of the target by `cookie-a`, on its own task so that it can queue behind a rival.
+fn spawn_revoke_target(
+    store: &DynStore,
+    tenant: &TenantId,
+    user: &UserId,
+    target: Uuid,
+) -> tokio::task::JoinHandle<Result<super::SessionRevocation, StoreError>> {
+    let (store, tenant, user) = (store.clone(), tenant.clone(), user.clone());
+    tokio::spawn(async move {
+        let current = hash_secret("cookie-a");
+        store
+            .revoke_session_audited(
+                &tenant,
+                &user,
+                target,
+                super::SessionActor::SelfSession { current: &current },
+                lifecycle_audit(&user, "session.revoke", json!({})),
+            )
+            .await
+    })
+}
+
+/// A redemption of `code`, which is linked to the target session, with `successor` as its refresh token.
+fn spawn_redeem(
+    store: &DynStore,
+    tenant: &TenantId,
+    user: &UserId,
+    code: &'static str,
+    successor: RefreshTokenRow,
+) -> tokio::task::JoinHandle<Result<Option<AuthCodeRow>, StoreError>> {
+    let (store, tenant, user) = (store.clone(), tenant.clone(), user.clone());
+    tokio::spawn(async move {
+        store
+            .redeem_auth_code(
+                &tenant,
+                &hash_secret(code),
+                CodeBinding {
+                    client_id: "hatid-cli",
+                    grant: "authorization_code",
+                    secret_hash: None,
+                    redirect_uri: REDIRECT,
+                    challenge: Some("challenge-1"),
+                },
+                Some(successor),
+                issued_audit(&user),
+            )
+            .await
+    })
+}
+
+/// A rotation of `origin`, which is linked to the target session, to `successor`.
+fn spawn_rotate(
+    store: &DynStore,
+    tenant: &TenantId,
+    user: &UserId,
+    origin: &'static str,
+    successor: RefreshTokenRow,
+) -> tokio::task::JoinHandle<Result<Option<RefreshTokenRow>, StoreError>> {
+    let (store, tenant, user) = (store.clone(), tenant.clone(), user.clone());
+    tokio::spawn(async move {
+        store
+            .rotate_refresh_token(
+                &tenant,
+                &hash_secret(origin),
+                refresh_check("hatid-cli"),
+                Some(successor),
+                issued_audit(&user),
+            )
+            .await
+    })
+}
+
+/// Redeem of the open code `code-b-open`, linked to the target session, with its successor `refresh-b2`,
+/// queued behind a user lock. `revoke_first` queues the revoke ahead of the redeem instead.
+async fn redeem_races_revoke_on_the_user_lock(app: &str, revoke_first: bool) {
+    let Some((store, options)) = pg_lock_fixture(app).await else {
+        return;
+    };
+    let tenant = new_tenant(&store, "default").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    let target = alice_with_two_linked_sessions(&store, &tenant.id, &alice.id).await;
+    assert!(
+        store
+            .create_auth_code_for_session(
+                auth_code(&tenant.id, &alice.id, "code-b-open", future()),
+                &hash_secret("cookie-b"),
+            )
+            .await
+            .expect("link the code"),
+        "a live session takes the code"
+    );
+    let code = store
+        .peek_auth_code(&tenant.id, &hash_secret("code-b-open"))
+        .await
+        .expect("peek")
+        .expect("the code is live");
+    let successor = code_continuation(&code, "refresh-b2");
+
+    let mut rival = PgConnection::connect_with(&options)
+        .await
+        .expect("rival connection");
+    let mut observer = PgConnection::connect_with(&options)
+        .await
+        .expect("observer connection");
+    let mut rival_tx = rival.begin().await.expect("begin rival transaction");
+    rival_locks_user(&mut rival_tx, &tenant.id, &alice.id).await;
+    let (revoke, redeem) = if revoke_first {
+        let revoke = spawn_revoke_target(&store, &tenant.id, &alice.id, target);
+        wait_for_lock_waiters(&mut observer, app, 1).await;
+        let redeem = spawn_redeem(&store, &tenant.id, &alice.id, "code-b-open", successor);
+        wait_for_lock_waiters(&mut observer, app, 2).await;
+        (revoke, redeem)
+    } else {
+        let redeem = spawn_redeem(&store, &tenant.id, &alice.id, "code-b-open", successor);
+        wait_for_lock_waiters(&mut observer, app, 1).await;
+        let revoke = spawn_revoke_target(&store, &tenant.id, &alice.id, target);
+        wait_for_lock_waiters(&mut observer, app, 2).await;
+        (revoke, redeem)
+    };
+    rival_tx.commit().await.expect("release the user");
+
+    let redeemed = redeem.await.expect("join redeem").expect("redeem");
+    let revoked = revoke.await.expect("join revoke").expect("revoke");
+    let super::SessionRevocation::Revoked(end) = revoked else {
+        panic!("the target is revoked: {revoked:?}");
+    };
+    if revoke_first {
+        assert!(
+            redeemed.is_none(),
+            "a redeem queued behind the revoke finds the code ended"
+        );
+        assert_eq!(
+            (end.auth_codes, end.refresh_tokens),
+            (1, 1),
+            "the revoke ends the open code and b1"
+        );
+    } else {
+        assert!(
+            redeemed.is_some(),
+            "the redeem runs first and spends the code"
+        );
+        assert_eq!(
+            (end.auth_codes, end.refresh_tokens),
+            (0, 2),
+            "the revoke ends b1 and the successor the redeem issued"
+        );
+    }
+    assert!(
+        !code_is_unspent(&store, &tenant.id, "code-b-open").await,
+        "the code is spent"
+    );
+    assert!(
+        !token_is_current(&store, &tenant.id, "refresh-b2").await,
+        "no successor of the target survives"
+    );
+    assert!(
+        !token_is_current(&store, &tenant.id, "refresh-b1").await,
+        "the target's own token is ended"
+    );
+    assert!(
+        token_is_current(&store, &tenant.id, "refresh-a1").await,
+        "another session's token survives"
+    );
+}
+
+/// Rotation of `refresh-b1` to `refresh-b2`, queued behind a user lock. `revoke_first` queues the revoke ahead.
+async fn rotate_races_revoke_on_the_user_lock(app: &str, revoke_first: bool) {
+    let Some((store, options)) = pg_lock_fixture(app).await else {
+        return;
+    };
+    let tenant = new_tenant(&store, "default").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    let target = alice_with_two_linked_sessions(&store, &tenant.id, &alice.id).await;
+    let origin = stored_refresh(&store, &tenant.id, "refresh-b1").await;
+    let successor = continuation(&origin, "refresh-b2");
+
+    let mut rival = PgConnection::connect_with(&options)
+        .await
+        .expect("rival connection");
+    let mut observer = PgConnection::connect_with(&options)
+        .await
+        .expect("observer connection");
+    let mut rival_tx = rival.begin().await.expect("begin rival transaction");
+    rival_locks_user(&mut rival_tx, &tenant.id, &alice.id).await;
+    let (revoke, rotation) = if revoke_first {
+        let revoke = spawn_revoke_target(&store, &tenant.id, &alice.id, target);
+        wait_for_lock_waiters(&mut observer, app, 1).await;
+        let rotation = spawn_rotate(&store, &tenant.id, &alice.id, "refresh-b1", successor);
+        wait_for_lock_waiters(&mut observer, app, 2).await;
+        (revoke, rotation)
+    } else {
+        let rotation = spawn_rotate(&store, &tenant.id, &alice.id, "refresh-b1", successor);
+        wait_for_lock_waiters(&mut observer, app, 1).await;
+        let revoke = spawn_revoke_target(&store, &tenant.id, &alice.id, target);
+        wait_for_lock_waiters(&mut observer, app, 2).await;
+        (revoke, rotation)
+    };
+    rival_tx.commit().await.expect("release the user");
+
+    let rotated = rotation.await.expect("join rotation").expect("rotate");
+    let revoked = revoke.await.expect("join revoke").expect("revoke");
+    assert!(
+        matches!(revoked, super::SessionRevocation::Revoked(_)),
+        "the target is revoked: {revoked:?}"
+    );
+    if revoke_first {
+        assert!(
+            rotated.is_none(),
+            "a rotation queued behind the revoke finds its origin ended"
+        );
+    } else {
+        assert!(rotated.is_some(), "the rotation runs first");
+    }
+    assert!(
+        !token_is_current(&store, &tenant.id, "refresh-b2").await,
+        "a successor rotated before or after the revoke does not survive it"
+    );
+    assert!(
+        token_is_current(&store, &tenant.id, "refresh-a1").await,
+        "another session's token survives"
+    );
+}
+
+#[tokio::test]
+async fn postgres_redeem_queued_before_revoke_is_ended_by_it() {
+    let app = format!("hatid-redeem-first-{}", Uuid::new_v4().simple());
+    redeem_races_revoke_on_the_user_lock(&app, false).await;
+}
+
+#[tokio::test]
+async fn postgres_revoke_queued_before_redeem_refuses_the_redeem() {
+    let app = format!("hatid-revoke-redeem-{}", Uuid::new_v4().simple());
+    redeem_races_revoke_on_the_user_lock(&app, true).await;
+}
+
+#[tokio::test]
+async fn postgres_rotation_queued_before_revoke_leaves_no_successor() {
+    let app = format!("hatid-rotate-first-{}", Uuid::new_v4().simple());
+    rotate_races_revoke_on_the_user_lock(&app, false).await;
+}
+
+#[tokio::test]
+async fn postgres_revoke_queued_before_rotation_refuses_the_rotation() {
+    let app = format!("hatid-revoke-rotate-{}", Uuid::new_v4().simple());
+    rotate_races_revoke_on_the_user_lock(&app, true).await;
+}
+
+/// Client `app-d` with one grant linked to the target, redeemed before the race. A rival holds the client's row
+/// lock, so the revoke and the client delete both queue behind it, in the order `delete_first` gives.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one race states both lock orders, their outcomes and the surviving grants in turn"
+)]
+async fn client_delete_races_revoke(app: &str, delete_first: bool) {
+    let Some((store, options)) = pg_lock_fixture(app).await else {
+        return;
+    };
+    let tenant = new_tenant(&store, "default").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    let target = alice_with_two_linked_sessions(&store, &tenant.id, &alice.id).await;
+    new_client(&store, &tenant.id, "app-d").await;
+    assert!(
+        store
+            .create_auth_code_for_session(
+                AuthCodeRow {
+                    client_id: "app-d".to_owned(),
+                    ..auth_code(&tenant.id, &alice.id, "code-d", future())
+                },
+                &hash_secret("cookie-b"),
+            )
+            .await
+            .expect("link the code"),
+        "a live session takes the code"
+    );
+    let code = store
+        .peek_auth_code(&tenant.id, &hash_secret("code-d"))
+        .await
+        .expect("peek")
+        .expect("the code is live");
+    store
+        .redeem_auth_code(
+            &tenant.id,
+            &hash_secret("code-d"),
+            CodeBinding {
+                client_id: "app-d",
+                grant: "authorization_code",
+                secret_hash: None,
+                redirect_uri: REDIRECT,
+                challenge: Some("challenge-1"),
+            },
+            Some(code_continuation(&code, "refresh-d1")),
+            issued_audit(&alice.id),
+        )
+        .await
+        .expect("redeem")
+        .expect("the linked code redeems");
+
+    let mut rival = PgConnection::connect_with(&options)
+        .await
+        .expect("rival connection");
+    let mut observer = PgConnection::connect_with(&options)
+        .await
+        .expect("observer connection");
+    let mut rival_tx = rival.begin().await.expect("begin rival transaction");
+    rival_locks_client(&mut rival_tx, &tenant.id, "app-d", true).await;
+    let delete_task = |store: DynStore, tenant: TenantId, user: UserId| {
+        tokio::spawn(async move {
+            store
+                .delete_client_audited(
+                    &tenant,
+                    "app-d",
+                    lifecycle_audit(&user, "client.delete", json!({})),
+                )
+                .await
+        })
+    };
+    let (deleted, revoked) = if delete_first {
+        let deleted = delete_task(store.clone(), tenant.id.clone(), alice.id.clone());
+        wait_for_lock_waiters(&mut observer, app, 1).await;
+        let revoked = spawn_revoke_target(&store, &tenant.id, &alice.id, target);
+        wait_for_lock_waiters(&mut observer, app, 2).await;
+        (deleted, revoked)
+    } else {
+        let revoked = spawn_revoke_target(&store, &tenant.id, &alice.id, target);
+        wait_for_lock_waiters(&mut observer, app, 1).await;
+        let deleted = delete_task(store.clone(), tenant.id.clone(), alice.id.clone());
+        wait_for_lock_waiters(&mut observer, app, 2).await;
+        (deleted, revoked)
+    };
+    rival_tx.commit().await.expect("release the client");
+
+    deleted
+        .await
+        .expect("join delete")
+        .expect("the client delete commits");
+    let super::SessionRevocation::Revoked(end) =
+        revoked.await.expect("join revoke").expect("revoke")
+    else {
+        panic!("the target is revoked");
+    };
+    let expected = if delete_first { 1 } else { 2 };
+    assert_eq!(
+        (end.auth_codes, end.refresh_tokens),
+        (0, expected),
+        "the revoke ends b1 and, only when it runs first, the app-d token the redeem issued"
+    );
+    assert!(
+        store
+            .list_clients(&tenant.id)
+            .await
+            .expect("list clients")
+            .iter()
+            .all(|client| client.id != "app-d"),
+        "the client is gone"
+    );
+    assert!(
+        !token_is_current(&store, &tenant.id, "refresh-d1").await,
+        "the app-d successor does not survive"
+    );
+    assert!(
+        !token_is_current(&store, &tenant.id, "refresh-b1").await,
+        "the target's own token is ended"
+    );
+    assert!(
+        token_is_current(&store, &tenant.id, "refresh-a1").await,
+        "another session's token survives"
+    );
+}
+
+#[tokio::test]
+async fn postgres_client_delete_queued_before_revoke_leaves_no_successor() {
+    let app = format!("hatid-delete-first-{}", Uuid::new_v4().simple());
+    client_delete_races_revoke(&app, true).await;
+}
+
+#[tokio::test]
+async fn postgres_revoke_queued_before_client_delete_leaves_no_successor() {
+    let app = format!("hatid-revoke-delete-{}", Uuid::new_v4().simple());
+    client_delete_races_revoke(&app, false).await;
+}
+
+/// SQLite: a revoke whose first poll waits behind a held write lock ends its linked token once the lock is
+/// released, and a code issued to the same session afterwards is refused.
+#[tokio::test]
+async fn sqlite_revoke_pinned_behind_the_write_lock_ends_its_successor() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let url = format!("sqlite://{}/hatid.db?mode=rwc", dir.path().display());
+    let store: DynStore = Arc::new(
+        super::sqlite::SqliteStore::open(&url)
+            .await
+            .expect("open SQLite store"),
+    );
+    let tenant = new_tenant(&store, "default").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    let target = alice_with_two_linked_sessions(&store, &tenant.id, &alice.id).await;
+
+    let mut rival = sqlx::SqliteConnection::connect(&url)
+        .await
+        .expect("rival connection");
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut rival)
+        .await
+        .expect("rival takes the write lock");
+    let current = hash_secret("cookie-a");
+    let mut revoke = Box::pin(store.revoke_session_audited(
+        &tenant.id,
+        &alice.id,
+        target,
+        super::SessionActor::SelfSession { current: &current },
+        lifecycle_audit(&alice.id, "session.revoke", json!({})),
+    ));
+    assert!(
+        first_poll_is_pending(&mut revoke).await,
+        "the revoke's first poll waits behind the rival's write lock"
+    );
+    sqlx::query("COMMIT")
+        .execute(&mut rival)
+        .await
+        .expect("rival releases the write lock");
+
+    let super::SessionRevocation::Revoked(end) = revoke.await.expect("revoke") else {
+        panic!("the target is revoked");
+    };
+    assert_eq!(
+        (end.auth_codes, end.refresh_tokens),
+        (0, 1),
+        "the revoke ends b1 only"
+    );
+    assert!(!token_is_current(&store, &tenant.id, "refresh-b1").await);
+    assert!(token_is_current(&store, &tenant.id, "refresh-a1").await);
+    let late = store
+        .create_auth_code_for_session(
+            auth_code(&tenant.id, &alice.id, "code-late", future()),
+            &hash_secret("cookie-b"),
+        )
+        .await
+        .expect("issue after the revoke");
+    assert!(!late, "a code for a session ended by the revoke is refused");
+}
+
+/// SQLite: a code issue whose first poll waits behind a held write lock is ended by a revoke that follows it.
+#[tokio::test]
+async fn sqlite_code_issue_pinned_behind_the_write_lock_is_ended_by_a_later_revoke() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let url = format!("sqlite://{}/hatid.db?mode=rwc", dir.path().display());
+    let store: DynStore = Arc::new(
+        super::sqlite::SqliteStore::open(&url)
+            .await
+            .expect("open SQLite store"),
+    );
+    let tenant = new_tenant(&store, "default").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    let target = alice_with_two_linked_sessions(&store, &tenant.id, &alice.id).await;
+
+    let mut rival = sqlx::SqliteConnection::connect(&url)
+        .await
+        .expect("rival connection");
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut rival)
+        .await
+        .expect("rival takes the write lock");
+    let cookie_b = hash_secret("cookie-b");
+    let mut issue = Box::pin(store.create_auth_code_for_session(
+        auth_code(&tenant.id, &alice.id, "code-late", future()),
+        &cookie_b,
+    ));
+    assert!(
+        first_poll_is_pending(&mut issue).await,
+        "the issue's first poll waits behind the rival's write lock"
+    );
+    sqlx::query("COMMIT")
+        .execute(&mut rival)
+        .await
+        .expect("rival releases the write lock");
+    assert!(
+        issue.await.expect("issue"),
+        "the live session takes the code"
+    );
+
+    let current = hash_secret("cookie-a");
+    let outcome = store
+        .revoke_session_audited(
+            &tenant.id,
+            &alice.id,
+            target,
+            super::SessionActor::SelfSession { current: &current },
+            lifecycle_audit(&alice.id, "session.revoke", json!({})),
+        )
+        .await
+        .expect("revoke after the issue");
+    let super::SessionRevocation::Revoked(end) = outcome else {
+        panic!("the target is revoked: {outcome:?}");
+    };
+    assert_eq!(
+        (end.auth_codes, end.refresh_tokens),
+        (1, 1),
+        "the revoke ends the issued code and b1"
+    );
+    assert!(!code_is_unspent(&store, &tenant.id, "code-late").await);
+    assert!(!token_is_current(&store, &tenant.id, "refresh-b1").await);
 }
 
 /// PostgreSQL parity with the SQLite delete test: deleting a user removes that user's external identities, and
@@ -13025,8 +18670,8 @@ async fn raw_live_rows(
         .await
         .expect("raw connection");
     sqlx::query(
-        "INSERT INTO sessions (id_hash, tenant_id, user_id, created_at, expires_at) \
-         VALUES ($1, $2, $3, now(), now() + interval '1 day')",
+        "INSERT INTO sessions (id_hash, tenant_id, user_id, created_at, expires_at, public_id) \
+         VALUES ($1, $2, $3, now(), now() + interval '1 day', gen_random_uuid())",
     )
     .bind(hash_secret(&format!("session-{tag}")).as_str())
     .bind(tenant.0)
@@ -13232,6 +18877,8 @@ async fn postgres_enable_ends_rows_written_out_of_band_while_disabled() {
         "the refused delete changed nothing"
     );
     let current = AdminAuthority {
+        session: None,
+        access: None,
         admin: carol.clone(),
         access_generation: generation_of(&store, &tenant, &carol).await,
     };
@@ -13459,6 +19106,8 @@ async fn postgres_reenable_behind_the_lock_leaves_a_stale_authority_refused() {
         "the stale authority deleted nothing"
     );
     let current = AdminAuthority {
+        session: None,
+        access: None,
         admin: carol.clone(),
         access_generation: 1,
     };
@@ -13535,6 +19184,8 @@ async fn present_as(
         }
         StaleActor::GenerationNotHeld => (
             AdminAuthority {
+                session: None,
+                access: None,
                 admin: fx.root.clone(),
                 access_generation: 7,
             },
@@ -13544,6 +19195,8 @@ async fn present_as(
             disable_user(store, &fx.tenant, &fx.carol, &fx.root).await;
             (
                 AdminAuthority {
+                    session: None,
+                    access: None,
                     admin: fx.root.clone(),
                     access_generation: 1,
                 },
@@ -13580,6 +19233,8 @@ async fn present_as(
             assert_eq!(removed, Membership::Changed);
             (
                 AdminAuthority {
+                    session: None,
+                    access: None,
                     admin: fx.root.clone(),
                     access_generation: 1,
                 },
@@ -14036,5 +19691,419 @@ async fn postgres_disable_queued_behind_the_lock_leaves_the_client_unchanged() {
         client_of(&store, &tenant, "app").await,
         before,
         "the refused update leaves the client as it was"
+    );
+}
+
+// ---- issue #16 stage 2: store-owned session link on grants and the administrator's session -------------
+
+/// A grant issued in a session reads back that session's public ID, on both the code and the refresh token
+/// that redeems it. A caller's own link on a write is ignored, so an unlinked grant stays unlinked.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one linked-grant story across code, redeem, rotate and the spoofed writes, read in order"
+)]
+async fn linked_grants_read_back_their_session(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await.id;
+    let alice = new_user_in(&store, &tenant, "alice").await.id;
+    new_client(&store, &tenant, "hatid-cli").await;
+    store
+        .create_session(session_row(&tenant, &alice, "cookie-a"))
+        .await
+        .expect("session");
+    let sid = listed(&store, &tenant, &alice, "cookie-a")
+        .await
+        .remove(0)
+        .public_id;
+
+    let issued = store
+        .create_auth_code_for_session(
+            auth_code(&tenant, &alice, "code-a", future()),
+            &hash_secret("cookie-a"),
+        )
+        .await
+        .expect("issue in the live session");
+    assert!(issued, "the code is stored in the live session");
+    let linked = store
+        .peek_auth_code(&tenant, &hash_secret("code-a"))
+        .await
+        .expect("peek")
+        .expect("the code is live");
+    assert_eq!(
+        linked.session_public_id,
+        Some(sid),
+        "a code reads back its session"
+    );
+
+    let mut spoofed = auth_code(&tenant, &alice, "code-spoof", future());
+    spoofed.session_public_id = Some(Uuid::new_v4());
+    assert!(
+        store
+            .create_auth_code_for_session(spoofed, &hash_secret("cookie-a"))
+            .await
+            .expect("issue in the live session"),
+        "the spoofed code is stored in the live session"
+    );
+    assert_eq!(
+        store
+            .peek_auth_code(&tenant, &hash_secret("code-spoof"))
+            .await
+            .expect("peek")
+            .expect("live")
+            .session_public_id,
+        Some(sid),
+        "a caller's link on a session write is ignored: the store links the session it checked"
+    );
+
+    let mut legacy = auth_code(&tenant, &alice, "code-legacy", future());
+    legacy.session_public_id = Some(sid);
+    store
+        .create_auth_code(legacy)
+        .await
+        .expect("an unlinked code stores");
+    let unlinked = store
+        .peek_auth_code(&tenant, &hash_secret("code-legacy"))
+        .await
+        .expect("peek")
+        .expect("the code is live");
+    assert_eq!(
+        unlinked.session_public_id, None,
+        "a caller's link on write is ignored"
+    );
+
+    let origin =
+        redeem_linked_code(&store, &tenant, &alice, "cookie-a", "code-r", "refresh-r").await;
+    assert_eq!(
+        origin.session_public_id,
+        Some(sid),
+        "the refresh token of a session-linked redemption reads back its session"
+    );
+
+    // A rotation's successor takes the parent's session, whatever the caller put on the row.
+    let mut rotated_successor = continuation(&origin, "refresh-next");
+    rotated_successor.session_public_id = Some(Uuid::new_v4());
+    store
+        .rotate_refresh_token(
+            &tenant,
+            &hash_secret("refresh-r"),
+            refresh_check("hatid-cli"),
+            Some(rotated_successor),
+            issued_audit(&alice),
+        )
+        .await
+        .expect("rotate")
+        .expect("the linked token rotates");
+    assert_eq!(
+        stored_refresh(&store, &tenant, "refresh-next")
+            .await
+            .session_public_id,
+        Some(sid),
+        "a rotation's successor keeps the parent's session, not the caller's"
+    );
+
+    // A redemption's successor takes the spent code's session, whatever the caller put on the row.
+    let spent = store
+        .peek_auth_code(&tenant, &hash_secret("code-spoof"))
+        .await
+        .expect("peek")
+        .expect("live");
+    let mut redeemed_successor = code_continuation(&spent, "refresh-redeemed");
+    redeemed_successor.session_public_id = Some(Uuid::new_v4());
+    store
+        .redeem_auth_code(
+            &tenant,
+            &hash_secret("code-spoof"),
+            CodeBinding {
+                client_id: "hatid-cli",
+                grant: "authorization_code",
+                secret_hash: None,
+                redirect_uri: REDIRECT,
+                challenge: Some("challenge-1"),
+            },
+            Some(redeemed_successor),
+            issued_audit(&alice),
+        )
+        .await
+        .expect("redeem")
+        .expect("the spoofed-link code redeems");
+    assert_eq!(
+        stored_refresh(&store, &tenant, "refresh-redeemed")
+            .await
+            .session_public_id,
+        Some(sid),
+        "a redemption's successor takes the code's session, not the caller's"
+    );
+
+    let mut forged = refresh_token(&tenant, &alice, "refresh-legacy");
+    forged.session_public_id = Some(sid);
+    store
+        .create_refresh_token(forged)
+        .await
+        .expect("an unlinked refresh stores");
+    assert_eq!(
+        stored_refresh(&store, &tenant, "refresh-legacy")
+            .await
+            .session_public_id,
+        None,
+        "a caller's refresh link on write is ignored"
+    );
+}
+
+/// The administrator's session is authority only while it is live and belongs to the administrator. A
+/// revoked session, an unknown one, and another administrator's are each refused as Forbidden, and a live
+/// own session is accepted, under the same checks on both engines.
+async fn admin_authority_session_must_be_live_and_its_own(store: DynStore) {
+    let (tenant, root, carol) = two_administrators(&store).await;
+    store
+        .create_session(session_row(&tenant, &root, "cookie-root"))
+        .await
+        .expect("root session");
+    store
+        .create_session(session_row(&tenant, &carol, "cookie-carol"))
+        .await
+        .expect("carol session");
+    let root_sid = current_session_of(&store, &tenant, &root, "cookie-root").await;
+    let carol_sid = current_session_of(&store, &tenant, &carol, "cookie-carol").await;
+    let mut short = session_row(&tenant, &root, "cookie-short");
+    short.expires_at = now() + Duration::seconds(3);
+    let short_expires = short.expires_at;
+    store.create_session(short).await.expect("short session");
+    let short_sid = current_session_of(&store, &tenant, &root, "cookie-short").await;
+    assert!(
+        root_sid != carol_sid && root_sid != short_sid && carol_sid != short_sid,
+        "each session has its own public ID"
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(3500)).await;
+    assert!(
+        now() >= short_expires,
+        "the short session has expired before it is used"
+    );
+    let mut targets = Vec::new();
+    for name in ["erin", "frank", "gwen", "hugo", "ivy"] {
+        targets.push(new_user_in(&store, &tenant, name).await.id);
+    }
+    let authority = |session| AdminAuthority {
+        admin: root.clone(),
+        access_generation: 0,
+        session,
+        access: None,
+    };
+
+    let live = set_enabled_as(
+        store.clone(),
+        tenant.clone(),
+        targets[0].clone(),
+        false,
+        authority(Some(root_sid)),
+    )
+    .await;
+    assert!(
+        matches!(live, Ok(UserState::Changed(_))),
+        "a live session of the administrator authorizes: {live:?}"
+    );
+
+    let expired_but_live = set_enabled_as(
+        store.clone(),
+        tenant.clone(),
+        targets[4].clone(),
+        false,
+        authority(Some(short_sid)),
+    )
+    .await;
+    assert!(
+        matches!(expired_but_live, Ok(UserState::Changed(_))),
+        "an expired but unrevoked session still authorizes: {expired_but_live:?}"
+    );
+
+    store
+        .revoke_session_audited(
+            &tenant,
+            &root,
+            root_sid,
+            super::SessionActor::Admin(&authority(None)),
+            lifecycle_audit(&root, "session.revoke", json!({})),
+        )
+        .await
+        .expect("revoke the administrator's own session");
+
+    for (target, session, label) in [
+        (&targets[1], Some(root_sid), "a revoked"),
+        (&targets[2], Some(Uuid::new_v4()), "an unknown"),
+        (&targets[3], Some(carol_sid), "another administrator's"),
+    ] {
+        let outcome = set_enabled_as(
+            store.clone(),
+            tenant.clone(),
+            target.clone(),
+            false,
+            authority(session),
+        )
+        .await;
+        assert_eq!(
+            outcome_kind(&outcome),
+            "Forbidden",
+            "{label} session refuses the authority: {outcome:?}"
+        );
+        assert!(
+            user_is_enabled(&store, &tenant, target).await,
+            "{label} session disables nothing"
+        );
+    }
+}
+
+/// PostgreSQL: a lifecycle write queued behind a rival that holds the administrator's user row waits there,
+/// then refuses an authority whose session the rival revoked. Nothing is written.
+async fn queued_admin_mutation_refuses_a_revoked_session(defaults: &[(&str, &str)]) {
+    let app = format!("hatid-actor-row-{}", Uuid::new_v4().simple());
+    let Some((store, options)) = pg_lock_fixture_with(&app, defaults).await else {
+        return;
+    };
+    let (tenant, root, _carol) = two_administrators(&store).await;
+    let dave = new_user_in(&store, &tenant, "dave").await.id;
+    store
+        .create_session(session_row(&tenant, &root, "cookie-root"))
+        .await
+        .expect("root session");
+    let root_sid = listed(&store, &tenant, &root, "cookie-root")
+        .await
+        .remove(0)
+        .public_id;
+    let authority = AdminAuthority {
+        admin: root.clone(),
+        access_generation: 0,
+        session: Some(root_sid),
+        access: None,
+    };
+
+    let mut rival = PgConnection::connect_with(&options)
+        .await
+        .expect("rival connection");
+    let mut observer = PgConnection::connect_with(&options)
+        .await
+        .expect("observer connection");
+    let mut rival_tx = rival.begin().await.expect("begin rival transaction");
+    rival_locks_user(&mut rival_tx, &tenant, &root).await;
+    sqlx::query("UPDATE sessions SET revoked_at = now() WHERE tenant_id = $1 AND public_id = $2")
+        .bind(tenant.0)
+        .bind(root_sid)
+        .execute(&mut *rival_tx)
+        .await
+        .expect("the rival revokes the administrator's session");
+    let queued = tokio::spawn(set_enabled_as(
+        store.clone(),
+        tenant.clone(),
+        dave.clone(),
+        false,
+        authority,
+    ));
+    wait_for_lock_waiters(&mut observer, &app, 1).await;
+    rival_tx
+        .commit()
+        .await
+        .expect("release the administrator's row");
+
+    let outcome = queued.await.expect("join the queued disable");
+    assert_eq!(
+        outcome_kind(&outcome),
+        "Forbidden",
+        "the queued write refuses the revoked session: {outcome:?}"
+    );
+    assert!(
+        user_is_enabled(&store, &tenant, &dave).await,
+        "dave stays enabled"
+    );
+}
+
+#[tokio::test]
+async fn postgres_queued_admin_mutation_refuses_a_session_revoked_under_its_actor_row() {
+    queued_admin_mutation_refuses_a_revoked_session(&[]).await;
+}
+
+#[tokio::test]
+async fn postgres_repeatable_read_default_queued_admin_mutation_refuses_a_revoked_session() {
+    queued_admin_mutation_refuses_a_revoked_session(&[(
+        "default_transaction_isolation",
+        "repeatable read",
+    )])
+    .await;
+}
+
+/// SQLite: a lifecycle write pinned behind a held write lock refuses an authority whose session a rival
+/// revoked under that lock.
+#[tokio::test]
+async fn sqlite_admin_mutation_pinned_behind_the_write_lock_refuses_a_revoked_session() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let url = format!("sqlite://{}/hatid.db?mode=rwc", dir.path().display());
+    let store: DynStore = Arc::new(
+        super::sqlite::SqliteStore::open(&url)
+            .await
+            .expect("open SQLite store"),
+    );
+    let (tenant, root, _carol) = {
+        let tenant = new_tenant(&store, "default").await.id;
+        let root = new_user_in(&store, &tenant, "root").await.id;
+        make_enrolled_admin(&store, &tenant, &root, "cred-root").await;
+        let carol = new_user_in(&store, &tenant, "carol").await.id;
+        make_enrolled_admin(&store, &tenant, &carol, "cred-carol").await;
+        (tenant, root, carol)
+    };
+    let dave = new_user_in(&store, &tenant, "dave").await.id;
+    store
+        .create_session(session_row(&tenant, &root, "cookie-root"))
+        .await
+        .expect("root session");
+    let root_sid = listed(&store, &tenant, &root, "cookie-root")
+        .await
+        .remove(0)
+        .public_id;
+    let authority = AdminAuthority {
+        admin: root.clone(),
+        access_generation: 0,
+        session: Some(root_sid),
+        access: None,
+    };
+
+    let mut rival = sqlx::SqliteConnection::connect(&url)
+        .await
+        .expect("rival connection");
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut rival)
+        .await
+        .expect("rival takes the write lock");
+    sqlx::query("UPDATE sessions SET revoked_at = ?1 WHERE tenant_id = ?2 AND public_id = ?3")
+        .bind(
+            now()
+                .format(&time::format_description::well_known::Rfc3339)
+                .expect("format"),
+        )
+        .bind(tenant.0.to_string())
+        .bind(root_sid.to_string())
+        .execute(&mut rival)
+        .await
+        .expect("the rival revokes the administrator's session");
+    let mut queued = Box::pin(set_enabled_as(
+        store.clone(),
+        tenant.clone(),
+        dave.clone(),
+        false,
+        authority,
+    ));
+    assert!(
+        first_poll_is_pending(&mut queued).await,
+        "the disable waits behind the rival's write lock"
+    );
+    sqlx::query("COMMIT")
+        .execute(&mut rival)
+        .await
+        .expect("rival releases the write lock");
+
+    let outcome = queued.await;
+    assert_eq!(
+        outcome_kind(&outcome),
+        "Forbidden",
+        "the pinned write refuses the revoked session: {outcome:?}"
+    );
+    assert!(
+        user_is_enabled(&store, &tenant, &dave).await,
+        "dave stays enabled"
     );
 }

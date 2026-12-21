@@ -61,6 +61,11 @@ enum Command {
         #[command(subcommand)]
         command: GroupCommand,
     },
+    /// Manage a user's browser sessions. Requires an administrator's sign-in.
+    Session {
+        #[command(subcommand)]
+        command: SessionCommand,
+    },
 }
 
 /// Names a group: its name or group ID as a positional argument, or with `--group-name` or `--group-id`.
@@ -148,6 +153,53 @@ enum GroupCommand {
 }
 
 #[derive(Subcommand)]
+enum SessionCommand {
+    /// List a user's sessions that are not ended: each public session ID, when it began and ends, and whether it
+    /// is active. An expired session still listed holds a sign-in that has not been ended. Name the user as
+    /// `hatid user show` does, for example `hatid session list carol`, or with `--username` or `--id`.
+    List {
+        /// A username, or a user ID when no username has that text.
+        target: Option<String>,
+        /// Name the user by username only.
+        #[arg(long, value_name = "USERNAME", conflicts_with_all = ["target", "id"])]
+        username: Option<String>,
+        /// Name the user by user ID only.
+        #[arg(long, value_name = "USER_ID", conflicts_with_all = ["target", "username"])]
+        id: Option<String>,
+    },
+    /// End one session of a user, with its unused codes and refresh tokens. Name the session by the ID that
+    /// `session list` prints. Give the user first and the session second, for example
+    /// `hatid session revoke carol <session ID>`. With `--username` or `--id`, give only the session ID, for example
+    /// `hatid session revoke --username carol <session ID>`. Ending a session that already ended changes nothing.
+    Revoke {
+        /// A username or user ID, or the session ID when `--username` or `--id` names the user.
+        target: Option<String>,
+        /// The session ID, when the first argument names the user.
+        session: Option<String>,
+        /// Name the user by username only.
+        #[arg(long, value_name = "USERNAME", conflicts_with = "id")]
+        username: Option<String>,
+        /// Name the user by user ID only.
+        #[arg(long, value_name = "USER_ID", conflicts_with = "username")]
+        id: Option<String>,
+    },
+    /// End every session of a user, spend the unused codes and revoke the refresh tokens. Access tokens issued
+    /// before the call are refused by the admin API and by userinfo at once, including this command's own token when
+    /// the user is you. Access tokens verified offline stay valid until they expire. A fresh sign-in works. The last
+    /// usable administrator may be ended this way. Name the user as `list` does.
+    RevokeAll {
+        /// A username, or a user ID when no username has that text.
+        target: Option<String>,
+        /// Name the user by username only.
+        #[arg(long, value_name = "USERNAME", conflicts_with_all = ["target", "id"])]
+        username: Option<String>,
+        /// Name the user by user ID only.
+        #[arg(long, value_name = "USER_ID", conflicts_with_all = ["target", "username"])]
+        id: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
 enum AppCommand {
     /// Register an application. A confidential application (the default) prints its client secret once.
     /// A public application gets no secret and must use PKCE. Name it later by its client ID.
@@ -177,6 +229,9 @@ enum AppCommand {
         /// refuses the application with `consent_required`.
         #[arg(long)]
         require_consent: bool,
+        /// An exact URI the browser may return to after logout. Repeat the flag for each one. Omitted means none.
+        #[arg(long = "post-logout-redirect", value_name = "URI")]
+        post_logout_redirect_uris: Vec<String>,
     },
     /// List the applications, including the built-in `hatid-cli`.
     List,
@@ -191,7 +246,16 @@ enum AppCommand {
         ArgGroup::new("change")
             .required(true)
             .multiple(true)
-            .args(["name", "redirect_uris", "grant_types", "scopes", "skip_consent", "require_consent"])
+            .args([
+                "name",
+                "redirect_uris",
+                "grant_types",
+                "scopes",
+                "skip_consent",
+                "require_consent",
+                "post_logout_redirect_uris",
+                "clear_post_logout_redirects",
+            ])
     ))]
     Update {
         /// The client ID.
@@ -214,6 +278,17 @@ enum AppCommand {
         /// Require the consent screen. Until #19 lands, `/authorize` refuses the application.
         #[arg(long)]
         require_consent: bool,
+        /// An exact URI the browser may return to after logout. Repeat the flag to replace the whole list. Cannot
+        /// be combined with `--clear-post-logout-redirects`.
+        #[arg(
+            long = "post-logout-redirect",
+            value_name = "URI",
+            conflicts_with = "clear_post_logout_redirects"
+        )]
+        post_logout_redirect_uris: Vec<String>,
+        /// Remove every post-logout redirect URI. Cannot be combined with `--post-logout-redirect`.
+        #[arg(long, conflicts_with = "post_logout_redirect_uris")]
+        clear_post_logout_redirects: bool,
     },
     /// Delete an application, with its authorization codes and refresh tokens.
     Delete {
@@ -492,7 +567,7 @@ async fn run(cli: Cli) -> Result<(), Failure> {
     let ctx = Context::new(&cli)?;
     match cli.command {
         Command::Login { server } => commands::login::run(&ctx, &server).await,
-        Command::Logout => commands::logout::run(&ctx),
+        Command::Logout => commands::logout::run(&ctx).await,
         Command::Whoami => commands::whoami::run(&ctx).await,
         Command::User {
             command: UserCommand::List,
@@ -581,6 +656,29 @@ async fn run(cli: Cli) -> Result<(), Failure> {
         } => commands::user::delete(&ctx, target, username, id).await,
         Command::App { command } => run_app(&ctx, command).await,
         Command::Group { command } => run_group(&ctx, command).await,
+        Command::Session { command } => run_session(&ctx, command).await,
+    }
+}
+
+async fn run_session(ctx: &Context, command: SessionCommand) -> Result<(), Failure> {
+    use commands::session;
+    match command {
+        SessionCommand::List {
+            target,
+            username,
+            id,
+        } => session::list(ctx, target, username, id).await,
+        SessionCommand::Revoke {
+            target,
+            session: session_arg,
+            username,
+            id,
+        } => session::revoke(ctx, target, session_arg, username, id).await,
+        SessionCommand::RevokeAll {
+            target,
+            username,
+            id,
+        } => session::revoke_all(ctx, target, username, id).await,
     }
 }
 
@@ -657,6 +755,7 @@ async fn run_app(ctx: &Context, command: AppCommand) -> Result<(), Failure> {
             grant_types,
             scopes,
             require_consent,
+            post_logout_redirect_uris,
         } => {
             let request = app::new_request(
                 name,
@@ -665,6 +764,7 @@ async fn run_app(ctx: &Context, command: AppCommand) -> Result<(), Failure> {
                 grant_types,
                 scopes,
                 require_consent,
+                post_logout_redirect_uris,
             );
             app::add(ctx, request).await
         }
@@ -678,6 +778,8 @@ async fn run_app(ctx: &Context, command: AppCommand) -> Result<(), Failure> {
             scopes,
             skip_consent,
             require_consent,
+            post_logout_redirect_uris,
+            clear_post_logout_redirects,
         } => {
             let request = app::update_request(
                 name,
@@ -686,6 +788,7 @@ async fn run_app(ctx: &Context, command: AppCommand) -> Result<(), Failure> {
                 scopes,
                 skip_consent,
                 require_consent,
+                app::post_logout_change(post_logout_redirect_uris, clear_post_logout_redirects),
             );
             app::update(ctx, &client_id, request).await
         }

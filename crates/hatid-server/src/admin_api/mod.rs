@@ -12,6 +12,7 @@ pub mod auth;
 pub mod client_validation;
 pub mod clients;
 pub mod groups;
+pub mod sessions;
 pub mod users;
 
 use std::fmt::Display;
@@ -20,7 +21,7 @@ use axum::Json;
 use axum::Router;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post, put};
+use axum::routing::{delete, get, post, put};
 use hatid::admin::ApiError;
 
 use crate::AppState;
@@ -41,6 +42,7 @@ pub fn router() -> Router<AppState> {
             post(users::reissue_enrollment),
         )
         .route("/api/v1/users/{id}/reset", post(users::issue_reset))
+        .merge(session_routes())
         .route("/api/v1/clients", get(clients::list).post(clients::create))
         .route(
             "/api/v1/clients/{id}",
@@ -64,6 +66,22 @@ pub fn router() -> Router<AppState> {
             "/api/v1/groups/{id}/members/{user}",
             put(groups::add_member).delete(groups::remove_member),
         )
+}
+
+/// The session routes. Their responses and refusals are marked `Cache-Control: no-store`, including the
+/// extractor's 401 and 403, so no cache keeps a user's session list or an end's outcome.
+fn session_routes() -> Router<AppState> {
+    Router::new()
+        .route("/api/v1/users/{id}/sessions", get(sessions::list))
+        .route(
+            "/api/v1/users/{id}/sessions/revoke-all",
+            post(sessions::revoke_all),
+        )
+        .route(
+            "/api/v1/users/{id}/sessions/{session}",
+            delete(sessions::revoke),
+        )
+        .route_layer(axum::middleware::from_fn(sessions::no_store))
 }
 
 /// A failed admin API request: its status, its JSON body, and whether it carries the bearer

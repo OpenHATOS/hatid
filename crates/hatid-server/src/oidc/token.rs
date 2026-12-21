@@ -33,7 +33,8 @@ use super::{
 use crate::AppState;
 use crate::session::random_value;
 use crate::store::{
-    AuditEvent, ClientCheck, ClientRow, CodeBinding, RefreshTokenRow, SecretHash, UserRow, now,
+    AuditEvent, ClientCheck, ClientRow, CodeBinding, RefreshTokenRow, SecretHash, UserRow,
+    grant_ref, now,
 };
 
 /// The form fields the token endpoint reads. Unknown fields are ignored. The struct has no `Debug`,
@@ -64,9 +65,10 @@ pub async fn token(
     }
 }
 
-/// A failed token request: its status, its OAuth error, and whether a Basic challenge goes with it.
+/// A failed token request: its status, its OAuth error, and whether a Basic challenge goes with it. The
+/// revocation endpoint answers its refusals with the same type.
 #[derive(Debug)]
-struct Failure {
+pub(super) struct Failure {
     status: StatusCode,
     error: OAuthError,
     basic_challenge: bool,
@@ -84,8 +86,32 @@ impl Failure {
         }
     }
 
-    fn invalid_request(description: &str) -> Self {
+    pub(super) fn invalid_request(description: &str) -> Self {
         Self::bad_request("invalid_request", description)
+    }
+
+    /// A body longer than the endpoint reads. Answered as `invalid_request`, with status 413.
+    pub(super) fn payload_too_large() -> Self {
+        Self {
+            status: StatusCode::PAYLOAD_TOO_LARGE,
+            error: OAuthError {
+                error: "invalid_request".to_owned(),
+                error_description: Some("the body is larger than this endpoint reads".to_owned()),
+            },
+            basic_challenge: false,
+        }
+    }
+
+    /// A request method the endpoint does not accept.
+    pub(super) fn method_not_allowed() -> Self {
+        Self {
+            status: StatusCode::METHOD_NOT_ALLOWED,
+            error: OAuthError {
+                error: "invalid_request".to_owned(),
+                error_description: Some("this endpoint accepts POST only".to_owned()),
+            },
+            basic_challenge: false,
+        }
     }
 
     /// The one error for every way a code or refresh token can be unusable, so the response does not
@@ -99,7 +125,7 @@ impl Failure {
 
     /// The one error for every client authentication failure, so the response does not say whether
     /// the client exists.
-    fn invalid_client(basic: bool) -> Self {
+    pub(super) fn invalid_client(basic: bool) -> Self {
         Self {
             status: StatusCode::UNAUTHORIZED,
             error: OAuthError {
@@ -111,7 +137,7 @@ impl Failure {
     }
 
     /// A storage or signing failure. The cause is logged and never sent to the client.
-    fn server(err: impl std::fmt::Display) -> Self {
+    pub(super) fn server(err: impl std::fmt::Display) -> Self {
         tracing::error!(error = %err, "token request failed");
         Self {
             status: StatusCode::INTERNAL_SERVER_ERROR,
@@ -143,7 +169,13 @@ async fn exchange(
     headers: &HeaderMap,
     form: &TokenForm,
 ) -> Result<TokenResponse, Failure> {
-    let client = authenticate_client(state, headers, form).await?;
+    let client = authenticate_client(
+        state,
+        headers,
+        form.client_id.as_deref(),
+        form.client_secret.as_deref(),
+    )
+    .await?;
     let grant = form
         .grant_type
         .as_deref()
@@ -172,28 +204,29 @@ async fn exchange(
 
 /// Identifies the client and checks its credentials. A public client identifies itself with
 /// `client_id` and sends no secret. A confidential client authenticates with its secret, by HTTP
-/// Basic (`client_secret_basic`) or in the form (`client_secret_post`). It may not use both.
-async fn authenticate_client(
+/// Basic (`client_secret_basic`) or in the form (`client_secret_post`). It may not use both. The
+/// token and revocation endpoints both call this with the credentials their forms carry.
+pub(super) async fn authenticate_client(
     state: &AppState,
     headers: &HeaderMap,
-    form: &TokenForm,
+    form_client_id: Option<&str>,
+    form_secret: Option<&str>,
 ) -> Result<ClientRow, Failure> {
     let (client_id, secret, via_basic) = if let Some((id, secret)) = basic_credentials(headers)? {
-        if form.client_secret.is_some() {
+        if form_secret.is_some() {
             return Err(Failure::invalid_request(
                 "use one client authentication method",
             ));
         }
-        if form.client_id.as_deref().is_some_and(|other| other != id) {
+        if form_client_id.is_some_and(|other| other != id) {
             return Err(Failure::invalid_client(true));
         }
         (id, Some(secret), true)
     } else {
-        let id = form
-            .client_id
-            .clone()
+        let id = form_client_id
+            .map(str::to_owned)
             .ok_or_else(|| Failure::invalid_client(false))?;
-        (id, form.client_secret.clone(), false)
+        (id, form_secret.map(str::to_owned), false)
     };
 
     let client = state
@@ -234,7 +267,7 @@ async fn authenticate_client(
 
 /// The client ID and secret from an `Authorization: Basic` header, or `None` when there is no Basic
 /// credential. RFC 6749 §2.3.1 form-decodes both halves.
-fn basic_credentials(headers: &HeaderMap) -> Result<Option<(String, String)>, Failure> {
+pub(super) fn basic_credentials(headers: &HeaderMap) -> Result<Option<(String, String)>, Failure> {
     let Some(value) = headers.get(header::AUTHORIZATION) else {
         return Ok(None);
     };
@@ -334,6 +367,7 @@ async fn authorization_code(
         row.nonce.as_deref(),
         row.auth_time,
         &family,
+        row.session_public_id,
     )
     .await?;
     let binding = CodeBinding {
@@ -417,6 +451,7 @@ async fn refresh_token(
         None,
         row.auth_time,
         &row.family_id,
+        row.session_public_id,
     )
     .await?;
     let rotated = state
@@ -484,6 +519,10 @@ struct Issued {
     successor: Option<RefreshTokenRow>,
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the grant's own fields plus the session link, passed separately so the link can never be built from the request"
+)]
 async fn build_tokens(
     state: &AppState,
     client: &ClientRow,
@@ -492,6 +531,7 @@ async fn build_tokens(
     nonce: Option<&str>,
     auth_time: OffsetDateTime,
     family: &str,
+    session: Option<Uuid>,
 ) -> Result<Issued, Failure> {
     let issued_at = now();
     let issuer = state.config.issuer_str();
@@ -516,6 +556,9 @@ async fn build_tokens(
         scope: scope.to_owned(),
         client_id: client.id.clone(),
         jti: Uuid::new_v4().to_string(),
+        sid: session.map(|session| session.to_string()),
+        // Named only when this grant issues a refresh token, the family the token belongs to by reference.
+        grant: has_scope(scope, "offline_access").then(|| grant_ref(family)),
         // Read from the user row this request loaded. A disable after that read leaves the token with a
         // generation that is no longer current, so it fails at the server, as it should.
         access_generation: user.access_generation,
@@ -537,6 +580,9 @@ async fn build_tokens(
         if let Some(nonce) = nonce {
             claims.insert("nonce".to_owned(), json!(nonce));
         }
+        if let Some(session) = session {
+            claims.insert("sid".to_owned(), json!(session.to_string()));
+        }
         Some(state.keyring.sign(&claims).map_err(Failure::server)?)
     } else {
         None
@@ -554,6 +600,8 @@ async fn build_tokens(
             auth_time,
             expires_at: issued_at + REFRESH_TOKEN_TTL,
             revoked_at: None,
+            // The store writes its own link from the grant it spends, so this is informational only.
+            session_public_id: session,
         };
         (Some(raw), Some(row))
     } else {

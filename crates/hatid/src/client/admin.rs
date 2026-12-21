@@ -8,12 +8,12 @@ use serde::de::DeserializeOwned;
 use url::Url;
 
 use crate::admin::{
-    ApiError, Client, CreateClientRequest, CreateClientResponse, CreateGroupRequest,
+    AdminSession, ApiError, Client, CreateClientRequest, CreateClientResponse, CreateGroupRequest,
     CreateUserRequest, CreateUserResponse, EnrollmentLink, Group, MembershipChange,
-    RenameGroupRequest, ResetLink, RotateSecretResponse, UpdateClientRequest, UpdateUserRequest,
-    User, WhoAmI,
+    RenameGroupRequest, ResetLink, RevokeAllSessionsResponse, RevokeSessionResponse,
+    RotateSecretResponse, UpdateClientRequest, UpdateUserRequest, User, WhoAmI,
 };
-use crate::{ClientId, GroupId, UserId};
+use crate::{ClientId, GroupId, SessionId, UserId};
 
 use super::{ClientError, HttpClients, http_client, is_loopback, join_path, unsafe_url};
 
@@ -185,6 +185,71 @@ impl AdminClient {
         let id = user.to_string();
         let response = self
             .request(Method::POST, &["api", "v1", "users", &id, "reset"])?
+            .send()
+            .await?;
+        decode(response).await
+    }
+
+    /// The browser sessions of a user that are not ended, as the administrator sees them. An expired session
+    /// that still holds a live code or refresh token is listed as inactive.
+    ///
+    /// # Errors
+    /// Returns [`ClientError::UnsafeUrl`] if the server URL breaks the transport rules,
+    /// [`ClientError::Api`] for an unknown user (404) or a refused token, and transport errors otherwise.
+    pub async fn list_user_sessions(
+        &self,
+        user: &UserId,
+    ) -> Result<Vec<AdminSession>, ClientError> {
+        let id = user.to_string();
+        let response = self
+            .request(Method::GET, &["api", "v1", "users", &id, "sessions"])?
+            .send()
+            .await?;
+        decode(response).await
+    }
+
+    /// Ends one session of a user. Ending a session that was already ended answers `already_ended`, with zero
+    /// counts, and is not an error.
+    ///
+    /// # Errors
+    /// Returns [`ClientError::UnsafeUrl`] if the server URL breaks the transport rules,
+    /// [`ClientError::Api`] for an unknown user or session (404) or a refused token, and transport errors
+    /// otherwise.
+    pub async fn revoke_user_session(
+        &self,
+        user: &UserId,
+        session: &SessionId,
+    ) -> Result<RevokeSessionResponse, ClientError> {
+        let id = user.to_string();
+        let session_id = session.to_string();
+        let response = self
+            .request(
+                Method::DELETE,
+                &["api", "v1", "users", &id, "sessions", &session_id],
+            )?
+            .send()
+            .await?;
+        decode(response).await
+    }
+
+    /// Ends every session of a user, spends the user's unused codes and revokes the user's refresh tokens. The
+    /// user's access generation is bumped, so the admin API and `/userinfo` refuse every access token the user
+    /// holds from now on. An offline check verifies an access or ID token until it expires, so that check may
+    /// keep accepting one.
+    ///
+    /// # Errors
+    /// Returns [`ClientError::UnsafeUrl`] if the server URL breaks the transport rules,
+    /// [`ClientError::Api`] for an unknown user (404) or a refused token, and transport errors otherwise.
+    pub async fn revoke_all_user_sessions(
+        &self,
+        user: &UserId,
+    ) -> Result<RevokeAllSessionsResponse, ClientError> {
+        let id = user.to_string();
+        let response = self
+            .request(
+                Method::POST,
+                &["api", "v1", "users", &id, "sessions", "revoke-all"],
+            )?
             .send()
             .await?;
         decode(response).await

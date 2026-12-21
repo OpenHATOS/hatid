@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use super::{Failure, users};
 use crate::AppState;
-use crate::oidc::{AccessClaims, access_is_current, has_scope};
+use crate::oidc::{AccessClaims, access_identity, access_is_current, access_is_revoked, has_scope};
 use crate::store::AdminAuthority;
 
 /// The administrator behind an admin API request.
@@ -55,6 +55,33 @@ impl FromRequestParts<AppState> for AdminPrincipal {
         if !access_is_current(&claims, &user) {
             return Err(Failure::unauthorized());
         }
+        // A token minted in a session is refused once that session is explicitly revoked. The store checks the
+        // same session again under its own lock before any mutation, so this check is the early refusal.
+        let session = match &claims.sid {
+            None => None,
+            Some(sid) => {
+                let session = Uuid::parse_str(sid).map_err(|_| Failure::unauthorized())?;
+                let live = state
+                    .store
+                    .session_not_revoked(&state.tenant.id, &user_id, session)
+                    .await
+                    .map_err(Failure::internal)?;
+                if !live {
+                    return Err(Failure::unauthorized());
+                }
+                Some(session)
+            }
+        };
+
+        // The token's JTI, and its family's grant when it names one, must not be revoked. The store checks the same
+        // tombstones again under the actor's lock before any mutation.
+        let access = access_identity(&claims).ok_or_else(Failure::unauthorized)?;
+        if access_is_revoked(state, &user_id, &access)
+            .await
+            .map_err(Failure::internal)?
+        {
+            return Err(Failure::unauthorized());
+        }
 
         if !has_scope(&claims.scope, ADMIN_SCOPE) {
             return Err(Failure::forbidden());
@@ -70,6 +97,8 @@ impl FromRequestParts<AppState> for AdminPrincipal {
         let authority = AdminAuthority {
             admin: user_id.clone(),
             access_generation: claims.access_generation,
+            session,
+            access: Some(access),
         };
         Ok(Self { user_id, authority })
     }

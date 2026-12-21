@@ -13,7 +13,9 @@ use common::*;
 use hatid::admin::{CreateGroupRequest, CreateUserRequest, RenameGroupRequest, UpdateUserRequest};
 use hatid::client::ClientError;
 use hatid::{ADMIN_SCOPE, ADMINS_GROUP, CLI_CLIENT_ID, GroupId, UserId};
-use hatid_server::store::{AdminAuthority, AuditEvent, AuditRow};
+use hatid_server::store::{
+    AdminAuthority, AuditEvent, AuditRow, ClientCredentialCheck, Revocation, SecretHash,
+};
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, LOCATION, WWW_AUTHENTICATE};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
@@ -1032,6 +1034,8 @@ async fn admins_group(server: &TestServer) -> GroupId {
 /// is never disabled, so she is at generation 0.
 fn authority_of(admin: &UserId) -> AdminAuthority {
     AdminAuthority {
+        session: None,
+        access: None,
         admin: admin.clone(),
         access_generation: 0,
     }
@@ -2563,6 +2567,8 @@ macro_rules! on_both_backends {
 
 on_both_backends!(
     admin_creates_and_lists_users,
+    a_revoked_administrator_token_cannot_mutate,
+    admin_routes_judge_the_session_a_token_names,
     duplicate_user_conflict,
     bad_username,
     email_verification_follows_the_supplied_address,
@@ -3484,4 +3490,293 @@ async fn typed_client_drives_the_user_lifecycle(backend: Backend) {
         matches!(gone, Err(ClientError::Api { status: 404, .. })),
         "a deleted user is not found: {gone:?}"
     );
+}
+
+// ---- issue #16 stage 2: the admin routes judge the session a token names -----------------------------
+
+/// Signs an administrator's access token that names `sid` as its session, as a verified token would.
+fn sign_access_token_in_session(server: &TestServer, subject: &str, sid: &str) -> String {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("the clock is after 1970")
+        .as_secs();
+    let claims = json!({
+        "iss": issuer(server),
+        "sub": subject,
+        "aud": CLI_CLIENT_ID,
+        "exp": i64::try_from(now).expect("the clock fits an i64") + 600,
+        "iat": now,
+        "scope": ADMIN_SCOPE,
+        "client_id": CLI_CLIENT_ID,
+        "jti": "forged",
+        "sid": sid,
+    });
+    server
+        .app_state
+        .keyring
+        .sign(&claims)
+        .expect("sign the test token")
+}
+
+/// The claims of a token this server issued, read from its payload. The signature was checked by the server
+/// on every request that the caller then makes with the token.
+fn payload_of(token: &str) -> Value {
+    let part = token.split('.').nth(1).expect("a JWT has a payload");
+    serde_json::from_slice(&URL_SAFE_NO_PAD.decode(part).expect("base64url payload"))
+        .expect("JSON payload")
+}
+
+/// `GET /api/v1/whoami` with `token` as the bearer credential.
+async fn whoami_with(server: &TestServer, token: &str) -> Reply {
+    api(
+        server,
+        Method::GET,
+        "/api/v1/whoami",
+        Some(&format!("Bearer {token}")),
+        None,
+    )
+    .await
+}
+
+/// A session of `user` created directly in the store, expiring `expires_in` from now, with its public ID. The
+/// ID is the one listed after creation and not before, so an existing session is never taken for it.
+async fn direct_session(
+    server: &TestServer,
+    user: &UserId,
+    raw: &str,
+    expires_in: Duration,
+) -> Uuid {
+    let state = &server.app_state;
+    let listed = |state: &hatid_server::AppState| {
+        let store = state.store.clone();
+        let tenant = state.tenant.id.clone();
+        let user = user.clone();
+        async move {
+            store
+                .list_sessions(&tenant, &user, None)
+                .await
+                .expect("list sessions")
+                .into_iter()
+                .map(|session| session.public_id)
+                .collect::<Vec<Uuid>>()
+        }
+    };
+    let before = listed(state).await;
+    let now = OffsetDateTime::now_utc();
+    state
+        .store
+        .create_session(hatid_server::store::SessionRow {
+            id_hash: hatid_server::store::SecretHash::of(raw),
+            tenant_id: state.tenant.id.clone(),
+            user_id: user.clone(),
+            created_at: now,
+            expires_at: now + expires_in,
+        })
+        .await
+        .expect("create the session");
+    let after = listed(state).await;
+    let fresh: Vec<Uuid> = after
+        .into_iter()
+        .filter(|id| !before.contains(id))
+        .collect();
+    assert_eq!(fresh.len(), 1, "exactly one new session is listed");
+    fresh[0]
+}
+
+/// The administrator's `sid` claim is judged by that session's explicit revocation alone: a live session, a
+/// session that has expired but was never revoked, and a token with no `sid` are accepted; a revoked, malformed,
+/// unknown or another user's session is refused as unauthorized.
+#[expect(
+    clippy::too_many_lines,
+    reason = "the session cases read in order: live, expired, legacy, and each refusal"
+)]
+async fn admin_routes_judge_the_session_a_token_names(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (first, mut passkey) = register_admin_with_passkey(&server, "alice").await;
+    let second = signin(&server, &mut passkey).await;
+    let first_tokens = token_response(&server, &first, ADMIN_REQUEST).await;
+    let second_tokens = token_response(&server, &second, ADMIN_REQUEST).await;
+    let first_token = first_tokens["access_token"]
+        .as_str()
+        .expect("token")
+        .to_owned();
+    let second_token = second_tokens["access_token"]
+        .as_str()
+        .expect("token")
+        .to_owned();
+    let subject = payload_of(&first_token)["sub"]
+        .as_str()
+        .expect("sub")
+        .to_owned();
+    let alice = UserId(Uuid::parse_str(&subject).expect("sub is a UUID"));
+    let sid_a =
+        Uuid::parse_str(payload_of(&first_token)["sid"].as_str().expect("sid")).expect("UUID");
+    assert_eq!(
+        whoami_with(&server, &first_token).await.status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        whoami_with(&server, &second_token).await.status,
+        StatusCode::OK
+    );
+
+    // A token minted before sessions were linked names none, and is judged by its generation alone.
+    let legacy = sign_access_token(&server, &subject, ADMIN_SCOPE);
+    assert_eq!(
+        whoami_with(&server, &legacy).await.status,
+        StatusCode::OK,
+        "a token with no sid is accepted"
+    );
+
+    // An expired session that was never revoked still authorizes, because expiry is not revocation.
+    let expired = direct_session(&server, &alice, "cookie-expired", Duration::seconds(3)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(3500)).await;
+    let expired_token = sign_access_token_in_session(&server, &subject, &expired.to_string());
+    assert_eq!(
+        whoami_with(&server, &expired_token).await.status,
+        StatusCode::OK,
+        "expired but unrevoked is accepted"
+    );
+
+    // Malformed, unknown, and another user's session are each refused.
+    let malformed = sign_access_token_in_session(&server, &subject, "not-a-uuid");
+    let refused = whoami_with(&server, &malformed).await;
+    assert_eq!(
+        refused.status,
+        StatusCode::UNAUTHORIZED,
+        "a malformed sid: {}",
+        refused.body
+    );
+    let unknown = sign_access_token_in_session(&server, &subject, &Uuid::new_v4().to_string());
+    assert_eq!(
+        whoami_with(&server, &unknown).await.status,
+        StatusCode::UNAUTHORIZED,
+        "an unknown sid"
+    );
+    let bob_name = "bob";
+    let bob_auth = format!("Bearer {first_token}");
+    let bob = UserId(
+        Uuid::parse_str(&create_plain_user(&server, &bob_auth, bob_name).await).expect("UUID"),
+    );
+    let bobs = direct_session(&server, &bob, "cookie-bob", Duration::hours(1)).await;
+    let foreign = sign_access_token_in_session(&server, &subject, &bobs.to_string());
+    assert_eq!(
+        whoami_with(&server, &foreign).await.status,
+        StatusCode::UNAUTHORIZED,
+        "another user's sid"
+    );
+
+    // Revoking the first session refuses its token on the admin routes, and leaves the second one working.
+    let authority = AdminAuthority {
+        admin: alice.clone(),
+        access_generation: 0,
+        session: None,
+        access: None,
+    };
+    server
+        .app_state
+        .store
+        .revoke_session_audited(
+            &server.app_state.tenant.id,
+            &alice,
+            sid_a,
+            hatid_server::store::SessionActor::Admin(&authority),
+            AuditEvent {
+                actor: Some(alice.clone()),
+                action: "session.revoke".to_owned(),
+                detail: json!({}),
+            },
+        )
+        .await
+        .expect("revoke the first session");
+    let revoked = whoami_with(&server, &first_token).await;
+    assert_eq!(revoked.status, StatusCode::UNAUTHORIZED, "{}", revoked.body);
+    assert_eq!(
+        whoami_with(&server, &second_token).await.status,
+        StatusCode::OK,
+        "the other session survives"
+    );
+}
+
+/// A verified administrator token whose JTI is revoked is refused at the admin API, mutations included. A token
+/// from the same family, ended by its family's revocation, is refused the same way.
+async fn a_revoked_administrator_token_cannot_mutate(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (admin, _passkey) = register_admin_with_passkey(&server, "alice").await;
+    let scope = format!("{ADMIN_REQUEST} offline_access");
+    let tokens = token_response(&server, &admin, &scope).await;
+    let auth = bearer_header(&tokens);
+    let whoami = api(&server, Method::GET, "/api/v1/whoami", Some(&auth), None).await;
+    assert_eq!(whoami.status, StatusCode::OK, "{}", whoami.body);
+
+    let claims = payload_of(tokens["access_token"].as_str().expect("an access token"));
+    let subject =
+        UserId(Uuid::parse_str(claims["sub"].as_str().expect("sub")).expect("sub is a UUID"));
+    let expires_at =
+        OffsetDateTime::from_unix_timestamp(claims["exp"].as_i64().expect("exp")).expect("exp");
+    let check = ClientCredentialCheck {
+        client_id: CLI_CLIENT_ID,
+        secret_hash: None,
+    };
+    let tenant = server.app_state.tenant.id.clone();
+    let revoked = server
+        .app_state
+        .store
+        .revoke_access_token(
+            &tenant,
+            &subject,
+            check,
+            claims["jti"].as_str().expect("jti"),
+            expires_at,
+        )
+        .await
+        .expect("revoke the administrator's access token");
+    assert_eq!(revoked, Revocation::Revoked);
+
+    let refused = api(&server, Method::GET, "/api/v1/whoami", Some(&auth), None).await;
+    assert_eq!(refused.status, StatusCode::UNAUTHORIZED, "{}", refused.body);
+    let carol = create_user(&server, &auth, json!({"username": "carol"})).await;
+    assert_eq!(carol.status, StatusCode::UNAUTHORIZED, "{}", carol.body);
+    assert!(!usernames(&server).await.contains(&"carol".to_owned()));
+
+    let rotated =
+        exchange_refresh(&server, tokens["refresh_token"].as_str().expect("refresh")).await;
+    assert_eq!(rotated.status, StatusCode::OK, "{}", rotated.body);
+    let next_auth = bearer_header(&rotated.body);
+    let live = api(
+        &server,
+        Method::GET,
+        "/api/v1/whoami",
+        Some(&next_auth),
+        None,
+    )
+    .await;
+    assert_eq!(live.status, StatusCode::OK, "{}", live.body);
+    let family_refresh = rotated.body["refresh_token"]
+        .as_str()
+        .expect("refresh")
+        .to_owned();
+    let ended = server
+        .app_state
+        .store
+        .revoke_refresh_family(&tenant, check, &SecretHash::of(&family_refresh))
+        .await
+        .expect("revoke the family");
+    assert_eq!(ended, Revocation::Revoked);
+    let after = api(
+        &server,
+        Method::GET,
+        "/api/v1/whoami",
+        Some(&next_auth),
+        None,
+    )
+    .await;
+    assert_eq!(after.status, StatusCode::UNAUTHORIZED, "{}", after.body);
+    let carol = create_user(&server, &next_auth, json!({"username": "carol"})).await;
+    assert_eq!(carol.status, StatusCode::UNAUTHORIZED, "{}", carol.body);
+    assert!(!usernames(&server).await.contains(&"carol".to_owned()));
 }

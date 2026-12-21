@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
-use crate::ids::{ClientId, GroupId, UserId};
+use crate::ids::{ClientId, GroupId, SessionId, UserId};
 
 /// Request body for creating a user.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -155,6 +155,57 @@ pub struct ResetLink {
     pub expires_at: OffsetDateTime,
 }
 
+/// A browser session of a user, as an administrator lists it. `id` is the session's public ID, the only
+/// handle the API uses. The cookie value and its stored hash are never reported.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminSession {
+    pub id: SessionId,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    /// When the browser session stops being valid by expiry. Separate from explicit revocation.
+    #[serde(with = "time::serde::rfc3339")]
+    pub expires_at: OffsetDateTime,
+    /// Whether the session is unexpired. An expired session with a live linked code or refresh token is
+    /// still listed, as `false`, so it can be ended.
+    pub active: bool,
+    /// Always `false` in an administrator's listing: no session is marked as the caller's own.
+    pub current: bool,
+}
+
+/// The outcome of ending one session. `revoked` means this call ended it, with its linked grants.
+/// `already_ended` means it was already explicitly revoked, so nothing was written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionRevokeOutcome {
+    Revoked,
+    AlreadyEnded,
+}
+
+/// Response body of ending one session. The counts are the linked grants this call ended: unused codes spent and
+/// current refresh tokens revoked. They are zero for `already_ended`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevokeSessionResponse {
+    pub id: SessionId,
+    pub outcome: SessionRevokeOutcome,
+    pub auth_codes: u64,
+    pub refresh_tokens: u64,
+}
+
+/// Response body of ending all of a user's sessions. Every successful call bumps the user's access generation
+/// and is audited, even when nothing was live, so `access_generation_bumped` is `true` on every success. The
+/// admin API and `/userinfo` then refuse each access token the user holds; a relying party that verifies a
+/// token offline keeps accepting it until it expires. A fresh sign-in works.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevokeAllSessionsResponse {
+    /// Sessions explicitly ended by this call.
+    pub sessions: u64,
+    /// Unused codes spent, whether or not linked to a session.
+    pub auth_codes: u64,
+    /// Current refresh tokens revoked, whether or not linked to a session.
+    pub refresh_tokens: u64,
+    pub access_generation_bumped: bool,
+}
+
 /// Identity of the caller, with the issuer that minted the token.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WhoAmI {
@@ -229,6 +280,11 @@ pub struct CreateClientRequest {
     /// such a client is refused at `/authorize` with `consent_required`.
     #[serde(default = "skip_consent_by_default")]
     pub skip_consent: bool,
+    /// Exact URIs the client may send the browser back to after logout. Omitted means none. An explicit empty
+    /// list is the same. The URIs are matched exactly, with no port wildcard, and they are separate from the
+    /// sign-in redirects.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_logout_redirect_uris: Option<Vec<String>>,
 }
 
 /// The first-party default for `skip_consent` when a registration omits it.
@@ -254,6 +310,9 @@ pub struct UpdateClientRequest {
     pub scopes: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skip_consent: Option<bool>,
+    /// A new list of post-logout redirect URIs. An omitted list is kept. An explicit empty list clears it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_logout_redirect_uris: Option<Vec<String>>,
 }
 
 /// An OAuth client as the admin API reports it. It never carries a secret or a secret's hash.
@@ -267,6 +326,10 @@ pub struct Client {
     pub grant_types: Vec<String>,
     pub scopes: Vec<String>,
     pub skip_consent: bool,
+    /// The exact post-logout redirect URIs. Empty when none are registered. A response from a server before
+    /// migration 0010 has no such field, so it reads as empty.
+    #[serde(default)]
+    pub post_logout_redirect_uris: Vec<String>,
 }
 
 /// Response body after a client is created. `client_secret` is present only for a confidential client,
@@ -349,6 +412,7 @@ mod tests {
             grant_types: vec!["authorization_code".to_owned()],
             scopes: vec!["openid".to_owned()],
             skip_consent: true,
+            post_logout_redirect_uris: Vec::new(),
         }
     }
 
@@ -428,6 +492,95 @@ mod tests {
         };
         let json = serde_json::to_value(&request).unwrap();
         assert_eq!(json, serde_json::json!({"name": "Renamed"}));
+    }
+}
+
+#[cfg(test)]
+mod post_logout_redirect_tests {
+    use super::*;
+
+    #[test]
+    fn a_client_response_without_the_field_reads_as_no_post_logout_redirects() {
+        // A response from a server before migration 0010 has no such field.
+        let old = serde_json::json!({
+            "id": "8f3c2a1e-6b4d-4e2a-9c1f-0d5e7a9b2c3d",
+            "name": "Vault",
+            "client_type": "confidential",
+            "redirect_uris": ["https://app.example.test/callback"],
+            "grant_types": ["authorization_code"],
+            "scopes": ["openid"],
+            "skip_consent": true,
+        });
+        let client: Client = serde_json::from_value(old).expect("an older response still reads");
+        assert_eq!(client.post_logout_redirect_uris, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_client_response_carries_its_post_logout_list() {
+        let client = Client {
+            id: ClientId("8f3c2a1e-6b4d-4e2a-9c1f-0d5e7a9b2c3d".to_owned()),
+            name: "Vault".to_owned(),
+            client_type: "public".to_owned(),
+            redirect_uris: vec!["https://app.example.test/callback".to_owned()],
+            grant_types: vec!["authorization_code".to_owned()],
+            scopes: vec!["openid".to_owned()],
+            skip_consent: true,
+            post_logout_redirect_uris: vec!["https://app.example.test/bye".to_owned()],
+        };
+        let json = serde_json::to_value(&client).expect("JSON");
+        assert_eq!(
+            json["post_logout_redirect_uris"],
+            serde_json::json!(["https://app.example.test/bye"])
+        );
+    }
+
+    #[test]
+    fn a_create_request_omits_the_field_unless_it_is_named() {
+        let request = CreateClientRequest {
+            name: "Notes".to_owned(),
+            client_type: "public".to_owned(),
+            redirect_uris: vec!["https://app.example.test/cb".to_owned()],
+            grant_types: None,
+            scopes: None,
+            skip_consent: true,
+            post_logout_redirect_uris: None,
+        };
+        let json = serde_json::to_value(&request).expect("JSON");
+        assert!(json.get("post_logout_redirect_uris").is_none(), "{json}");
+    }
+
+    #[test]
+    fn an_update_sends_an_explicit_empty_list_so_the_server_clears_it() {
+        let clear = UpdateClientRequest {
+            post_logout_redirect_uris: Some(Vec::new()),
+            ..UpdateClientRequest::default()
+        };
+        assert_eq!(
+            serde_json::to_value(&clear).expect("JSON"),
+            serde_json::json!({"post_logout_redirect_uris": []}),
+            "an explicit empty list is sent, not dropped"
+        );
+
+        let keep = UpdateClientRequest {
+            name: Some("Renamed".to_owned()),
+            ..UpdateClientRequest::default()
+        };
+        assert_eq!(
+            serde_json::to_value(&keep).expect("JSON"),
+            serde_json::json!({"name": "Renamed"}),
+            "an omitted list is not sent, so the server keeps it"
+        );
+    }
+
+    #[test]
+    fn unknown_fields_are_still_refused_on_create() {
+        let body = serde_json::json!({
+            "name": "Notes",
+            "client_type": "public",
+            "redirect_uris": ["https://app.example.test/cb"],
+            "post_logout_redirect_uri": ["https://app.example.test/bye"],
+        });
+        assert!(serde_json::from_value::<CreateClientRequest>(body).is_err());
     }
 }
 

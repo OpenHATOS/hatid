@@ -25,7 +25,7 @@ use time::{Duration, OffsetDateTime};
 use url::Url;
 
 pub use admin::AdminClient;
-pub use login::{LoginOptions, login_loopback, refresh};
+pub use login::{LoginOptions, login_loopback, refresh, revoke_refresh_token};
 pub use store::{
     FileStore, KeyringStore, ScopedKeyringStore, TokenStore, default_store, keyring_available,
     validate_key, validate_profile,
@@ -235,6 +235,10 @@ pub enum ClientError {
     /// The token set has no refresh token to exchange.
     #[error("the token set has no refresh token")]
     NoRefreshToken,
+    /// The server did not confirm a revocation: it answered with anything but HTTP 200, or the request
+    /// did not finish in time. The text is fixed, so it never carries a token or a URL.
+    #[error("the revocation was not confirmed: {0}")]
+    RevocationNotConfirmed(&'static str),
     /// The profile name cannot name a stored token set.
     #[error("invalid profile name {0:?}")]
     InvalidProfile(String),
@@ -282,6 +286,9 @@ pub enum ClientError {
 
 #[cfg(test)]
 mod proxy_tests;
+
+#[cfg(test)]
+mod revoke_tests;
 
 #[cfg(test)]
 mod tests {

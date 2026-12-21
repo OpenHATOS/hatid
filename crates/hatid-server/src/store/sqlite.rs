@@ -18,16 +18,17 @@ use uuid::Uuid;
 use super::sqlite_file;
 use super::{
     AuditEvent, AuditRow, AuthCodeRow, BootstrapCompletion, CREDENTIAL_REGISTERED, CeremonyRow,
-    ClientCheck, ClientPatch, ClientRow, CodeBinding, GroupRow, NewUser, PasskeyRow,
-    RefreshTokenRow, SecretHash, SessionRow, SigningKeyRow, Store, StoreError, TenantRow,
-    USERNAME_TAKEN, UserRow, VerifiedPasskey, continues, continues_code, new_user_row, now,
-    unique_violation,
+    ClientCheck, ClientCredentialCheck, ClientPatch, ClientRow, CodeBinding, GroupRow, NewUser,
+    PasskeyRow, RefreshTokenRow, Revocation, SecretHash, SessionRow, SigningKeyRow, Store,
+    StoreError, TenantRow, USERNAME_TAKEN, UserRow, VerifiedPasskey, continues, continues_code,
+    new_user_row, now, unique_violation,
 };
 use super::{
     CLIENT_CHANGED, CLIENT_TAKEN, PUBLIC_CLIENT_HAS_NO_SECRET, USER_DISABLED, admits_client,
-    admits_code_issue, client_allows_redirect, client_allows_scope, refuse_built_in,
-    refuse_inconsistent,
+    admits_code_issue, admits_credential, client_allows_redirect, client_allows_scope, jti_hash,
+    refuse_built_in, refuse_inconsistent,
 };
+use crate::oidc::ACCESS_TOKEN_TTL;
 
 /// Fixed-width UTC timestamp with nanoseconds, so text order matches time order.
 const TIMESTAMP_FORMAT: &[time::format_description::FormatItem<'static>] =
@@ -192,7 +193,7 @@ impl SqliteStore {
         // A plain INSERT: a clash with an existing ID is refused, never written over.
         sqlx::query(
             "INSERT INTO clients (id, tenant_id, name, client_type, secret_hash, redirect_uris_json, \
-             grant_types_json, scopes_json, skip_consent) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+             grant_types_json, scopes_json, skip_consent, post_logout_redirect_uris_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         )
         .bind(client.id)
         .bind(&tenant_text)
@@ -203,6 +204,7 @@ impl SqliteStore {
         .bind(client.grant_types_json)
         .bind(client.scopes_json)
         .bind(client.skip_consent)
+        .bind(client.post_logout_redirect_uris_json)
         .execute(&mut *tx)
         .await
         .map_err(|err| unique_violation(err, CLIENT_TAKEN))?;
@@ -243,11 +245,14 @@ impl SqliteStore {
             grant_types_json: patch.grant_types_json.unwrap_or(current.grant_types_json),
             scopes_json: patch.scopes_json.unwrap_or(current.scopes_json),
             skip_consent: patch.skip_consent.unwrap_or(current.skip_consent),
+            post_logout_redirect_uris_json: patch
+                .post_logout_redirect_uris_json
+                .unwrap_or(current.post_logout_redirect_uris_json),
             ..current
         };
         sqlx::query(
             "UPDATE clients SET name = ?1, redirect_uris_json = ?2, grant_types_json = ?3, \
-             scopes_json = ?4, skip_consent = ?5 WHERE tenant_id = ?6 AND id = ?7",
+             scopes_json = ?4, skip_consent = ?5, post_logout_redirect_uris_json = ?8 WHERE tenant_id = ?6 AND id = ?7",
         )
         .bind(&updated.name)
         .bind(&updated.redirect_uris_json)
@@ -256,6 +261,7 @@ impl SqliteStore {
         .bind(updated.skip_consent)
         .bind(&tenant_text)
         .bind(client_id)
+        .bind(&updated.post_logout_redirect_uris_json)
         .execute(&mut *tx)
         .await?;
         audit_tx(&mut tx, &tenant_text, &audit, &encode_ts(now())).await?;
@@ -408,6 +414,13 @@ fn col_hash(row: &SqliteRow, column: &str) -> Result<SecretHash, sqlx::Error> {
     SecretHash::from_hex(&row.try_get::<String, _>(column)?).map_err(decode_err)
 }
 
+/// An optional UUID stored as text, such as a session's public ID on a grant. `NULL` reads as `None`.
+fn col_opt_uuid(row: &SqliteRow, column: &str) -> Result<Option<Uuid>, sqlx::Error> {
+    let text: Option<String> = row.try_get(column)?;
+    text.map(|text| Uuid::parse_str(&text).map_err(decode_err))
+        .transpose()
+}
+
 fn col_opt_ts(row: &SqliteRow, column: &str) -> Result<Option<OffsetDateTime>, sqlx::Error> {
     row.try_get::<Option<String>, _>(column)?
         .as_deref()
@@ -449,6 +462,7 @@ fn client_from_row(row: &SqliteRow) -> Result<ClientRow, sqlx::Error> {
         grant_types_json: row.try_get("grant_types_json")?,
         scopes_json: row.try_get("scopes_json")?,
         skip_consent: row.try_get("skip_consent")?,
+        post_logout_redirect_uris_json: row.try_get("post_logout_redirect_uris_json")?,
     })
 }
 
@@ -503,6 +517,7 @@ fn auth_code_from_row(row: &SqliteRow) -> Result<AuthCodeRow, sqlx::Error> {
         auth_time: col_ts(row, "auth_time")?,
         expires_at: col_ts(row, "expires_at")?,
         used_at: col_opt_ts(row, "used_at")?,
+        session_public_id: col_opt_uuid(row, "session_public_id")?,
     })
 }
 
@@ -517,6 +532,7 @@ fn refresh_token_from_row(row: &SqliteRow) -> Result<RefreshTokenRow, sqlx::Erro
         auth_time: col_ts(row, "auth_time")?,
         expires_at: col_ts(row, "expires_at")?,
         revoked_at: col_opt_ts(row, "revoked_at")?,
+        session_public_id: col_opt_uuid(row, "session_public_id")?,
     })
 }
 
@@ -702,13 +718,17 @@ async fn setup_audit_tx(
 }
 
 /// Inserts a refresh token inside a transaction.
+/// `session` is the public ID of the session the token's family belongs to, set by the store from a locked
+/// row and never supplied by a caller. `None` leaves the token unlinked.
 async fn insert_refresh_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     token: &RefreshTokenRow,
+    session: Option<&str>,
 ) -> Result<(), StoreError> {
     sqlx::query(
         "INSERT INTO refresh_tokens (token_hash, tenant_id, client_id, user_id, family_id, scope, \
-         auth_time, expires_at, revoked_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+         auth_time, expires_at, revoked_at, session_public_id) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
     )
     .bind(token.token_hash.as_str())
     .bind(token.tenant_id.0.to_string())
@@ -719,6 +739,7 @@ async fn insert_refresh_tx(
     .bind(encode_ts(token.auth_time))
     .bind(encode_ts(token.expires_at))
     .bind(token.revoked_at.map(encode_ts))
+    .bind(session)
     .execute(&mut **tx)
     .await?;
     Ok(())
@@ -775,6 +796,21 @@ async fn revoke_replayed_family_tx(
     .execute(&mut **tx)
     .await?
     .rows_affected();
+    // Nothing ended, so an earlier replay or an end already covers the family: no tombstone and no event.
+    if revoked == 0 {
+        return Ok(false);
+    }
+    // The family's access tokens are dead for their lifetime, recorded in the same transaction as the ended rows.
+    insert_grant_revocation_tx(
+        tx,
+        tenant,
+        &user,
+        client_id,
+        &super::grant_ref(&family),
+        &encode_ts(at + ACCESS_TOKEN_TTL),
+        &at_text,
+    )
+    .await?;
     let audit = AuditEvent {
         actor: Some(UserId(decode_uuid(&user)?)),
         action: "token.reuse_detected".to_owned(),
@@ -782,6 +818,93 @@ async fn revoke_replayed_family_tx(
     };
     audit_tx(tx, tenant, &audit, &at_text).await?;
     Ok(true)
+}
+
+/// Ends the refresh family of `token_hash` inside the caller's write transaction, for an RFC 7009 revocation.
+/// The token must belong to `client`, be unexpired, and be current or rotated away; a token ended some other way
+/// is already dead. The client's current credential is then checked under the lock, so a stale credential is
+/// refused with nothing changed. Every live row of the family is ended and the grant tombstone is written.
+/// Returns [`Revocation::Revoked`] only when a row ended or a new tombstone was recorded, and audits that case.
+async fn revoke_family_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tenant: &str,
+    client: ClientCredentialCheck<'_>,
+    token_hash: &SecretHash,
+    at: OffsetDateTime,
+) -> Result<Revocation, StoreError> {
+    let row = sqlx::query(
+        "SELECT family_id, user_id, client_id, rotated_at, revoked_at, expires_at FROM refresh_tokens \
+         WHERE tenant_id = ?1 AND token_hash = ?2",
+    )
+    .bind(tenant)
+    .bind(token_hash.as_str())
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some(row) = row else {
+        return Ok(Revocation::Unchanged);
+    };
+    let family: String = row.try_get("family_id")?;
+    let user: String = row.try_get("user_id")?;
+    let owner: String = row.try_get("client_id")?;
+    let rotated: Option<String> = row.try_get("rotated_at")?;
+    let revoked: Option<String> = row.try_get("revoked_at")?;
+    let expires_at = col_ts(&row, "expires_at")?;
+    // A token of another client is unchanged, and reveals nothing about the owner's credential.
+    if owner != client.client_id {
+        return Ok(Revocation::Unchanged);
+    }
+    // The owning client's current credential is rechecked before the token's state is judged, so a stale
+    // credential is refused whether the token is live, expired or already ended. A client row that is absent
+    // was deleted after the HTTP layer authenticated it: it has no credential left to refuse, so it is unchanged.
+    match client_in_tx(tx, tenant, client.client_id).await? {
+        None => return Ok(Revocation::Unchanged),
+        Some(registered) if !admits_credential(&registered, client) => {
+            return Ok(Revocation::ClientRefused);
+        }
+        Some(_) => {}
+    }
+    // Ended by something other than rotation (a revocation or a disable): nothing is left to end.
+    let ended_otherwise = revoked.is_some() && rotated.is_none();
+    if family.is_empty() || expires_at <= at || ended_otherwise {
+        return Ok(Revocation::Unchanged);
+    }
+    let at_text = encode_ts(at);
+    let ended = sqlx::query(
+        "UPDATE refresh_tokens SET revoked_at = ?1 WHERE tenant_id = ?2 AND client_id = ?3 \
+         AND user_id = ?4 AND family_id = ?5 AND revoked_at IS NULL",
+    )
+    .bind(&at_text)
+    .bind(tenant)
+    .bind(client.client_id)
+    .bind(&user)
+    .bind(&family)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+    let tombstoned = insert_grant_revocation_tx(
+        tx,
+        tenant,
+        &user,
+        client.client_id,
+        &super::grant_ref(&family),
+        &encode_ts(at + ACCESS_TOKEN_TTL),
+        &at_text,
+    )
+    .await?;
+    if ended == 0 && !tombstoned {
+        return Ok(Revocation::Unchanged);
+    }
+    let audit = AuditEvent {
+        actor: Some(UserId(decode_uuid(&user)?)),
+        action: "token.family_revoked".to_owned(),
+        detail: serde_json::json!({
+            "client_id": client.client_id,
+            "user_id": user,
+            "rows_ended": ended,
+        }),
+    };
+    audit_tx(tx, tenant, &audit, &at_text).await?;
+    Ok(Revocation::Revoked)
 }
 
 /// Reads one client inside the caller's write transaction, so the row cannot change until it commits.
@@ -792,7 +915,7 @@ async fn client_in_tx(
 ) -> Result<Option<ClientRow>, StoreError> {
     let row = sqlx::query(
         "SELECT id, name, client_type, secret_hash, redirect_uris_json, grant_types_json, \
-         scopes_json, skip_consent FROM clients WHERE tenant_id = ?1 AND id = ?2",
+         scopes_json, skip_consent, post_logout_redirect_uris_json FROM clients WHERE tenant_id = ?1 AND id = ?2",
     )
     .bind(tenant)
     .bind(client_id)
@@ -954,9 +1077,27 @@ async fn session_valid_tx(
     at: OffsetDateTime,
     max_age: Option<time::Duration>,
 ) -> Result<bool, StoreError> {
+    Ok(
+        session_public_id_tx(conn, tenant, id_hash, user, at, max_age)
+            .await?
+            .is_some(),
+    )
+}
+
+/// The public ID of the session `id_hash` when that session is live for `user` at `at`: explicitly not
+/// revoked, unexpired, begun no later than `at`, and held by an enabled user. Returns `None` otherwise.
+/// Called under the user's write lock.
+async fn session_public_id_tx(
+    conn: &mut SqliteConnection,
+    tenant: &str,
+    id_hash: &SecretHash,
+    user: &str,
+    at: OffsetDateTime,
+    max_age: Option<time::Duration>,
+) -> Result<Option<Uuid>, StoreError> {
     let row = sqlx::query(
-        "SELECT s.user_id, s.created_at, s.expires_at, u.enabled FROM sessions s \
-         JOIN users u ON u.tenant_id = s.tenant_id AND u.id = s.user_id \
+        "SELECT s.public_id, s.user_id, s.created_at, s.expires_at, s.revoked_at, u.enabled \
+         FROM sessions s JOIN users u ON u.tenant_id = s.tenant_id AND u.id = s.user_id \
          WHERE s.tenant_id = ?1 AND s.id_hash = ?2",
     )
     .bind(tenant)
@@ -964,25 +1105,93 @@ async fn session_valid_tx(
     .fetch_optional(&mut *conn)
     .await?;
     let Some(row) = row else {
-        return Ok(false);
+        return Ok(None);
     };
     let owner: String = row.try_get("user_id")?;
     let enabled: bool = row.try_get("enabled")?;
     let begun = col_ts(&row, "created_at")?;
     let expires = col_ts(&row, "expires_at")?;
+    let revoked = col_opt_ts(&row, "revoked_at")?;
     let fresh = max_age.is_none_or(|age| at - begun <= age);
-    Ok(enabled && owner == user && expires > at && begun <= at && fresh)
+    let live =
+        enabled && owner == user && revoked.is_none() && expires > at && begun <= at && fresh;
+    if !live {
+        return Ok(None);
+    }
+    Ok(Some(col_uuid(&row, "public_id")?))
 }
 
-/// Writes an authorization code row inside a transaction.
+/// Inserts a session inside the caller's write transaction under a fresh random public ID, and returns that
+/// ID. The store generates the ID, so a session always has one and no caller chooses it.
+async fn insert_session_tx(
+    conn: &mut SqliteConnection,
+    session: &SessionRow,
+) -> Result<Uuid, StoreError> {
+    let public_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO sessions (id_hash, tenant_id, user_id, created_at, expires_at, public_id) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+    )
+    .bind(session.id_hash.as_str())
+    .bind(session.tenant_id.0.to_string())
+    .bind(session.user_id.0.to_string())
+    .bind(encode_ts(session.created_at))
+    .bind(encode_ts(session.expires_at))
+    .bind(public_id.to_string())
+    .execute(&mut *conn)
+    .await?;
+    Ok(public_id)
+}
+
+/// Checks who acts on a user's sessions, under the caller's write lock, before anything is read or written.
+/// A self actor must hold a live session of `user` (see [`session_public_id_tx`]), and `Ok(false)` otherwise.
+/// An administrator is revalidated under the same lock: a stale one is [`StoreError::Forbidden`]. For either
+/// kind, an audit event whose actor is not the acting principal is [`StoreError::Forbidden`].
+async fn session_actor_tx(
+    conn: &mut SqliteConnection,
+    tenant: &str,
+    user: &str,
+    actor: super::SessionActor<'_>,
+    audit: &AuditEvent,
+    at: OffsetDateTime,
+) -> Result<bool, StoreError> {
+    match actor {
+        super::SessionActor::SelfSession { current } => {
+            if audit.actor.as_ref().map(|id| id.0.to_string()).as_deref() != Some(user) {
+                return Err(StoreError::Forbidden);
+            }
+            let live: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM sessions s \
+                 JOIN users u ON u.tenant_id = s.tenant_id AND u.id = s.user_id \
+                 WHERE s.tenant_id = ?1 AND s.id_hash = ?2 AND s.user_id = ?3 \
+                 AND s.revoked_at IS NULL AND s.created_at <= ?4 AND s.expires_at > ?4 AND u.enabled = 1)",
+            )
+            .bind(tenant)
+            .bind(current.as_str())
+            .bind(user)
+            .bind(encode_ts(at))
+            .fetch_one(&mut *conn)
+            .await?;
+            Ok(live)
+        }
+        super::SessionActor::Admin(authority) => {
+            require_administrator_tx(conn, tenant, authority, audit).await?;
+            Ok(true)
+        }
+    }
+}
+
+/// Writes an authorization code row inside a transaction. `session` is the public ID of the session the code
+/// was issued for, set by the store; `None` leaves the code unlinked.
 async fn insert_auth_code_tx(
     conn: &mut SqliteConnection,
     code: &AuthCodeRow,
+    session: Option<Uuid>,
 ) -> Result<(), StoreError> {
     sqlx::query(
         "INSERT INTO auth_codes (code_hash, tenant_id, client_id, user_id, redirect_uri, scope, \
-         nonce, code_challenge, auth_time, expires_at, used_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+         nonce, code_challenge, auth_time, expires_at, used_at, session_public_id) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
     )
     .bind(code.code_hash.as_str())
     .bind(code.tenant_id.0.to_string())
@@ -995,6 +1204,7 @@ async fn insert_auth_code_tx(
     .bind(encode_ts(code.auth_time))
     .bind(encode_ts(code.expires_at))
     .bind(code.used_at.map(encode_ts))
+    .bind(session.map(|id| id.to_string()))
     .execute(&mut *conn)
     .await?;
     Ok(())
@@ -1085,13 +1295,17 @@ async fn complete_reset_locked(
             .execute(&mut *conn)
             .await?
             .rows_affected();
-    let revoked_sessions =
-        sqlx::query("DELETE FROM sessions WHERE tenant_id = ?1 AND user_id = ?2")
-            .bind(tenant)
-            .bind(&user_text)
-            .execute(&mut *conn)
-            .await?
-            .rows_affected();
+    // Sessions are tombstoned, not deleted: a grant linked to a session keeps a valid reference to it.
+    let revoked_sessions = sqlx::query(
+        "UPDATE sessions SET revoked_at = ?1 WHERE tenant_id = ?2 AND user_id = ?3 \
+         AND revoked_at IS NULL",
+    )
+    .bind(&at)
+    .bind(tenant)
+    .bind(&user_text)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
     let revoked_refresh_tokens = sqlx::query(
         "UPDATE refresh_tokens SET revoked_at = ?1 WHERE tenant_id = ?2 AND user_id = ?3 \
          AND revoked_at IS NULL",
@@ -1111,6 +1325,14 @@ async fn complete_reset_locked(
     .execute(&mut *conn)
     .await?
     .rows_affected();
+    // A recovery ends every access token minted before it, as a disable does (D3).
+    sqlx::query(
+        "UPDATE users SET access_generation = access_generation + 1 WHERE tenant_id = ?1 AND id = ?2",
+    )
+    .bind(tenant)
+    .bind(&user_text)
+    .execute(&mut *conn)
+    .await?;
     // The new passkey is inserted after the old ones are gone, so re-registering the same
     // authenticator succeeds. A credential that belongs to another user conflicts and rolls back all of it.
     insert_passkey_tx(conn, tenant, &user_text, &completion.passkey).await?;
@@ -1286,11 +1508,143 @@ async fn require_administrator_tx(
     .bind(admin.access_generation)
     .fetch_one(&mut *conn)
     .await?;
-    if authorized {
-        Ok(())
-    } else {
-        Err(StoreError::Forbidden)
+    if !authorized {
+        return Err(StoreError::Forbidden);
     }
+    // A session the token named must still be the administrator's and not explicitly revoked. Expiry is not read.
+    if let Some(session) = admin.session {
+        let live: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM sessions WHERE tenant_id = ?1 AND user_id = ?2 \
+             AND public_id = ?3 AND revoked_at IS NULL)",
+        )
+        .bind(tenant)
+        .bind(admin.admin.0.to_string())
+        .bind(session.to_string())
+        .fetch_one(&mut *conn)
+        .await?;
+        if !live {
+            return Err(StoreError::Forbidden);
+        }
+    }
+    // The access token the administrator acted with must still be unexpired, and neither its JTI nor its
+    // grant may be revoked. The clock is read here, under the actor lock, not when the request was authorized.
+    if let Some(access) = &admin.access {
+        let at = now();
+        if access.expires_at <= at
+            || access_revoked_on(
+                &mut *conn,
+                tenant,
+                &admin.admin.0.to_string(),
+                &access.client_id,
+                &jti_hash(&access.jti),
+                access.grant_ref.as_deref(),
+                &encode_ts(at),
+            )
+            .await?
+        {
+            return Err(StoreError::Forbidden);
+        }
+    }
+    Ok(())
+}
+
+/// Whether a live tombstone of `(tenant, user, client_id)` revokes the access token with this hashed JTI or
+/// this grant reference (`None` matches no grant). Reads only rows that expire after `at`. Runs on a pool or on
+/// the caller's transaction connection, so a revocation that committed first is seen.
+async fn access_revoked_on<'e, E>(
+    exec: E,
+    tenant: &str,
+    user: &str,
+    client_id: &str,
+    jti_hash: &str,
+    grant_ref: Option<&str>,
+    at: &str,
+) -> Result<bool, StoreError>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
+    let revoked: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM access_token_revocations WHERE tenant_id = ?1 AND user_id = ?2 \
+         AND client_id = ?3 AND jti_hash = ?4 AND expires_at > ?5) \
+         OR EXISTS (SELECT 1 FROM grant_revocations WHERE tenant_id = ?1 AND user_id = ?2 \
+         AND client_id = ?3 AND grant_ref = ?6 AND expires_at > ?5)",
+    )
+    .bind(tenant)
+    .bind(user)
+    .bind(client_id)
+    .bind(jti_hash)
+    .bind(at)
+    .bind(grant_ref)
+    .fetch_one(exec)
+    .await?;
+    Ok(revoked)
+}
+
+/// Writes one JTI tombstone inside the caller's transaction. `true` only when a new row was recorded.
+async fn insert_access_revocation_tx(
+    conn: &mut SqliteConnection,
+    tenant: &str,
+    user: &str,
+    client_id: &str,
+    jti_hash: &str,
+    expires_at: &str,
+    at: &str,
+) -> Result<bool, StoreError> {
+    let inserted = sqlx::query(
+        "INSERT INTO access_token_revocations (tenant_id, user_id, client_id, jti_hash, expires_at, \
+         revoked_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT DO NOTHING",
+    )
+    .bind(tenant)
+    .bind(user)
+    .bind(client_id)
+    .bind(jti_hash)
+    .bind(expires_at)
+    .bind(at)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    Ok(inserted == 1)
+}
+
+/// Writes one grant tombstone inside the caller's transaction. `true` only when a new row was recorded.
+async fn insert_grant_revocation_tx(
+    conn: &mut SqliteConnection,
+    tenant: &str,
+    user: &str,
+    client_id: &str,
+    grant_ref: &str,
+    expires_at: &str,
+    at: &str,
+) -> Result<bool, StoreError> {
+    let inserted = sqlx::query(
+        "INSERT INTO grant_revocations (tenant_id, user_id, client_id, grant_ref, expires_at, \
+         revoked_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT DO NOTHING",
+    )
+    .bind(tenant)
+    .bind(user)
+    .bind(client_id)
+    .bind(grant_ref)
+    .bind(expires_at)
+    .bind(at)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    Ok(inserted == 1)
+}
+
+/// Whether the user row exists in the tenant, inside the caller's write transaction.
+async fn user_exists_tx(
+    conn: &mut SqliteConnection,
+    tenant: &str,
+    user: &str,
+) -> Result<bool, StoreError> {
+    let exists: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM users WHERE tenant_id = ?1 AND id = ?2)")
+            .bind(tenant)
+            .bind(user)
+            .fetch_one(&mut *conn)
+            .await?;
+    Ok(exists)
 }
 
 /// Whether the user is a usable administrator: a member of the built-in group, enabled, and holding at
@@ -1343,7 +1697,7 @@ async fn last_usable_admin_tx(
         && usable_admin_count_tx(&mut *conn, tenant).await? <= 1)
 }
 
-/// Ends every live credential of the user, for a disable: sessions are deleted, unused authorization
+/// Ends every live credential of the user, for a disable: sessions are tombstoned, unused authorization
 /// codes are spent, live refresh tokens are revoked, unspent enrollment and reset links are revoked, and
 /// user-bound ceremonies are deleted. Passkeys, group memberships and external identities are kept.
 async fn end_live_state_tx(
@@ -1352,11 +1706,15 @@ async fn end_live_state_tx(
     user: &str,
     at: &str,
 ) -> Result<(), StoreError> {
-    sqlx::query("DELETE FROM sessions WHERE tenant_id = ?1 AND user_id = ?2")
-        .bind(tenant)
-        .bind(user)
-        .execute(&mut *conn)
-        .await?;
+    sqlx::query(
+        "UPDATE sessions SET revoked_at = ?3 WHERE tenant_id = ?1 AND user_id = ?2 \
+         AND revoked_at IS NULL",
+    )
+    .bind(tenant)
+    .bind(user)
+    .bind(at)
+    .execute(&mut *conn)
+    .await?;
     sqlx::query(
         "UPDATE auth_codes SET used_at = ?3 WHERE tenant_id = ?1 AND user_id = ?2 AND used_at IS NULL",
     )
@@ -1401,9 +1759,10 @@ async fn delete_user_rows_tx(
     for statement in [
         "DELETE FROM group_members WHERE tenant_id = ?1 AND principal_id = ?2",
         "DELETE FROM passkeys WHERE tenant_id = ?1 AND user_id = ?2",
-        "DELETE FROM sessions WHERE tenant_id = ?1 AND user_id = ?2",
+        // Grants reference sessions without a delete action, so they go before the sessions they name.
         "DELETE FROM auth_codes WHERE tenant_id = ?1 AND user_id = ?2",
         "DELETE FROM refresh_tokens WHERE tenant_id = ?1 AND user_id = ?2",
+        "DELETE FROM sessions WHERE tenant_id = ?1 AND user_id = ?2",
         "DELETE FROM external_identities WHERE tenant_id = ?1 AND user_id = ?2",
         "DELETE FROM enrollment_tokens WHERE tenant_id = ?1 AND user_id = ?2",
         "DELETE FROM webauthn_ceremonies WHERE tenant_id = ?1 AND user_id = ?2",
@@ -1723,17 +2082,7 @@ impl Store for SqliteStore {
         .bind(&row)
         .execute(&mut *tx)
         .await?;
-        sqlx::query(
-            "INSERT INTO sessions (id_hash, tenant_id, user_id, created_at, expires_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-        )
-        .bind(session.id_hash.as_str())
-        .bind(&tenant)
-        .bind(&user)
-        .bind(encode_ts(session.created_at))
-        .bind(encode_ts(session.expires_at))
-        .execute(&mut *tx)
-        .await?;
+        insert_session_tx(&mut tx, &session).await?;
         tx.commit().await?;
         Ok(true)
     }
@@ -1761,17 +2110,7 @@ impl Store for SqliteStore {
         if owned.is_none() {
             return Ok(false);
         }
-        sqlx::query(
-            "INSERT INTO sessions (id_hash, tenant_id, user_id, created_at, expires_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-        )
-        .bind(session.id_hash.as_str())
-        .bind(&tenant)
-        .bind(&user)
-        .bind(encode_ts(session.created_at))
-        .bind(encode_ts(session.expires_at))
-        .execute(&mut *tx)
-        .await?;
+        insert_session_tx(&mut tx, &session).await?;
         tx.commit().await?;
         Ok(true)
     }
@@ -1793,10 +2132,13 @@ impl Store for SqliteStore {
         if !admits_code_issue(&client, &code) {
             return Err(StoreError::Conflict(CLIENT_CHANGED.to_owned()));
         }
-        if !session_valid_tx(&mut tx, &tenant, session, &user, now(), None).await? {
+        // The code is linked to the session it was validated against, inside this transaction.
+        let Some(session_public_id) =
+            session_public_id_tx(&mut tx, &tenant, session, &user, now(), None).await?
+        else {
             return Ok(false);
-        }
-        insert_auth_code_tx(&mut tx, &code).await?;
+        };
+        insert_auth_code_tx(&mut tx, &code, Some(session_public_id)).await?;
         tx.commit().await?;
         Ok(true)
     }
@@ -2344,12 +2686,13 @@ impl Store for SqliteStore {
     async fn upsert_client(&self, tenant: &TenantId, client: ClientRow) -> Result<(), StoreError> {
         sqlx::query(
             "INSERT INTO clients (id, tenant_id, name, client_type, secret_hash, redirect_uris_json, \
-             grant_types_json, scopes_json, skip_consent) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
+             grant_types_json, scopes_json, skip_consent, post_logout_redirect_uris_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) \
              ON CONFLICT (tenant_id, id) DO UPDATE SET name = excluded.name, \
              client_type = excluded.client_type, secret_hash = excluded.secret_hash, \
              redirect_uris_json = excluded.redirect_uris_json, \
              grant_types_json = excluded.grant_types_json, scopes_json = excluded.scopes_json, \
-             skip_consent = excluded.skip_consent",
+             skip_consent = excluded.skip_consent, \
+             post_logout_redirect_uris_json = excluded.post_logout_redirect_uris_json",
         )
         .bind(client.id)
         .bind(tenant.0.to_string())
@@ -2360,6 +2703,7 @@ impl Store for SqliteStore {
         .bind(client.grant_types_json)
         .bind(client.scopes_json)
         .bind(client.skip_consent)
+        .bind(client.post_logout_redirect_uris_json)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -2368,7 +2712,7 @@ impl Store for SqliteStore {
     async fn list_clients(&self, tenant: &TenantId) -> Result<Vec<ClientRow>, StoreError> {
         let rows = sqlx::query(
             "SELECT id, name, client_type, secret_hash, redirect_uris_json, grant_types_json, \
-             scopes_json, skip_consent FROM clients WHERE tenant_id = ?1 ORDER BY name, id",
+             scopes_json, skip_consent, post_logout_redirect_uris_json FROM clients WHERE tenant_id = ?1 ORDER BY name, id",
         )
         .bind(tenant.0.to_string())
         .fetch_all(&self.pool)
@@ -2517,7 +2861,7 @@ impl Store for SqliteStore {
     ) -> Result<Option<ClientRow>, StoreError> {
         let row = sqlx::query(
             "SELECT id, name, client_type, secret_hash, redirect_uris_json, grant_types_json, \
-             scopes_json, skip_consent FROM clients WHERE tenant_id = ?1 AND id = ?2",
+             scopes_json, skip_consent, post_logout_redirect_uris_json FROM clients WHERE tenant_id = ?1 AND id = ?2",
         )
         .bind(tenant.0.to_string())
         .bind(client_id)
@@ -2674,17 +3018,7 @@ impl Store for SqliteStore {
             &session.user_id.0.to_string(),
         )
         .await?;
-        sqlx::query(
-            "INSERT INTO sessions (id_hash, tenant_id, user_id, created_at, expires_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-        )
-        .bind(session.id_hash.as_str())
-        .bind(session.tenant_id.0.to_string())
-        .bind(session.user_id.0.to_string())
-        .bind(encode_ts(session.created_at))
-        .bind(encode_ts(session.expires_at))
-        .execute(&mut *tx)
-        .await?;
+        insert_session_tx(&mut tx, &session).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -2696,7 +3030,7 @@ impl Store for SqliteStore {
     ) -> Result<Option<SessionRow>, StoreError> {
         let row = sqlx::query(
             "SELECT id_hash, tenant_id, user_id, created_at, expires_at FROM sessions \
-             WHERE tenant_id = ?1 AND id_hash = ?2 AND expires_at > ?3 \
+             WHERE tenant_id = ?1 AND id_hash = ?2 AND expires_at > ?3 AND revoked_at IS NULL \
              AND user_id IN (SELECT id FROM users WHERE tenant_id = ?1 AND enabled = 1)",
         )
         .bind(tenant.0.to_string())
@@ -2770,7 +3104,7 @@ impl Store for SqliteStore {
             &code.user_id.0.to_string(),
         )
         .await?;
-        insert_auth_code_tx(&mut tx, &code).await?;
+        insert_auth_code_tx(&mut tx, &code, None).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -2785,7 +3119,7 @@ impl Store for SqliteStore {
              AND used_at IS NULL AND expires_at > ?1 \
              AND user_id IN (SELECT id FROM users WHERE tenant_id = ?2 AND enabled = 1) \
              RETURNING code_hash, tenant_id, client_id, user_id, redirect_uri, scope, nonce, \
-             code_challenge, auth_time, expires_at, used_at",
+             code_challenge, auth_time, expires_at, used_at, session_public_id",
         )
         .bind(encode_ts(now()))
         .bind(tenant.0.to_string())
@@ -2793,6 +3127,218 @@ impl Store for SqliteStore {
         .fetch_optional(&self.pool)
         .await?;
         Ok(row.as_ref().map(auth_code_from_row).transpose()?)
+    }
+
+    async fn list_sessions(
+        &self,
+        tenant: &TenantId,
+        user: &UserId,
+        current: Option<&SecretHash>,
+    ) -> Result<Vec<super::SessionSummary>, StoreError> {
+        let at = now();
+        // Listed: not explicitly revoked (`revoked_at`, never `expires_at`), and either unexpired, or expired
+        // but still holding a live linked grant (an unspent code, or a current refresh token, unexpired).
+        // Browser expiry never hides a live grant; only an explicit revocation hides a session.
+        let rows = sqlx::query(
+            "SELECT s.public_id, s.id_hash, s.created_at, s.expires_at FROM sessions s \
+             WHERE s.tenant_id = ?1 AND s.user_id = ?2 AND s.revoked_at IS NULL \
+             AND (s.expires_at > ?3 \
+                 OR EXISTS (SELECT 1 FROM auth_codes c WHERE c.tenant_id = s.tenant_id \
+                     AND c.user_id = s.user_id AND c.session_public_id = s.public_id \
+                     AND c.used_at IS NULL AND c.expires_at > ?3) \
+                 OR EXISTS (SELECT 1 FROM refresh_tokens r WHERE r.tenant_id = s.tenant_id \
+                     AND r.user_id = s.user_id AND r.session_public_id = s.public_id \
+                     AND r.revoked_at IS NULL AND r.expires_at > ?3)) \
+             ORDER BY s.created_at, s.public_id",
+        )
+        .bind(tenant.0.to_string())
+        .bind(user.0.to_string())
+        .bind(encode_ts(at))
+        .fetch_all(&self.pool)
+        .await?;
+        let mut sessions = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let expires_at = col_ts(row, "expires_at")?;
+            let active = expires_at > at;
+            // `current` needs the cookie's own session to be live as a browser session. An administrator's
+            // listing passes no hash, so nothing in it is current.
+            let is_current = match current {
+                Some(hash) => active && col_hash(row, "id_hash")?.as_str() == hash.as_str(),
+                None => false,
+            };
+            sessions.push(super::SessionSummary {
+                public_id: col_uuid(row, "public_id")?,
+                created_at: col_ts(row, "created_at")?,
+                expires_at,
+                current: is_current,
+                active,
+            });
+        }
+        Ok(sessions)
+    }
+
+    async fn session_not_revoked(
+        &self,
+        tenant: &TenantId,
+        user: &UserId,
+        public_id: Uuid,
+    ) -> Result<bool, StoreError> {
+        // Only `revoked_at` is read: expiry never makes a session revoked here, and a missing row is `false`.
+        let not_revoked: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM sessions WHERE tenant_id = ?1 AND user_id = ?2 \
+             AND public_id = ?3 AND revoked_at IS NULL)",
+        )
+        .bind(tenant.0.to_string())
+        .bind(user.0.to_string())
+        .bind(public_id.to_string())
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(not_revoked)
+    }
+
+    async fn revoke_session_audited(
+        &self,
+        tenant: &TenantId,
+        user: &UserId,
+        public_id: Uuid,
+        actor: super::SessionActor<'_>,
+        audit: AuditEvent,
+    ) -> Result<super::SessionRevocation, StoreError> {
+        let tenant_text = tenant.0.to_string();
+        let user_text = user.0.to_string();
+        let mut conn = self.pool.acquire().await?;
+        let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
+        let at = now();
+        let at_text = encode_ts(at);
+        // The actor is checked first, before the target is looked up, so a refused actor learns nothing.
+        if !session_actor_tx(&mut tx, &tenant_text, &user_text, actor, &audit, at).await? {
+            tx.rollback().await?;
+            return Ok(super::SessionRevocation::Refused);
+        }
+        let target: Option<Option<String>> = sqlx::query_scalar(
+            "SELECT revoked_at FROM sessions WHERE tenant_id = ?1 AND user_id = ?2 AND public_id = ?3",
+        )
+        .bind(&tenant_text)
+        .bind(&user_text)
+        .bind(public_id.to_string())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(revoked_at) = target else {
+            tx.rollback().await?;
+            return Ok(super::SessionRevocation::NotFound);
+        };
+        if revoked_at.is_some() {
+            tx.rollback().await?;
+            return Ok(super::SessionRevocation::AlreadyEnded);
+        }
+        let session = public_id.to_string();
+        sqlx::query(
+            "UPDATE sessions SET revoked_at = ?1 WHERE tenant_id = ?2 AND user_id = ?3 AND public_id = ?4",
+        )
+        .bind(&at_text)
+        .bind(&tenant_text)
+        .bind(&user_text)
+        .bind(&session)
+        .execute(&mut *tx)
+        .await?;
+        // Spent or revoked by link, in the same transaction. A grant of another session is never named here.
+        let auth_codes = sqlx::query(
+            "UPDATE auth_codes SET used_at = ?1 WHERE tenant_id = ?2 AND user_id = ?3 \
+             AND session_public_id = ?4 AND used_at IS NULL",
+        )
+        .bind(&at_text)
+        .bind(&tenant_text)
+        .bind(&user_text)
+        .bind(&session)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        let refresh_tokens = sqlx::query(
+            "UPDATE refresh_tokens SET revoked_at = ?1 WHERE tenant_id = ?2 AND user_id = ?3 \
+             AND session_public_id = ?4 AND revoked_at IS NULL",
+        )
+        .bind(&at_text)
+        .bind(&tenant_text)
+        .bind(&user_text)
+        .bind(&session)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        audit_tx(&mut tx, &tenant_text, &audit, &at_text).await?;
+        tx.commit().await?;
+        Ok(super::SessionRevocation::Revoked(super::SessionEnd {
+            auth_codes,
+            refresh_tokens,
+        }))
+    }
+
+    async fn revoke_user_sessions_audited(
+        &self,
+        tenant: &TenantId,
+        user: &UserId,
+        actor: super::SessionActor<'_>,
+        audit: AuditEvent,
+    ) -> Result<Option<super::UserSessionsEnd>, StoreError> {
+        let tenant_text = tenant.0.to_string();
+        let user_text = user.0.to_string();
+        let mut conn = self.pool.acquire().await?;
+        let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
+        let at = now();
+        let at_text = encode_ts(at);
+        if !session_actor_tx(&mut tx, &tenant_text, &user_text, actor, &audit, at).await? {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+        // The generation is bumped first. A user who is missing ends nothing and writes nothing else.
+        let bumped = sqlx::query(
+            "UPDATE users SET access_generation = access_generation + 1 WHERE tenant_id = ?1 AND id = ?2",
+        )
+        .bind(&tenant_text)
+        .bind(&user_text)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if bumped != 1 {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+        let sessions = sqlx::query(
+            "UPDATE sessions SET revoked_at = ?1 WHERE tenant_id = ?2 AND user_id = ?3 \
+             AND revoked_at IS NULL",
+        )
+        .bind(&at_text)
+        .bind(&tenant_text)
+        .bind(&user_text)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        // Every unspent code and every current refresh token of the user ends, linked or not.
+        let auth_codes = sqlx::query(
+            "UPDATE auth_codes SET used_at = ?1 WHERE tenant_id = ?2 AND user_id = ?3 AND used_at IS NULL",
+        )
+        .bind(&at_text)
+        .bind(&tenant_text)
+        .bind(&user_text)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        let refresh_tokens = sqlx::query(
+            "UPDATE refresh_tokens SET revoked_at = ?1 WHERE tenant_id = ?2 AND user_id = ?3 \
+             AND revoked_at IS NULL",
+        )
+        .bind(&at_text)
+        .bind(&tenant_text)
+        .bind(&user_text)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        audit_tx(&mut tx, &tenant_text, &audit, &at_text).await?;
+        tx.commit().await?;
+        Ok(Some(super::UserSessionsEnd {
+            sessions,
+            auth_codes,
+            refresh_tokens,
+        }))
     }
 
     async fn create_refresh_token(&self, token: RefreshTokenRow) -> Result<(), StoreError> {
@@ -2803,7 +3349,7 @@ impl Store for SqliteStore {
             &token.user_id.0.to_string(),
         )
         .await?;
-        insert_refresh_tx(&mut tx, &token).await?;
+        insert_refresh_tx(&mut tx, &token, None).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -2819,7 +3365,7 @@ impl Store for SqliteStore {
              AND user_id IN (SELECT id FROM users WHERE tenant_id = ?2 AND enabled = 1) \
              RETURNING token_hash, tenant_id, client_id, user_id, family_id, scope, auth_time, \
              expires_at, \
-             revoked_at",
+             revoked_at, session_public_id",
         )
         .bind(encode_ts(now()))
         .bind(tenant.0.to_string())
@@ -2836,7 +3382,7 @@ impl Store for SqliteStore {
     ) -> Result<Option<AuthCodeRow>, StoreError> {
         let row = sqlx::query(
             "SELECT code_hash, tenant_id, client_id, user_id, redirect_uri, scope, nonce, \
-             code_challenge, auth_time, expires_at, used_at FROM auth_codes \
+             code_challenge, auth_time, expires_at, used_at, session_public_id FROM auth_codes \
              WHERE tenant_id = ?1 AND code_hash = ?2 AND used_at IS NULL AND expires_at > ?3 \
              AND user_id IN (SELECT id FROM users WHERE tenant_id = ?1 AND enabled = 1)",
         )
@@ -2885,7 +3431,7 @@ impl Store for SqliteStore {
              AND code_challenge IS ?6 \
              AND user_id IN (SELECT id FROM users WHERE tenant_id = ?2 AND enabled = 1) \
              RETURNING code_hash, tenant_id, client_id, user_id, redirect_uri, scope, nonce, \
-             code_challenge, auth_time, expires_at, used_at",
+             code_challenge, auth_time, expires_at, used_at, session_public_id",
         )
         .bind(&at_text)
         .bind(&tenant_text)
@@ -2899,6 +3445,8 @@ impl Store for SqliteStore {
             return Ok(None);
         };
         let code = auth_code_from_row(&row)?;
+        // The successor inherits the code's session link from the row spent here, never from the caller.
+        let session_link: Option<String> = row.try_get("session_public_id")?;
         if !client_allows_scope(&client, &code.scope) {
             // Rolling back spends nothing: the code stays redeemable within the client's current scopes.
             tx.rollback().await?;
@@ -2910,7 +3458,7 @@ impl Store for SqliteStore {
                 tx.rollback().await?;
                 return Ok(None);
             }
-            insert_refresh_tx(&mut tx, successor).await?;
+            insert_refresh_tx(&mut tx, successor, session_link.as_deref()).await?;
         }
         audit_tx(&mut tx, &tenant_text, &audit, &at_text).await?;
         tx.commit().await?;
@@ -2925,7 +3473,7 @@ impl Store for SqliteStore {
         let row = sqlx::query(
             "SELECT token_hash, tenant_id, client_id, user_id, family_id, scope, auth_time, \
              expires_at, \
-             revoked_at FROM refresh_tokens \
+             revoked_at, session_public_id FROM refresh_tokens \
              WHERE tenant_id = ?1 AND token_hash = ?2 AND revoked_at IS NULL AND expires_at > ?3 \
              AND user_id IN (SELECT id FROM users WHERE tenant_id = ?1 AND enabled = 1)",
         )
@@ -2967,7 +3515,7 @@ impl Store for SqliteStore {
              AND token_hash = ?3 AND revoked_at IS NULL AND expires_at > ?1 AND client_id = ?4 \
              AND user_id IN (SELECT id FROM users WHERE tenant_id = ?2 AND enabled = 1) \
              RETURNING token_hash, tenant_id, client_id, user_id, family_id, scope, auth_time, \
-             expires_at, revoked_at",
+             expires_at, revoked_at, session_public_id",
         )
         .bind(&at_text)
         .bind(&tenant_text)
@@ -2988,6 +3536,8 @@ impl Store for SqliteStore {
             return Ok(None);
         };
         let rotated = refresh_token_from_row(&row)?;
+        // The successor stays in the parent's session, read from the row rotated here.
+        let session_link: Option<String> = row.try_get("session_public_id")?;
         if !client_allows_scope(&registered, &rotated.scope) {
             // Rolling back revokes nothing: the token keeps its scope and stays current.
             tx.rollback().await?;
@@ -2999,7 +3549,7 @@ impl Store for SqliteStore {
                 tx.rollback().await?;
                 return Ok(None);
             }
-            insert_refresh_tx(&mut tx, successor).await?;
+            insert_refresh_tx(&mut tx, successor, session_link.as_deref()).await?;
         }
         audit_tx(&mut tx, &tenant_text, &audit, &at_text).await?;
         tx.commit().await?;
@@ -3031,6 +3581,140 @@ impl Store for SqliteStore {
             tx.rollback().await?;
         }
         Ok(revoked)
+    }
+
+    async fn revoke_access_token(
+        &self,
+        tenant: &TenantId,
+        user: &UserId,
+        client: ClientCredentialCheck<'_>,
+        jti: &str,
+        token_expires_at: OffsetDateTime,
+    ) -> Result<Revocation, StoreError> {
+        let tenant_text = tenant.0.to_string();
+        let user_text = user.0.to_string();
+        let mut conn = self.pool.acquire().await?;
+        // BEGIN IMMEDIATE takes the write lock first. The client credential is checked before the user is read.
+        let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
+        let at = now();
+        let at_text = encode_ts(at);
+        // An absent client row was deleted after the HTTP layer authenticated it: unchanged, not refused.
+        let registered = client_in_tx(&mut tx, &tenant_text, client.client_id).await?;
+        let outcome = if registered.is_none() {
+            Revocation::Unchanged
+        } else if !registered
+            .as_ref()
+            .is_some_and(|row| admits_credential(row, client))
+        {
+            Revocation::ClientRefused
+        } else if token_expires_at <= at
+            || !user_exists_tx(&mut tx, &tenant_text, &user_text).await?
+        {
+            // An expired token is already dead, and an unknown user has no token to revoke.
+            Revocation::Unchanged
+        } else {
+            // A tombstone lives no longer than the token it names, and no longer than the access lifetime.
+            let expires_at = (at + ACCESS_TOKEN_TTL).min(token_expires_at);
+            let inserted = insert_access_revocation_tx(
+                &mut tx,
+                &tenant_text,
+                &user_text,
+                client.client_id,
+                &jti_hash(jti),
+                &encode_ts(expires_at),
+                &at_text,
+            )
+            .await?;
+            if inserted {
+                let audit = AuditEvent {
+                    actor: Some(user.clone()),
+                    action: "token.access_revoked".to_owned(),
+                    detail: serde_json::json!({
+                        "client_id": client.client_id,
+                        "user_id": user_text,
+                    }),
+                };
+                audit_tx(&mut tx, &tenant_text, &audit, &at_text).await?;
+                Revocation::Revoked
+            } else {
+                Revocation::Unchanged
+            }
+        };
+        if outcome == Revocation::Revoked {
+            tx.commit().await?;
+        } else {
+            tx.rollback().await?;
+        }
+        Ok(outcome)
+    }
+
+    async fn revoke_refresh_family(
+        &self,
+        tenant: &TenantId,
+        client: ClientCredentialCheck<'_>,
+        token_hash: &SecretHash,
+    ) -> Result<Revocation, StoreError> {
+        let tenant_text = tenant.0.to_string();
+        let mut conn = self.pool.acquire().await?;
+        // BEGIN IMMEDIATE takes the write lock before the token, the client and the family are read.
+        let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
+        let outcome = revoke_family_tx(&mut tx, &tenant_text, client, token_hash, now()).await?;
+        if outcome == Revocation::Revoked {
+            tx.commit().await?;
+        } else {
+            tx.rollback().await?;
+        }
+        Ok(outcome)
+    }
+
+    async fn access_token_revoked(
+        &self,
+        tenant: &TenantId,
+        user: &UserId,
+        client_id: &str,
+        jti: &str,
+        grant_ref: Option<&str>,
+        at: OffsetDateTime,
+    ) -> Result<bool, StoreError> {
+        // A plain read of live rows: no lock and no transaction, so it is safe on the pool.
+        access_revoked_on(
+            &self.pool,
+            &tenant.0.to_string(),
+            &user.0.to_string(),
+            client_id,
+            &jti_hash(jti),
+            grant_ref,
+            &encode_ts(at),
+        )
+        .await
+    }
+
+    async fn purge_revocation_tombstones(
+        &self,
+        now_at: OffsetDateTime,
+        limit: u32,
+    ) -> Result<u64, StoreError> {
+        // Both bounded deletes run in one immediate transaction, so a cleanup sees one consistent write lock.
+        // Each statement walks the expiry index and deletes at most `limit` expired rows of its table.
+        let at = encode_ts(now_at);
+        let mut conn = self.pool.acquire().await?;
+        let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
+        let mut deleted = 0_u64;
+        for statement in [
+            "DELETE FROM access_token_revocations WHERE rowid IN (SELECT rowid FROM \
+             access_token_revocations WHERE expires_at <= ?1 ORDER BY expires_at LIMIT ?2)",
+            "DELETE FROM grant_revocations WHERE rowid IN (SELECT rowid FROM grant_revocations \
+             WHERE expires_at <= ?1 ORDER BY expires_at LIMIT ?2)",
+        ] {
+            deleted += sqlx::query(statement)
+                .bind(&at)
+                .bind(i64::from(limit))
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+        }
+        tx.commit().await?;
+        Ok(deleted)
     }
 
     async fn add_signing_key(&self, key: SigningKeyRow) -> Result<(), StoreError> {
@@ -3531,6 +4215,7 @@ mod refresh_family_tests {
             redirect_uris_json: "[]".to_owned(),
             grant_types_json: "[]".to_owned(),
             scopes_json: "[]".to_owned(),
+            post_logout_redirect_uris_json: "[]".to_owned(),
             skip_consent: false,
         }
     }
@@ -3597,6 +4282,7 @@ mod refresh_family_tests {
             .await
             .expect("client");
         let code_for = |code_hash: SecretHash, expires_at: time::OffsetDateTime| AuthCodeRow {
+            session_public_id: None,
             code_hash,
             tenant_id: tenant.id.clone(),
             client_id: "hatid-cli".to_owned(),
@@ -3836,6 +4522,7 @@ mod refresh_family_tests {
                     redirect_uris_json: "[\"http://127.0.0.1/callback\"]".to_owned(),
                     grant_types_json: "[\"authorization_code\",\"refresh_token\"]".to_owned(),
                     scopes_json: "[\"openid\",\"offline_access\"]".to_owned(),
+                    post_logout_redirect_uris_json: "[]".to_owned(),
                     skip_consent: true,
                 },
             )
@@ -3962,6 +4649,8 @@ mod lifecycle_fixture_tests {
             .await
             .expect("make an administrator");
         AdminAuthority {
+            session: None,
+            access: None,
             admin,
             access_generation: 0,
         }
@@ -3995,6 +4684,7 @@ mod lifecycle_fixture_tests {
                     redirect_uris_json: "[\"http://127.0.0.1/callback\"]".to_owned(),
                     grant_types_json: "[\"authorization_code\",\"refresh_token\"]".to_owned(),
                     scopes_json: "[\"openid\",\"offline_access\"]".to_owned(),
+                    post_logout_redirect_uris_json: "[]".to_owned(),
                     skip_consent: true,
                 },
             )
@@ -4033,14 +4723,15 @@ mod lifecycle_fixture_tests {
         let ceremony = Uuid::new_v4();
         raw_write(
             pool,
-            "INSERT INTO sessions (id_hash, tenant_id, user_id, created_at, expires_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO sessions (id_hash, tenant_id, user_id, created_at, expires_at, public_id) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             &[
                 hash_secret("raw-session").as_str().to_owned(),
                 tenant.clone(),
                 user.clone(),
                 now_text.clone(),
                 later.clone(),
+                Uuid::new_v4().to_string(),
             ],
         )
         .await;
@@ -4239,6 +4930,586 @@ mod lifecycle_fixture_tests {
         );
     }
 
+    /// A file written by the release before 0008 keeps its sessions and their cookie hashes, their expiry
+    /// instants, and its grants. Each session gains its own random public ID, and no legacy grant is linked.
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one upgrade case states each preserved row and its check in order"
+    )]
+    async fn sqlite_0008_upgrade_keeps_sessions_cookies_lifetimes_and_grants() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let url = format!(
+            "sqlite://{}?mode=rwc",
+            dir.path().join("hatid.db").display()
+        );
+        migrate_to(&url, 7).await;
+        let tenant = TenantId(Uuid::new_v4());
+        let alice = UserId(Uuid::new_v4());
+        let pool = SqlitePoolOptions::new()
+            .connect(&url)
+            .await
+            .expect("connect");
+        let at = now();
+        let issued = encode_ts(at);
+        let created = encode_ts(at - Duration::hours(2));
+        let live_until = encode_ts(at + Duration::hours(1));
+        let expired_at = encode_ts(at - Duration::hours(1));
+        let code_until = encode_ts(at + Duration::minutes(10));
+        let refresh_until = encode_ts(at + Duration::days(1));
+        raw_write(
+            &pool,
+            "INSERT INTO tenants (id, slug, issuer, created_at) VALUES (?1, 'default', ?2, ?3)",
+            &[tenant.0.to_string(), ISSUER.to_owned(), issued.clone()],
+        )
+        .await;
+        raw_write(
+            &pool,
+            "INSERT INTO principals (id, tenant_id, kind, created_at) VALUES (?1, ?2, 'user', ?3)",
+            &[alice.0.to_string(), tenant.0.to_string(), issued.clone()],
+        )
+        .await;
+        raw_write(
+            &pool,
+            "INSERT INTO users (id, tenant_id, username, created_at) VALUES (?1, ?2, 'alice', ?3)",
+            &[alice.0.to_string(), tenant.0.to_string(), issued.clone()],
+        )
+        .await;
+        raw_write(
+            &pool,
+            "INSERT INTO clients (id, tenant_id, name, client_type, secret_hash, redirect_uris_json, \
+             grant_types_json, scopes_json, skip_consent) \
+             VALUES ('hatid-cli', ?1, 'CLI', 'public', NULL, '[]', '[]', '[]', 0)",
+            &[tenant.0.to_string()],
+        )
+        .await;
+        for (raw, expires) in [
+            ("legacy-live", &live_until),
+            ("legacy-expired", &expired_at),
+        ] {
+            raw_write(
+                &pool,
+                "INSERT INTO sessions (id_hash, tenant_id, user_id, created_at, expires_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                &[
+                    hash_secret(raw).as_str().to_owned(),
+                    tenant.0.to_string(),
+                    alice.0.to_string(),
+                    created.clone(),
+                    expires.clone(),
+                ],
+            )
+            .await;
+        }
+        raw_write(
+            &pool,
+            "INSERT INTO auth_codes (code_hash, tenant_id, client_id, user_id, redirect_uri, scope, \
+             nonce, code_challenge, auth_time, expires_at, used_at) \
+             VALUES (?1, ?2, 'hatid-cli', ?3, 'http://127.0.0.1/callback', 'openid', NULL, NULL, ?4, ?5, NULL)",
+            &[
+                hash_secret("legacy-code").as_str().to_owned(),
+                tenant.0.to_string(),
+                alice.0.to_string(),
+                issued.clone(),
+                code_until.clone(),
+            ],
+        )
+        .await;
+        raw_write(
+            &pool,
+            "INSERT INTO refresh_tokens (token_hash, tenant_id, client_id, user_id, family_id, scope, \
+             auth_time, expires_at, revoked_at, rotated_at) \
+             VALUES (?1, ?2, 'hatid-cli', ?3, 'legacy:one', 'openid offline_access', ?4, ?5, NULL, NULL)",
+            &[
+                hash_secret("legacy-refresh").as_str().to_owned(),
+                tenant.0.to_string(),
+                alice.0.to_string(),
+                issued.clone(),
+                refresh_until.clone(),
+            ],
+        )
+        .await;
+        raw_write(
+            &pool,
+            "INSERT INTO refresh_tokens (token_hash, tenant_id, client_id, user_id, family_id, scope, \
+             auth_time, expires_at, revoked_at, rotated_at) \
+             VALUES (?1, ?2, 'hatid-cli', ?3, 'legacy:two', 'openid offline_access', ?4, ?5, ?4, ?4)",
+            &[
+                hash_secret("legacy-rotated").as_str().to_owned(),
+                tenant.0.to_string(),
+                alice.0.to_string(),
+                issued.clone(),
+                refresh_until.clone(),
+            ],
+        )
+        .await;
+        raw_write(
+            &pool,
+            "INSERT INTO refresh_tokens (token_hash, tenant_id, client_id, user_id, family_id, scope, \
+             auth_time, expires_at, revoked_at, rotated_at) \
+             VALUES (?1, ?2, 'hatid-cli', ?3, 'legacy:three', 'openid offline_access', ?4, ?5, ?4, NULL)",
+            &[
+                hash_secret("legacy-revoked").as_str().to_owned(),
+                tenant.0.to_string(),
+                alice.0.to_string(),
+                issued.clone(),
+                refresh_until.clone(),
+            ],
+        )
+        .await;
+        pool.close().await;
+
+        let store = SqliteStore::open(&url)
+            .await
+            .expect("open upgrades to 0008");
+        let pool = store.pool_for_tests();
+
+        let mut public_ids = Vec::new();
+        for (raw, expires) in [
+            ("legacy-live", &live_until),
+            ("legacy-expired", &expired_at),
+        ] {
+            let (public, stored_expires, revoked): (String, String, Option<String>) =
+                sqlx::query_as(
+                    "SELECT public_id, expires_at, revoked_at FROM sessions WHERE id_hash = ?1",
+                )
+                .bind(hash_secret(raw).as_str())
+                .fetch_one(pool)
+                .await
+                .expect("legacy session survives");
+            assert_eq!(
+                &stored_expires, expires,
+                "a legacy expiry instant is unchanged"
+            );
+            assert!(revoked.is_none(), "an upgrade revokes nothing");
+            let id = Uuid::parse_str(&public).expect("public ID is a UUID");
+            assert_eq!(id.get_version_num(), 4, "public ID is a version 4 UUID");
+            public_ids.push(public);
+        }
+        assert_ne!(
+            public_ids[0], public_ids[1],
+            "each legacy session gets its own public ID"
+        );
+        assert!(
+            store
+                .get_session(&tenant, &hash_secret("legacy-live"))
+                .await
+                .expect("get live")
+                .is_some(),
+            "a legacy cookie still signs in after the upgrade"
+        );
+        assert!(
+            store
+                .get_session(&tenant, &hash_secret("legacy-expired"))
+                .await
+                .expect("get expired")
+                .is_none(),
+            "an expired legacy cookie still does not sign in"
+        );
+
+        let (code_expires, code_used, code_link): (String, Option<String>, Option<String>) =
+            sqlx::query_as(
+                "SELECT expires_at, used_at, session_public_id FROM auth_codes WHERE code_hash = ?1",
+            )
+            .bind(hash_secret("legacy-code").as_str())
+            .fetch_one(pool)
+            .await
+            .expect("legacy code survives");
+        assert_eq!(code_expires, code_until, "a legacy code keeps its lifetime");
+        assert!(code_used.is_none());
+        assert!(
+            code_link.is_none(),
+            "a legacy code is not guessed onto a session"
+        );
+
+        let (refresh_expires, refresh_revoked, family, refresh_link): (
+            String,
+            Option<String>,
+            String,
+            Option<String>,
+        ) = sqlx::query_as(
+            "SELECT expires_at, revoked_at, family_id, session_public_id FROM refresh_tokens \
+             WHERE token_hash = ?1",
+        )
+        .bind(hash_secret("legacy-refresh").as_str())
+        .fetch_one(pool)
+        .await
+        .expect("legacy refresh survives");
+        assert_eq!(
+            refresh_expires, refresh_until,
+            "a legacy refresh keeps its lifetime"
+        );
+        assert!(refresh_revoked.is_none());
+        assert_eq!(family, "legacy:one", "the family is unchanged");
+        assert!(
+            refresh_link.is_none(),
+            "a legacy refresh is not guessed onto a session"
+        );
+        assert!(
+            store
+                .peek_refresh_token(&tenant, &hash_secret("legacy-refresh"))
+                .await
+                .expect("peek legacy refresh")
+                .is_some(),
+            "a legacy refresh token is still current after the upgrade"
+        );
+        for (raw, rotated_want, revoked_want) in [
+            ("legacy-rotated", Some(&issued), Some(&issued)),
+            ("legacy-revoked", None, Some(&issued)),
+        ] {
+            let (rotated, revoked): (Option<String>, Option<String>) = sqlx::query_as(
+                "SELECT rotated_at, revoked_at FROM refresh_tokens WHERE token_hash = ?1",
+            )
+            .bind(hash_secret(raw).as_str())
+            .fetch_one(pool)
+            .await
+            .expect("legacy refresh row survives");
+            assert_eq!(
+                rotated.as_ref(),
+                rotated_want,
+                "{raw}: the upgrade keeps rotated_at"
+            );
+            assert_eq!(
+                revoked.as_ref(),
+                revoked_want,
+                "{raw}: the upgrade keeps revoked_at"
+            );
+        }
+    }
+
+    /// After the upgrade, a binary from before 0008 cannot store a session, since its insert names no public
+    /// ID. Its grant inserts, which name no link, still store unlinked rows.
+    #[tokio::test]
+    async fn sqlite_0008_old_writer_session_insert_is_refused_grants_still_store() {
+        let store = SqliteStore::in_memory().await.expect("open");
+        let tenant = store
+            .create_tenant("default", ISSUER)
+            .await
+            .expect("tenant")
+            .id;
+        let alice = store
+            .create_user(&tenant, new_user("alice"))
+            .await
+            .expect("alice")
+            .id;
+        let pool = store.pool_for_tests();
+        let old_session = sqlx::query(
+            "INSERT INTO sessions (id_hash, tenant_id, user_id, created_at, expires_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+        )
+        .bind(hash_secret("old-writer-cookie").as_str())
+        .bind(tenant.0.to_string())
+        .bind(alice.0.to_string())
+        .bind(encode_ts(now()))
+        .bind(encode_ts(now() + Duration::hours(1)))
+        .execute(pool)
+        .await;
+        assert!(
+            old_session.is_err(),
+            "an old-writer session insert with no public ID is refused"
+        );
+        let stored: i64 = sqlx::query_scalar("SELECT count(*) FROM sessions WHERE tenant_id = ?1")
+            .bind(tenant.0.to_string())
+            .fetch_one(pool)
+            .await
+            .expect("count sessions");
+        assert_eq!(stored, 0, "nothing was stored by the refused insert");
+
+        sqlx::query(
+            "INSERT INTO clients (id, tenant_id, name, client_type, secret_hash, redirect_uris_json, \
+             grant_types_json, scopes_json, skip_consent) \
+             VALUES ('hatid-cli', ?1, 'CLI', 'public', NULL, '[]', '[]', '[]', 0)",
+        )
+        .bind(tenant.0.to_string())
+        .execute(pool)
+        .await
+        .expect("client seed");
+        // A code with no session link is the old writer's grant shape, and it still stores.
+        sqlx::query(
+            "INSERT INTO auth_codes (code_hash, tenant_id, client_id, user_id, redirect_uri, scope, \
+             nonce, code_challenge, auth_time, expires_at, used_at) \
+             VALUES (?1, ?2, 'hatid-cli', ?3, 'http://127.0.0.1/callback', 'openid', NULL, NULL, ?4, ?5, NULL)",
+        )
+        .bind(hash_secret("old-writer-code").as_str())
+        .bind(tenant.0.to_string())
+        .bind(alice.0.to_string())
+        .bind(encode_ts(now()))
+        .bind(encode_ts(now() + Duration::minutes(10)))
+        .execute(pool)
+        .await
+        .expect("an old-writer grant without a link still stores");
+        sqlx::query(
+            "INSERT INTO refresh_tokens (token_hash, tenant_id, client_id, user_id, family_id, scope, \
+             auth_time, expires_at, revoked_at, rotated_at) \
+             VALUES (?1, ?2, 'hatid-cli', ?3, 'old-writer-family', 'openid offline_access', ?4, ?5, NULL, NULL)",
+        )
+        .bind(hash_secret("old-writer-refresh").as_str())
+        .bind(tenant.0.to_string())
+        .bind(alice.0.to_string())
+        .bind(encode_ts(now()))
+        .bind(encode_ts(now() + Duration::days(1)))
+        .execute(pool)
+        .await
+        .expect("an old-writer refresh token without a link still stores");
+        assert!(
+            store
+                .peek_refresh_token(&tenant, &hash_secret("old-writer-refresh"))
+                .await
+                .expect("peek")
+                .is_some(),
+            "the unlinked refresh token is current"
+        );
+    }
+
+    /// A grant's session link must name a session of its own user. A link to another user's session, even in
+    /// the same tenant, is refused by the composite foreign key.
+    #[tokio::test]
+    async fn sqlite_grant_link_must_name_a_session_of_its_own_user() {
+        let store = SqliteStore::in_memory().await.expect("open");
+        let tenant = store
+            .create_tenant("default", ISSUER)
+            .await
+            .expect("tenant")
+            .id;
+        let alice = store
+            .create_user(&tenant, new_user("alice"))
+            .await
+            .expect("alice")
+            .id;
+        let bob = store
+            .create_user(&tenant, new_user("bob"))
+            .await
+            .expect("bob")
+            .id;
+        let pool = store.pool_for_tests();
+        store
+            .create_session(SessionRow {
+                id_hash: hash_secret("alice-cookie"),
+                tenant_id: tenant.clone(),
+                user_id: alice.clone(),
+                created_at: now(),
+                expires_at: now() + Duration::hours(1),
+            })
+            .await
+            .expect("alice session");
+        let alice_public: String =
+            sqlx::query_scalar("SELECT public_id FROM sessions WHERE id_hash = ?1")
+                .bind(hash_secret("alice-cookie").as_str())
+                .fetch_one(pool)
+                .await
+                .expect("alice public id");
+        sqlx::query(
+            "INSERT INTO clients (id, tenant_id, name, client_type, secret_hash, redirect_uris_json, \
+             grant_types_json, scopes_json, skip_consent) \
+             VALUES ('hatid-cli', ?1, 'CLI', 'public', NULL, '[]', '[]', '[]', 0)",
+        )
+        .bind(tenant.0.to_string())
+        .execute(pool)
+        .await
+        .expect("client seed");
+        let misdirected = sqlx::query(
+            "INSERT INTO auth_codes (code_hash, tenant_id, client_id, user_id, redirect_uri, scope, \
+             nonce, code_challenge, auth_time, expires_at, used_at, session_public_id) \
+             VALUES (?1, ?2, 'hatid-cli', ?3, 'http://127.0.0.1/callback', 'openid', NULL, NULL, ?4, ?5, NULL, ?6)",
+        )
+        .bind(hash_secret("misdirected-code").as_str())
+        .bind(tenant.0.to_string())
+        .bind(bob.0.to_string())
+        .bind(encode_ts(now()))
+        .bind(encode_ts(now() + Duration::minutes(10)))
+        .bind(&alice_public)
+        .execute(pool)
+        .await;
+        assert!(
+            misdirected.is_err(),
+            "a grant of bob cannot name alice's session"
+        );
+    }
+
+    /// The explicit-revocation check reads only `revoked_at`. An expired session that was never revoked is
+    /// not revoked; a foreign or missing session is not revoked either, which is reported as `false`; an
+    /// explicit revocation makes the expired session read as revoked.
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one case states each check of the explicit-revocation contract in order"
+    )]
+    async fn sqlite_session_not_revoked_ignores_expiry_and_missing_is_false() {
+        let store = SqliteStore::in_memory().await.expect("open");
+        let tenant = store
+            .create_tenant("default", ISSUER)
+            .await
+            .expect("tenant")
+            .id;
+        let alice = store
+            .create_user(&tenant, new_user("alice"))
+            .await
+            .expect("alice")
+            .id;
+        let bob = store
+            .create_user(&tenant, new_user("bob"))
+            .await
+            .expect("bob")
+            .id;
+        store
+            .create_session(SessionRow {
+                id_hash: hash_secret("live-cookie"),
+                tenant_id: tenant.clone(),
+                user_id: alice.clone(),
+                created_at: now(),
+                expires_at: now() + Duration::hours(1),
+            })
+            .await
+            .expect("live session");
+        store
+            .create_session(SessionRow {
+                id_hash: hash_secret("expired-cookie"),
+                tenant_id: tenant.clone(),
+                user_id: alice.clone(),
+                created_at: now() - Duration::hours(2),
+                expires_at: now() - Duration::hours(1),
+            })
+            .await
+            .expect("expired session");
+        let pool = store.pool_for_tests();
+        let public_of = |raw: &'static str| {
+            sqlx::query_scalar::<_, String>("SELECT public_id FROM sessions WHERE id_hash = ?1")
+                .bind(hash_secret(raw).as_str().to_owned())
+                .fetch_one(pool)
+        };
+        let live = Uuid::parse_str(&public_of("live-cookie").await.expect("live public id"))
+            .expect("uuid");
+        let expired = Uuid::parse_str(
+            &public_of("expired-cookie")
+                .await
+                .expect("expired public id"),
+        )
+        .expect("uuid");
+
+        assert!(
+            store
+                .session_not_revoked(&tenant, &alice, expired)
+                .await
+                .expect("expired check"),
+            "an expired session that was never revoked is not revoked"
+        );
+        assert!(
+            store
+                .session_not_revoked(&tenant, &alice, live)
+                .await
+                .expect("live check")
+        );
+        assert!(
+            !store
+                .session_not_revoked(&tenant, &bob, expired)
+                .await
+                .expect("foreign check"),
+            "another user's session reads as not live here"
+        );
+        assert!(
+            !store
+                .session_not_revoked(&tenant, &alice, Uuid::new_v4())
+                .await
+                .expect("missing check"),
+            "a missing session is false"
+        );
+
+        let outcome = store
+            .revoke_session_audited(
+                &tenant,
+                &alice,
+                expired,
+                crate::store::SessionActor::SelfSession {
+                    current: &hash_secret("live-cookie"),
+                },
+                AuditEvent {
+                    actor: Some(alice.clone()),
+                    action: "session.revoke".to_owned(),
+                    detail: serde_json::json!({}),
+                },
+            )
+            .await
+            .expect("revoke the expired session");
+        assert!(
+            matches!(outcome, crate::store::SessionRevocation::Revoked(_)),
+            "{outcome:?}"
+        );
+        assert!(
+            !store
+                .session_not_revoked(&tenant, &alice, expired)
+                .await
+                .expect("revoked check"),
+            "an explicitly revoked expired session is revoked"
+        );
+        assert!(
+            store
+                .session_not_revoked(&tenant, &alice, live)
+                .await
+                .expect("live still check"),
+            "the acting session stays live"
+        );
+    }
+
+    /// The self actor's session must have begun by now, as well as being unexpired and unrevoked. A session
+    /// whose start is in the future does not authorize a revocation.
+    #[tokio::test]
+    async fn sqlite_self_actor_session_must_have_begun() {
+        let store = SqliteStore::in_memory().await.expect("open");
+        let tenant = store
+            .create_tenant("default", ISSUER)
+            .await
+            .expect("tenant")
+            .id;
+        let alice = store
+            .create_user(&tenant, new_user("alice"))
+            .await
+            .expect("alice")
+            .id;
+        store
+            .create_session(SessionRow {
+                id_hash: hash_secret("future-cookie"),
+                tenant_id: tenant.clone(),
+                user_id: alice.clone(),
+                created_at: now() + Duration::hours(1),
+                expires_at: now() + Duration::hours(2),
+            })
+            .await
+            .expect("future session");
+        store
+            .create_session(SessionRow {
+                id_hash: hash_secret("other-cookie"),
+                tenant_id: tenant.clone(),
+                user_id: alice.clone(),
+                created_at: now(),
+                expires_at: now() + Duration::hours(1),
+            })
+            .await
+            .expect("other session");
+        let pool = store.pool_for_tests();
+        let other: String = sqlx::query_scalar("SELECT public_id FROM sessions WHERE id_hash = ?1")
+            .bind(hash_secret("other-cookie").as_str().to_owned())
+            .fetch_one(pool)
+            .await
+            .expect("other public id");
+        let outcome = store
+            .revoke_session_audited(
+                &tenant,
+                &alice,
+                Uuid::parse_str(&other).expect("uuid"),
+                crate::store::SessionActor::SelfSession {
+                    current: &hash_secret("future-cookie"),
+                },
+                AuditEvent {
+                    actor: Some(alice.clone()),
+                    action: "session.revoke".to_owned(),
+                    detail: serde_json::json!({}),
+                },
+            )
+            .await
+            .expect("attempt from a session that has not begun");
+        assert_eq!(outcome, crate::store::SessionRevocation::Refused);
+    }
+
     /// Deleting a user removes that user's external identities. The principal row stays as the tombstone
     /// that the user's audit events still name.
     #[tokio::test]
@@ -4284,5 +5555,267 @@ mod lifecycle_fixture_tests {
             .await
             .expect("count principals");
         assert_eq!(principals, 1, "the principal stays as the tombstone");
+    }
+
+    /// A file written before 0010 gives every existing client an empty post-logout list. A writer from before 0010
+    /// that omits the column still inserts, and its row reads as an empty list too.
+    #[tokio::test]
+    async fn sqlite_0010_upgrade_gives_existing_clients_an_empty_post_logout_list() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let url = format!(
+            "sqlite://{}?mode=rwc",
+            dir.path().join("hatid.db").display()
+        );
+        migrate_to(&url, 9).await;
+        let tenant = Uuid::new_v4().to_string();
+        let pool = SqlitePoolOptions::new()
+            .connect(&url)
+            .await
+            .expect("connect");
+        sqlx::query(
+            "INSERT INTO tenants (id, slug, issuer, created_at) VALUES (?1, 'default', ?2, ?3)",
+        )
+        .bind(&tenant)
+        .bind(ISSUER)
+        .bind(encode_ts(now()))
+        .execute(&pool)
+        .await
+        .expect("tenant");
+        sqlx::query(
+            "INSERT INTO clients (id, tenant_id, name, client_type, secret_hash, redirect_uris_json, \
+             grant_types_json, scopes_json, skip_consent) VALUES ('legacy-app', ?1, 'Legacy', 'public', NULL, \
+             '[\"https://app.example/cb\"]', '[\"authorization_code\"]', '[\"openid\"]', 1)",
+        )
+        .bind(&tenant)
+        .execute(&pool)
+        .await
+        .expect("a 0009 writer inserts a client");
+        pool.close().await;
+
+        let store = SqliteStore::open(&url)
+            .await
+            .expect("open upgrades to 0010");
+        let pool = store.pool_for_tests();
+        let stored: String = sqlx::query_scalar(
+            "SELECT post_logout_redirect_uris_json FROM clients WHERE id = 'legacy-app'",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("read the upgraded client");
+        assert_eq!(
+            stored, "[]",
+            "an existing client keeps no post-logout redirects"
+        );
+
+        sqlx::query(
+            "INSERT INTO clients (id, tenant_id, name, client_type, secret_hash, redirect_uris_json, \
+             grant_types_json, scopes_json, skip_consent) VALUES ('old-writer', ?1, 'Old', 'public', NULL, \
+             '[\"https://app.example/cb\"]', '[\"authorization_code\"]', '[\"openid\"]', 1)",
+        )
+        .bind(&tenant)
+        .execute(pool)
+        .await
+        .expect("a writer from before 0010 omits the column and still inserts");
+        let defaulted: String = sqlx::query_scalar(
+            "SELECT post_logout_redirect_uris_json FROM clients WHERE id = 'old-writer'",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("read the defaulted client");
+        assert_eq!(defaulted, "[]");
+
+        let recorded: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM _sqlx_migrations WHERE version = 10 AND success",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("count migration 0010");
+        assert_eq!(recorded, 1, "migration 0010 is recorded once");
+    }
+
+    /// The populated tables of a release before 0009, each row as JSON text, in key order.
+    const POPULATED_TABLES: [&str; 6] = [
+        "SELECT json_array(id, tenant_id, username, created_at, enabled, access_generation) FROM users ORDER BY id",
+        "SELECT json_array(id_hash, tenant_id, user_id, created_at, expires_at, public_id, revoked_at) FROM sessions ORDER BY id_hash",
+        "SELECT json_array(code_hash, tenant_id, client_id, user_id, redirect_uri, scope, nonce, code_challenge, auth_time, expires_at, used_at, session_public_id) FROM auth_codes ORDER BY code_hash",
+        "SELECT json_array(token_hash, tenant_id, client_id, user_id, scope, auth_time, expires_at, revoked_at, family_id, rotated_at, session_public_id) FROM refresh_tokens ORDER BY token_hash",
+        "SELECT json_array(id, tenant_id, at, actor_principal_id, action, detail_json) FROM audit_events ORDER BY id",
+        "SELECT json_array(id, slug, issuer) FROM tenants ORDER BY id",
+    ];
+
+    async fn populated_images(pool: &SqlitePool) -> Vec<Vec<String>> {
+        let mut images = Vec::new();
+        for sql in POPULATED_TABLES {
+            images.push(
+                sqlx::query_scalar::<_, String>(sql)
+                    .fetch_all(pool)
+                    .await
+                    .expect("read populated rows"),
+            );
+        }
+        images
+    }
+
+    /// A file written by the release before 0009 keeps every populated row exactly as 0008 left it. Migration
+    /// 0009 records version 9 once, and a refresh family written before the upgrade is revocable afterwards.
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one upgrade case states the populated rows, the exact preserved values and the revocation in order"
+    )]
+    async fn sqlite_0009_upgrade_keeps_populated_rows_and_records_version_nine_once() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let url = format!(
+            "sqlite://{}?mode=rwc",
+            dir.path().join("hatid.db").display()
+        );
+        migrate_to(&url, 8).await;
+        let tenant = TenantId(Uuid::new_v4());
+        let alice = UserId(Uuid::new_v4());
+        let session = Uuid::new_v4().to_string();
+        let pool = SqlitePoolOptions::new()
+            .connect(&url)
+            .await
+            .expect("connect");
+        let issued = encode_ts(now());
+        let until = encode_ts(now() + Duration::days(1));
+        let tenant_text = tenant.0.to_string();
+        let alice_text = alice.0.to_string();
+        raw_write(
+            &pool,
+            "INSERT INTO tenants (id, slug, issuer, created_at) VALUES (?1, 'default', ?2, ?3)",
+            &[tenant_text.clone(), ISSUER.to_owned(), issued.clone()],
+        )
+        .await;
+        raw_write(
+            &pool,
+            "INSERT INTO principals (id, tenant_id, kind, created_at) VALUES (?1, ?2, 'user', ?3)",
+            &[alice_text.clone(), tenant_text.clone(), issued.clone()],
+        )
+        .await;
+        raw_write(
+            &pool,
+            "INSERT INTO users (id, tenant_id, username, created_at) VALUES (?1, ?2, 'alice', ?3)",
+            &[alice_text.clone(), tenant_text.clone(), issued.clone()],
+        )
+        .await;
+        raw_write(
+            &pool,
+            "INSERT INTO clients (id, tenant_id, name, client_type, secret_hash, redirect_uris_json, \
+             grant_types_json, scopes_json, skip_consent) \
+             VALUES ('hatid-cli', ?1, 'CLI', 'public', NULL, '[]', '[]', '[]', 0)",
+            std::slice::from_ref(&tenant_text),
+        )
+        .await;
+        raw_write(
+            &pool,
+            "INSERT INTO sessions (id_hash, tenant_id, user_id, created_at, expires_at, public_id) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            &[
+                hash_secret("legacy-session").as_str().to_owned(),
+                tenant_text.clone(),
+                alice_text.clone(),
+                issued.clone(),
+                until.clone(),
+                session.clone(),
+            ],
+        )
+        .await;
+        raw_write(
+            &pool,
+            "INSERT INTO auth_codes (code_hash, tenant_id, client_id, user_id, redirect_uri, scope, nonce, \
+             code_challenge, auth_time, expires_at, used_at, session_public_id) \
+             VALUES (?1, ?2, 'hatid-cli', ?3, 'http://127.0.0.1/callback', 'openid', 'nonce-1', \
+             'challenge-1', ?4, ?5, NULL, ?6)",
+            &[
+                hash_secret("legacy-code").as_str().to_owned(),
+                tenant_text.clone(),
+                alice_text.clone(),
+                issued.clone(),
+                until.clone(),
+                session.clone(),
+            ],
+        )
+        .await;
+        raw_write(
+            &pool,
+            "INSERT INTO refresh_tokens (token_hash, tenant_id, client_id, user_id, scope, auth_time, \
+             expires_at, revoked_at, family_id, rotated_at, session_public_id) \
+             VALUES (?1, ?2, 'hatid-cli', ?3, 'openid offline_access', ?4, ?5, NULL, 'legacy:one', NULL, ?6)",
+            &[
+                hash_secret("legacy-refresh").as_str().to_owned(),
+                tenant_text.clone(),
+                alice_text.clone(),
+                issued.clone(),
+                until.clone(),
+                session.clone(),
+            ],
+        )
+        .await;
+        raw_write(
+            &pool,
+            "INSERT INTO audit_events (id, tenant_id, at, actor_principal_id, action, detail_json) \
+             VALUES (?1, ?2, ?3, ?4, 'user.create', '{\"username\":\"alice\"}')",
+            &[
+                Uuid::new_v4().to_string(),
+                tenant_text.clone(),
+                issued.clone(),
+                alice_text.clone(),
+            ],
+        )
+        .await;
+        let before = populated_images(&pool).await;
+        assert!(
+            before.iter().all(|rows| !rows.is_empty()),
+            "every populated table holds a row before the upgrade"
+        );
+        pool.close().await;
+
+        let store = SqliteStore::open(&url)
+            .await
+            .expect("open upgrades to 0009");
+        let pool = store.pool_for_tests();
+        assert_eq!(
+            populated_images(pool).await,
+            before,
+            "migration 0009 leaves every populated row exactly as 0008 wrote it"
+        );
+        let recorded: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM _sqlx_migrations WHERE version = 9 AND success",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("count version 9");
+        assert_eq!(recorded, 1, "version 9 is recorded exactly once");
+
+        let ended = store
+            .revoke_refresh_family(
+                &tenant,
+                crate::store::ClientCredentialCheck {
+                    client_id: "hatid-cli",
+                    secret_hash: None,
+                },
+                &hash_secret("legacy-refresh"),
+            )
+            .await
+            .expect("revoke the pre-upgrade family");
+        assert!(
+            matches!(ended, crate::store::Revocation::Revoked),
+            "a family written before 0009 is revocable after it"
+        );
+        assert!(
+            store
+                .access_token_revoked(
+                    &tenant,
+                    &alice,
+                    "hatid-cli",
+                    "unrelated-jti",
+                    Some(crate::store::grant_ref("legacy:one").as_str()),
+                    now(),
+                )
+                .await
+                .expect("grant state"),
+            "the pre-upgrade family's access tokens are revoked by its grant"
+        );
     }
 }

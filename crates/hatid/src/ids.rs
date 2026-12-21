@@ -20,6 +20,11 @@ pub struct UserId(pub Uuid);
 #[serde(transparent)]
 pub struct GroupId(pub Uuid);
 
+/// Identifies a browser session by its public ID. It is never the session cookie or its stored hash.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SessionId(pub Uuid);
+
 /// Identifies an OAuth client, such as `hatid-cli`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -32,6 +37,12 @@ impl fmt::Display for TenantId {
 }
 
 impl fmt::Display for UserId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl fmt::Display for SessionId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(&self.0, f)
     }
