@@ -67,6 +67,8 @@ jobs:
           persist-credentials: false
       - name: Install test-only smoke tools
         run: bash scripts/ci-smoke-setup.sh
+      - name: Restore and backup doc command blocks (mocked engine)
+        run: bash scripts/test-restore-doc.sh
       - name: Pull the pinned PostgreSQL image
         run: |
           set -euo pipefail
