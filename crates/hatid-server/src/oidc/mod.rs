@@ -13,6 +13,7 @@ pub mod userinfo;
 
 use axum::Router;
 use axum::http::{HeaderValue, StatusCode, header};
+use axum::middleware;
 use axum::response::{IntoResponse as _, Response};
 use axum::routing::{get, post};
 use base64::Engine as _;
@@ -45,7 +46,7 @@ pub(crate) const SCOPES_SUPPORTED: [&str; 6] = [
 ];
 
 /// The protocol routes. They are merged into the browser router, so the strict CSP applies to them.
-pub fn router() -> Router<AppState> {
+pub fn router(state: &AppState) -> Router<AppState> {
     Router::new()
         .route(
             "/.well-known/openid-configuration",
@@ -53,10 +54,21 @@ pub fn router() -> Router<AppState> {
         )
         .route("/jwks", get(discovery::jwks))
         .route("/authorize", get(authorize::authorize))
-        .route("/token", post(token::token))
+        .route(
+            "/token",
+            post(token::token).route_layer(middleware::from_fn_with_state(
+                state.clone(),
+                token::token_ip_gate,
+            )),
+        )
         .route(
             "/revoke",
-            post(revoke::revoke).fallback(revoke::method_not_allowed),
+            post(revoke::revoke)
+                .route_layer(middleware::from_fn_with_state(
+                    state.clone(),
+                    token::token_ip_gate,
+                ))
+                .fallback(revoke::method_not_allowed),
         )
         .route("/userinfo", get(userinfo::userinfo))
         .route(

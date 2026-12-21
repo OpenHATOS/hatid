@@ -149,7 +149,7 @@ pub fn router(state: AppState) -> Router {
             get(account::sign_out_page).post(account::sign_out),
         )
         .route("/assets/{name}", get(assets::serve))
-        .merge(crate::oidc::router())
+        .merge(crate::oidc::router(&state))
         .merge(crate::admin_api::router())
         .fallback(not_found)
         .layer(middleware::from_fn(csp::apply))
