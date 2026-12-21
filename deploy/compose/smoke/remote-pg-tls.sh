@@ -353,8 +353,12 @@ mark
 STAGE=app-stop
 "$ENGINE" stop -t 20 "$app_ok" >/dev/null 2>&1 || fail app-stop
 # The trusted run's logs are read privately. They must contain no refusal marker and no secret.
-"$ENGINE" logs "$app_ok" >"$work/app-ok.log" 2>&1 || true
-"$ENGINE" logs "$pg_name" >"$work/pg.log" 2>&1 || true
+# A failed read is a failed run, and an empty file proves nothing: the trusted run prints the setup
+# banner and PostgreSQL prints its init output, so both logs must have content.
+"$ENGINE" logs "$app_ok" >"$work/app-ok.log" 2>&1 || fail logs-unreadable
+"$ENGINE" logs "$pg_name" >"$work/pg.log" 2>&1 || fail logs-unreadable
+test -s "$work/app-ok.log" || fail logs-empty
+test -s "$work/pg.log" || fail logs-empty
 if grep -q -F -f "$work/refusal-markers.pat" "$work/app-ok.log"; then fail unexpected-error; fi
 if grep -q -F -f "$work/secrets.pat" "$work/app-ok.log" "$work/pg.log"; then fail secret-in-output; fi
 rm -f "$work/app-ok.log" "$work/pg.log"

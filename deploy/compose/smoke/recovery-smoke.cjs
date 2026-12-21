@@ -146,6 +146,9 @@ function get(url, { method = 'GET', headers = {}, body = null, ca = null } = {})
       const chunks = [];
       res.on('data', c => chunks.push(c));
       res.on('end', () => resolve({ status: res.statusCode, text: Buffer.concat(chunks).toString('utf8') }));
+      // A response cut off mid-body never emits 'end'; reject so the run fails instead of hanging.
+      res.on('error', reject);
+      res.on('aborted', () => reject(new Error('response aborted')));
     });
     req.setTimeout(20000, () => req.destroy(new Error('request timed out')));
     req.on('error', reject);
@@ -245,6 +248,8 @@ async function assertStopped(S, services, project = S.project) {
 async function hatidLogs(S, service = 'hatid') {
   const id = await containerId(S, service);
   const r = await engine(S, ['logs', id]);
+  // Error text from a failed `logs` call is never scanned as container output.
+  if (r.code !== 0) throw new Error(`reading ${service} logs failed (exit ${r.code})`);
   return r.stdout + r.stderr;
 }
 
@@ -864,6 +869,8 @@ async function main() {
   }
 
   const base = process.env.HATID_SMOKE_TMPDIR || os.tmpdir();
+  // The parent may not exist yet (a fresh machine); create it private, then the run's directory.
+  await fsp.mkdir(base, { recursive: true, mode: 0o700 });
   const tmp = await fsp.mkdtemp(path.join(base, 'hatid-smoke-'));
   await fsp.chmod(tmp, 0o700);
   const ctx = { runtime, engine: engineName, env, image, pgImage, tmp, transport, callbackPort: 0, tls: null };
