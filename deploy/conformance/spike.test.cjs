@@ -95,3 +95,13 @@ test('store password files are private, per-run, and consistent', async () => {
     assert.notEqual(dirs[0], dirs[1]);
   } finally { await fs.rm(tmp, { recursive: true, force: true }); }
 });
+
+test('Mongo startup uses a private file and official entrypoint without secret arguments', () => {
+  const { mongoArgs } = require('./spike.cjs');
+  const args = mongoArgs('synthetic-container', token, '/private/pin');
+  assert.ok(args.includes('/private/pin:/run/run-local-pin:ro,Z'));
+  assert.ok(args.includes('MONGO_INITDB_ROOT_PASSWORD_FILE=/dev/shm/init-pin'));
+  assert.ok(args.includes('--pull=never'));
+  assert.ok(args.some(arg => arg.includes('install -m 0400 -o mongodb') && arg.includes('exec /usr/local/bin/docker-entrypoint.sh mongod')));
+  assert.equal(args.join(' ').includes('synthetic-secret'), false);
+});
