@@ -670,6 +670,31 @@ impl Raw {
         }
     }
 
+    /// Writes the registered redirect list of `client` as a stored row, bypassing admin validation, as a legacy
+    /// registration could hold it.
+    async fn set_client_redirects(&self, client: &str, json: &str) {
+        match self {
+            Raw::Sqlite(pool) => {
+                sqlx::query("UPDATE clients SET redirect_uris_json = ?1 WHERE id = ?2")
+                    .bind(json)
+                    .bind(client)
+                    .execute(pool)
+                    .await
+                    .map(|_| ())
+                    .expect("write the registration");
+            }
+            Raw::Postgres(pool) => {
+                sqlx::query("UPDATE clients SET redirect_uris_json = $1 WHERE id = $2")
+                    .bind(json)
+                    .bind(client)
+                    .execute(pool)
+                    .await
+                    .map(|_| ())
+                    .expect("write the registration");
+            }
+        }
+    }
+
     async fn age_session(&self, raw_cookie: &str, created_at: time::OffsetDateTime) {
         match self {
             Raw::Sqlite(pool) => {
@@ -1645,7 +1670,107 @@ async fn redeem_binds_the_code_and_links_one_successor(backend: Backend) {
     );
 }
 
+/// A callback that matches the registration but has no canonical origin, as a legacy row could hold it.
+const LEGACY_CALLBACK: &str = "http://localhost:8080/cb";
+
+async fn legacy_callback_refuses_every_decision_and_keeps_the_request(backend: Backend) {
+    let Backend { store, raw } = backend;
+    let (tenant, user) = fixture(&store, false).await;
+    let request_id = pending(&store, &tenant, &user, false).await;
+    let original = raw.state_of(request_id).await;
+    // The registration and the pending snapshot both name the legacy callback. The grant and scopes are unchanged.
+    raw.set_client_redirects(APP, &json!([LEGACY_CALLBACK]).to_string())
+        .await;
+    let mut legacy: serde_json::Value = serde_json::from_str(&original).expect("a snapshot");
+    legacy["redirect_uri"] = json!(LEGACY_CALLBACK);
+    raw.set_state(request_id, &legacy.to_string()).await;
+    let legacy_state = raw.state_of(request_id).await;
+
+    let shown = view(&store, &tenant, request_id, "cookie-a").await;
+    assert!(
+        matches!(shown, Err(StoreError::Conflict(ref m)) if m == CONSENT_CHANGED),
+        "unexpected view"
+    );
+    let approved = decide_approve(&store, &tenant, request_id, "cookie-a", "code-legacy").await;
+    assert!(
+        matches!(approved, Err(StoreError::Conflict(ref m)) if m == CONSENT_CHANGED),
+        "unexpected approval"
+    );
+    assert!(!code_stored(&store, &tenant, "code-legacy").await);
+    // A denial is refused too: it must not answer a callback that is not admissible.
+    let denied = store
+        .decide_consent(
+            &tenant,
+            request_id,
+            &hash_secret("cookie-a"),
+            ConsentDecision::Deny,
+        )
+        .await;
+    assert!(
+        matches!(denied, Err(StoreError::Conflict(ref m)) if m == CONSENT_CHANGED),
+        "unexpected denial"
+    );
+    // Every refusal keeps the request exactly as it was.
+    assert_eq!(raw.state_of(request_id).await, legacy_state);
+
+    // Once the registration and snapshot are canonical again, the same request is still decidable.
+    raw.set_client_redirects(APP, &json!([REDIRECT]).to_string())
+        .await;
+    raw.set_state(request_id, &original).await;
+    assert_eq!(
+        decide_approve(&store, &tenant, request_id, "cookie-a", "code-restored")
+            .await
+            .expect("the restored request approves"),
+        ConsentOutcome::Approved(redirect())
+    );
+}
+
+async fn legacy_callback_is_refused_when_a_request_is_created(backend: Backend) {
+    let Backend { store, raw } = backend;
+    let (tenant, user) = fixture(&store, false).await;
+    raw.set_client_redirects(APP, &json!([LEGACY_CALLBACK]).to_string())
+        .await;
+    let mut legacy = request(false);
+    legacy.redirect_uri = LEGACY_CALLBACK.to_owned();
+    let created = store
+        .create_consent_request(&tenant, &user, &hash_secret("cookie-a"), legacy)
+        .await;
+    assert!(
+        matches!(created, Err(StoreError::Conflict(ref m)) if m == CLIENT_CHANGED),
+        "unexpected creation"
+    );
+}
+
+async fn loopback_dynamic_port_callback_still_creates_views_and_decides(backend: Backend) {
+    let Backend { store, raw } = backend;
+    let (tenant, user) = fixture(&store, false).await;
+    let callback = "http://127.0.0.1:53817/cb";
+    raw.set_client_redirects(APP, &json!(["http://127.0.0.1/cb"]).to_string())
+        .await;
+    let mut loopback = request(false);
+    loopback.redirect_uri = callback.to_owned();
+    let id = store
+        .create_consent_request(&tenant, &user, &hash_secret("cookie-a"), loopback)
+        .await
+        .expect("create the request")
+        .expect("the session is live");
+    let shown = view(&store, &tenant, id, "cookie-a").await.expect("view");
+    assert_eq!(shown.redirect_uri, callback);
+    assert_eq!(
+        decide_approve(&store, &tenant, id, "cookie-a", "code-loopback")
+            .await
+            .expect("the loopback request approves"),
+        ConsentOutcome::Approved(ConsentRedirect {
+            redirect_uri: callback.to_owned(),
+            state: Some("state-1".to_owned()),
+        })
+    );
+}
+
 backend_cases!(
+    legacy_callback_refuses_every_decision_and_keeps_the_request,
+    legacy_callback_is_refused_when_a_request_is_created,
+    loopback_dynamic_port_callback_still_creates_views_and_decides,
     other_tenant_and_user_see_no_request,
     wrong_session_or_user_is_not_found_and_the_request_survives,
     disabled_user_loses_the_request_with_no_code,

@@ -7,11 +7,36 @@
 //! URL parser is used only to check syntax, because it rewrites host aliases and dot segments, which
 //! would make different spellings compare equal.
 
-use url::Url;
+use std::net::{Ipv4Addr, Ipv6Addr};
+
+use url::{Origin, Url};
 
 /// The host spellings that count as loopback. Any other spelling, such as `127.1`, is not loopback
 /// and matches only by exact string.
 const LOOPBACK_HOSTS: [&str; 2] = ["127.0.0.1", "[::1]"];
+
+/// The origin of a callback URI, for a page's `form-action` source. `Some` only for a canonical URI
+/// that is `https` on any host, or `http` on a numeric loopback address, with a tuple origin. The text
+/// must be the URL parser's own serialization, as admin registration requires, so an alias such as
+/// `http://127.1/` or a default port is refused. User information and fragments are refused too.
+#[must_use]
+pub fn canonical_origin(uri: &str) -> Option<Origin> {
+    if uri.contains('#') {
+        return None;
+    }
+    let url = Url::parse(uri).ok()?;
+    if url.as_str() != uri || !url.username().is_empty() || url.password().is_some() {
+        return None;
+    }
+    let allowed = match (url.scheme(), url.host()) {
+        ("https", Some(_)) => true,
+        ("http", Some(url::Host::Ipv4(address))) => address == Ipv4Addr::LOCALHOST,
+        ("http", Some(url::Host::Ipv6(address))) => address == Ipv6Addr::LOCALHOST,
+        _ => false,
+    };
+    let origin = url.origin();
+    (allowed && origin.is_tuple()).then_some(origin)
+}
 
 /// Whether `requested` is one of the `registered` redirect URIs. A requested URI must be valid and
 /// fragment-free.
@@ -218,6 +243,44 @@ mod tests {
         assert!(!matches(&fragment, "http://127.0.0.1:9/callback#x"));
         let https_fragment = registered("https://app.example/cb#x");
         assert!(!matches(&https_fragment, "https://app.example/cb#x"));
+    }
+
+    #[test]
+    fn canonical_origin_admits_only_canonical_https_and_numeric_loopback() {
+        let serialized = |uri: &str| super::canonical_origin(uri).map(|o| o.ascii_serialization());
+        assert_eq!(
+            serialized("https://app.example/callback").as_deref(),
+            Some("https://app.example")
+        );
+        assert_eq!(
+            serialized("https://127.0.0.1:8443/cb").as_deref(),
+            Some("https://127.0.0.1:8443")
+        );
+        assert_eq!(
+            serialized("http://127.0.0.1:53817/callback").as_deref(),
+            Some("http://127.0.0.1:53817")
+        );
+        assert_eq!(
+            serialized("http://[::1]:5000/after-logout").as_deref(),
+            Some("http://[::1]:5000")
+        );
+        for refused in [
+            "http://app.example/cb",
+            "http://localhost:8080/cb",
+            "http://127.1/cb",
+            "http://127.0.0.2:5000/cb",
+            "HTTPS://app.example/cb",
+            "https://app.example:443/cb",
+            "https://app.example/cb#frag",
+            "https://user@app.example/cb",
+            "https://user:pw@app.example/cb",
+            "myapp://callback",
+            "javascript:alert(1)",
+            "not a uri",
+            "",
+        ] {
+            assert_eq!(serialized(refused), None, "{refused} must be refused");
+        }
     }
 
     #[test]

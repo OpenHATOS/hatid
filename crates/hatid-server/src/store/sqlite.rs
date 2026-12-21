@@ -28,8 +28,8 @@ use super::{
     CLIENT_CHANGED, CLIENT_TAKEN, CONSENT_CHANGED, CONSENT_KIND, CONSENT_REAP_BATCH,
     CONSENT_REQUEST_TTL, CodeAdmission, ConsentSnapshot, PUBLIC_CLIENT_HAS_NO_SECRET,
     USER_DISABLED, admits_client, admits_code_issue, admits_credential, client_allows_grant,
-    client_allows_redirect, client_allows_scope, fresh_for_max_age, granted_scopes, json_list,
-    jti_hash, refuse_built_in, refuse_inconsistent, requests_admin,
+    client_allows_redirect, client_allows_scope, consent_redirect_admissible, fresh_for_max_age,
+    granted_scopes, json_list, jti_hash, refuse_built_in, refuse_inconsistent, requests_admin,
 };
 use crate::oidc::{ACCESS_TOKEN_TTL, AUTH_CODE_TTL};
 
@@ -2367,7 +2367,7 @@ impl Store for SqliteStore {
         };
         // A client that skips consent is served by the skip path. Only a forced request may ask for consent of it.
         if !client_allows_grant(&client, "authorization_code")
-            || !client_allows_redirect(&client, &request.redirect_uri)
+            || !consent_redirect_admissible(&client, &request.redirect_uri)
             || (client.skip_consent && !request.forced)
         {
             return Err(StoreError::Conflict(CLIENT_CHANGED.to_owned()));
@@ -2466,15 +2466,17 @@ impl Store for SqliteStore {
         let client = client_in_tx(&mut tx, &tenant_text, &snapshot.client_id)
             .await?
             .ok_or_else(consent_changed)?;
+        // A callback with no canonical origin answers nothing, neither approval nor denial, and nothing else is judged
+        // here: the request stays pending and no code or redirect is made.
+        if !consent_redirect_admissible(&client, &snapshot.redirect_uri) {
+            return Err(consent_changed());
+        }
         match decision {
             super::ConsentDecision::Deny => {
                 // A denial issues nothing and elevates nothing, so it is allowed after the request's `max_age` has
                 // passed. It needs the live session bound at creation (checked above, with the same public ID and
                 // `auth_time`) and the client's current registration of the exact redirect URI. It does not require
                 // the grant, scope or consent flag to be unchanged, and it does not judge freshness.
-                if !client_allows_redirect(&client, &snapshot.redirect_uri) {
-                    return Err(consent_changed());
-                }
                 consume_consent_tx(&mut tx, &tenant_text, pending).await?;
                 tx.commit().await?;
                 Ok(super::ConsentOutcome::Denied(redirect))
@@ -2575,7 +2577,7 @@ impl Store for SqliteStore {
         let client = client_in_tx(&mut tx, &tenant_text, &snapshot.client_id)
             .await?
             .ok_or_else(consent_changed)?;
-        if !client_allows_redirect(&client, &snapshot.redirect_uri)
+        if !consent_redirect_admissible(&client, &snapshot.redirect_uri)
             || !client_allows_grant(&client, "authorization_code")
             || client.skip_consent != snapshot.expected_skip_consent
         {

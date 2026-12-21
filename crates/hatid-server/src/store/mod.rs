@@ -1798,6 +1798,14 @@ pub(super) fn client_allows_redirect(client: &ClientRow, redirect_uri: &str) -> 
         .is_some_and(|registered| redirect::matches(&registered, redirect_uri))
 }
 
+/// Whether a consent request may answer at `redirect_uri`: the client still registers it under the authorization
+/// endpoint's matching rule, and the URI has a canonical callback origin. This is for consent only. The skip path
+/// keeps `client_allows_redirect`, so no skip or token behavior changes.
+pub(super) fn consent_redirect_admissible(client: &ClientRow, redirect_uri: &str) -> bool {
+    client_allows_redirect(client, redirect_uri)
+        && redirect::canonical_origin(redirect_uri).is_some()
+}
+
 /// Whether the client row still admits an authorization code issue under `admission`: the client is the
 /// code's client, still allows the authorization code grant, the code's redirect URI and every scope in the
 /// code, and the consent condition of `admission` still holds.
