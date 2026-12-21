@@ -442,7 +442,7 @@ fn untrusted_request(message: &str) -> Response {
 }
 
 /// The redirect with the authorization code, and `state` when the request had one.
-fn code_redirect(redirect_uri: &str, code: &str, state: Option<&str>) -> Response {
+pub(crate) fn code_redirect(redirect_uri: &str, code: &str, state: Option<&str>) -> Response {
     let Ok(mut target) = Url::parse(redirect_uri) else {
         return untrusted_request("The redirect URI is not a URL.");
     };
@@ -457,7 +457,7 @@ fn code_redirect(redirect_uri: &str, code: &str, state: Option<&str>) -> Respons
 }
 
 /// The redirect with an OAuth error, and `state` when the request had one.
-fn error_redirect(
+pub(crate) fn error_redirect(
     redirect_uri: &str,
     state: Option<&str>,
     error: &str,
