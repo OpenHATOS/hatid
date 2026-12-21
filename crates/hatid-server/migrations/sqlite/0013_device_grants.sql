@@ -38,10 +38,19 @@ CREATE TABLE device_grants (
         OR (state IN ('approved', 'consumed') AND approved_user_id IS NOT NULL
             AND granted_scope IS NOT NULL AND decided_at IS NOT NULL)
     ),
-    CHECK ((state = 'consumed') = (consumed_at IS NOT NULL))
+    CHECK ((state = 'consumed') = (consumed_at IS NOT NULL)),
+    CHECK (state NOT IN ('approved', 'consumed')
+        OR (approved_session_public_id IS NOT NULL AND approved_auth_time IS NOT NULL
+            AND approved_generation IS NOT NULL)),
+    CHECK (state NOT IN ('pending', 'denied')
+        OR (approved_session_public_id IS NULL AND approved_auth_time IS NULL
+            AND approved_generation IS NULL))
 );
 
 CREATE INDEX device_grants_expiry ON device_grants (expires_at);
+-- Cascade paths: a deleted client or user removes its grants through these indexes, not a scan.
+CREATE INDEX device_grants_client ON device_grants (tenant_id, client_id);
+CREATE INDEX device_grants_approver ON device_grants (tenant_id, approved_user_id);
 
 -- Widen only the built-in CLI client, and only when its grants are exactly the old default. Any other
 -- client, and a built-in an operator already changed, keeps its grants. No external default is widened.

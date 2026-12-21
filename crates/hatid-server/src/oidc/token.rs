@@ -591,11 +591,7 @@ async fn load_user(state: &AppState, user_id: &UserId) -> Result<UserRow, Failur
 
 /// The audit event for a token issue: the user, and the client that asked.
 fn issued_event(user: &UserRow, client: &ClientRow) -> AuditEvent {
-    AuditEvent {
-        actor: Some(user.id.clone()),
-        action: "token.issued".to_owned(),
-        detail: json!({ "client_id": client.id }),
-    }
+    crate::store::issued_audit_event(&user.id, &client.id)
 }
 
 /// The tokens for a granted scope, and the refresh token row that records them. Nothing is stored

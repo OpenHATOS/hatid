@@ -2,10 +2,15 @@
 //! stubs only. Every method on both backends returns [`device_stub`], so a case that uses the store
 //! fails with that reason until the implementation lands. Nothing here is a pass.
 
-use std::fmt;
+use std::fmt::{self, Write as _};
+
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
 
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
+
+type HmacSha256 = Hmac<Sha256>;
 
 use super::{ClientCheck, SecretHash, StoreError};
 use hatid::UserId;
@@ -33,23 +38,70 @@ pub(super) fn device_stub() -> StoreError {
 }
 
 /// SHA-256 of the device code under the device-code domain. The raw code is never stored.
+#[must_use]
 pub fn device_code_hash(code: &str) -> SecretHash {
     SecretHash::of(&format!("hatid:device-code:v1:{code}"))
 }
 
+/// The user-code alphabet: Crockford base 32, `0-9A-Z` without `I L O U`.
+const USER_CODE_ALPHABET: &[u8] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+/// The length of a user code, before the display hyphen.
+const USER_CODE_LEN: usize = 8;
+
 /// Canonical form of a typed user code: ASCII upper-case, hyphens and spaces removed, `I` and `L` read
-/// as `1`, `O` as `0`. `None` for any other character, and for a length other than 8. CP1 stub.
-pub fn normalise_user_code(_code: &str) -> Option<String> {
-    None
+/// as `1`, `O` as `0`. `None` for any other character, and for a length other than 8.
+#[must_use]
+pub fn normalise_user_code(code: &str) -> Option<String> {
+    let mut canonical = String::with_capacity(USER_CODE_LEN);
+    for byte in code.bytes() {
+        match byte {
+            b'-' | b' ' => {}
+            b'I' | b'i' | b'L' | b'l' => canonical.push('1'),
+            b'O' | b'o' => canonical.push('0'),
+            b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z' => {
+                canonical.push(char::from(byte.to_ascii_uppercase()));
+            }
+            _ => return None,
+        }
+    }
+    let valid = canonical.len() == USER_CODE_LEN
+        && canonical
+            .bytes()
+            .all(|byte| USER_CODE_ALPHABET.contains(&byte));
+    valid.then_some(canonical)
 }
 
 /// Keyed HMAC-SHA-256 of a canonical user code (policy A1). `key` is the subkey derived from the master
-/// key. `None` when the code is not canonical. CP1 stub.
-pub fn user_code_hash(_key: &[u8], _canonical_code: &str) -> Option<SecretHash> {
-    None
+/// key by the HTTP layer. `None` when the code is not already canonical.
+#[must_use]
+pub fn user_code_hash(key: &[u8], canonical_code: &str) -> Option<SecretHash> {
+    if normalise_user_code(canonical_code).as_deref() != Some(canonical_code) {
+        return None;
+    }
+    let mut mac = HmacSha256::new_from_slice(key).ok()?;
+    mac.update(canonical_code.as_bytes());
+    let digest = mac.finalize().into_bytes();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        write!(hex, "{byte:02x}").ok()?;
+    }
+    SecretHash::from_hex(&hex).ok()
 }
 
-/// A new device grant. `created_at` is not passed: the store reads its own clock after each wait.
+/// The requested scope in canonical form: whitespace-separated, first occurrence kept, no repeats. Approval
+/// compares the recomputed grant with this exact string (reviewer R2).
+pub(super) fn canonical_scope(requested: &str) -> String {
+    let mut items: Vec<&str> = Vec::new();
+    for item in requested.split_whitespace() {
+        if !items.contains(&item) {
+            items.push(item);
+        }
+    }
+    items.join(" ")
+}
+
+/// A new device grant. Neither `created_at` nor `expires_at` is passed: the store reads its own clock under
+/// the client's lock and sets `expires_at = now + DEVICE_CODE_TTL` (policy A2 and reviewer R1).
 pub struct NewDeviceGrant<'a> {
     /// Hash of the device code, from [`device_code_hash`].
     pub device_code_hash: SecretHash,
@@ -59,8 +111,6 @@ pub struct NewDeviceGrant<'a> {
     pub client: ClientCheck<'a>,
     /// Scope the client asked for, already intersected with the client's scopes.
     pub requested_scope: String,
-    /// When the code stops being valid.
-    pub expires_at: OffsetDateTime,
 }
 
 impl fmt::Debug for NewDeviceGrant<'_> {
@@ -70,7 +120,6 @@ impl fmt::Debug for NewDeviceGrant<'_> {
             .field("user_code_hash", &"<redacted>")
             .field("client", &self.client)
             .field("requested_scope", &self.requested_scope)
-            .field("expires_at", &self.expires_at)
             .finish()
     }
 }

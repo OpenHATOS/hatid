@@ -12215,6 +12215,19 @@ pub(super) async fn postgres_table_snapshot(
     snapshot
 }
 
+/// Migration 0013 adds `device_grants`, which the pre-upgrade snapshot cannot hold. The upgrade must leave it
+/// empty, and it is removed from the post-upgrade snapshot here so the remaining tables are compared exactly.
+/// The built-in `hatid-cli` fixture row has `grant_types_json = '[]'`, so the 0013 widening does not touch it.
+pub(super) fn expect_new_device_grants(
+    after: &mut std::collections::BTreeMap<String, Vec<String>>,
+) {
+    assert_eq!(
+        after.remove("device_grants"),
+        Some(Vec::new()),
+        "device_grants is the table migration 0013 adds, and it starts empty"
+    );
+}
+
 /// Populates a 0010 SQLite database with one representative row in each table the upgrade must keep.
 pub(super) async fn sqlite_0010_population(
     pool: &sqlx::SqlitePool,
@@ -12362,9 +12375,10 @@ async fn sqlite_0011_upgrade_keeps_populated_rows_and_adds_rate_limits() {
     let mut inspect = sqlx::SqliteConnection::connect(&url)
         .await
         .expect("inspection connection");
+    let mut after = sqlite_table_snapshot(&mut inspect).await;
+    expect_new_device_grants(&mut after);
     assert_eq!(
-        sqlite_table_snapshot(&mut inspect).await,
-        before,
+        after, before,
         "every existing row keeps its exact values across the upgrade"
     );
     let limits: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM rate_limits")
@@ -12434,9 +12448,10 @@ async fn postgres_0011_upgrade_keeps_populated_rows_and_adds_rate_limits() {
     let mut inspect = PgConnection::connect_with(&options)
         .await
         .expect("inspection connection");
+    let mut after = postgres_table_snapshot(&mut inspect).await;
+    expect_new_device_grants(&mut after);
     assert_eq!(
-        postgres_table_snapshot(&mut inspect).await,
-        before,
+        after, before,
         "every existing row keeps its exact values across the upgrade"
     );
     let limits: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM rate_limits")

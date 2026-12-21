@@ -6,7 +6,8 @@ use std::str::FromStr;
 use async_trait::async_trait;
 
 use super::device::{
-    DeviceDecision, DeviceDecisionOutcome, DeviceGrantView, DevicePoll, NewDeviceGrant, device_stub,
+    DEVICE_CODE_TTL, DEVICE_INTERVAL_SECS, DeviceDecision, DeviceDecisionOutcome, DeviceGrantView,
+    DevicePoll, NewDeviceGrant, USER_CODE_COLLISION, canonical_scope, device_stub,
 };
 use hatid::{ADMINS_GROUP, GroupId, TenantId, UserId};
 use sqlx::sqlite::{
@@ -15,7 +16,7 @@ use sqlx::sqlite::{
 use sqlx::{ConnectOptions, Connection, Row};
 use time::format_description::well_known::Rfc3339;
 use time::macros::format_description;
-use time::{OffsetDateTime, UtcOffset};
+use time::{Duration, OffsetDateTime, UtcOffset};
 use uuid::Uuid;
 
 #[cfg(unix)]
@@ -4360,18 +4361,85 @@ impl Store for SqliteStore {
     // CP1 red stubs for issue #22 (device grant). Each returns the named stub conflict.
     async fn create_device_grant(
         &self,
-        _tenant: &TenantId,
-        _grant: NewDeviceGrant<'_>,
+        tenant: &TenantId,
+        grant: NewDeviceGrant<'_>,
     ) -> Result<(), StoreError> {
-        Err(device_stub())
+        let tenant_text = tenant.0.to_string();
+        let requested = canonical_scope(&grant.requested_scope);
+        // The write lock is taken first, then the client is read under it. A refused client, an empty or
+        // unadmitted scope writes nothing: the transaction rolls back when it is dropped.
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let at = now();
+        let client_changed = || StoreError::Conflict(CLIENT_CHANGED.to_owned());
+        let client = client_in_tx(&mut tx, &tenant_text, grant.client.client_id)
+            .await?
+            .ok_or_else(client_changed)?;
+        if !admits_client(&client, grant.client)
+            || requested.is_empty()
+            || !client_allows_scope(&client, &requested)
+        {
+            return Err(client_changed());
+        }
+        // The store owns the clock: the lifetime and the first poll gap start at the read under the lock.
+        let expires_at = at + DEVICE_CODE_TTL;
+        let next_poll_at = at + Duration::seconds(i64::from(DEVICE_INTERVAL_SECS));
+        let inserted = sqlx::query(
+            "INSERT INTO device_grants (tenant_id, device_code_hash, user_code_hash, client_id, \
+             requested_scope, state, interval_secs, next_poll_at, created_at, expires_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6, ?7, ?8, ?9)",
+        )
+        .bind(&tenant_text)
+        .bind(grant.device_code_hash.as_str())
+        .bind(grant.user_code_hash.as_str())
+        .bind(&client.id)
+        .bind(&requested)
+        .bind(i64::from(DEVICE_INTERVAL_SECS))
+        .bind(encode_ts(next_poll_at))
+        .bind(encode_ts(at))
+        .bind(encode_ts(expires_at))
+        .execute(&mut *tx)
+        .await;
+        match inserted {
+            Ok(_) => {}
+            // A taken user code is the only collision the caller can resolve by drawing another code. SQLite names
+            // the constraint's columns in the message, so the match is qualified by table and column.
+            Err(sqlx::Error::Database(db))
+                if db.is_unique_violation()
+                    && db.message().contains("device_grants.user_code_hash") =>
+            {
+                return Err(StoreError::Conflict(USER_CODE_COLLISION.to_owned()));
+            }
+            Err(err) => return Err(err.into()),
+        }
+        tx.commit().await?;
+        Ok(())
     }
 
     async fn device_grant_view(
         &self,
-        _tenant: &TenantId,
-        _user_code_hash: &SecretHash,
+        tenant: &TenantId,
+        user_code_hash: &SecretHash,
     ) -> Result<Option<DeviceGrantView>, StoreError> {
-        Err(device_stub())
+        // Only a live pending row is returned. Unknown, expired, decided and consumed rows look the same: None.
+        let row = sqlx::query(
+            "SELECT d.client_id, c.name AS client_name, d.requested_scope, d.expires_at \
+             FROM device_grants d JOIN clients c ON c.tenant_id = d.tenant_id AND c.id = d.client_id \
+             WHERE d.tenant_id = ?1 AND d.user_code_hash = ?2 AND d.state = 'pending' AND d.expires_at > ?3",
+        )
+        .bind(tenant.0.to_string())
+        .bind(user_code_hash.as_str())
+        .bind(encode_ts(now()))
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        Ok(Some(DeviceGrantView {
+            client_id: row.try_get("client_id")?,
+            client_name: row.try_get("client_name")?,
+            requested_scope: row.try_get("requested_scope")?,
+            expires_at: col_ts(&row, "expires_at")?,
+        }))
     }
 
     async fn decide_device_grant(
@@ -4395,7 +4463,7 @@ impl Store for SqliteStore {
         Err(device_stub())
     }
 
-    async fn purge_device_grants(&self, _now: OffsetDateTime, _limit: u32) -> Result<u64, StoreError> {
+    async fn purge_device_grants(&self, _limit: u32) -> Result<u64, StoreError> {
         Err(device_stub())
     }
 

@@ -1748,6 +1748,7 @@ dependencies = [
  "dirs",
  "hatid",
  "hatid-server",
+ "hmac 0.12.1",
  "jsonwebtoken",
  "p256",
  "rand 0.10.5",

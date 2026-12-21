@@ -20,9 +20,9 @@ mod audit_tests;
 #[cfg(test)]
 mod consent_tests;
 #[cfg(test)]
-mod device_tests;
-#[cfg(test)]
 mod contract_tests;
+#[cfg(test)]
+mod device_tests;
 
 use std::fmt::{self, Write as _};
 use std::sync::Arc;
@@ -1472,7 +1472,7 @@ pub trait Store: Send + Sync {
         successor: Option<RefreshTokenRow>,
     ) -> Result<DevicePoll, StoreError>;
     /// Deletes device grants that expired more than [`DEVICE_RETENTION`] ago, at most `limit` per call.
-    async fn purge_device_grants(&self, now: OffsetDateTime, limit: u32) -> Result<u64, StoreError>;
+    async fn purge_device_grants(&self, limit: u32) -> Result<u64, StoreError>;
 
     /// Stores a signing key with no audit event. Only test fixtures call it. Production code must not:
     /// key rotation (issue #25) needs an audited form of this insert before it is wired to any route.
@@ -2254,6 +2254,17 @@ pub struct AuditEvent {
     pub action: String,
     /// The event's details.
     pub detail: serde_json::Value,
+}
+
+/// The `token.issued` audit event for a token issue to `client_id` for `user_id`. The single constructor for
+/// that event: the authorization-code path and the device-grant poll both call it, so the two cannot drift.
+#[must_use]
+pub fn issued_audit_event(user_id: &UserId, client_id: &str) -> AuditEvent {
+    AuditEvent {
+        actor: Some(user_id.clone()),
+        action: "token.issued".to_owned(),
+        detail: serde_json::json!({ "client_id": client_id }),
+    }
 }
 
 /// The largest page [`Store::list_audit_page`] returns.

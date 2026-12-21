@@ -17,8 +17,8 @@ use uuid::Uuid;
 
 use super::DynStore;
 use super::contract_tests::{
-    UPGRADE_FIXTURE_TABLES, postgres_0010_population, postgres_table_snapshot,
-    sqlite_0010_population, sqlite_table_snapshot,
+    UPGRADE_FIXTURE_TABLES, expect_new_device_grants, postgres_0010_population,
+    postgres_table_snapshot, sqlite_0010_population, sqlite_table_snapshot,
 };
 
 /// Part of the message the database raises for a refused change. Asserting it proves the append-only rule,
@@ -281,9 +281,10 @@ async fn sqlite_0012_keeps_populated_tables_and_refuses_update_delete_and_overwr
     let mut inspect = SqliteConnection::connect(&url)
         .await
         .expect("inspection connection");
+    let mut after = sqlite_table_snapshot(&mut inspect).await;
+    expect_new_device_grants(&mut after);
     assert_eq!(
-        sqlite_table_snapshot(&mut inspect).await,
-        before.tables,
+        after, before.tables,
         "every existing row keeps its exact values across the upgrade"
     );
     assert_eq!(
@@ -520,9 +521,10 @@ async fn postgres_0012_keeps_populated_tables_and_refuses_update_delete_truncate
     let mut inspect = PgConnection::connect_with(&options)
         .await
         .expect("inspection connection");
+    let mut after = postgres_table_snapshot(&mut inspect).await;
+    expect_new_device_grants(&mut after);
     assert_eq!(
-        postgres_table_snapshot(&mut inspect).await,
-        before.tables,
+        after, before.tables,
         "every existing row keeps its exact values across the upgrade"
     );
     assert_eq!(

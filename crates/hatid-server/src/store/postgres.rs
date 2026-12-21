@@ -4441,7 +4441,7 @@ impl Store for PgStore {
         Err(device_stub())
     }
 
-    async fn purge_device_grants(&self, _now: OffsetDateTime, _limit: u32) -> Result<u64, StoreError> {
+    async fn purge_device_grants(&self, _limit: u32) -> Result<u64, StoreError> {
         Err(device_stub())
     }
 
