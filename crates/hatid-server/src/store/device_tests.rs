@@ -29,7 +29,8 @@ use super::contract_tests::{
 use super::{
     AdminAuthority, AuditEvent, CLIENT_CHANGED, ClientCheck, ClientRow, DEVICE_CODE_GRANT,
     DynStore, NewDeviceGrant, RefreshTokenRow, SecretHash, SessionActor, StoreError, TenantId,
-    USER_CODE_COLLISION, UserId, device_code_hash, normalise_user_code, user_code_hash,
+    USER_CODE_COLLISION, UserId, device_code_hash, normalise_user_code, pin_device_judgment,
+    user_code_hash,
 };
 
 const APP: &str = "device-app";
@@ -124,6 +125,18 @@ async fn refused_client_creates_no_row(store: DynStore) {
         .await
         .expect_err("an unknown client is refused");
     assert_conflict(&unknown, CLIENT_CHANGED);
+    let ordinary = ClientCheck {
+        client_id: OTHER,
+        grant: "authorization_code",
+        secret_hash: None,
+    };
+    store
+        .create_device_grant(
+            &tenant,
+            grant("s02-valid-ordinary", user_hash("ABCD2350"), ordinary),
+        )
+        .await
+        .expect("device client is admitted regardless of caller grant");
     // Registration loses the device grant: the client is refused, and nothing is stored under its code.
     store
         .upsert_client(
@@ -136,6 +149,26 @@ async fn refused_client_creates_no_row(store: DynStore) {
         )
         .await
         .expect("drop the device grant");
+    let ordinary = ClientCheck {
+        client_id: APP,
+        grant: "authorization_code",
+        secret_hash: None,
+    };
+    let err = store
+        .create_device_grant(
+            &tenant,
+            grant("s02-ordinary", user_hash("ABCD2351"), ordinary),
+        )
+        .await
+        .expect_err("ordinary grant must not authorize a device grant");
+    assert_conflict(&err, CLIENT_CHANGED);
+    assert!(
+        store
+            .device_grant_view(&tenant, &user_hash("ABCD2351"))
+            .await
+            .expect("view")
+            .is_none()
+    );
     let err = store
         .create_device_grant(
             &tenant,
@@ -151,6 +184,53 @@ async fn refused_client_creates_no_row(store: DynStore) {
             .expect("view")
             .is_none(),
         "no refused create stored a row"
+    );
+}
+
+/// S05b: the post-await expiry judgment is a fresh reading with a strict boundary. The judgment instant is pinned
+/// on the calling thread, so the exact boundary is tested with no wait on the wall clock: one microsecond before
+/// the boundary the grant is still live, at the boundary it is gone, and after the pin is cleared the judgment
+/// samples the real clock again. The query's own bound is never pinned, so the pinned cases exercise exactly the
+/// re-check that follows every awaited read, on both backends.
+async fn view_judges_expiry_fresh_at_the_exact_boundary(store: DynStore) {
+    let (tenant, _user) = fixture(&store).await;
+    store
+        .create_device_grant(
+            &tenant,
+            grant("s06-fresh", user_hash("ABCD2360"), client_check(APP)),
+        )
+        .await
+        .expect("create the pending grant");
+    let expires_at = store
+        .device_grant_view(&tenant, &user_hash("ABCD2360"))
+        .await
+        .expect("view the live grant")
+        .expect("the live grant is viewable")
+        .expires_at;
+    for (at, live) in [
+        (expires_at - Duration::microseconds(1), true),
+        (expires_at, false),
+        (expires_at + Duration::microseconds(1), false),
+    ] {
+        pin_device_judgment(Some(at));
+        let judged = store
+            .device_grant_view(&tenant, &user_hash("ABCD2360"))
+            .await
+            .expect("view at the pinned judgment");
+        assert_eq!(
+            judged.is_some(),
+            live,
+            "the fresh judgment at the pinned boundary"
+        );
+    }
+    pin_device_judgment(None);
+    let real = store
+        .device_grant_view(&tenant, &user_hash("ABCD2360"))
+        .await
+        .expect("view with the real clock");
+    assert!(
+        real.is_some(),
+        "an unpinned judgment samples the real clock again"
     );
 }
 
@@ -2489,6 +2569,7 @@ device_cases!(
     user_code_collision_keeps_first_row,
     simultaneous_creates_yield_one_row,
     live_pending_view_is_some_and_others_none,
+    view_judges_expiry_fresh_at_the_exact_boundary,
 );
 
 // PostgreSQL decide and purge (issue #22 CP1 parity). Each case seeds and inspects rows through a pool on the

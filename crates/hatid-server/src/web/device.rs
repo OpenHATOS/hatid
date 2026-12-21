@@ -34,7 +34,7 @@ use crate::store::{
     ApprovalVariant, CeremonyRow, DeviceConfirmation, DeviceDecision, DeviceDecisionOutcome,
     DeviceGrantIdentity, granted_scopes, normalise_user_code, now, requests_admin,
 };
-use hatid::{ADMIN_SCOPE, ADMINS_GROUP};
+use hatid::{ADMIN_SCOPE, ADMINS_GROUP, TenantId};
 
 /// Where a visitor without a session is sent: passkey sign-in, which returns to the code form and nothing else.
 const SIGNIN_FOR_DEVICE: &str = "/signin?return_to=%2Fdevice";
@@ -305,6 +305,63 @@ pub async fn submit_code(
     device_response(shown.unwrap_or_else(|response| response))
 }
 
+/// Reaps a bounded batch of expired device confirmations. Best effort, and run before the prompt's final
+/// pre-insert clock: a failure is logged and never reported, and the next request tries again.
+async fn reap_expired(state: &AppState, tenant: &TenantId) {
+    if state
+        .store
+        .delete_expired_ceremonies(tenant, now(), REAP_BATCH)
+        .await
+        .is_err()
+    {
+        tracing::warn!("cannot reap expired device confirmations");
+    }
+}
+
+// The prompt's test-only clock seam: the two expiry judgments of one prompt render, pinnable per test thread.
+#[cfg(test)]
+thread_local! {
+    /// The boundary a test pinned for the prompt's pre-insert expiry guard, on its own thread. `None` samples
+    /// the clock. The pin dies with the calling test's thread, so concurrent tests never share one.
+    static PINNED_PROMPT_AT: std::cell::Cell<Option<OffsetDateTime>> =
+        const { std::cell::Cell::new(None) };
+    /// The boundary a test pinned for the prompt's re-check after the awaited ceremony write.
+    static PINNED_PROMPT_AFTER_PUT: std::cell::Cell<Option<OffsetDateTime>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The instant the prompt's pre-insert expiry guard and the ceremony lifetime sample: a test's pinned boundary
+/// on the calling thread, or otherwise a fresh reading of the store clock. Production never pins.
+fn prompt_at() -> OffsetDateTime {
+    #[cfg(test)]
+    {
+        if let Some(at) = PINNED_PROMPT_AT.get() {
+            return at;
+        }
+    }
+    now()
+}
+
+/// The instant the prompt's re-check after the awaited ceremony write samples: a test's pinned boundary on the
+/// calling thread, or otherwise a fresh reading of the store clock. Production never pins.
+fn prompt_at_after_put() -> OffsetDateTime {
+    #[cfg(test)]
+    {
+        if let Some(at) = PINNED_PROMPT_AFTER_PUT.get() {
+            return at;
+        }
+    }
+    now()
+}
+
+/// Pins (or clears, with `None`) the prompt's two expiry judgments for the calling test thread, so the exact
+/// boundary is deterministic with no wait on the wall clock.
+#[cfg(test)]
+fn pin_prompt_at(pre: Option<OffsetDateTime>, after_put: Option<OffsetDateTime>) {
+    PINNED_PROMPT_AT.set(pre);
+    PINNED_PROMPT_AFTER_PUT.set(after_put);
+}
+
 /// The lookup and the prompt for one canonical code. A refused code returns the fixed page as its `Err`.
 async fn show_prompt(
     state: &AppState,
@@ -358,7 +415,15 @@ async fn show_prompt(
         Ok(None) => return Err(sign_in_again()),
         Err(_) => return Err(failed("device store read")),
     };
-    let at = now();
+    // Best-effort reaping runs before the final pre-insert clock, so a slow reap cannot delay the guard's
+    // fresh reading or the ceremony's own lifetime.
+    // Best-effort reaping runs before the final pre-insert clock, so a slow reap cannot delay the guard's
+    // fresh reading or the ceremony's own lifetime.
+    reap_expired(state, tenant).await;
+    let at = prompt_at();
+    if view.expires_at <= at {
+        return Err(code_refused());
+    }
     let expires_at = view.expires_at.min(at + CONFIRMATION_TTL);
     let confirmation_id = Uuid::new_v4();
     let stored = StoredConfirmation {
@@ -374,14 +439,6 @@ async fn show_prompt(
         expires_at: format_time(expires_at)?,
     };
     let state_json = serde_json::to_string(&stored).map_err(|_| failed("device store write"))?;
-    if state
-        .store
-        .delete_expired_ceremonies(tenant, at, REAP_BATCH)
-        .await
-        .is_err()
-    {
-        tracing::warn!("cannot reap expired device confirmations");
-    }
     state
         .store
         .put_ceremony(CeremonyRow {
@@ -394,6 +451,13 @@ async fn show_prompt(
         })
         .await
         .map_err(|_| failed("device store write"))?;
+    // A fresh reading after the awaited write, against the confirmation's own lifetime (the earlier of the
+    // grant and the cap, so a very slow insert is covered too): an expired prompt never renders an actionable
+    // form. The written ceremony stays unrendered and one-use, and the store refuses its decision on the
+    // grant's lifetime under lock, so it can never be approved.
+    if expires_at <= prompt_at_after_put() {
+        return Err(code_refused());
+    }
 
     Ok(render(
         StatusCode::OK,
@@ -601,6 +665,10 @@ pub async fn decision_not_allowed() -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::{
+        ClientCheck, ClientRow, NewDeviceGrant, NewUser, SecretHash, SessionRow, device_code_hash,
+    };
+    use serde_json::json;
 
     fn scopes(items: &[&str]) -> Vec<String> {
         items.iter().map(|item| (*item).to_owned()).collect()
@@ -681,5 +749,159 @@ mod tests {
             ("decision".to_owned(), "approve".to_owned()),
         ];
         assert_eq!(exactly(&duplicate, &["decision", "confirmation"]), None);
+    }
+
+    /// A state with one device client, one enabled user with a live session, and one pending grant: the real
+    /// `show_prompt` path against a real SQLite store. Returns the state, the data directory (which must live
+    /// as long as the state), the signed-in user, the canonical code, and the grant's exact expiry. Every
+    /// fixture value is synthetic and nothing here is printed.
+    async fn prompt_fixture() -> (
+        AppState,
+        tempfile::TempDir,
+        SessionUser,
+        String,
+        OffsetDateTime,
+    ) {
+        let (state, dir) = crate::test_state().await;
+        let tenant = state.tenant.id.clone();
+        state
+            .store
+            .upsert_client(
+                &tenant,
+                ClientRow {
+                    id: "prompt-app".to_owned(),
+                    name: "Prompt App".to_owned(),
+                    client_type: "public".to_owned(),
+                    secret_hash: None,
+                    redirect_uris_json: "[]".to_owned(),
+                    grant_types_json: json!([DEVICE_CODE_GRANT]).to_string(),
+                    scopes_json: json!(["openid"]).to_string(),
+                    skip_consent: true,
+                    post_logout_redirect_uris_json: "[]".to_owned(),
+                },
+            )
+            .await
+            .expect("register the prompt client");
+        let row = state
+            .store
+            .create_user(
+                &tenant,
+                NewUser {
+                    username: "prompt-user".to_owned(),
+                    email: None,
+                    email_verified: false,
+                    display_name: None,
+                },
+            )
+            .await
+            .expect("create the user");
+        let session_hash = SecretHash::of("hatid:test-session:prompt-exact-boundary");
+        let created = now();
+        state
+            .store
+            .create_session(SessionRow {
+                id_hash: session_hash.clone(),
+                tenant_id: tenant.clone(),
+                user_id: row.id.clone(),
+                created_at: created,
+                expires_at: created + Duration::hours(1),
+            })
+            .await
+            .expect("create the session");
+        let canonical = "ABCD2345".to_owned();
+        state
+            .store
+            .create_device_grant(
+                &tenant,
+                NewDeviceGrant {
+                    device_code_hash: device_code_hash("prompt-device-code"),
+                    user_code_hash: state.user_code_key.hash(&canonical).expect("hash the code"),
+                    client: ClientCheck {
+                        client_id: "prompt-app",
+                        grant: DEVICE_CODE_GRANT,
+                        secret_hash: None,
+                    },
+                    requested_scope: "openid".to_owned(),
+                },
+            )
+            .await
+            .expect("create the pending grant");
+        let view = state
+            .store
+            .device_grant_view(
+                &tenant,
+                &state.user_code_key.hash(&canonical).expect("hash the code"),
+            )
+            .await
+            .expect("view the grant")
+            .expect("the grant is live");
+        let user = SessionUser {
+            user_id: row.id,
+            username: row.username,
+            auth_time: created,
+            session_hash,
+        };
+        (state, dir, user, canonical, view.expires_at)
+    }
+
+    /// Whether a response is the fixed code-refusal page. The body is compared, never printed.
+    async fn is_code_refused(response: Response) -> bool {
+        if response.status() != StatusCode::BAD_REQUEST {
+            return false;
+        }
+        let expected = code_refused();
+        let (Ok(actual), Ok(expected)) = (
+            to_bytes(response.into_body(), 4096).await,
+            to_bytes(expected.into_body(), 4096).await,
+        ) else {
+            return false;
+        };
+        actual == expected
+    }
+
+    #[tokio::test]
+    async fn the_prompt_refuses_at_the_exact_grant_boundary() {
+        let (state, _dir, user, canonical, expires_at) = prompt_fixture().await;
+        // Exactly at the boundary the pre-insert guard refuses with the fixed page, before any write.
+        pin_prompt_at(Some(expires_at), None);
+        let refused = show_prompt(&state, &user, &canonical)
+            .await
+            .expect_err("the prompt refuses exactly at the boundary");
+        assert!(is_code_refused(refused).await, "the fixed refusal page");
+        // One microsecond before the boundary the same prompt renders, with its ceremony.
+        pin_prompt_at(Some(expires_at - Duration::microseconds(1)), None);
+        let shown = show_prompt(&state, &user, &canonical)
+            .await
+            .expect("the prompt renders one microsecond before the boundary");
+        assert_eq!(shown.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn the_prompt_refuses_after_the_ceremony_write_at_the_exact_boundary() {
+        let (state, _dir, user, canonical, expires_at) = prompt_fixture().await;
+        // The pre-insert guard passes well before the grant boundary, so the confirmation's own lifetime is
+        // the earlier of the grant and the five-minute cap. The re-check after the awaited write compares
+        // that same lifetime: at its exact boundary the refusal follows the write, and no expired form ever
+        // renders.
+        let pre = expires_at - Duration::minutes(6);
+        let ceremony_expires = pre + CONFIRMATION_TTL;
+        assert!(
+            ceremony_expires < expires_at,
+            "the confirmation's own lifetime binds before the grant's"
+        );
+        pin_prompt_at(Some(pre), Some(ceremony_expires));
+        let refused = show_prompt(&state, &user, &canonical)
+            .await
+            .expect_err("the re-check after the write refuses at the confirmation's boundary");
+        assert!(is_code_refused(refused).await, "the fixed refusal page");
+        // One microsecond before the confirmation's own boundary the same prompt renders.
+        pin_prompt_at(
+            Some(pre),
+            Some(ceremony_expires - Duration::microseconds(1)),
+        );
+        let shown = show_prompt(&state, &user, &canonical)
+            .await
+            .expect("the prompt renders one microsecond before the confirmation's boundary");
+        assert_eq!(shown.status(), StatusCode::OK);
     }
 }

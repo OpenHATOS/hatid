@@ -2633,6 +2633,36 @@ pub(super) fn now() -> OffsetDateTime {
         .expect("a whole microsecond is a valid nanosecond")
 }
 
+#[cfg(test)]
+thread_local! {
+    /// An expiry boundary a device-grant test pinned for its own thread. The pin lives and dies with the
+    /// calling test's thread, so concurrent tests never see one another's boundary.
+    static PINNED_DEVICE_JUDGMENT: std::cell::Cell<Option<OffsetDateTime>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The instant the post-await device-grant expiry judgment compares against. Production never pins, so this
+/// is always a fresh clock reading taken after the awaited database work and the PostgreSQL commit. A test may
+/// pin the judgment on its own thread to make the exact boundary deterministic, with no wait on the wall clock.
+pub(super) fn device_judgment_at() -> OffsetDateTime {
+    #[cfg(test)]
+    {
+        if let Some(at) = PINNED_DEVICE_JUDGMENT.get() {
+            return at;
+        }
+    }
+    now()
+}
+
+/// Pins (or clears, with `None`) the post-await device-grant expiry judgment for the calling test thread. The
+/// database queries keep their own fresh bound, so a pinned boundary exercises exactly the re-check that follows
+/// every awaited read. Tests always clear the pin; a panicked test leaves nothing behind, because the pin dies
+/// with its thread.
+#[cfg(test)]
+pub(crate) fn pin_device_judgment(at: Option<OffsetDateTime>) {
+    PINNED_DEVICE_JUDGMENT.set(at);
+}
+
 /// Whether a database error is a unique-constraint violation.
 pub(super) fn is_unique_violation(err: &sqlx::Error) -> bool {
     err.as_database_error()

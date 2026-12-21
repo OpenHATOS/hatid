@@ -9,6 +9,11 @@
 
 mod common;
 
+use axum::{
+    body::{Body, to_bytes},
+    extract::ConnectInfo,
+    http::Request,
+};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use common::*;
@@ -24,6 +29,7 @@ use reqwest::StatusCode;
 use reqwest::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, WWW_AUTHENTICATE};
 use serde_json::{Value, json};
 use time::{Duration, OffsetDateTime};
+use tower::ServiceExt as _;
 use uuid::Uuid;
 
 /// The grant type a device client sends at `/token`.
@@ -1030,6 +1036,43 @@ async fn malformed_and_oversize_polls_are_refused(backend: Backend) {
     );
 }
 
+/// Send the complete oversized form through the production router without a socket.
+async fn oversized_poll(server: &TestServer, excessive: &str) -> Reply {
+    let mut request = Request::post("/token")
+        .header(CONTENT_TYPE, FORM)
+        .body(Body::from(encode(&[
+            ("grant_type", DEVICE_GRANT),
+            ("device_code", excessive),
+            ("client_id", PUBLIC),
+        ])))
+        .expect("build oversized request");
+    request
+        .extensions_mut()
+        .insert(ConnectInfo(std::net::SocketAddr::from((
+            [127, 0, 0, 1],
+            12345,
+        ))));
+    let response = hatid_server::web::router(server.app_state.clone())
+        .oneshot(request)
+        .await
+        .expect("route oversized request");
+    let status = response.status();
+    let cache_control = response
+        .headers()
+        .get(CACHE_CONTROL)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let body = to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .expect("read refusal");
+    Reply {
+        status,
+        cache_control,
+        www_authenticate: None,
+        body: serde_json::from_slice(&body).unwrap_or(Value::Null),
+    }
+}
+
 /// Malformed requests are refused with safe OAuth errors and spend nothing: a duplicated parameter, a wrong content
 /// type, a bad secret that comes before any grant check, and a device code longer than the endpoint reads. The
 /// approved grant then still issues.
@@ -1098,7 +1141,7 @@ async fn malformed_polls_are_refused_and_spend_nothing(backend: Backend) {
     // A device code no endpoint reads: longer than the default form limit. The shared body limit and its mapping
     // are unchanged, so the answer is the existing `invalid_request`, with no echo.
     let excessive = "a".repeat(3 * 1024 * 1024);
-    let too_long = poll(&server, PUBLIC, &excessive).await;
+    let too_long = oversized_poll(&server, &excessive).await;
     assert_refusal(
         &too_long,
         StatusCode::BAD_REQUEST,

@@ -74,11 +74,19 @@ struct Issuer {
     base: String,
     script: Mutex<VecDeque<(u16, Value)>>,
     posts: Mutex<Vec<(String, HashMap<String, String>)>>,
+    bad_discovery: bool,
 }
 
 impl Issuer {
     /// Starts the issuer. `script` gets the issuer's base URL, so tokens can name it as their `iss`.
     fn start(script: impl FnOnce(&str) -> Vec<(u16, Value)>) -> Arc<Self> {
+        Self::start_inner(script, false)
+    }
+
+    fn start_inner(
+        script: impl FnOnce(&str) -> Vec<(u16, Value)>,
+        bad_discovery: bool,
+    ) -> Arc<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind a loopback port");
         let port = listener.local_addr().expect("a local address").port();
         let base = format!("http://127.0.0.1:{port}");
@@ -87,6 +95,7 @@ impl Issuer {
             base,
             script: Mutex::new(answers.into()),
             posts: Mutex::new(Vec::new()),
+            bad_discovery,
         });
         let served = Arc::clone(&issuer);
         thread::spawn(move || {
@@ -113,7 +122,14 @@ impl Issuer {
     fn route(&self, request_line: &str, form: HashMap<String, String>) -> (u16, String) {
         let base = self.base.as_str();
         if request_line.starts_with("GET /.well-known/openid-configuration ") {
-            return (200, discovery(base).to_string());
+            return (
+                200,
+                if self.bad_discovery {
+                    json!({"scopes_supported": HOSTILE}).to_string()
+                } else {
+                    discovery(base).to_string()
+                },
+            );
         }
         if request_line.starts_with("POST /device_authorization ") {
             self.record("/device_authorization", form);
@@ -482,6 +498,30 @@ fn device_login_json_prints_only_the_signed_in_result() {
     assert!(
         stderr_text(&output).matches(USER_CODE).count() == 1,
         "the user code is shown exactly once"
+    );
+}
+
+#[test]
+fn hostile_discovery_error_never_reaches_output() {
+    let issuer = Issuer::start_inner(|_| vec![], true);
+    let sandbox = Sandbox::new();
+    let output = sandbox.run(&device_login(&issuer, false));
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr_text(&output).contains("the server's response is not a valid device response"),
+        "fixed failure shown"
+    );
+    assert!(
+        !String::from_utf8_lossy(&output.stdout).contains("HOSTILE-MARK"),
+        "stdout hides server text"
+    );
+    assert!(
+        !stderr_text(&output).contains("HOSTILE-MARK"),
+        "stderr hides server text"
+    );
+    assert!(
+        issuer.posts.lock().expect("request lock").is_empty(),
+        "no device request sent"
     );
 }
 
