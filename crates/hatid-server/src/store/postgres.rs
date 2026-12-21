@@ -1,6 +1,10 @@
 //! PostgreSQL backend. Columns use native `UUID`, `TIMESTAMPTZ`, `BOOLEAN` and `BYTEA` types.
 
 use async_trait::async_trait;
+
+use super::device::{
+    DeviceDecision, DeviceDecisionOutcome, DeviceGrantView, DevicePoll, NewDeviceGrant, device_stub,
+};
 use hatid::{ADMINS_GROUP, GroupId, TenantId, UserId};
 use sqlx::ConnectOptions;
 use sqlx::Row;
@@ -4397,6 +4401,48 @@ impl Store for PgStore {
             at,
         )
         .await
+    }
+
+    // CP1 red stubs for issue #22 (device grant). Each returns the named stub conflict.
+    async fn create_device_grant(
+        &self,
+        _tenant: &TenantId,
+        _grant: NewDeviceGrant<'_>,
+    ) -> Result<(), StoreError> {
+        Err(device_stub())
+    }
+
+    async fn device_grant_view(
+        &self,
+        _tenant: &TenantId,
+        _user_code_hash: &SecretHash,
+    ) -> Result<Option<DeviceGrantView>, StoreError> {
+        Err(device_stub())
+    }
+
+    async fn decide_device_grant(
+        &self,
+        _tenant: &TenantId,
+        _user_code_hash: &SecretHash,
+        _user: &UserId,
+        _session: &SecretHash,
+        _decision: DeviceDecision,
+    ) -> Result<DeviceDecisionOutcome, StoreError> {
+        Err(device_stub())
+    }
+
+    async fn poll_device_grant(
+        &self,
+        _tenant: &TenantId,
+        _device_code_hash: &SecretHash,
+        _client: ClientCheck<'_>,
+        _successor: Option<RefreshTokenRow>,
+    ) -> Result<DevicePoll, StoreError> {
+        Err(device_stub())
+    }
+
+    async fn purge_device_grants(&self, _now: OffsetDateTime, _limit: u32) -> Result<u64, StoreError> {
+        Err(device_stub())
     }
 
     async fn purge_revocation_tombstones(

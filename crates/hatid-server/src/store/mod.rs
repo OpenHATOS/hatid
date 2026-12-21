@@ -5,6 +5,8 @@
 //! it works within. Secrets (codes, refresh tokens, session IDs, setup tokens) are stored only
 //! as [`hash_secret`] output.
 
+mod device;
+pub use device::*;
 mod postgres;
 mod postgres_tls;
 mod sqlite;
@@ -17,6 +19,8 @@ mod audit_page_tests;
 mod audit_tests;
 #[cfg(test)]
 mod consent_tests;
+#[cfg(test)]
+mod device_tests;
 #[cfg(test)]
 mod contract_tests;
 
@@ -1431,6 +1435,44 @@ pub trait Store: Send + Sync {
         now: OffsetDateTime,
         limit: u32,
     ) -> Result<u64, StoreError>;
+
+    /// Stores a pending device grant (RFC 8628) under the client's row lock, after re-checking the client
+    /// with [`DEVICE_CODE_GRANT`]. Refused with `Conflict(CLIENT_CHANGED)` when the client no longer admits it,
+    /// or `Conflict(USER_CODE_COLLISION)` when the user code is taken. Writes nothing on error.
+    async fn create_device_grant(
+        &self,
+        tenant: &TenantId,
+        grant: NewDeviceGrant<'_>,
+    ) -> Result<(), StoreError>;
+    /// Read-only view of a live pending grant for the confirmation page. `None` for every other case.
+    async fn device_grant_view(
+        &self,
+        tenant: &TenantId,
+        user_code_hash: &SecretHash,
+    ) -> Result<Option<DeviceGrantView>, StoreError>;
+    /// Approves or denies a pending grant for the signed-in session `session` of `user`. Lock order: user,
+    /// then client (approve only), then the device row. Every refusal leaves the row unchanged and writes
+    /// no audit row. Approval writes no audit row (policy A4).
+    async fn decide_device_grant(
+        &self,
+        tenant: &TenantId,
+        user_code_hash: &SecretHash,
+        user: &UserId,
+        session: &SecretHash,
+        decision: DeviceDecision,
+    ) -> Result<DeviceDecisionOutcome, StoreError>;
+    /// One poll at `device_code_hash` by `client`. Consumes an approved grant and stores `successor` (when
+    /// the granted scope has `offline_access`) in the same transaction, with a `token.issued` audit row.
+    /// Uses the store's own clock after each lock wait. See [`DevicePoll`].
+    async fn poll_device_grant(
+        &self,
+        tenant: &TenantId,
+        device_code_hash: &SecretHash,
+        client: ClientCheck<'_>,
+        successor: Option<RefreshTokenRow>,
+    ) -> Result<DevicePoll, StoreError>;
+    /// Deletes device grants that expired more than [`DEVICE_RETENTION`] ago, at most `limit` per call.
+    async fn purge_device_grants(&self, now: OffsetDateTime, limit: u32) -> Result<u64, StoreError>;
 
     /// Stores a signing key with no audit event. Only test fixtures call it. Production code must not:
     /// key rotation (issue #25) needs an audited form of this insert before it is wired to any route.
