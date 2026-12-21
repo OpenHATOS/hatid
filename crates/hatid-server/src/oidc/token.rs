@@ -602,8 +602,8 @@ fn issued_event(user: &UserRow, client: &ClientRow) -> AuditEvent {
 /// here. The caller stores the row together with the change that spends the grant, and sends the
 /// response only if that change commits.
 ///
-/// The access token always comes with the scope. The ID token comes only with `openid`, and always
-/// carries `preferred_username`. The refresh token comes only with `offline_access`.
+/// The access token always comes with the scope. The ID token comes only with `openid` and
+/// its user claims follow the granted scopes. The refresh token comes only with `offline_access`.
 pub(super) struct Issued {
     pub(super) response: TokenResponse,
     pub(super) successor: Option<RefreshTokenRow>,
@@ -657,7 +657,6 @@ pub(super) async fn build_tokens(
 
     let id_token = if has_scope(scope, "openid") {
         let mut claims = user_claims(scope, user, &groups);
-        claims.insert("preferred_username".to_owned(), json!(user.username));
         claims.insert("iss".to_owned(), json!(issuer));
         claims.insert("sub".to_owned(), json!(subject));
         claims.insert("aud".to_owned(), json!(client.id));

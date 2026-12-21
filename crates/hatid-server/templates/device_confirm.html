@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 {% block title %}Allow device access{% endblock %}
 {% block content %}
-  <h1>Allow {{ client_name }} to sign in?</h1>
+  <h1>Allow {{ client_name }} access?</h1>
   <p>Signed in as {{ username }}.</p>
   <p>Allow this only if you are signing in to a device yourself.</p>
   <dl>
@@ -10,10 +10,13 @@
     <dt>Identifier</dt>
     <dd>{{ client_id }}</dd>
   </dl>
-  <p>Permissions:</p>
+  {% if can_allow && !has_openid %}
+  <p>The app receives a stable account identifier for access. It gets no ID token and cannot use UserInfo to read your profile, email or groups.</p>
+  {% endif %}
+  {% if can_allow %}<p>Permissions:</p>{% else %}<p>Requested permissions:</p>{% endif %}
   <ul>
     {% for scope in permissions %}
-    <li>{{ scope }}</li>
+    <li>{{ scope }}{% if can_allow %}{% include "scope_description.html" %}{% endif %}</li>
     {% endfor %}
   </ul>
   {% if omitted_admin %}

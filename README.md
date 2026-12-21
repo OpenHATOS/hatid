@@ -282,7 +282,9 @@ When `update` names `--post-logout-redirect`, the list replaces the whole list, 
 
 ### Grants and scopes
 
-See [V1 API audiences](docs/api-audiences.md) for the planned machine-to-API contract.
+See [V1 API audiences](docs/api-audiences.md) for the planned machine-to-API contract. See [human scopes and claims](docs/claims.md) for disclosure and refresh behavior.
+
+**Upgrade:** Relying parties that need `preferred_username` must register and request `profile` and obtain a new authorization. Newly issued ID tokens no longer include it for `openid` alone. See the [migration details](docs/claims.md#upgrade-and-relying-parties).
 
 - `--grant` takes `authorization_code`, `refresh_token`, or the device grant `urn:ietf:params:oauth:grant-type:device_code`. Omitted, the application gets the first two. The device grant is never a default: name it to allow it, and see [Signing in without a browser](#signing-in-without-a-browser). Client credentials is planned (#23), and until it lands the server refuses it.
 - `--scope` takes one scope name. Omitted, the application gets the standard scopes `openid`, `profile`, `email`, `groups` and `offline_access`.
