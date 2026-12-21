@@ -94,6 +94,8 @@ jobs:
           docker pull "$pg_image" >/dev/null
       - name: Build the release image
         run: docker build -t hatid:ci .
+      - name: Check the image's license files and user
+        run: bash scripts/check-image-licenses.sh hatid:ci docker
       - name: Compose recovery smoke over HTTP
         run: node deploy/compose/smoke/recovery-smoke.cjs --engine docker-compose --store sqlite,postgres --transport http
         env:

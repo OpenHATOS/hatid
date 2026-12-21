@@ -656,3 +656,4 @@ just deny      # cargo-deny: licenses, advisories, bans, sources
 
 `hatid-server` and `hatid-cli` are licensed under AGPL-3.0-only (see `LICENSE`).
 `hatid` is licensed under MIT OR Apache-2.0 (see `LICENSE-MIT` and `LICENSE-APACHE`).
+The container image carries these license texts under `/usr/share/licenses/hatid/`; see [container image licenses](docs/container-image.md).

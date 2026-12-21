@@ -84,6 +84,7 @@ jobs:
           set -euo pipefail
           docker image inspect "$IMAGE_REF" \
             | python3 -I scripts/release_metadata.py verify-labels "$HATID_VERSION" "$HATID_REVISION"
+          bash scripts/check-image-licenses.sh "$IMAGE_REF" docker
 
       - name: Check that the built image becomes ready before the push
         env:
@@ -195,6 +196,7 @@ jobs:
           grep -Fxq "$PUBLISHED_DIGEST_REF" <<< "$repo_digests"
           docker image inspect "$PUBLISHED_DIGEST_REF" \
             | python3 -I scripts/release_metadata.py verify-labels "$EXPECTED_VERSION" "$EXPECTED_REVISION"
+          bash scripts/check-image-licenses.sh "$PUBLISHED_DIGEST_REF" docker
 
       - name: Pull the pinned PostgreSQL image
         run: |
