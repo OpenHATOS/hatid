@@ -578,18 +578,55 @@ async fn ceremony_take_removes_it(store: DynStore) {
         .expect("put ceremony");
 
     let first = store
-        .take_ceremony(&tenant.id, id)
+        .take_ceremony(&tenant.id, id, "register")
         .await
         .expect("first take")
         .expect("first take returns the ceremony");
     assert_eq!(first.id, id);
     assert!(
         store
-            .take_ceremony(&tenant.id, id)
+            .take_ceremony(&tenant.id, id, "register")
             .await
             .expect("second take")
             .is_none(),
         "a taken ceremony must be gone"
+    );
+}
+
+async fn ceremony_take_of_another_kind_removes_nothing(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let live = ceremony_expiring(&tenant.id, future());
+    let expired = ceremony_expiring(&tenant.id, past());
+    store
+        .put_ceremony(live.clone())
+        .await
+        .expect("put live ceremony");
+    store
+        .put_ceremony(expired.clone())
+        .await
+        .expect("put expired ceremony");
+
+    assert!(
+        store
+            .take_ceremony(&tenant.id, live.id, "register")
+            .await
+            .expect("wrong-kind take")
+            .is_none(),
+        "a take of another kind returns nothing"
+    );
+    let taken = store
+        .take_ceremony(&tenant.id, live.id, "authenticate")
+        .await
+        .expect("take live")
+        .expect("the wrong-kind take left the live ceremony in place");
+    assert_eq!(taken.id, live.id);
+    assert!(
+        store
+            .take_ceremony(&tenant.id, expired.id, "authenticate")
+            .await
+            .expect("take expired")
+            .is_none(),
+        "an expired ceremony of the expected kind is still not returned"
     );
 }
 
@@ -2807,7 +2844,7 @@ async fn expired_ceremonies_are_reaped_and_live_ones_kept(store: DynStore) {
     assert_eq!(removed, 1, "only the expired ceremony is removed");
     assert!(
         store
-            .take_ceremony(&tenant.id, live.id)
+            .take_ceremony(&tenant.id, live.id, "authenticate")
             .await
             .expect("take live")
             .is_some(),
@@ -11555,6 +11592,7 @@ macro_rules! contract_cases {
             session_not_revoked_ignores_expiry_and_is_false_for_missing_foreign_or_revoked,
             delete_user_with_linked_grants_removes_them_and_keeps_the_audit,
             ceremony_take_removes_it,
+            ceremony_take_of_another_kind_removes_nothing,
             user_update_changes_details_and_audits_changed_fields_only,
             user_update_refuses_verifying_without_an_address,
             user_update_username_is_unique_and_writes_nothing_on_clash,
@@ -15257,7 +15295,7 @@ async fn delete_user_removes_links_and_ceremonies_and_keeps_the_audit_actor(stor
     );
     assert!(
         store
-            .take_ceremony(&tenant, bound)
+            .take_ceremony(&tenant, bound, "authenticate")
             .await
             .expect("take ceremony")
             .is_none(),
@@ -15265,7 +15303,7 @@ async fn delete_user_removes_links_and_ceremonies_and_keeps_the_audit_actor(stor
     );
     assert!(
         store
-            .take_ceremony(&tenant, unbound)
+            .take_ceremony(&tenant, unbound, "authenticate")
             .await
             .expect("take ceremony")
             .is_some(),
@@ -20343,7 +20381,7 @@ async fn assert_credentials_dead(
     );
     assert!(
         store
-            .take_ceremony(tenant, ceremony)
+            .take_ceremony(tenant, ceremony, "authenticate")
             .await
             .expect("take ceremony")
             .is_none(),

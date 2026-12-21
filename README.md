@@ -251,6 +251,8 @@ The `prompt` and `max_age` parameters of `/authorize` behave as follows:
 - `max_age` works as before. A session older than `max_age` seconds signs in again, and `max_age=0` always requires a fresh sign-in.
 - Other `prompt` values are ignored.
 
+**Rolling upgrade.** `prompt=login`, `prompt=consent` and their combinations are reliable only when every replica that shares the database runs this version. A replica from before this version ignores both values. It reuses a live session for `prompt=login`, and it can issue a code directly to an application that skips consent, even when the request carried `prompt=consent`. Finish the upgrade on every replica before you rely on these prompts. Mixed versions do not support them. Across versions, use what both sides honor: `max_age=0` forces a fresh sign-in on old and new replicas alike. An application that needs an interactive consent page should set `skip_consent=false`, which an old replica refuses with `consent_required` and does not turn into a code.
+
 Change consent back with `hatid app update <client ID> --skip-consent`. Given alone, `--skip-consent` or `--require-consent` changes only the consent setting.
 
 ### Updating, deleting and the built-in client
@@ -510,6 +512,7 @@ trusted_proxies = ["10.0.0.1"]
 - **Account charge.** Sign-in finish is charged to the account that owns the presented credential, not to the user handle the client claims. Enrollment and reset, start and finish, are charged to the owner of the presented link. Account passkey registration, start and finish, is charged to the signed-in account. An unknown credential or link is charged to one of 256 shards, `unknown.000` to `unknown.255`, under the same threshold as a known account. A shard is chosen from the first two bytes of a SHA-256 over a fixed domain label, the flow name, a zero byte and the presented value, taken modulo 256. One value always lands in the same shard. Different values can share a shard, and each shard has its own count.
 - **Token endpoints.** `POST /token` and `POST /revoke` are charged to the client address first, on every request, successful or not. The OAuth client is charged next, after its ID is read from the request and before its secret is compared or any grant, refresh token or family is changed. A missing or unregistered client is charged to one of the same 256 shards. A registered and an unregistered client therefore face the same threshold.
 - **Not charged.** Page renders, including GET reads and setup, enrollment and reset form-fallback requests. Passkey removal, the admin API, health checks, discovery, sign-out and session revocation are also uncharged.
+- **`/authorize` and consent are not charged.** The built-in limiter does not count `/authorize` requests, the consent page, or its decision POST. For a consent-required application, each signed-in authorization stores one pending consent request. A request without a live session is sent to sign-in and stores nothing. A pending request expires five minutes after it is made. That expiry bounds how long a row lives, but it is not a hard cap on how many rows can exist at one time. This release adds no admission limit for these routes. A deployment that needs one should apply it at the reverse proxy or edge.
 
 ### What a refusal does
 

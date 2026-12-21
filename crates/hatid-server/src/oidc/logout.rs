@@ -492,14 +492,14 @@ async fn take_pending(state: &AppState, id: &str) -> Result<Option<Pending>, Res
     };
     let row = state
         .store
-        .take_ceremony(&state.tenant.id, id)
+        .take_ceremony(&state.tenant.id, id, CEREMONY_KIND)
         .await
         .map_err(crate::web::internal_error)?;
     match row {
-        Some(row) if row.kind == CEREMONY_KIND => serde_json::from_str(&row.state_json)
+        Some(row) => serde_json::from_str(&row.state_json)
             .map(Some)
             .map_err(|_| internal()),
-        _ => Ok(None),
+        None => Ok(None),
     }
 }
 

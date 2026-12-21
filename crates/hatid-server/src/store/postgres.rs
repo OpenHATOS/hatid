@@ -3591,14 +3591,17 @@ impl Store for PgStore {
         &self,
         tenant: &TenantId,
         id: Uuid,
+        kind: &str,
     ) -> Result<Option<CeremonyRow>, StoreError> {
-        // Delete first: an expired ceremony is removed too, and only a live one is returned.
+        // Delete first: an expired ceremony of this kind is removed too, and only a live one is returned.
+        // A row of another kind matches nothing, so it stays in place.
         let row = sqlx::query(
-            "DELETE FROM webauthn_ceremonies WHERE tenant_id = $1 AND id = $2 \
+            "DELETE FROM webauthn_ceremonies WHERE tenant_id = $1 AND id = $2 AND kind = $3 \
              RETURNING id, tenant_id, kind, state_json, user_id, expires_at",
         )
         .bind(tenant.0)
         .bind(id)
+        .bind(kind)
         .fetch_optional(&self.pool)
         .await?;
         let ceremony = row.as_ref().map(ceremony_from_row).transpose()?;

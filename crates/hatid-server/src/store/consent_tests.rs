@@ -1010,7 +1010,7 @@ async fn disabled_user_loses_the_request_with_no_code(backend: Backend) {
     );
     assert!(!code_stored(&store, &tenant, "code-disabled").await);
     let taken = store
-        .take_ceremony(&tenant, request_id)
+        .take_ceremony(&tenant, request_id, CONSENT_KIND)
         .await
         .expect("take");
     assert!(
@@ -1065,7 +1065,7 @@ async fn deleted_user_loses_the_request_with_no_code(backend: Backend) {
     assert!(!code_stored(&store, &tenant, "code-deleted").await);
     assert!(
         store
-            .take_ceremony(&tenant, request_id)
+            .take_ceremony(&tenant, request_id, CONSENT_KIND)
             .await
             .expect("take")
             .is_none()
@@ -1365,12 +1365,30 @@ async fn duplicate_code_hash_rolls_back_and_keeps_the_request(backend: Backend) 
     );
 }
 
+async fn wrong_kind_take_leaves_the_pending_request_usable(backend: Backend) {
+    let Backend { store, raw: _ } = backend;
+    let (tenant, user) = fixture(&store, false).await;
+    let request_id = pending(&store, &tenant, &user, false).await;
+    let wrong = store
+        .take_ceremony(&tenant, request_id, "authenticate")
+        .await
+        .expect("a wrong-kind take");
+    assert!(wrong.is_none(), "a wrong-kind take returns nothing");
+
+    let approved = decide_approve(&store, &tenant, request_id, "cookie-a", "code-kind").await;
+    assert_eq!(
+        approved.expect("the untouched request still approves"),
+        ConsentOutcome::Approved(redirect())
+    );
+    assert!(code_stored(&store, &tenant, "code-kind").await);
+}
+
 async fn raw_take_of_the_request_issues_no_code(backend: Backend) {
     let Backend { store, raw: _ } = backend;
     let (tenant, user) = fixture(&store, false).await;
     let request_id = pending(&store, &tenant, &user, false).await;
     let taken = store
-        .take_ceremony(&tenant, request_id)
+        .take_ceremony(&tenant, request_id, CONSENT_KIND)
         .await
         .expect("take the ceremony")
         .expect("the live request is returned");
@@ -1834,6 +1852,7 @@ backend_cases!(
     admin_scope_gained_after_creation_is_refused,
     duplicate_code_hash_rolls_back_and_keeps_the_request,
     raw_take_of_the_request_issues_no_code,
+    wrong_kind_take_leaves_the_pending_request_usable,
     expired_request_is_not_found_on_either_backend,
     tampered_snapshot_fails_safe_and_keeps_the_row,
     positive_max_age_expiry_at_decision_refuses_approval_and_denial_answers,

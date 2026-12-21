@@ -1076,11 +1076,13 @@ pub trait Store: Send + Sync {
         at: OffsetDateTime,
         limit: u32,
     ) -> Result<u64, StoreError>;
-    /// Deletes the ceremony and returns it. Returns `None` if it is missing or expired.
+    /// Deletes the ceremony of `kind` and returns it. Returns `None` if it is missing, expired, or of
+    /// another kind; a row of another kind is left in place.
     async fn take_ceremony(
         &self,
         tenant: &TenantId,
         id: Uuid,
+        kind: &str,
     ) -> Result<Option<CeremonyRow>, StoreError>;
 
     /// Charges one attempt to a bucket. Under the bucket's lock the store reads `clock`, and then either

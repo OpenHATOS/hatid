@@ -518,6 +518,64 @@ async fn a_changed_registration_is_a_local_error_and_changes_nothing(backend: Ba
     assert_eq!(response.status(), StatusCode::FOUND);
 }
 
+async fn logout_confirm_of_a_consent_id_is_the_unknown_refusal_and_keeps_the_request(
+    backend: Backend,
+) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let seeded = seed(&server, APP_NAME).await;
+    let origin = origin_of(&server);
+    let anonymous = browser(None);
+
+    // A consent ID posted to the logout confirmation is a wrong-kind take: it must answer exactly
+    // like an unknown ID, with no redirect.
+    let unknown = post(
+        &server,
+        &anonymous,
+        &format!("/end_session/confirm/{}", Uuid::new_v4()),
+        Some(&origin),
+        "",
+    )
+    .await;
+    let unknown_status = unknown.status();
+    let unknown_body = unknown.text().await.expect("the unknown-ID body");
+    let wrong = post(
+        &server,
+        &anonymous,
+        &format!("/end_session/confirm/{}", seeded.pending),
+        Some(&origin),
+        "",
+    )
+    .await;
+    assert_eq!(wrong.status(), unknown_status, "the same refusal status");
+    assert!(
+        wrong.headers().get(LOCATION).is_none(),
+        "a refusal has no redirect"
+    );
+    let wrong_body = wrong.text().await.expect("the wrong-kind body");
+    assert!(
+        wrong_body == unknown_body,
+        "the wrong-kind refusal body matches the unknown-ID refusal body"
+    );
+
+    // The consent request was not taken: it still shows and still approves with one code.
+    let viewed = view(&server, &browser(Some(&seeded.raw)), seeded.pending).await;
+    assert_eq!(
+        viewed.status(),
+        StatusCode::OK,
+        "the request is still pending"
+    );
+    let response = decide(&server, &seeded.raw, seeded.pending, "approve").await;
+    assert_eq!(
+        response.status(),
+        StatusCode::FOUND,
+        "the request still approves"
+    );
+    let target = redirect_target(&response);
+    assert!(param(&target, "code").is_some(), "approval issues a code");
+}
+
 async fn missing_malformed_or_foreign_requests_are_generic_local_errors(backend: Backend) {
     let Some(server) = start_or_skip(backend).await else {
         return;
@@ -752,6 +810,7 @@ on_both_backends!(
     posts_without_this_servers_origin_change_nothing,
     another_session_of_the_same_user_sees_and_decides_nothing,
     a_changed_registration_is_a_local_error_and_changes_nothing,
+    logout_confirm_of_a_consent_id_is_the_unknown_refusal_and_keeps_the_request,
     missing_malformed_or_foreign_requests_are_generic_local_errors,
     without_a_session_the_page_and_the_decision_are_local_errors,
     every_answer_is_no_store_and_other_methods_are_refused,
