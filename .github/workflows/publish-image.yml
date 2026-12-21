@@ -145,11 +145,11 @@ jobs:
             echo "image_digest=$digest_ref"
           } >> "$GITHUB_OUTPUT"
           {
-            echo "### Published preview image"
+            echo "### Published preview image (verification pending)"
             echo
             echo "- Tag: \`$IMAGE_REF\`"
             echo "- Digest: \`$digest_ref\`"
-            echo "- Prefer the digest for installs."
+            echo "- Status: published, verification pending. Do not install this image until the verify job passes."
           } >> "$GITHUB_STEP_SUMMARY"
 
   verify:
@@ -225,5 +225,16 @@ jobs:
             rm -rf "$DOCKER_CONFIG"
           fi
 
-      - name: Report the fixed result
-        run: echo "PASS published-image clean-runner"
+      # Runs only when every step above has passed: a failed smoke stops the job before this step.
+      - name: Report the verified digest and the fixed result
+        run: |
+          set -euo pipefail
+          {
+            echo "### Verified preview image"
+            echo
+            echo "- Digest: \`$PUBLISHED_DIGEST_REF\`"
+            echo "- Version: \`$EXPECTED_VERSION\`"
+            echo "- Revision: \`$EXPECTED_REVISION\`"
+            echo "- Status: verified on a clean runner (pull by digest, labels, Compose recovery smoke over HTTP and HTTPS, remote PostgreSQL TLS smoke)."
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "PASS published-image clean-runner"

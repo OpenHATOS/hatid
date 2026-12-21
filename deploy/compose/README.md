@@ -45,7 +45,10 @@ HATID_IMAGE=localhost/hatid:dev docker compose -f deploy/compose/docker-compose.
 HATID_IMAGE=localhost/hatid:dev docker compose -f deploy/compose/docker-compose.yml ps -a
 ```
 
-The same form works for a published image after `pull`:
+The same form works for a published image after `pull`. Use a tag only after its run has passed the
+verify job. The push step's summary records a tag and digest as published, verification pending. Its
+verify job then writes a "Verified preview image" summary with the digest, version and revision. Do not
+install a digest before that second summary exists:
 
 ```sh
 export HATID_IMAGE=ghcr.io/openhatos/hatid:0.1.0-preview.<full commit SHA>.<run ID>.<run attempt>
@@ -188,6 +191,22 @@ server {
     # Restrict the error log to root (mode 0640). Errors can echo request lines, so keep it private.
     error_log /var/log/nginx/id.example.org.error.log warn;
 
+    # The health routes are for monitors only. The aggregate readiness check runs a database query on
+    # every call, so it is not served to the public. The image's own health check does not use this
+    # proxy: it probes hatid directly inside the container. Add your monitor's address to the allow
+    # list, or leave the list as it is for loopback monitors on this host. Everything else gets 403.
+    location ~ ^/(readyz|healthz)$ {
+        allow 127.0.0.1;
+        allow ::1;
+        # allow 203.0.113.10;   # example: an external monitor's address, one line per monitor
+        deny all;
+        proxy_pass http://127.0.0.1:8080;
+        proxy_set_header X-Forwarded-For   $remote_addr;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header Host              $host;
+        proxy_set_header Forwarded         "";
+    }
+
     location / {
         # hatid is published on 127.0.0.1 only. Do not change this to a broader address.
         proxy_pass http://127.0.0.1:8080;
@@ -218,8 +237,10 @@ serves. Setup links are printed to the container logs, so restrict who can read 
   On failure it prints the single line `hatid-server: readiness probe failed` to stderr and exits 1.
   `docker compose ps` shows `healthy` once it passes.
 
-Check the proxy path separately, with the public URL. Do not expose the raw app port to make
-checks easier.
+The example proxy above serves `/readyz` and `/healthz` only to the addresses on its allow list. Check
+readiness inside the host, with `docker compose exec hatid /usr/local/bin/hatid-server healthcheck`
+(exit 0 means ready) or from a loopback monitor. Check the public address with a real sign-in and
+`/jwks`. Do not expose the raw app port to make checks easier.
 
 ## PostgreSQL
 
@@ -274,8 +295,9 @@ The `hatid-data` volume still holds the master key, so it stays in the stack. Th
 must match the certificate's name. Use the server's name, not an IP address, unless the certificate
 lists that address.
 
-Verify the remote path before you rely on it: `/readyz` must return 200 through your public URL, and
-a wrong CA or a wrong host name must fail. The committed smoke `deploy/compose/smoke/remote-pg-tls.sh`
+Verify the remote path before you rely on it: `hatid-server healthcheck` must exit 0 inside the hatid
+container, `/jwks` must answer through your public URL, a real sign-in must succeed, and a wrong CA or a
+wrong host name must fail. The committed smoke `deploy/compose/smoke/remote-pg-tls.sh`
 tests this with the release image and a PostgreSQL 17 server on a private network, and it can be run
 against your own image. See the smoke README for its checks and output. A passing run on this
 repository's image is recorded there; it covers the container configuration and the network path,
@@ -292,9 +314,13 @@ hatid runs its database migrations at startup, from the image. Upgrade a deploym
 3. Stop the stack, so that the data is quiet and consistent. For the PostgreSQL stack, stop both
    services, with `docker compose -f deploy/compose/docker-compose.postgres.yml stop`, because the
    physical backup needs PostgreSQL stopped too. For SQLite, stop `hatid`. Confirm with `ps -a`.
-4. Take a backup of the data volumes, as described below. Do this before every upgrade.
+4. Take a backup of the data volumes, as described below. Do this before every upgrade. In the same
+   backup directory, record the current image digest and copy the exact Compose files, any override
+   files and the reverse proxy configuration you run. A rollback needs these exact files, so keep
+   them with the backup, not in the working tree.
 5. Pin the new image by digest (see above), keep the volumes, and start with `up -d --no-build`.
-6. Check `/readyz`, `/jwks` and a real sign-in.
+6. Check readiness inside the host (`hatid-server healthcheck`), `/jwks` through the public URL, and a
+   real sign-in.
 
 **Downgrade is not supported.** An older binary must not run against a database that a newer
 version has migrated. A failed upgrade is rolled back this way instead:
@@ -303,10 +329,39 @@ version has migrated. A failed upgrade is rolled back this way instead:
 2. Restore the backup taken in step 4 into a new project with new volumes, as in the restore section.
    The database and the master key come from the same backup. Restore both together, never one from
    the old backup and the other from the new.
-3. Start the old image digest against that restored data.
+3. Put back the exact Compose files, override files and proxy configuration recorded in step 4, and
+   start the old image digest recorded there against that restored data.
+4. Check the old version the way it was built to be checked, then restore traffic. See the next
+   section for images that predate the readiness probe.
 
 Never point an old binary at an upgraded database, and never restore a database without the master
 key it was sealed with.
+
+### Rolling back to an image without the readiness probe
+
+The current Compose files run `hatid-server healthcheck` as the container health check. An image
+built before that probe has no such command, so Compose marks the service unhealthy, and a
+health-gated load balancer keeps it out of service even when it works. For an image older than the
+readiness change, add an override file that turns the health check off for the `hatid` service, and
+pass it after the Compose file:
+
+```yaml
+# deploy/compose/override.rollback-legacy.yml   (only for an image that has no hatid-server healthcheck)
+services:
+  hatid:
+    healthcheck:
+      disable: true
+```
+
+```sh
+umask 077 && docker compose -f deploy/compose/docker-compose.yml -f deploy/compose/override.rollback-legacy.yml up -d --no-build
+```
+
+Use the recorded Compose files from step 4 when they match the old version. The override is still
+needed if the current files are used. Do not treat `/readyz` as the check for such an image, because
+the old version may not serve it. Verify a real passkey sign-in through the public URL, and check that `/jwks`
+answers for your configured issuer, before you send users to the old version.
+Point any health-gated load balancer back at the instance only after that sign-in succeeds.
 
 ## Backup
 
@@ -528,8 +583,8 @@ docker compose -p "$NEW" -f deploy/compose/docker-compose.postgres.yml up -d --n
 docker compose -p "$NEW" -f deploy/compose/docker-compose.postgres.yml ps -a
 ```
 
-The restored project must reach `/readyz`, and `/jwks` must match the value recorded before the
-backup. A fresh passkey sign-in with an existing credential must work. It must print no new setup
+The restored project must become healthy (`hatid-server healthcheck` passes in its container), and
+`/jwks` must match the value recorded before the backup. A fresh passkey sign-in with an existing credential must work. It must print no new setup
 link. Only after those checks, decide what to do with the old project. Remove it with `down` and by
 name, after you confirm you no longer need its volumes.
 

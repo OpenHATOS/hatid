@@ -5,7 +5,7 @@ An SSO system: a self-hosted OpenID Connect identity provider.
 
 Prerequisite: the `hatid` command-line client. Install it once from this repository with `cargo install --path crates/hatid-cli`.
 
-No hatid image is published yet. The quick start builds the image locally. For deployment, pinning, HTTPS in front of hatid, PostgreSQL over TLS, upgrades, backup and restore, read the [operator guide](deploy/compose/README.md). Its published-image examples are the planned form and do not resolve until the publish workflow has run.
+No hatid image is published yet. The quick start builds the image locally. For deployment, pinning, HTTPS in front of hatid, PostgreSQL over TLS, upgrades, backup and restore, read the [operator guide](deploy/compose/README.md). Its published-image examples are the planned form and do not resolve until the publish workflow has run and its clean-runner verify job has passed.
 
 Run the server in a container (podman or docker), from the repository root:
 
@@ -74,7 +74,7 @@ docker compose -f deploy/compose/docker-compose.yml -f deploy/compose/override.y
 
 The built-in PostgreSQL URL uses the Unix socket with no password, which matches the image's default local `trust` rule. If you change `pg_hba.conf` to require a password for local connections (`scram-sha-256`), the URL must carry it. Put the full URL in a protected override file, with the password percent-encoded (for example `%40` for `@`, `%2F` for `/`), and keep the socket host: `postgres://hatid:<percent-encoded password>@localhost/hatid?host=/var/run/postgresql`. Do not put the password in the base file. Changing the authentication method of an existing `pgdata` volume is a manual step; hatid does not migrate it and never rewrites `pg_hba.conf` or the role password.
 
-To run a published image without building (the image must already be published, and must be pulled or present locally):
+To run a published image without building (the image must already be published and verified: its run must have passed the publish workflow's clean-runner verify job, which writes a "Verified preview image" summary. A pushed tag alone is not enough. The image must also be pulled or present locally):
 
 ```sh
 export HATID_IMAGE=ghcr.io/openhatos/hatid:0.1.0-preview.<full commit SHA>.<run ID>.<run attempt>
