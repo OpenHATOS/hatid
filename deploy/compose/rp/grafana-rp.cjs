@@ -11,7 +11,9 @@
 // Usage (from the repository root):
 //   HATID_IMAGE=ghcr.io/openhatos/hatid@sha256:319b8a49a4ad6dc1a67079ea1a2cff607c075a1a3ca7adaac6ae1c4352fee93a \
 //   HATID_SMOKE_CHROME=/usr/sbin/google-chrome HATID_SMOKE_TMPDIR=<private dir> NODE_PATH=/path/to/node_modules \
-//   node deploy/compose/rp/grafana-rp.cjs [--store sqlite,postgres]
+//   node deploy/compose/rp/grafana-rp.cjs [--store sqlite,postgres] [--cp4]
+// --cp4 adds the lifecycle stage: Hatid-side disable and family revoke before the natural access-token expiry, then
+// refresh, refusal, logout and fresh sign-in checks after it. It waits for the real access lifetime (about 10 minutes).
 
 const { chromium } = require('playwright');
 const fsp = require('node:fs/promises');
@@ -20,11 +22,12 @@ const path = require('node:path');
 const L = require('./lib.cjs');
 const { run, need, baseEnv, freePort, get, startProxy, makeTls, isolatedBrowserHome, passkeyContext, Stack,
   createAdmin, assertSecureSession, passkeySignIn, whoami, adminApi, mark, elapsed, b64url, rand, sleep,
-  ADMIN_SCOPE, USER_SCOPE, ADMIN_USER, STORES, PROJECT_LABEL } = L;
+  ADMIN_SCOPE, USER_SCOPE, ADMIN_USER, STORES, PROJECT_LABEL, CLIENT_ID } = L;
 
 // Pinned by digest, as pulled and recorded in CP0 (Grafana OSS 13.0.2).
 const GRAFANA_IMAGE = 'docker.io/grafana/grafana-oss@sha256:5dad0df181cb644a14e13617b913b261a54f7d4fd4510721dba420929f35bea2';
 const GRAFANA_UID = 472;
+const CP4 = process.argv.includes('--cp4');
 const RP_NAME = 'grafana-rp';
 const ADMIN_GROUP = 'grafana-admins';
 const VIEWER_GROUP = 'grafana-viewers';
@@ -49,10 +52,17 @@ function newObserver() {
   const seen = { authorize: 0, pkceS256: 0, offlineAccess: 0, groupsScope: 0, jwks: 0, token: 0, userinfo: 0 };
   // Status counts per fixed route, for diagnosis: "GET /authorize 302" style keys. Unknown paths are not kept.
   const routes = {};
-  const observe = (method, pathname, search, status) => {
+  // Token requests by grant type (enum: authorization_code, refresh_token, other, none) and status: "refresh_token:200".
+  const grants = {};
+  const observe = (method, pathname, search, status, grant = null, hasRefresh = false) => {
     if (ROUTES.includes(pathname)) {
       const key = `${method} ${pathname} ${status}`;
       routes[key] = (routes[key] || 0) + 1;
+    }
+    if (grant) {
+      // Presence only: rt=1 means the JSON response carried a non-empty refresh_token. No value is kept.
+      const key = `${grant}:${status}:rt=${hasRefresh ? 1 : 0}`;
+      grants[key] = (grants[key] || 0) + 1;
     }
     if (pathname === '/authorize' && method === 'GET') {
       seen.authorize++;
@@ -65,25 +75,31 @@ function newObserver() {
     else if (pathname === '/token') seen.token++;
     else if (pathname === '/userinfo') seen.userinfo++;
   };
-  return { seen, routes, observe };
+  return { seen, routes, grants, observe };
 }
 
 function resetObserver(obs) {
   for (const k of Object.keys(obs.seen)) obs.seen[k] = 0;
   for (const k of Object.keys(obs.routes)) delete obs.routes[k];
+  for (const k of Object.keys(obs.grants)) delete obs.grants[k];
 }
 
 // Grafana's own error log, reduced to counts per fixed category. Line text is never kept or printed.
 // Allowlisted categories only. Matching is done in memory on each logfmt line, and no line or value is emitted.
 const ERROR_CATEGORIES = [
   ['x509', /x509|certificate|tls:|handshake/i],
+  ['network', /no such host|lookup|connection refused|i\/o timeout|timeout|dial tcp|EOF/i],
+  ['refresh_no_token', /refresh token is missing|no refresh|refresh.*missing/i],
+  ['refresh', /refresh/i],
+  ['rotation', /rotat/i],
+  ['session_expired', /session.*expired|expired.*session|token.*expired|expired/i],
   ['jwt_validation', /jwk|jws|jwt|id.?token|signature|kid|validat/i],
   ['token_exchange', /token|code exchange|oauth2:/i],
   ['email', /email/i],
   ['role', /role|org_?role|\borg\b/i],
   ['callback', /callback|state|nonce|pkce|code_verifier|redirect/i],
 ];
-async function grafanaErrorCategories(G) {
+async function grafanaErrorCounts(G) {
   const r = await run('podman', ['logs', G.name], { env: baseEnv() });
   const counts = {};
   for (const line of (r.stdout + r.stderr).split('\n')) {
@@ -92,6 +108,21 @@ async function grafanaErrorCategories(G) {
     const key = hit ? hit[0] : 'other';
     counts[key] = (counts[key] || 0) + 1;
   }
+  return counts;
+}
+
+// Counts of Grafana error categories that appeared after a baseline (a window), as "category=n" text.
+function errorDelta(base, now) {
+  const out = [];
+  for (const k of Object.keys(now)) {
+    const d = now[k] - (base[k] || 0);
+    if (d > 0) out.push(`${k}=${d}`);
+  }
+  return out.join(' ') || 'none';
+}
+
+async function grafanaErrorCategories(G) {
+  const counts = await grafanaErrorCounts(G);
   return Object.entries(counts).map(([k, v]) => `${k}=${v}`).join(' ') || 'none';
 }
 
@@ -204,6 +235,266 @@ async function ok(promise, what, codes = [200, 201, 204]) {
   return r;
 }
 
+// ---- CP4 (--cp4): refresh after natural expiry, disabled and revoked users, logout. ----
+// No time is injected: the script waits for the real access lifetime Hatid reports. Observer counts are reset
+// only inside the windows being measured, so the script's own admin calls are never counted as Grafana's.
+const ACCESS_TOKEN_MARGIN_MS = 20000;
+const OK = s => s === 200;
+const REFUSED = s => s >= 400 && s < 500;
+const loginOf = r => (r && r.json && r.json.login) || null;
+
+// Where the browser is, as a fixed class. No URL, path value or query is returned.
+function classify(url, G, S) {
+  const u = new URL(url);
+  if (u.origin === G.url) return u.pathname.startsWith('/login') ? 'grafana-login' : 'grafana';
+  if (u.origin === S.issuer) {
+    if (u.pathname.startsWith('/end_session/confirm/')) return 'hatid-confirm';
+    if (u.pathname.startsWith('/end_session')) return 'hatid-end-session';
+    return 'hatid-other';
+  }
+  return 'other';
+}
+
+function grantCount(obs, grant, pred = () => true) {
+  let n = 0;
+  for (const [k, v] of Object.entries(obs.grants)) {
+    const [g, st] = k.split(':');
+    if (g === grant && pred(Number(st))) n += v;
+  }
+  return n;
+}
+
+// Token responses with the given grant and status that carried a refresh_token (presence check in the proxy).
+function grantWithRefresh(obs, grant, status) {
+  return obs.grants[`${grant}:${status}:rt=1`] || 0;
+}
+
+function grantSummary(obs) {
+  return Object.entries(obs.grants).map(([k, v]) => `${k}=${v}`).join(' ') || 'none';
+}
+
+// Admin API calls need a live bearer token. It comes from the admin's bootstrap refresh token. Each authorization
+// code starts a new refresh family, so this refresh does not rotate the family Grafana holds. Each call rotates
+// the token, and the newest one is kept. Called only outside the measured windows.
+async function freshAdminToken(S, st) {
+  const form = new URLSearchParams({ grant_type: 'refresh_token', client_id: CLIENT_ID, refresh_token: st.adminRefresh });
+  const r = await get(`${S.issuer}/token`, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: form.toString(), ca: S.ca });
+  if (r.status !== 200) throw new Error(`admin refresh returned ${r.status}`);
+  const body = JSON.parse(r.text);
+  st.adminRefresh = body.refresh_token;
+  st.expiresIn = body.expires_in;
+  return body.access_token;
+}
+
+async function activeSessions(S, tok, userId) {
+  const listed = await ok(adminApi(S, tok, 'GET', `/api/v1/users/${userId}/sessions`), 'list sessions');
+  const sessions = Array.isArray(listed.body) ? listed.body : (listed.body && listed.body.sessions) || [];
+  return sessions.filter(x => x.active === true).length;
+}
+
+// RP logout through the configured signout URL: Grafana's /logout clears its local session and redirects to Hatid's
+// end_session. With a live Hatid session Hatid asks on its same-origin confirmation page, and the button is pressed
+// here. Returns where the browser ended, as a class.
+async function grafanaLogout(S, G, who) {
+  await who.page.goto(`${G.url}/logout`, { waitUntil: 'load' });
+  let where = classify(who.page.url(), G, S);
+  if (where === 'hatid-confirm') {
+    await who.page.getByRole('button', { name: 'Sign out' }).click();
+    await who.page.waitForURL(u => !u.pathname.startsWith('/end_session/confirm/'), { timeout: 30000 });
+    await who.page.waitForLoadState('load');
+    where = classify(who.page.url(), G, S);
+  }
+  return where;
+}
+
+// A fresh Grafana sign-in that must be refused. Hatid's passkey page is answered, and no authorization code may come
+// back to Grafana. An OAuth error redirect back to Grafana is a refusal, not a sign-in. Returns the browser's end class.
+async function grafanaSignInRefused(S, G, who) {
+  await who.page.goto(`${G.url}/login`);
+  await who.page.getByText('Sign in with Hatid', { exact: true }).click();
+  const deadline = Date.now() + 25000;
+  let clicked = false;
+  while (Date.now() < deadline) {
+    const u = new URL(who.page.url());
+    if (u.origin === G.url && u.pathname.startsWith('/login/generic_oauth') && u.searchParams.has('code')) throw new Error('hatid returned an authorization code for a refused sign-in');
+    if (u.origin === S.issuer && u.pathname === '/signin' && !clicked) {
+      clicked = true;
+      await who.page.getByRole('button', { name: 'Sign in with a passkey' }).click().catch(() => {});
+    }
+    await sleep(500);
+  }
+  return classify(who.page.url(), G, S);
+}
+
+// Read-only look at Grafana's own disposable database, for the admin's rows only. It returns booleans, counts, the
+// auth_module enum (or "other"), and seconds offsets. No token, id, session or other text value is returned.
+function grafanaDbDiag(G, login) {
+  const { DatabaseSync } = require('node:sqlite');
+  const db = new DatabaseSync(path.join(G.data, 'grafana.db'), { readOnly: true });
+  try {
+    const now = Math.floor(Date.now() / 1000);
+    const user = db.prepare('SELECT id FROM user WHERE login = ?').get(login);
+    if (!user) return 'user row not found';
+    const extCols = db.prepare('PRAGMA table_info(user_external_session)').all().map(x => x.name);
+    const expiryCol = extCols.find(x => /expir/i.test(x));
+    const ext = db.prepare(`SELECT auth_module AS m, length(refresh_token) AS rt, ${expiryCol || 'NULL'} AS exp,
+      user_auth_id AS ua FROM user_external_session WHERE user_id = ?`).all(user.id);
+    const uaIds = new Set(db.prepare('SELECT id FROM user_auth WHERE user_id = ?').all(user.id).map(x => x.id));
+    const modules = ext.map(r => (r.m === 'oauth_generic_oauth' ? 'oauth_generic_oauth' : 'other')).join(',') || 'none';
+    const rtNonEmpty = ext.filter(r => r.rt > 0).length;
+    const linked = ext.filter(r => uaIds.has(r.ua)).length;
+    const expDeltas = ext.map(r => (r.exp == null ? 'none' : `${Math.round(Number(r.exp) - now)}s`)).join(',') || 'none';
+    const tokRows = db.prepare('SELECT rotated_at AS r FROM user_auth_token WHERE user_id = ? ORDER BY id DESC').all(user.id);
+    const rotAge = tokRows.length ? `${Math.round(now - Number(tokRows[0].r))}s` : 'none';
+    return `external_sessions=${ext.length} refresh_token_nonempty=${rtNonEmpty} auth_module=${modules} linked_to_user_auth=${linked} expiry_offsets=${expDeltas} expiry_column=${expiryCol ? 'present' : 'absent'} auth_token_rows=${tokRows.length} newest_rotated_age=${rotAge}`;
+  } finally {
+    db.close();
+  }
+}
+
+async function cp4(c, store) {
+  const { S, G, obs, admin, bob, carol, adminId, bobId, carolId, issued, st } = c;
+
+  // Pre-expiry: Bob is disabled, and Carol's one live session is revoked, which ends its refresh family. Admin stays
+  // live. Every call below is a real admin API request, made with a token from the admin's own refresh family.
+  let tok = await freshAdminToken(S, st);
+  const ttlMs = st.expiresIn * 1000;
+  if (!(ttlMs > 0)) throw new Error('hatid did not report an access lifetime');
+  if (Date.now() >= Math.min(issued.admin, issued.bob, issued.carol) + ttlMs - 60000) throw new Error('pre-expiry actions started too late');
+  const dis = await ok(adminApi(S, tok, 'POST', `/api/v1/users/${bobId}/disable`), 'disable bob');
+  if (dis.body.enabled !== false) throw new Error('bob still enabled after disable');
+  const listed = await ok(adminApi(S, tok, 'GET', `/api/v1/users/${carolId}/sessions`), 'list carol sessions');
+  const sessions = Array.isArray(listed.body) ? listed.body : (listed.body && listed.body.sessions) || [];
+  const live = sessions.filter(x => x.active === true);
+  if (live.length < 1) throw new Error('carol has no active session to revoke');
+  let carolEnded = 0;
+  for (const x of live) {
+    const rv = await ok(adminApi(S, tok, 'DELETE', `/api/v1/users/${carolId}/sessions/${x.id}`), 'revoke carol session');
+    carolEnded += Number(rv.body.refresh_tokens) || 0;
+  }
+  if (carolEnded < 1) throw new Error('carol revoke ended no refresh token');
+  mark(`${store} CP4 pre-expiry: bob disabled, carol session revoked`, `carol live sessions revoked=${live.length} refresh tokens ended=${carolEnded} access lifetime=${st.expiresIn}s`);
+
+  // Natural expiry, no time injection. Each issue timestamp was taken after its Grafana sign-in returned, so it is not
+  // earlier than the real issue time. Waiting for the latest one, plus the access lifetime and a margin, means every
+  // Grafana access token has passed its expiry.
+  const expireAt = Math.max(issued.admin, issued.bob, issued.carol) + ttlMs + ACCESS_TOKEN_MARGIN_MS;
+  mark(`${store} CP4 waiting for natural access-token expiry`, `about ${Math.ceil((expireAt - Date.now()) / 1000)}s`);
+  while (Date.now() < expireAt) await sleep(Math.min(5000, expireAt - Date.now()));
+  mark(`${store} CP4 natural expiry reached`);
+  // Diagnostics at expiry (no values): Grafana error category baseline, read-only database state for the admin,
+  // and one explicit supported session rotate POST whose status and proxy grants are recorded.
+  const errBase = await grafanaErrorCounts(G).catch(() => ({}));
+  const dbDiag = await Promise.resolve().then(() => grafanaDbDiag(G, ADMIN_USER)).catch(e => `unavailable (${e.code || e.name || 'error'})`);
+  mark(`${store} CP4 grafana db at expiry (read-only, admin)`, dbDiag);
+  resetObserver(obs);
+  const rot = await grafanaCall(admin.page, '/api/user/auth-tokens/rotate', 'POST');
+  mark(`${store} CP4 explicit session rotate POST`, `status=${rot.status} grants: ${grantSummary(obs)}`);
+
+  // Bounded polling after expiry: Grafana's refresh may be lazy, so each user's own /api/user is requested every few
+  // seconds for at most 105 s, and the poll stops at the first expected outcome. The counters are reset once at the start
+  // of each user's window, so grants are only what Grafana did after expiry, and no authorization may appear in it.
+  // Grafana rotates the session token on real page activity (its frontend calls the rotate endpoint on a
+  // rotation-needed or 401 response), and the OAuth refresh runs in that post-auth step. A bare fetch of
+  // /api/user does not trigger it. So each poll is a real navigation: first a load of the Grafana home page, then a
+  // reload. The default 10-minute rotation interval is kept, and rotation is driven only by the page's own requests.
+  const pollWindow = async (page, obsWindow, done, reset = true) => {
+    if (reset) resetObserver(obsWindow);
+    const deadline = Date.now() + 105000;
+    let last = null;
+    let first = true;
+    while (Date.now() < deadline) {
+      try {
+        if (first) await page.goto(`${G.url}/`, { waitUntil: 'load' });
+        else await page.reload({ waitUntil: 'load' });
+      } catch (_) { /* a navigation error is counted by the grant checks, not printed */ }
+      first = false;
+      last = await grafanaCall(page, '/api/user');
+      if (done(last)) break;
+      await sleep(5000);
+    }
+    return last;
+  };
+
+  // Admin: Grafana should refresh with its refresh token, Hatid should accept it, and the response should carry a new refresh token.
+  const aMe = await pollWindow(admin.page, obs, () => grantWithRefresh(obs, 'refresh_token', 200) >= 1, false);
+  const aOrgs = await grafanaCall(admin.page, '/api/user/orgs');
+  if (loginOf(aMe) !== ADMIN_USER) throw new Error('admin grafana request after expiry was not served');
+  if (grantWithRefresh(obs, 'refresh_token', 200) < 1) {
+    // Diagnostic only, on this failing path: the error-category delta since expiry (no lines), and a real admin
+    // logout probe. Grafana's logout reads the current OAuth token, which may refresh an expired one.
+    const errDelta = errorDelta(errBase, await grafanaErrorCounts(G).catch(() => ({})));
+    const grantsBefore = grantSummary(obs);
+    resetObserver(obs);
+    const probeOut = await grafanaLogout(S, G, admin).catch(() => 'error');
+    mark(`${store} CP4 diagnostic admin logout probe`, `landed ${probeOut}; grants: ${grantSummary(obs)}`);
+    throw new Error(`grafana made no accepted refresh token request with a refresh token for admin after expiry (grants before probe: ${grantsBefore}; error categories since expiry: ${errDelta})`);
+  }
+  const aRole = ((aOrgs.json) || []).find(o => o.orgId === aMe.json.orgId);
+  if (!aRole || aRole.role !== 'Admin') throw new Error('admin org role is not Admin after refresh');
+  mark(`${store} CP4 admin live refresh after expiry: grafana refresh token request accepted`, `grants: ${grantSummary(obs)}`);
+
+  // Bob, disabled: Grafana's refresh must be refused by Hatid, and Grafana must not start a new authorization.
+  const bMe = await pollWindow(bob.page, obs, () => grantCount(obs, 'refresh_token', REFUSED) >= 1);
+  if (grantCount(obs, 'refresh_token', REFUSED) < 1) throw new Error('bob refresh was not refused by hatid after disable');
+  if (grantCount(obs, 'refresh_token', OK) > 0) throw new Error('bob refresh succeeded after disable');
+  if (obs.seen.authorize > 0 || grantCount(obs, 'authorization_code') > 0) throw new Error('bob was sent to a new authorization after the refused refresh');
+  mark(`${store} CP4 disabled bob: refresh refused, no new authorization`, `grafana status=${bMe.status} cached local session answers=${loginOf(bMe) === SECOND_USER ? 'yes' : 'no'} authorize=${obs.seen.authorize} grants: ${grantSummary(obs)}`);
+
+  // Carol, family revoked but still enabled: the same refusal, with the same no-authorization check.
+  const cMe = await pollWindow(carol.page, obs, () => grantCount(obs, 'refresh_token', REFUSED) >= 1);
+  if (grantCount(obs, 'refresh_token', REFUSED) < 1) throw new Error('carol refresh was not refused by hatid after family revoke');
+  if (grantCount(obs, 'refresh_token', OK) > 0) throw new Error('carol refresh succeeded after family revoke');
+  if (obs.seen.authorize > 0 || grantCount(obs, 'authorization_code') > 0) throw new Error('carol was sent to a new authorization after the refused refresh');
+  mark(`${store} CP4 revoked-family carol: refresh refused, no new authorization`, `grafana status=${cMe.status} cached local session answers=${loginOf(cMe) === UNMAPPED_USER ? 'yes' : 'no'} authorize=${obs.seen.authorize} grants: ${grantSummary(obs)}`);
+
+  // Disabled Bob: after a Grafana logout clears the cached local session, a fresh sign-in must be refused by Hatid.
+  const bobOut = await grafanaLogout(S, G, bob);
+  resetObserver(obs);
+  const bobEnd = await grafanaSignInRefused(S, G, bob);
+  const bobAfter = await grafanaCall(bob.page, '/api/user');
+  if (loginOf(bobAfter) === SECOND_USER) throw new Error('disabled bob has a grafana session after a refused sign-in');
+  if (grantCount(obs, 'authorization_code', OK) > 0) throw new Error('hatid issued an authorization code to the disabled user');
+  mark(`${store} CP4 disabled bob: fresh sign-in refused`, `logout ended at ${bobOut}; sign-in ended at ${bobEnd}; grafana status=${bobAfter.status}; authorize=${obs.seen.authorize}`);
+
+  // Re-enable Bob. Its passkey was never removed, so a fresh passkey sign-in must work, with the same role.
+  tok = await freshAdminToken(S, st);
+  const en = await ok(adminApi(S, tok, 'POST', `/api/v1/users/${bobId}/enable`), 'enable bob');
+  if (en.body.enabled !== true) throw new Error('bob not enabled after enable');
+  resetObserver(obs);
+  await grafanaSignIn(S, G, bob, obs);
+  const bMe2 = await grafanaCall(bob.page, '/api/user');
+  const bOrgs2 = await grafanaCall(bob.page, '/api/user/orgs');
+  if (loginOf(bMe2) !== SECOND_USER) throw new Error('re-enabled bob did not sign in as its identity');
+  const bRole2 = ((bOrgs2.json) || []).find(o => o.orgId === bMe2.json.orgId);
+  if (!bRole2 || bRole2.role !== 'Viewer') throw new Error('re-enabled bob org role is not Viewer');
+  if (grantCount(obs, 'authorization_code', OK) < 1) throw new Error('re-enabled bob sign-in exchanged no code');
+  mark(`${store} CP4 re-enabled bob: fresh passkey sign-in works`, `org role Viewer; grants: ${grantSummary(obs)}`);
+
+  // Carol: the revoked family does not block a fresh sign-in, because the user is still enabled.
+  const carolOut = await grafanaLogout(S, G, carol);
+  resetObserver(obs);
+  await grafanaSignIn(S, G, carol, obs);
+  const carolBack = await grafanaCall(carol.page, '/api/user');
+  if (loginOf(carolBack) !== UNMAPPED_USER) throw new Error('revoked-family carol could not sign in fresh');
+  mark(`${store} CP4 revoked-family carol: fresh sign-in works while enabled`, `logout ended at ${carolOut}; grants: ${grantSummary(obs)}`);
+
+  // Admin logout through the configured signout URL. Hatid must end one live session, and the old local cookie
+  // must not restore the Grafana session.
+  tok = await freshAdminToken(S, st);
+  const before = await activeSessions(S, tok, adminId);
+  const localCookies = (await admin.context.cookies(G.url)).filter(x => x.name === 'grafana_session');
+  if (localCookies.length !== 1) throw new Error('admin has no single grafana session cookie to check');
+  const adminOut = await grafanaLogout(S, G, admin);
+  const after = await activeSessions(S, tok, adminId);
+  if (after >= before) throw new Error('admin logout ended no hatid session');
+  await admin.context.addCookies(localCookies);
+  const replay = await grafanaCall(admin.page, '/api/user');
+  if (loginOf(replay) === ADMIN_USER) throw new Error('grafana restored the admin session from the old local cookie');
+  mark(`${store} CP4 admin logout: signout redirect, hatid confirmation, old local cookie refused`, `logout ended at ${adminOut}; hatid active sessions ${before} -> ${after}; replayed local cookie grafana status=${replay.status}`);
+  mark(`${store} CP4 complete`);
+}
+
 async function runStore(store, ctx, browser) {
   const { tmp, tls, callbackPort } = ctx;
   const port = await freePort();
@@ -216,6 +507,8 @@ async function runStore(store, ctx, browser) {
   const G = { name: '', dir: path.join(tmp, `${store}-grafana`), data: path.join(tmp, `${store}-grafana-data`), url: `https://localhost:${gTls}`, gHttp, gTls, started: false };
   G.name = `${S.project}-grafana`;
   const obs = newObserver();
+  // Taken right after each Grafana sign-in returns, so never earlier than the real access-token issue time (CP4 wait).
+  const issued = {};
   let proxy = null;
   let gProxy = null;
   let admin = null;
@@ -296,6 +589,8 @@ async function runStore(store, ctx, browser) {
     stage = `${store}:cp2-admin-sign-in`;
     resetObserver(obs);
     await grafanaSignIn(S, G, admin, obs);
+    issued.admin = Date.now();
+    if (grantWithRefresh(obs, 'authorization_code', 200) < 1) throw new Error('authorization code response carried no refresh token (proxy presence check)');
     const me = await grafanaCall(admin.page, '/api/user');
     const orgs = await grafanaCall(admin.page, '/api/user/orgs');
     if (me.status !== 200 || me.json.login !== ADMIN_USER) throw new Error('admin did not sign in as the admin identity');
@@ -310,6 +605,7 @@ async function runStore(store, ctx, browser) {
 
     stage = `${store}:cp3-second-user`;
     await grafanaSignIn(S, G, bob, obs);
+    issued.bob = Date.now();
     const bobMe = await grafanaCall(bob.page, '/api/user');
     const bobOrgs = await grafanaCall(bob.page, '/api/user/orgs');
     if (bobMe.status !== 200 || bobMe.json.login !== SECOND_USER) throw new Error('second user did not sign in as its own identity');
@@ -333,6 +629,9 @@ async function runStore(store, ctx, browser) {
     const carolMe = await grafanaCall(carol.page, '/api/user');
     const carolOrgs = await grafanaCall(carol.page, '/api/user/orgs');
     if (carolMe.status !== 200 || carolMe.json.login !== UNMAPPED_USER) throw new Error('unmapped user did not sign in as its own identity');
+    issued.carol = Date.now();
+    if (!carolCreated.body || !carolCreated.body.user || typeof carolCreated.body.user.id !== 'string') throw new Error('unmapped user create returned no id');
+    const carolId = carolCreated.body.user.id;
     // Observed behaviour, asserted as observed: the expression's 'None' gives no org role (not the Viewer default),
     // so the unmapped user signs in but holds no role. Strict denial is not configured or tested.
     const carolRole = (carolOrgs.json || []).find(o => o.orgId === carolMe.json.orgId);
@@ -406,6 +705,11 @@ async function runStore(store, ctx, browser) {
     mark(`${store} hatid saw grafana requests`, `authorize=${s.authorize} pkce_s256=${s.pkceS256} offline_access=${s.offlineAccess} groups_scope=${s.groupsScope} jwks=${s.jwks} token=${s.token} userinfo=${s.userinfo}`);
     if (s.pkceS256 < 3 || s.offlineAccess < 3 || s.jwks < 1 || s.token < 3 || s.userinfo < 3) throw new Error('hatid did not see the expected grafana requests');
 
+    if (ctx.cp4) {
+      stage = `${store}:cp4`;
+      await cp4({ S, G, obs, admin, bob, carol, adminId, bobId, carolId, issued,
+        st: { adminRefresh: adminSignIn.refresh, expiresIn: adminSignIn.expiresIn } }, store);
+    }
     stage = `${store}:teardown`;
     await carol.context.close();
     await bob.context.close();
@@ -452,7 +756,7 @@ async function main() {
   let failed = null;
   try {
     for (const store of stores) {
-      await runStore(store, { image, tls, tmp, callbackPort }, browser);
+      await runStore(store, { image, tls, tmp, callbackPort, cp4: CP4 }, browser);
       mark(`${store} complete`);
     }
   } catch (err) {
@@ -466,7 +770,7 @@ async function main() {
     console.log(`FAIL error=${String(failed.message).replace(/https?:\/\/\S+/g, '[URL redacted]')}`);
     process.exit(1);
   }
-  console.log(`PASS stores=${stores.join(',')} rp=grafana-oss-13.0.2 transport=https engine=podman-compose elapsed=${elapsed()}s`);
+  console.log(`PASS stores=${stores.join(',')} rp=grafana-oss-13.0.2 transport=https engine=podman-compose${CP4 ? ' scope=cp2-cp4' : ''} elapsed=${elapsed()}s`);
 }
 
 main().catch(err => {

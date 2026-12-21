@@ -108,11 +108,37 @@ function get(url, { method = 'GET', headers = {}, body = null, ca = null } = {})
 // the socket peer. Nothing is logged.
 // `observe(method, pathname, search, status)` is optional and is called once per request when its response
 // finishes; callers count paths and statuses, never values.
+// Grant type of a token request, as a fixed enum. The body is read in memory, only up to a small limit, and never kept.
+const GRANT_ENUM = new Set(['authorization_code', 'refresh_token']);
+function grantOf(body) {
+  const g = new URLSearchParams(body).get('grant_type');
+  if (!g) return 'none';
+  return GRANT_ENUM.has(g) ? g : 'other';
+}
+
+// True only when the token response is JSON with a non-empty refresh_token. The value is never kept or returned.
+function refreshPresent(buf) {
+  try {
+    const j = JSON.parse(buf.toString('utf8'));
+    return typeof j.refresh_token === 'string' && j.refresh_token.length > 0;
+  } catch (_) {
+    return false;
+  }
+}
+
 function startProxy({ cert, key, listenPort, upstreamPort, observe = null }) {
   const server = https.createServer({ cert, key }, (req, res) => {
+    let hasRefresh = false;
     if (observe) {
       const u = new URL(req.url, 'https://localhost');
-      res.on('finish', () => observe(req.method, u.pathname, u.search, res.statusCode));
+      const isToken = req.method === 'POST' && u.pathname === '/token';
+      let tokenBody = '';
+      let grant = null;
+      if (isToken) {
+        req.on('data', c => { if (tokenBody.length < 8192) tokenBody += c.toString('utf8'); });
+        req.on('end', () => { grant = grantOf(tokenBody); });
+      }
+      res.on('finish', () => observe(req.method, u.pathname, u.search, res.statusCode, grant, hasRefresh));
     }
     const headers = {};
     for (const [name, value] of Object.entries(req.headers)) {
@@ -127,6 +153,18 @@ function startProxy({ cert, key, listenPort, upstreamPort, observe = null }) {
       const outHeaders = {};
       for (const [name, value] of Object.entries(upRes.headers)) {
         if (!HOP_HEADERS.has(name)) outHeaders[name] = value;
+      }
+      if (observe && req.method === 'POST' && new URL(req.url, 'https://localhost').pathname === '/token') {
+        // Token responses are small. The body is buffered and passed on unchanged; only a presence flag is kept.
+        const chunks = [];
+        upRes.on('data', c => chunks.push(c));
+        upRes.on('end', () => {
+          const buf = Buffer.concat(chunks);
+          hasRefresh = refreshPresent(buf);
+          res.writeHead(upRes.statusCode, outHeaders);
+          res.end(buf);
+        });
+        return;
       }
       res.writeHead(upRes.statusCode, outHeaders);
       upRes.pipe(res);
@@ -335,7 +373,7 @@ async function passkeySignIn(S, who, scope) {
   const body = JSON.parse(tok.text);
   const jwks = JSON.parse((await get(`${S.issuer}/jwks`, { ca: S.ca })).text);
   const id = parseIdToken(body.id_token, jwks, S.issuer, nonce);
-  return { access: body.access_token, refresh: body.refresh_token, sub: id.sub };
+  return { access: body.access_token, refresh: body.refresh_token, sub: id.sub, expiresIn: body.expires_in };
 }
 
 async function whoami(S, access) {
