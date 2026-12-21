@@ -522,7 +522,7 @@ fn ensure(path: &Path) -> io::Result<()> {
     // The parent is opened once. Its identity is what durability is about: every check, the
     // publication and the sync go through this handle, never through the path. A configured parent
     // that is a symbolic link is followed here, so the directory it names is the one held.
-    let dir = match File::open(parent) {
+    let dir = match open_parent(parent) {
         Ok(dir) => dir,
         // A parent that cannot be read cannot be held, so nothing is published under it. An existing
         // file is still opened as before, with no claim about its durability.
@@ -556,6 +556,18 @@ fn ensure(path: &Path) -> io::Result<()> {
     dir.sync_all()?;
     // After the sync: a parent replaced since the check has not been synced, so success is refused.
     verify_parent(parent, &held)
+}
+
+/// Opens `parent` as a held directory. The open is non-blocking and must reach a directory: a named
+/// pipe or a regular file is refused at once, where a plain read-open of a pipe would wait for a
+/// writer. A symbolic link to a directory is followed, as the path is opened by name.
+fn open_parent(parent: &Path) -> io::Result<File> {
+    let fd = rustix::fs::open(
+        parent,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    Ok(File::from(fd))
 }
 
 /// The file name of `path`, which is the entry made in its parent.
@@ -1412,6 +1424,65 @@ mod tests {
                 .mode()
                 & 0o7777,
             0o600
+        );
+    }
+
+    /// A configured parent that is a named pipe is refused at once. Opening a pipe for reading waits
+    /// for a writer, so an open that is not made non-blocking would hang here, before `SQLx` runs. The
+    /// worker is bounded: if the open blocks, the test opens the pipe for writing, which releases the
+    /// blocked open, and then fails.
+    #[test]
+    fn a_fifo_parent_is_refused_without_blocking() {
+        use std::os::unix::fs::FileTypeExt as _;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        use rustix::fs::{Mode, OFlags};
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let parent = dir.path().join("parent");
+        rustix::fs::mkfifoat(rustix::fs::CWD, &parent, Mode::from_raw_mode(0o600))
+            .expect("make the fifo");
+        let db = parent.join("hatid.db");
+        let (sent, received) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            // The receiver may have given up; a late result is then dropped.
+            let _ = sent.send(ensure(&db).is_err());
+        });
+        if let Ok(refused) = received.recv_timeout(Duration::from_secs(10)) {
+            assert!(refused, "a fifo parent is refused, not accepted");
+            worker.join().expect("the worker finishes");
+        } else {
+            // Release the blocked read open so the worker can end. The write end is then dropped.
+            let _ = rustix::fs::open(
+                &parent,
+                OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            );
+            panic!("opening a fifo parent blocked instead of being refused");
+        }
+        assert!(
+            fs::symlink_metadata(&parent)
+                .expect("the fifo is still there")
+                .file_type()
+                .is_fifo(),
+            "the fifo is not removed or replaced"
+        );
+    }
+
+    /// A configured parent that is a regular file is refused. Nothing is created, and the file is
+    /// left as it was.
+    #[test]
+    fn a_regular_file_parent_is_refused_and_left_alone() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let parent = dir.path().join("not-a-directory");
+        fs::write(&parent, b"keep").expect("the regular file");
+        let result = ensure(&parent.join("hatid.db"));
+        assert!(result.is_err(), "a regular-file parent is refused");
+        assert_eq!(
+            fs::read(&parent).expect("the file is still readable"),
+            b"keep",
+            "the file is unchanged"
         );
     }
 }

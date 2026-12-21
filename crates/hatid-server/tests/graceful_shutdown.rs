@@ -189,6 +189,95 @@ async fn wait_for_exit(child: &mut Child) -> ExitStatus {
     }
 }
 
+/// One HTTP/1.1 reply: its status code, and its body.
+struct Reply {
+    status: u16,
+    body: Vec<u8>,
+}
+
+/// Parses one complete HTTP/1.1 reply with a fixed `Content-Length`, which is what the token error
+/// response declares. A reply with `Transfer-Encoding`, or without `Content-Length`, is refused, so a
+/// reply cut short after its head is never accepted. Errors name the defect only, never the reply.
+fn parse_reply(raw: &[u8]) -> Result<Reply, &'static str> {
+    let head_end = raw
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .ok_or("the head is not terminated")?;
+    let head = std::str::from_utf8(&raw[..head_end]).map_err(|_| "the head is not UTF-8")?;
+    let body = &raw[head_end + 4..];
+    let mut lines = head.split("\r\n");
+    let mut parts = lines
+        .next()
+        .ok_or("there is no status line")?
+        .splitn(3, ' ');
+    if parts.next() != Some("HTTP/1.1") {
+        return Err("the status line is not HTTP/1.1");
+    }
+    let status = parts
+        .next()
+        .filter(|code| code.len() == 3 && code.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|code| code.parse::<u16>().ok())
+        .ok_or("the status code is not three digits")?;
+    let mut length: Option<usize> = None;
+    for line in lines {
+        let (name, value) = line.split_once(':').ok_or("a header line has no colon")?;
+        if name.eq_ignore_ascii_case("transfer-encoding") {
+            return Err("the reply is chunked, not Content-Length framed");
+        }
+        if name.eq_ignore_ascii_case("content-length") {
+            if length.is_some() {
+                return Err("Content-Length is declared twice");
+            }
+            length = Some(
+                value
+                    .trim()
+                    .parse()
+                    .map_err(|_| "Content-Length is not a number")?,
+            );
+        }
+    }
+    let length = length.ok_or("the reply declares no Content-Length")?;
+    if body.len() != length {
+        return Err("the body length differs from Content-Length");
+    }
+    Ok(Reply {
+        status,
+        body: body.to_vec(),
+    })
+}
+
+#[test]
+fn a_content_length_reply_must_match_its_length_exactly() {
+    let ok = parse_reply(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 2\r\n\r\nok")
+        .expect("a complete reply parses");
+    assert_eq!((ok.status, ok.body.as_slice()), (401, &b"ok"[..]));
+    assert!(
+        parse_reply(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 3\r\n\r\nok").is_err(),
+        "a truncated body is refused"
+    );
+    assert!(
+        parse_reply(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 1\r\n\r\nok").is_err(),
+        "bytes past Content-Length are refused"
+    );
+    assert!(
+        parse_reply(
+            b"HTTP/1.1 401 Unauthorized\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n"
+        )
+        .is_err(),
+        "a chunked reply is not accepted by this Content-Length check"
+    );
+}
+
+#[test]
+fn a_reply_must_be_http_1_1_with_a_three_digit_status() {
+    assert!(parse_reply(b"HTTP/1.0 401 Unauthorized\r\nContent-Length: 0\r\n\r\n").is_err());
+    assert!(parse_reply(b"HTTP/1.1 40 Unauthorized\r\nContent-Length: 0\r\n\r\n").is_err());
+    assert!(
+        parse_reply(b"HTTP/1.1 401 Unauthorized\r\n").is_err(),
+        "no end of head"
+    );
+}
+
 #[tokio::test]
 async fn sigterm_drains_an_admitted_request_and_then_exits_cleanly() {
     let dir = tempfile::tempdir().expect("data directory");
@@ -227,17 +316,25 @@ async fn sigterm_drains_an_admitted_request_and_then_exits_cleanly() {
         .await
         .expect("the held request did not finish")
         .expect("read the held response");
-    let text = String::from_utf8_lossy(&reply);
+    // The reply must be one complete HTTP/1.1 message, framed by what it declares. Its body must be
+    // the exact fixed OAuth refusal. Failures name the defect and never print the reply or its body.
+    let parsed = parse_reply(&reply).expect("the held response is one complete HTTP/1.1 message");
     assert!(
-        text.starts_with("HTTP/1.1 401 "),
+        parsed.status == 401,
         "the held request did not get the expected status"
     );
+    let Ok(body) = serde_json::from_slice::<serde_json::Value>(&parsed.body) else {
+        panic!("the held response body is not JSON");
+    };
     assert!(
-        text.contains("invalid_client"),
+        body == serde_json::json!({
+            "error": "invalid_client",
+            "error_description": "client authentication failed",
+        }),
         "the held response is not the expected OAuth error"
     );
     assert!(
-        !text.contains(&client_id),
+        !String::from_utf8_lossy(&reply).contains(&client_id),
         "the response echoed the client ID"
     );
 

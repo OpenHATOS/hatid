@@ -18109,6 +18109,14 @@ async fn sqlite_cancelled_reset_leaves_no_open_transaction() {
         .await
         .expect("rival releases the write lock");
 
+    // The aborted reset's BEGIN and ROLLBACK may still be queued on the store's one SQLite worker,
+    // behind the rival's commit. A read on the same one-connection store runs after them, so the lock
+    // assertion below does not race them. Nothing is changed by this read.
+    let settled = tokio::time::timeout(BARRIER_BOUND, store.peek_reset(&tenant.id, &cancel))
+        .await
+        .expect("the store answers behind the aborted reset's queued statements")
+        .expect("peek");
+    assert!(settled.is_some(), "the cancelled reset spent nothing");
     assert_write_lock_is_free(&url).await;
     assert!(
         store

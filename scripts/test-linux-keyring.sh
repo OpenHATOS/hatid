@@ -77,7 +77,7 @@ mkdir -m 700 "$root/run" || fail "cannot create the runtime directory"
 
 dbus_pid=""
 gk_pid=""
-# Runs from the EXIT, INT and TERM trap below.
+# Runs once, from the EXIT trap below, with the status the run ends with.
 # shellcheck disable=SC2329
 cleanup() {
     local status=$?
@@ -100,7 +100,12 @@ cleanup() {
     fi
     exit "$status"
 }
-trap cleanup EXIT INT TERM
+# An interrupt ends the run with 130 (INT) or 143 (TERM). The signal traps only set that status; the
+# EXIT trap runs the cleanup once, with the status it sees, so the owned daemons and the root are
+# removed on a pass, a failure and an interrupt alike, and a nonzero status is kept.
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap cleanup EXIT
 
 # Runs a command with the throwaway environment (the bus address is added by the caller when needed).
 isolated() {

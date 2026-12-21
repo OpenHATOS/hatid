@@ -25,25 +25,47 @@ repo="$(cd "$(dirname "$0")/.." && pwd)"
 license_dir=/usr/share/licenses/hatid
 expected=(LICENSE LICENSE-MIT LICENSE-APACHE)
 
-work="$(mktemp -d)"
+# Exit 2 is a setup failure: the scratch directory, the container or its inspection could not be
+# made, and no engine output is shown (it can carry the image's details). Exit 1 is a check failure.
+setup_failure() {
+    echo "check-image-licenses: $*" >&2
+    exit 2
+}
+check_failure() {
+    echo "check-image-licenses: $*" >&2
+    exit 1
+}
+
+work=""
 cid=""
+# Removes only what this run made: its container, and its scratch directory when one was made.
 cleanup() {
     if [[ -n "$cid" ]]; then
         "$engine" rm -f "$cid" >/dev/null 2>&1 || true
     fi
-    rm -rf "$work"
+    if [[ -n "$work" ]]; then
+        rm -rf -- "$work"
+    fi
 }
 trap cleanup EXIT
 
-cid="$("$engine" create "$image")"
+work="$(mktemp -d 2>/dev/null)" || setup_failure "cannot create a scratch directory (check TMPDIR)"
 
-user="$("$engine" inspect --format '{{.Config.User}}' "$cid")"
-if [[ "$user" != "65532:65532" ]]; then
-    echo "check-image-licenses: the image user is '$user', expected 65532:65532" >&2
-    exit 1
+if ! cid="$("$engine" create "$image" 2>/dev/null)" || [[ -z "$cid" ]]; then
+    cid=""
+    setup_failure "$engine could not create a container from $image"
 fi
 
-"$engine" cp "$cid:$license_dir/." "$work/"
+if ! user="$("$engine" inspect --format '{{.Config.User}}' "$cid" 2>/dev/null)"; then
+    setup_failure "$engine could not inspect the container"
+fi
+if [[ "$user" != "65532:65532" ]]; then
+    check_failure "the image user is '$user', expected 65532:65532"
+fi
+
+if ! "$engine" cp "$cid:$license_dir/." "$work/" >/dev/null 2>&1; then
+    check_failure "$license_dir could not be copied out of the image"
+fi
 
 # Exactly the expected files, and nothing else, in the license directory.
 found="$(cd "$work" && find . -mindepth 1 -maxdepth 1 | sed 's#^\./##' | LC_ALL=C sort | tr '\n' ' ')"

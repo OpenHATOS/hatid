@@ -15,7 +15,7 @@
 #![cfg(target_os = "linux")]
 
 use std::ffi::{OsStr, OsString};
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
@@ -191,16 +191,17 @@ async fn run_hatid(iso: &Isolation, args: &[&str]) -> Output {
     .expect("join the hatid run")
 }
 
-/// The number of `hatid` items in the Secret Service, found through `secret-tool search`.
+/// The number of `hatid` items in the Secret Service, found through `secret-tool search --all`.
 ///
-/// `secret-tool search` prints each item as a `[/N]` header line followed by its label, its
+/// `secret-tool search` prints only the first match unless `--all` is given, so `--all` is what makes
+/// the count mean every item. Each item is printed as a `[/N]` header line followed by its label, its
 /// timestamps and its secret. It does not print the attributes of items this crate writes, so the
 /// count is taken from the headers. The output carries secrets, so it is read in memory only and
 /// nothing from it is printed or put in a message.
 fn hatid_item_count(iso: &Isolation) -> usize {
     let output = iso
         .secret_tool()
-        .args(["search", "service", SERVICE])
+        .args(["search", "--all", "service", SERVICE])
         .output()
         .expect("run secret-tool search");
     assert!(
@@ -212,6 +213,63 @@ fn hatid_item_count(iso: &Isolation) -> usize {
         .lines()
         .filter(|line| line.starts_with("[/"))
         .count()
+}
+
+/// Proves that the count sees a second item, so a count of one cannot be the first match alone.
+/// Two synthetic items with the `hatid` service are stored through `secret-tool`, counted, and
+/// removed. Their values are not a token and are never printed. Runs only on an empty keyring.
+fn prove_count_sees_every_item(iso: &Isolation) {
+    assert_eq!(
+        hatid_item_count(iso),
+        0,
+        "the probe starts from an empty keyring"
+    );
+    for probe in ["nonvacuity-a", "nonvacuity-b"] {
+        let mut child = iso
+            .secret_tool()
+            .args([
+                "store",
+                "--label=hatid count probe",
+                "service",
+                SERVICE,
+                "probe",
+                probe,
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("run secret-tool store");
+        {
+            let mut stdin = child.stdin.take().expect("secret-tool stdin");
+            stdin
+                .write_all(b"synthetic count probe value")
+                .expect("write the probe value");
+        }
+        assert!(
+            child.wait().expect("wait for secret-tool store").success(),
+            "secret-tool could not store a probe item"
+        );
+    }
+    assert_eq!(
+        hatid_item_count(iso),
+        2,
+        "the count sees every hatid item, not only the first"
+    );
+    for probe in ["nonvacuity-a", "nonvacuity-b"] {
+        let status = iso
+            .secret_tool()
+            .args(["clear", "service", SERVICE, "probe", probe])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("run secret-tool clear");
+        assert!(
+            status.success(),
+            "secret-tool could not remove a probe item"
+        );
+    }
+    assert_eq!(hatid_item_count(iso), 0, "the probe items are removed");
 }
 
 /// The stored value of the only `hatid` item, or `None` when there is none. The value is a token
@@ -472,6 +530,7 @@ async fn linux_secret_service_round_trip() {
         hatid_item_count(&iso) == 0,
         "the throwaway keyring already holds a hatid item"
     );
+    prove_count_sees_every_item(&iso);
     iso.write_browser_stub();
 
     // Sign-in: the real CLI, against an in-process server, with the admin's browser.
