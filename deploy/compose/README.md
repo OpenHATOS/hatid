@@ -606,3 +606,8 @@ from the archives into a fresh project with a new name, using the stored issuer.
 - The PostgreSQL password file in place matches the `pgdata` you restore.
 - The restore has been tested into a new project before you rely on it.
 - Nothing from the restored data is printed to logs or chat.
+
+## Real OIDC relying-party verification
+
+The [Grafana integration runbook](rp/README.md) documents the pinned relying-party setup and the
+verified SSO, role mapping, refresh, logout, disable, restart and restore checks for both databases.
