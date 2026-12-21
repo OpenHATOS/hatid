@@ -15,6 +15,7 @@ pub mod signin;
 use std::fmt::Display;
 
 use askama::Template;
+use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
@@ -90,6 +91,7 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/", get(home))
         .route("/healthz", get(healthz))
+        .route("/readyz", get(readyz))
         .route("/setup", get(setup::page).post(setup::form_fallback))
         .route(
             "/setup/passkey/start",
@@ -230,6 +232,34 @@ async fn home(user: Option<SessionUser>) -> Response {
 /// session, so it answers even while the database is slow.
 async fn healthz() -> &'static str {
     "ok"
+}
+
+/// How long the readiness probe waits for the database before it answers not ready.
+pub const READY_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Readiness for load balancers and the container health check. It asks the live database one
+/// trivial question, bounded by [`READY_BUDGET`]. It writes nothing, charges no rate limit, and
+/// answers 200 with `ready` or 503 with `not ready`, never cached.
+async fn readyz(State(state): State<AppState>) -> Response {
+    let ready = match tokio::time::timeout(READY_BUDGET, state.store.ping()).await {
+        Ok(Ok(())) => true,
+        // The error is not logged: a failed query can carry connection or account detail, and
+        // probes repeat, so the warning stays fixed.
+        Ok(Err(_)) => {
+            tracing::warn!("readiness check failed; the database did not answer");
+            false
+        }
+        Err(_) => {
+            tracing::warn!("readiness check timed out");
+            false
+        }
+    };
+    let (status, body) = if ready {
+        (StatusCode::OK, "ready")
+    } else {
+        (StatusCode::SERVICE_UNAVAILABLE, "not ready")
+    };
+    (status, [(header::CACHE_CONTROL, "no-store")], body).into_response()
 }
 
 async fn not_found() -> Response {

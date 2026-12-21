@@ -556,6 +556,23 @@ The key count is bounded in part only:
 - Shards are shared across the flows that use them, and different values can share one. A refusal from a shard can therefore refuse an unrelated unknown request for the same window.
 - Rate-limit refusals write no audit event in this release. A sign-in that the limiter admits and that then fails is recorded as `user.signin.failure` with a fixed reason and no request data; a successful passkey sign-in is recorded as `user.signin`.
 
+## Health checks and logging
+
+`GET /healthz` answers `ok` whenever the process runs. It reads no database, so it is a liveness check only.
+
+`GET /readyz` runs one trivial query on the live database, bounded to 2 seconds. It answers `200` with `ready`, or `503` with `not ready`, and never caches the answer. It writes nothing and charges no rate limit. A probe that fails once does not change any state, so retrying is safe.
+
+`hatid-server healthcheck` is the probe for container health checks. It reads the same configuration as the server, connects directly to the listening address (an unspecified address such as `0.0.0.0` probes loopback), and requests `/readyz` with no proxy and no redirect. It exits 0 only for an exact `200` within 5 seconds. On any other outcome it exits 1 and prints the single line `readiness probe failed`. It creates no files and opens no database.
+
+Logs go to stderr. The following settings choose what is logged. An environment variable overrides the TOML file.
+
+| TOML key | Environment variable | Default | Meaning |
+| --- | --- | --- | --- |
+| `log_level` | `HATID_LOG_LEVEL` | `info` | The most verbose level for hatid's own crates: `error`, `warn`, `info`, `debug` or `trace`. Every other crate, such as the database driver, the HTTP stack and the HTTP client, is capped at `warn`, whatever the level. |
+| `log_format` | `HATID_LOG_FORMAT` | automatic | `text` or `json`. Unset means JSON when stderr is not a terminal, and text when it is. |
+
+An unknown level or format stops the server at start with a fixed message that names the setting and does not repeat the value. hatid's own log events do not include SQL statements, authorization headers, passwords, or the first-run setup link, and no dependency logs above `warn`. The setup link is printed once in a box on stdout, in the same form as before, and the log records only that a link was issued. Metrics are not part of this release.
+
 ## Crates
 
 - `hatid` (MIT OR Apache-2.0): shared types and an optional client library behind the `client` feature.

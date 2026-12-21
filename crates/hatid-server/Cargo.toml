@@ -10,7 +10,7 @@ authors.workspace = true
 
 [features]
 # Test helpers in `test_support`: a loopback server and a software passkey for its ceremonies.
-test-support = ["dep:reqwest", "dep:tempfile"]
+test-support = ["dep:tempfile"]
 # The sign-in fixture in `cli_support`: the same helpers for the server and command-line tests. The
 # client library is compiled only with this feature, never with `test-support` alone.
 test-support-client = ["test-support", "hatid/client"]
@@ -27,7 +27,7 @@ hatid = { version = "0.1.0", path = "../hatid" }
 jsonwebtoken.workspace = true
 p256.workspace = true
 rand.workspace = true
-reqwest = { workspace = true, optional = true }
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

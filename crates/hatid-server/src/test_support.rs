@@ -870,3 +870,28 @@ fn cbor_text(out: &mut Vec<u8>, text: &str) {
     cbor_head(out, 3, text.len() as u64);
     out.extend(text.as_bytes());
 }
+
+impl TestServer {
+    /// Closes this server's connection pool. Every later query fails at once, so the readiness
+    /// probe answers not ready while liveness still answers.
+    pub async fn close_database_for_tests(&self) {
+        self.app_state.store.close_pool_for_tests().await;
+    }
+
+    /// Takes every pooled connection. The next query waits for one, so the readiness probe runs
+    /// into its time budget.
+    pub async fn hold_every_connection_for_tests(&self) {
+        self.app_state.store.hold_every_connection_for_tests().await;
+    }
+}
+
+impl TestServer {
+    /// Returns the connections taken by [`TestServer::hold_every_connection_for_tests`], so the
+    /// next query can run again.
+    pub async fn release_database_for_tests(&self) {
+        self.app_state
+            .store
+            .release_held_connections_for_tests()
+            .await;
+    }
+}

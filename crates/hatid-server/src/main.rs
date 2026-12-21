@@ -1,16 +1,27 @@
 use std::collections::HashMap;
+use std::io::IsTerminal as _;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use hatid_server::bootstrap;
 use hatid_server::build_app;
-use hatid_server::config::Config;
+use hatid_server::config::{Config, LogFormat};
 use hatid_server::crypto::master_key::MasterKey;
 use hatid_server::data_dir;
+use hatid_server::probe;
 use hatid_server::store;
 use tokio::net::TcpListener;
+use tracing_subscriber::Layer as _;
+use tracing_subscriber::filter::{LevelFilter, Targets};
+use tracing_subscriber::layer::SubscriberExt as _;
+use tracing_subscriber::util::SubscriberInitExt as _;
 use url::Url;
+
+/// The crates whose events reach the log at the configured level. Every other crate, such as the
+/// database driver, HTTP stack and HTTP client, is capped at `warn`, so a debug or trace setting
+/// cannot switch on their request, URL or SQL logging.
+const SERVER_TARGETS: [&str; 2] = ["hatid_server", "hatid"];
 
 /// Identity provider server for hatid.
 #[derive(Parser)]
@@ -29,13 +40,13 @@ enum Command {
     Serve,
     /// Print a fresh setup link without starting the server. Local recovery path.
     SetupLink,
+    /// Exit 0 only if the server on the configured address answers `/readyz` with 200. For
+    /// container health checks. Prints nothing on success and a fixed line on failure.
+    Healthcheck,
 }
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
-    tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        .init();
     match run(Cli::parse()).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
@@ -62,9 +73,24 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         env.insert(key, value);
     }
 
-    let config = Config::load(cli.config.as_deref(), &env)?;
+    let command = cli.command.unwrap_or(Command::Serve);
+    let config = match Config::load(cli.config.as_deref(), &env) {
+        Ok(config) => config,
+        // The probe prints only its fixed line. A configuration error can echo the raw setting it
+        // rejected, so that text is replaced here.
+        Err(_) if matches!(command, Command::Healthcheck) => {
+            return Err(Box::new(probe::ProbeError));
+        }
+        Err(err) => return Err(Box::new(err)),
+    };
+    // The probe installs no logger: it prints only its fixed failure line and writes nothing else.
+    if matches!(command, Command::Healthcheck) {
+        probe::readyz(config.listen).await?;
+        return Ok(());
+    }
+    init_logging(&config);
 
-    match cli.command.unwrap_or(Command::Serve) {
+    match command {
         Command::Serve => serve(config, &env).await?,
         Command::SetupLink => {
             data_dir::prepare(&config.data_dir)?;
@@ -72,8 +98,45 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let link = bootstrap::mint_setup_link(&store).await?;
             println!("{link}");
         }
+        Command::Healthcheck => {}
     }
     Ok(())
+}
+
+/// Installs the log subscriber on stderr. The configured level applies to the server's own crates
+/// only. Every other crate is capped at `warn`, whatever the level, so no dependency's request,
+/// URL or statement logging can be switched on. `HATID_LOG_FORMAT` picks the line format; when it
+/// is unset, JSON is used unless stderr is a terminal.
+fn init_logging(config: &Config) {
+    let level = LevelFilter::from_level(config.log_level.to_tracing());
+    let dependencies = level.min(LevelFilter::WARN);
+    let mut targets = Targets::new().with_default(dependencies);
+    for target in SERVER_TARGETS {
+        targets = targets.with_target(target, level);
+    }
+    let json = match config.log_format {
+        Some(LogFormat::Json) => true,
+        Some(LogFormat::Text) => false,
+        None => !std::io::stderr().is_terminal(),
+    };
+    if json {
+        tracing_subscriber::registry()
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .json()
+                    .with_writer(std::io::stderr)
+                    .with_filter(targets),
+            )
+            .init();
+    } else {
+        tracing_subscriber::registry()
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .with_writer(std::io::stderr)
+                    .with_filter(targets),
+            )
+            .init();
+    }
 }
 
 /// Bootstraps the store, then serves HTTP on the configured address until the process stops.
@@ -88,9 +151,9 @@ async fn serve(
     let listen = config.listen;
     let (app, boot) = build_app(config, master).await?;
     if let Some(link) = &boot.setup_link {
+        // The credential goes only to the banner on stdout. The log records that it exists.
         tracing::warn!(
-            setup_link = %link,
-            "no administrator exists; open the setup link to create one"
+            "no administrator exists; open the setup link printed on stdout to create one"
         );
         print_setup_banner(link);
     }

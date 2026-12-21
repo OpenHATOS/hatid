@@ -8,7 +8,7 @@ use hatid::{ADMINS_GROUP, GroupId, TenantId, UserId};
 use sqlx::sqlite::{
     SqliteConnectOptions, SqliteConnection, SqlitePool, SqlitePoolOptions, SqliteRow,
 };
-use sqlx::{Connection, Row};
+use sqlx::{ConnectOptions, Connection, Row};
 use time::format_description::well_known::Rfc3339;
 use time::macros::format_description;
 use time::{OffsetDateTime, UtcOffset};
@@ -40,6 +40,19 @@ const TIMESTAMP_FORMAT: &[time::format_description::FormatItem<'static>] =
 
 pub(super) struct SqliteStore {
     pool: SqlitePool,
+    /// Connections taken by the test seam `hold_every_connection_for_tests`, released on drop.
+    #[cfg(feature = "test-support")]
+    held: std::sync::Mutex<Vec<sqlx::pool::PoolConnection<sqlx::Sqlite>>>,
+}
+
+impl SqliteStore {
+    fn from_pool(pool: SqlitePool) -> Self {
+        Self {
+            pool,
+            #[cfg(feature = "test-support")]
+            held: std::sync::Mutex::new(Vec::new()),
+        }
+    }
 }
 
 impl SqliteStore {
@@ -47,7 +60,9 @@ impl SqliteStore {
     /// and runs the migrations. On Unix, a new file is owner-only whatever the umask (see
     /// [`sqlite_file`]).
     pub(super) async fn open(url: &str) -> Result<Self, StoreError> {
-        let options = SqliteConnectOptions::from_str(url)?.foreign_keys(true);
+        let options = SqliteConnectOptions::from_str(url)?
+            .foreign_keys(true)
+            .disable_statement_logging();
         #[cfg(unix)]
         let options = sqlite_file::create_private(options)?;
         let pool = SqlitePoolOptions::new().connect_with(options).await?;
@@ -77,7 +92,7 @@ impl SqliteStore {
     async fn migrated(pool: SqlitePool) -> Result<Self, StoreError> {
         let migrator = migrator();
         if !migrations_pending(&pool, &migrator).await {
-            return Ok(Self { pool });
+            return Ok(Self::from_pool(pool));
         }
         // SQLite's migrator takes no lock, and each migration opens its own deferred transaction,
         // so two first starts could both read "migration 2 pending" and both apply it. Taking the
@@ -89,7 +104,7 @@ impl SqliteStore {
         let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
         migrator.run_direct(None, &mut *tx, false).await?;
         tx.commit().await?;
-        Ok(Self { pool })
+        Ok(Self::from_pool(pool))
     }
 
     async fn create_user_with_enrollment_checked(
@@ -1995,6 +2010,36 @@ fn group_from_row(row: &SqliteRow) -> Result<GroupRow, sqlx::Error> {
 
 #[async_trait]
 impl Store for SqliteStore {
+    async fn ping(&self) -> Result<(), StoreError> {
+        sqlx::query("SELECT 1").execute(&self.pool).await?;
+        Ok(())
+    }
+
+    #[cfg(feature = "test-support")]
+    async fn close_pool_for_tests(&self) {
+        self.pool.close().await;
+    }
+
+    #[cfg(feature = "test-support")]
+    async fn hold_every_connection_for_tests(&self) {
+        let mut held = Vec::new();
+        for _ in 0..self.pool.options().get_max_connections() {
+            held.push(self.pool.acquire().await.expect("take a pooled connection"));
+        }
+        self.held
+            .lock()
+            .expect("the held list is not poisoned")
+            .extend(held);
+    }
+
+    #[cfg(feature = "test-support")]
+    async fn release_held_connections_for_tests(&self) {
+        self.held
+            .lock()
+            .expect("the held list is not poisoned")
+            .clear();
+    }
+
     async fn default_tenant(&self) -> Result<Option<TenantRow>, StoreError> {
         let row = sqlx::query(
             "SELECT id, slug, issuer, issuer_locked, created_at FROM tenants WHERE slug = 'default'",
