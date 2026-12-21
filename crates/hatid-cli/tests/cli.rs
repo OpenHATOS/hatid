@@ -4774,3 +4774,391 @@ async fn audit_sqlite() {
 async fn audit_postgres() {
     audit_on(Backend::Postgres).await;
 }
+
+// These helpers deliberately keep subprocess and HTTP payloads out of failure diagnostics.
+async fn service_cli(sandbox: &Sandbox, args: &[&str]) -> Output {
+    let mut command = sandbox.command(args);
+    let runtime = sandbox.home.path().join("runtime");
+    private_dir(&runtime);
+    command
+        .env("XDG_DATA_HOME", sandbox.home.path().join("data"))
+        .env("XDG_CACHE_HOME", sandbox.home.path().join("cache"))
+        .env("XDG_RUNTIME_DIR", &runtime)
+        .env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            format!("unix:path={}", runtime.join("no-bus").display()),
+        );
+    tokio::task::spawn_blocking(move || {
+        command
+            .output()
+            .unwrap_or_else(|_| panic!("CLI launch failed"))
+    })
+    .await
+    .unwrap_or_else(|_| panic!("CLI task failed"))
+}
+
+fn service_json(output: &Output) -> Value {
+    assert!(output.status.success(), "CLI command failed");
+    serde_json::from_slice(&output.stdout).unwrap_or_else(|_| panic!("CLI JSON shape invalid"))
+}
+
+fn service_string<'a>(value: &'a Value, key: &str) -> &'a str {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| panic!("CLI field shape invalid"))
+}
+
+async fn service_post(
+    server: &TestServer,
+    path: &str,
+    id: &str,
+    secret: &str,
+    form: &[(&str, &str)],
+) -> (reqwest::StatusCode, Value) {
+    let response = reqwest::Client::new()
+        .post(
+            server
+                .base
+                .join(path)
+                .unwrap_or_else(|_| panic!("endpoint invalid")),
+        )
+        .basic_auth(id, Some(secret))
+        .header(
+            reqwest::header::CONTENT_TYPE,
+            "application/x-www-form-urlencoded",
+        )
+        .body(
+            url::form_urlencoded::Serializer::new(String::new())
+                .extend_pairs(form)
+                .finish(),
+        )
+        .send()
+        .await
+        .unwrap_or_else(|_| panic!("HTTP request failed"));
+    let status = response.status();
+    let body = response.json().await.unwrap_or(Value::Null);
+    (status, body)
+}
+
+async fn service_cli_probe(sandbox: &Sandbox, resource: &Output) {
+    if !resource.status.success() {
+        let probe = service_cli(
+            sandbox,
+            &[
+                "app",
+                "add",
+                "Probe",
+                "--target",
+                "00000000-0000-4000-8000-000000000001",
+                "--scope",
+                "api:read",
+            ],
+        )
+        .await;
+        assert!(
+            !probe.status.success(),
+            "target probe unexpectedly succeeded"
+        );
+        let resource_unknown = String::from_utf8_lossy(&resource.stderr)
+            .contains("unexpected argument '--resource-only'");
+        let target_unknown =
+            String::from_utf8_lossy(&probe.stderr).contains("unexpected argument '--target'");
+        assert!(
+            !(resource_unknown && target_unknown),
+            "resource-only and target flags unavailable"
+        );
+    }
+}
+
+async fn service_cli_live_on(backend: Backend) {
+    let Some(server) = start(backend).await else {
+        return;
+    };
+    let (browser, _) = register_admin_with_passkey(&server, "alice").await;
+    let (sandbox, _) = admin_sandbox(&server, &browser).await;
+    let resource = service_cli(
+        &sandbox,
+        &["--json", "app", "add", "Resource", "--resource-only"],
+    )
+    .await;
+    service_cli_probe(&sandbox, &resource).await;
+    let resource_body = service_json(&resource);
+    let resource_id = service_string(&resource_body["client"], "id");
+    let resource_secret = service_string(&resource_body, "client_secret");
+    assert!(
+        resource_body["client"]["client_type"] == "confidential"
+            && resource_body["client"]["skip_consent"] == false
+            && resource_body["client"]["post_logout_redirect_uris"] == json!([]),
+        "resource policy shape"
+    );
+    assert!(
+        resource_body["client"]["grant_types"] == json!([]),
+        "resource grant shape"
+    );
+    assert!(
+        resource_body["client"]["redirect_uris"] == json!([]),
+        "resource redirect shape"
+    );
+    assert!(
+        resource_body["client"]["scopes"] == json!([]),
+        "resource scope shape"
+    );
+    assert!(
+        String::from_utf8_lossy(&resource.stdout)
+            .matches(resource_secret)
+            .count()
+            == 1,
+        "resource secret appears once"
+    );
+    let caller = service_cli(
+        &sandbox,
+        &[
+            "--json",
+            "app",
+            "add",
+            "Caller",
+            "--target",
+            resource_id,
+            "--scope",
+            "api:read",
+            "--scope",
+            "api:write",
+        ],
+    )
+    .await;
+    let caller_body = service_json(&caller);
+    let caller_id = service_string(&caller_body["client"], "id");
+    let caller_secret = service_string(&caller_body, "client_secret");
+    assert!(
+        caller_body["client"]["client_type"] == "confidential"
+            && caller_body["client"]["redirect_uris"] == json!([])
+            && caller_body["client"]["skip_consent"] == false
+            && caller_body["client"]["scopes"] == json!(["api:read", "api:write"]),
+        "caller policy shape"
+    );
+    assert!(
+        caller_body["client"]["target_client_id"].as_str() == Some(resource_id),
+        "target binding shape"
+    );
+    assert!(
+        caller_body["client"]["grant_types"] == json!(["client_credentials"]),
+        "caller grant shape"
+    );
+    assert!(
+        String::from_utf8_lossy(&caller.stdout)
+            .matches(caller_secret)
+            .count()
+            == 1,
+        "caller secret appears once"
+    );
+    service_cli_reads(
+        &sandbox,
+        resource_id,
+        resource_secret,
+        caller_id,
+        caller_secret,
+    )
+    .await;
+    service_cli_lifecycle(
+        &server,
+        &sandbox,
+        resource_id,
+        resource_secret,
+        caller_id,
+        caller_secret,
+    )
+    .await;
+}
+
+async fn service_cli_reads(
+    sandbox: &Sandbox,
+    resource_id: &str,
+    resource_secret: &str,
+    caller_id: &str,
+    caller_secret: &str,
+) {
+    for args in [
+        vec!["--json", "app", "list"],
+        vec!["--json", "app", "show", resource_id],
+        vec!["--json", "app", "show", caller_id],
+        vec!["app", "list"],
+        vec!["app", "show", resource_id],
+        vec!["app", "show", caller_id],
+    ] {
+        let output = service_cli(sandbox, &args).await;
+        assert!(output.status.success(), "read command failed");
+        for bytes in [&output.stdout, &output.stderr] {
+            let text = String::from_utf8_lossy(bytes);
+            assert!(
+                !text.contains(resource_secret) && !text.contains(caller_secret),
+                "read output contains secret"
+            );
+        }
+        if args[0] == "--json" {
+            let body = service_json(&output);
+            if args[2] == "list" {
+                let clients = body
+                    .as_array()
+                    .unwrap_or_else(|| panic!("list shape invalid"));
+                assert!(
+                    clients
+                        .iter()
+                        .any(|c| c["id"].as_str() == Some(resource_id)
+                            && c["grant_types"] == json!([])),
+                    "resource missing from list"
+                );
+                assert!(
+                    clients.iter().any(|c| c["id"].as_str() == Some(caller_id)
+                        && c["target_client_id"].as_str() == Some(resource_id)),
+                    "caller missing from list"
+                );
+            } else if args[3] == resource_id {
+                assert!(
+                    body["grant_types"] == json!([]) && body.get("target_client_id").is_none(),
+                    "resource show shape"
+                );
+            } else {
+                assert!(
+                    body["target_client_id"].as_str() == Some(resource_id),
+                    "caller show shape"
+                );
+            }
+        } else {
+            let text = String::from_utf8_lossy(&output.stdout).to_lowercase();
+            if args[1] == "list" {
+                assert!(
+                    text.matches("resource").count() >= 2
+                        && text.contains("caller")
+                        && (text.contains("service")
+                            || text.contains("machine")
+                            || text.contains("client_credentials")),
+                    "human list kind shape"
+                );
+            } else if args[2] == resource_id {
+                assert!(
+                    text.matches("resource").count() >= 2,
+                    "human resource kind shape"
+                );
+            } else {
+                assert!(
+                    text.contains("caller")
+                        && text.contains(resource_id)
+                        && (text.contains("service")
+                            || text.contains("machine")
+                            || text.contains("client_credentials")),
+                    "human caller target shape"
+                );
+            }
+        }
+    }
+}
+
+async fn service_revocations(server: &TestServer) -> usize {
+    server
+        .app_state
+        .store
+        .list_audit(&server.app_state.tenant.id)
+        .await
+        .unwrap_or_else(|_| panic!("audit read failed"))
+        .iter()
+        .filter(|event| event.action == "token.access_revoked")
+        .count()
+}
+
+async fn service_cli_lifecycle(
+    server: &TestServer,
+    sandbox: &Sandbox,
+    resource_id: &str,
+    resource_secret: &str,
+    caller_id: &str,
+    caller_secret: &str,
+) {
+    let shown = service_json(&service_cli(sandbox, &["--json", "app", "show", caller_id]).await);
+    assert!(
+        shown["target_client_id"].as_str() == Some(resource_id),
+        "shown target shape"
+    );
+    let changed = service_json(
+        &service_cli(
+            sandbox,
+            &["--json", "app", "update", caller_id, "--scope", "api:read"],
+        )
+        .await,
+    );
+    assert!(
+        changed["scopes"] == json!(["api:read"]),
+        "updated scope shape"
+    );
+    assert!(
+        changed["target_client_id"].as_str() == Some(resource_id),
+        "updated target shape"
+    );
+    let form = [("grant_type", "client_credentials"), ("scope", "api:read")];
+    let (status, token_body) = service_post(server, "token", caller_id, caller_secret, &form).await;
+    assert!(status == reqwest::StatusCode::OK, "token status");
+    let token = service_string(&token_body, "access_token");
+    assert!(
+        token_body.get("refresh_token").is_none() && token_body.get("id_token").is_none(),
+        "token response shape"
+    );
+    let removed_scope = [("grant_type", "client_credentials"), ("scope", "api:write")];
+    let (status, body) =
+        service_post(server, "token", caller_id, caller_secret, &removed_scope).await;
+    assert!(
+        status == reqwest::StatusCode::BAD_REQUEST && body["error"] == "invalid_scope",
+        "removed scope status"
+    );
+    let revoke = [("token", token)];
+    let (status, _) = service_post(server, "revoke", resource_id, resource_secret, &revoke).await;
+    assert!(status == reqwest::StatusCode::OK, "unrelated revoke status");
+    assert!(
+        service_revocations(server).await == 0,
+        "unrelated revoke audit shape"
+    );
+    let (status, _) = service_post(server, "revoke", caller_id, caller_secret, &revoke).await;
+    assert!(status == reqwest::StatusCode::OK, "owner revoke status");
+    assert!(
+        service_revocations(server).await == 1,
+        "owner revoke audit shape"
+    );
+    let rotated_output = service_cli(sandbox, &["--json", "app", "rotate-secret", caller_id]).await;
+    let rotated = service_json(&rotated_output);
+    let new_secret = service_string(&rotated, "client_secret");
+    assert!(
+        String::from_utf8_lossy(&rotated_output.stdout)
+            .matches(new_secret)
+            .count()
+            == 1,
+        "rotation secret appears once"
+    );
+    assert!(new_secret != caller_secret, "rotation secret shape");
+    assert!(
+        rotated["client"]["target_client_id"].as_str() == Some(resource_id),
+        "rotated target shape"
+    );
+    let (status, _) = service_post(server, "token", caller_id, caller_secret, &form).await;
+    assert!(
+        status == reqwest::StatusCode::UNAUTHORIZED,
+        "old credential status"
+    );
+    let (status, _) = service_post(server, "token", caller_id, new_secret, &form).await;
+    assert!(status == reqwest::StatusCode::OK, "new credential status");
+    for id in [caller_id, resource_id] {
+        let output = service_cli(sandbox, &["app", "delete", id]).await;
+        assert!(output.status.success(), "delete command failed");
+        let output = service_cli(sandbox, &["app", "show", id]).await;
+        assert!(!output.status.success(), "deleted client remains readable");
+    }
+}
+
+#[tokio::test]
+async fn service_cli_live_sqlite() {
+    service_cli_live_on(Backend::Sqlite).await;
+}
+
+#[tokio::test]
+async fn service_cli_live_postgres() {
+    service_cli_live_on(Backend::Postgres).await;
+}
