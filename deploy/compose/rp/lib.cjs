@@ -106,8 +106,14 @@ function get(url, { method = 'GET', headers = {}, body = null, ca = null } = {})
 
 // TLS reverse proxy on loopback in front of the app port. Forwarding headers are dropped and replaced from
 // the socket peer. Nothing is logged.
-function startProxy({ cert, key, listenPort, upstreamPort }) {
+// `observe(method, pathname, search, status)` is optional and is called once per request when its response
+// finishes; callers count paths and statuses, never values.
+function startProxy({ cert, key, listenPort, upstreamPort, observe = null }) {
   const server = https.createServer({ cert, key }, (req, res) => {
+    if (observe) {
+      const u = new URL(req.url, 'https://localhost');
+      res.on('finish', () => observe(req.method, u.pathname, u.search, res.statusCode));
+    }
     const headers = {};
     for (const [name, value] of Object.entries(req.headers)) {
       if (name === 'host' || HOP_HEADERS.has(name) || FORWARD_HEADERS.has(name)) continue;
