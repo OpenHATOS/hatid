@@ -14,7 +14,7 @@ mod common;
 use std::net::IpAddr;
 
 use common::*;
-use hatid::UserId;
+use hatid::{CLI_CLIENT_ID, UserId};
 use hatid_server::client_ip::Cidr;
 use hatid_server::config::RateLimits;
 use hatid_server::enrollment::{new_enrollment, new_reset, new_token};
@@ -24,6 +24,7 @@ use reqwest::header::{CACHE_CONTROL, CONTENT_TYPE, ORIGIN, RETRY_AFTER, SET_COOK
 use serde_json::{Value, json};
 use time::{Duration, OffsetDateTime};
 use tokio::task::JoinSet;
+use uuid::Uuid;
 
 /// The fixed refusal text. Asserted exactly, so no account, limit or scope can leak into it.
 const FIXED_REFUSAL: &str = "Too many attempts. Wait before trying again.";
@@ -711,6 +712,579 @@ async fn account_registration_is_charged_to_the_session_user(backend: Backend) {
     );
 }
 
+/// The generic 500 text. A failed charge answers with exactly this, never with the store's message.
+const INTERNAL_MESSAGE: &str = "The server could not finish this request. Try again.";
+
+/// Asserts a fail-closed answer: 500 with the generic body, `no-store`, and no cookie.
+fn assert_failed_closed(reply: &Reply, context: &str) {
+    assert_eq!(reply.status, StatusCode::INTERNAL_SERVER_ERROR, "{context}");
+    assert_eq!(
+        reply.cache_control.as_deref(),
+        Some("no-store"),
+        "{context}"
+    );
+    assert!(!reply.set_cookie, "{context}: no cookie is set");
+    assert_eq!(
+        reply.json(),
+        json!({ "error": INTERNAL_MESSAGE }),
+        "{context}: the body is the generic failure"
+    );
+}
+
+/// The number of audit rows, so a test can show a refusal wrote none.
+async fn audit_count(server: &TestServer) -> usize {
+    server
+        .app_state
+        .store
+        .list_audit(&server.app_state.tenant.id)
+        .await
+        .expect("list the audit log")
+        .len()
+}
+
+/// The number of passkeys stored, for the same reason.
+async fn passkey_count(server: &TestServer) -> usize {
+    server
+        .app_state
+        .store
+        .all_passkeys(&server.app_state.tenant.id)
+        .await
+        .expect("list the passkeys")
+        .len()
+}
+
+/// A passkey the server never stores. Its enrollment ceremony is started and the credential is
+/// made on the authenticator, but nothing is finished, so the server does not know the credential.
+/// Returns the passkey, its credential ID as the browser reports it, and the link token used.
+async fn unstored_passkey(server: &TestServer, name: &str) -> (TestPasskey, String, String) {
+    let user = bare_user(server, name).await;
+    let token = issue_enrollment(server, &user).await;
+    let started = link_start(&plain_client(), server, Flow::Enroll, &token).await;
+    assert_eq!(started.status, StatusCode::OK, "{}", started.text);
+    let mut passkey = TestPasskey::resident();
+    let credential = passkey.register(&server.base, &started.json()["options"]);
+    let id = credential["id"].as_str().expect("a credential has an ID");
+    (passkey, id.to_owned(), token)
+}
+
+/// A full sign-in from `passkey` through the browser routes. Returns the finish reply.
+async fn signin_reply(
+    client: &reqwest::Client,
+    server: &TestServer,
+    passkey: &mut TestPasskey,
+) -> Reply {
+    let started = signin_start(client, server).await;
+    assert_eq!(started.status, StatusCode::OK, "{}", started.text);
+    let started = started.json();
+    let assertion = passkey.sign_in(&server.base, &started["options"], UserHandle::Owner);
+    send(
+        client,
+        server,
+        "/signin/passkey/finish",
+        &json!({ "ceremony_id": started["ceremony_id"], "credential": assertion }),
+    )
+    .await
+}
+
+/// A passkey registration start from a signed-in browser, with `origin` as its Origin header.
+async fn account_add_start(browser: &reqwest::Client, server: &TestServer, origin: &str) -> Reply {
+    let response = browser
+        .post(server.base.join("account/passkeys/start").expect("path"))
+        .header(ORIGIN, origin)
+        .json(&json!({ "name": "Work laptop" }))
+        .send()
+        .await
+        .expect("send the request");
+    reply_of(response).await
+}
+
+/// A passkey registration finish from a signed-in browser, with `origin` as its Origin header.
+async fn account_add_finish(
+    browser: &reqwest::Client,
+    server: &TestServer,
+    origin: &str,
+    ceremony_id: &Value,
+    credential: &Value,
+) -> Reply {
+    let response = browser
+        .post(server.base.join("account/passkeys/finish").expect("path"))
+        .header(ORIGIN, origin)
+        .json(&json!({
+            "ceremony_id": ceremony_id,
+            "credential": credential,
+            "name": "Work laptop",
+        }))
+        .send()
+        .await
+        .expect("send the request");
+    reply_of(response).await
+}
+
+/// A form post from a client with no cookies, for the token endpoint.
+async fn post_form(server: &TestServer, path: &str, pairs: &[(&str, &str)]) -> Reply {
+    let body = url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(pairs)
+        .finish();
+    let response = plain_client()
+        .post(server.base.join(path).expect("request path"))
+        .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(body)
+        .send()
+        .await
+        .expect("send the request");
+    reply_of(response).await
+}
+
+async fn setup_finish_refusal_keeps_the_ceremony_and_the_token(backend: Backend) {
+    let clock = clock();
+    let Some(server) = start(backend, limits(2, 20), &clock).await else {
+        return;
+    };
+    let client = plain_client();
+    let token = setup_token(&server);
+    let started = send(
+        &client,
+        &server,
+        "/setup/passkey/start",
+        &json!({ "token": token, "username": "amelia", "display_name": "Amelia" }),
+    )
+    .await;
+    assert_eq!(started.status, StatusCode::OK, "{}", started.text);
+    let started = started.json();
+    let mut passkey = TestPasskey::resident();
+    let credential = passkey.register(&server.base, &started["options"]);
+    let finish = json!({
+        "token": token,
+        "ceremony_id": started["ceremony_id"],
+        "credential": credential,
+    });
+
+    // The start is the first charge. A malformed finish is the second: the gate counts it before
+    // the body is read, so it is refused on the same budget as a well-formed one.
+    send_raw(&client, &server, "/setup/passkey/finish", "{").await;
+    let (passkeys, audit) = (passkey_count(&server).await, audit_count(&server).await);
+    send(&client, &server, "/setup/passkey/finish", &finish)
+        .await
+        .assert_refused("the setup finish over the limit");
+    assert_eq!(
+        passkey_count(&server).await,
+        passkeys,
+        "no passkey is stored"
+    );
+    assert_eq!(audit_count(&server).await, audit, "no audit row is written");
+    assert!(
+        server
+            .app_state
+            .store
+            .list_users(&server.app_state.tenant.id)
+            .await
+            .expect("list the users")
+            .is_empty(),
+        "no administrator is created by the refused finish"
+    );
+
+    clock.advance(WINDOW);
+    let finished = send(&client, &server, "/setup/passkey/finish", &finish).await;
+    assert_eq!(
+        finished.status,
+        StatusCode::OK,
+        "the same ceremony and setup token complete once the window ends: {}",
+        finished.text
+    );
+    assert_eq!(finished.json()["redirect"], "/");
+    assert_eq!(passkey_count(&server).await, passkeys + 1);
+}
+
+async fn setup_finish_charge_failure_fails_closed_and_keeps_the_ceremony(backend: Backend) {
+    let clock = clock();
+    let Some(server) = start(backend, limits(100, 20), &clock).await else {
+        return;
+    };
+    let client = plain_client();
+    let token = setup_token(&server);
+    let started = send(
+        &client,
+        &server,
+        "/setup/passkey/start",
+        &json!({ "token": token, "username": "amelia", "display_name": "Amelia" }),
+    )
+    .await;
+    assert_eq!(started.status, StatusCode::OK, "{}", started.text);
+    let started = started.json();
+    let mut passkey = TestPasskey::resident();
+    let credential = passkey.register(&server.base, &started["options"]);
+    let finish = json!({
+        "token": token,
+        "ceremony_id": started["ceremony_id"],
+        "credential": credential,
+    });
+
+    server
+        .inject_rate_limit_fault(RateFault::Charge { scope: Some("ip") })
+        .await;
+    let failed = send(&client, &server, "/setup/passkey/finish", &finish).await;
+    assert_failed_closed(&failed, "the setup finish while its charge fails");
+    assert_eq!(passkey_count(&server).await, 0, "no passkey is stored");
+    server.clear_rate_limit_faults().await;
+
+    let finished = send(&client, &server, "/setup/passkey/finish", &finish).await;
+    assert_eq!(
+        finished.status,
+        StatusCode::OK,
+        "the same ceremony and token still complete after the charge recovers: {}",
+        finished.text
+    );
+}
+
+async fn account_add_finish_refusal_keeps_the_ceremony_and_checks_origin_first(backend: Backend) {
+    let clock = clock();
+    let Some(server) = start(backend, limits(100, 2), &clock).await else {
+        return;
+    };
+    let origin = server.base.origin().ascii_serialization();
+    let (alice, _admin) = register_admin_with_passkey(&server, "alice").await;
+
+    // The first start is charge one. A finish with a foreign Origin is refused before it is charged,
+    // so the second start below still fits in the budget of two.
+    let first = account_add_start(&alice, &server, &origin).await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.text);
+    let first = first.json();
+    let mut unused = TestPasskey::resident();
+    let unused_credential = unused.register(&server.base, &first["options"]);
+    let foreign = account_add_finish(
+        &alice,
+        &server,
+        "https://elsewhere.invalid",
+        &first["ceremony_id"],
+        &unused_credential,
+    )
+    .await;
+    assert_ne!(foreign.status, StatusCode::OK, "{}", foreign.text);
+    assert_ne!(
+        foreign.status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "a foreign Origin is refused before the account is charged"
+    );
+
+    let second = account_add_start(&alice, &server, &origin).await;
+    assert_eq!(
+        second.status,
+        StatusCode::OK,
+        "the second start is still inside the budget: {}",
+        second.text
+    );
+    let second = second.json();
+    let mut passkey = TestPasskey::resident();
+    let credential = passkey.register(&server.base, &second["options"]);
+    let (passkeys, audit) = (passkey_count(&server).await, audit_count(&server).await);
+
+    // The third charge is the finish, refused before its ceremony is taken.
+    account_add_finish(
+        &alice,
+        &server,
+        &origin,
+        &second["ceremony_id"],
+        &credential,
+    )
+    .await
+    .assert_refused("the registration finish over the limit");
+    assert_eq!(
+        passkey_count(&server).await,
+        passkeys,
+        "no passkey is added"
+    );
+    assert_eq!(audit_count(&server).await, audit, "no audit row is written");
+
+    clock.advance(WINDOW);
+    let finished = account_add_finish(
+        &alice,
+        &server,
+        &origin,
+        &second["ceremony_id"],
+        &credential,
+    )
+    .await;
+    assert_eq!(
+        finished.status,
+        StatusCode::OK,
+        "the same ceremony completes once the window ends: {}",
+        finished.text
+    );
+    assert_eq!(passkey_count(&server).await, passkeys + 1);
+}
+
+async fn account_charge_failure_fails_closed_and_spends_no_ceremony(backend: Backend) {
+    let clock = clock();
+    let Some(server) = start(backend, limits(100, 20), &clock).await else {
+        return;
+    };
+    let client = plain_client();
+    let (_erin, passkey) = user_with_passkey(&server, "erin").await;
+    let started = signin_start(&client, &server).await;
+    assert_eq!(started.status, StatusCode::OK, "{}", started.text);
+    let started = started.json();
+    let assertion = passkey.sign_in(&server.base, &started["options"], UserHandle::Owner);
+    let finish = json!({
+        "ceremony_id": started["ceremony_id"],
+        "credential": assertion,
+    });
+
+    server
+        .inject_rate_limit_fault(RateFault::Charge {
+            scope: Some("account"),
+        })
+        .await;
+    let failed = send(&client, &server, "/signin/passkey/finish", &finish).await;
+    assert_failed_closed(&failed, "the sign-in while its account charge fails");
+    assert!(
+        !server
+            .rate_limit_keys()
+            .await
+            .iter()
+            .any(|(scope, _)| scope == "account"),
+        "a failed charge writes no account row"
+    );
+    server.clear_rate_limit_faults().await;
+
+    let finished = send(&client, &server, "/signin/passkey/finish", &finish).await;
+    assert_eq!(
+        finished.status,
+        StatusCode::OK,
+        "the same ceremony still signs in once the charge recovers: {}",
+        finished.text
+    );
+    assert!(finished.set_cookie, "the sign-in sets its session cookie");
+}
+
+async fn cleanup_failure_neither_refuses_nor_miscounts(backend: Backend) {
+    let clock = clock();
+    let Some(server) = start(backend, limits(3, 20), &clock).await else {
+        return;
+    };
+    let client = plain_client();
+    assert_eq!(signin_start(&client, &server).await.status, StatusCode::OK);
+
+    // The window has ended. The next request purges the expired row, and the purge is refused.
+    clock.advance(WINDOW);
+    server.inject_rate_limit_fault(RateFault::Cleanup).await;
+    // The fault is live on the cleanup path itself: the store refuses to delete an expired window.
+    assert!(
+        server
+            .app_state
+            .store
+            .delete_expired_rate_limits(
+                &server.app_state.tenant.id,
+                &server.app_state.rate_clock,
+                100
+            )
+            .await
+            .is_err(),
+        "the cleanup fault refuses the delete"
+    );
+    for attempt in 1..=3 {
+        let reply = signin_start(&client, &server).await;
+        assert_eq!(
+            reply.status,
+            StatusCode::OK,
+            "attempt {attempt} of the fresh window is admitted despite the failed cleanup: {}",
+            reply.text
+        );
+    }
+    signin_start(&client, &server)
+        .await
+        .assert_refused("the fourth attempt of the fresh window");
+
+    server.clear_rate_limit_faults().await;
+    clock.advance(WINDOW);
+    assert_eq!(
+        signin_start(&client, &server).await.status,
+        StatusCode::OK,
+        "the window reopens once the cleanup works again"
+    );
+}
+
+async fn unknown_credential_signin_shares_one_threshold_with_known_accounts(backend: Backend) {
+    let clock = clock();
+    let Some(server) = start(backend, limits(100, 2), &clock).await else {
+        return;
+    };
+    let client = plain_client();
+    let (mut stranger, _credential_id, _token) = unstored_passkey(&server, "ivan").await;
+
+    // Two attempts with a credential the server does not hold are the normal unknown answer.
+    for attempt in 1..=2 {
+        let reply = signin_reply(&client, &server, &mut stranger).await;
+        assert_eq!(
+            reply.status,
+            StatusCode::UNAUTHORIZED,
+            "unknown credential attempt {attempt} is the normal refusal: {}",
+            reply.text
+        );
+        assert!(!reply.set_cookie, "a failed sign-in sets no cookie");
+    }
+    signin_reply(&client, &server, &mut stranger)
+        .await
+        .assert_refused("the third unknown-credential sign-in");
+
+    // A known account has its own bucket on the same address, so the unknown shard does not affect it.
+    let (_judy, mut judy) = user_with_passkey(&server, "judy").await;
+    let (_, status, body) = signin_attempt(&server, &mut judy, "/", UserHandle::Owner).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "a known account is not blocked by the unknown shard: {body}"
+    );
+    assert_eq!(
+        signin_reply(&client, &server, &mut judy).await.status,
+        StatusCode::OK,
+        "the known account's second sign-in is inside its budget of two"
+    );
+    signin_reply(&client, &server, &mut judy)
+        .await
+        .assert_refused("the known account's third sign-in, at the same threshold");
+}
+
+async fn stored_keys_are_bounded_shapes_with_no_secret(backend: Backend) {
+    let clock = clock();
+    let Some(server) = start(backend, limits(100, 20), &clock).await else {
+        return;
+    };
+    let client = plain_client();
+    let (gwen, mut gwen_key) = user_with_passkey(&server, "gwen-secret-name").await;
+    let (_, status, body) = signin_attempt(&server, &mut gwen_key, "/", UserHandle::Owner).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (mut stranger, credential_id, token) = unstored_passkey(&server, "hank-private").await;
+    assert_eq!(
+        signin_reply(&client, &server, &mut stranger).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    // A known client leaves a digest key; an unregistered one, and a bogus refresh token, leave
+    // shard or digest keys only. The raw presented values must not be stored anywhere.
+    let known = post_form(
+        &server,
+        "/token",
+        &[
+            ("grant_type", "refresh_token"),
+            ("client_id", CLI_CLIENT_ID),
+            ("refresh_token", "raw-refresh-secret"),
+        ],
+    )
+    .await;
+    assert_eq!(known.status, StatusCode::BAD_REQUEST, "{}", known.text);
+    post_form(
+        &server,
+        "/token",
+        &[
+            ("grant_type", "refresh_token"),
+            ("client_id", "raw-client-secret-id"),
+            ("refresh_token", "raw-refresh-secret"),
+        ],
+    )
+    .await;
+
+    let keys = server.rate_limit_keys().await;
+    for expected in [
+        ("ip", "127.0.0.1".to_owned()),
+        ("token-ip", "127.0.0.1".to_owned()),
+        ("account", gwen.0.to_string()),
+    ] {
+        assert!(
+            keys.iter()
+                .any(|(scope, key)| scope == expected.0 && *key == expected.1),
+            "the {} key for the known address or account is stored",
+            expected.0
+        );
+    }
+    assert!(
+        keys.iter()
+            .any(|(scope, key)| scope == "client" && key.starts_with("id.")),
+        "the known client has a digest key"
+    );
+    for (scope, key) in &keys {
+        assert_key_shape(scope, key);
+    }
+    for secret in [
+        "gwen-secret-name",
+        "hank-private",
+        "raw-refresh-secret",
+        "raw-client-secret-id",
+        CLI_CLIENT_ID,
+        credential_id.as_str(),
+        token.as_str(),
+    ] {
+        assert!(
+            !keys.iter().any(|(_, key)| key.contains(secret)),
+            "no stored key carries a raw presented value"
+        );
+    }
+    assert!(
+        keys.len() <= 4 + 2 * 256,
+        "the key table holds one key per identity plus a bounded shard set"
+    );
+}
+
+/// Checks one stored key against the shape its scope allows. A failure names the scope only, so
+/// the key itself is never printed.
+fn assert_key_shape(scope: &str, key: &str) {
+    if let Some(index) = key.strip_prefix("unknown.") {
+        assert!(
+            matches!(scope, "account" | "client")
+                && index.len() == 3
+                && index.bytes().all(|b| b.is_ascii_digit())
+                && index.parse::<u16>().is_ok_and(|n| n < 256),
+            "a bounded shard is an identity scope with a three-digit index below 256 ({scope})"
+        );
+        return;
+    }
+    let valid = match scope {
+        "ip" | "token-ip" => key.parse::<IpAddr>().is_ok_and(|ip| ip.to_string() == key),
+        "account" => Uuid::parse_str(key).is_ok_and(|id| id.to_string() == key),
+        "client" => key.strip_prefix("id.").is_some_and(|digest| {
+            digest.len() == 40
+                && digest
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        }),
+        _ => false,
+    };
+    assert!(
+        valid,
+        "a stored key has the shape its scope allows ({scope})"
+    );
+}
+
+async fn throttling_leaves_a_live_session_readable(backend: Backend) {
+    let clock = clock();
+    let Some(server) = start(backend, limits(100, 1), &clock).await else {
+        return;
+    };
+    let origin = server.base.origin().ascii_serialization();
+    let (alice, _admin) = register_admin_with_passkey(&server, "alice").await;
+    assert_eq!(
+        account_add_start(&alice, &server, &origin).await.status,
+        StatusCode::OK
+    );
+    account_add_start(&alice, &server, &origin)
+        .await
+        .assert_refused("the second registration start for alice");
+
+    // The page is a read. It is never charged, so the live session still shows its account.
+    let page = reply_of(
+        alice
+            .get(server.base.join("account").expect("path"))
+            .send()
+            .await
+            .expect("send the request"),
+    )
+    .await;
+    assert_eq!(
+        page.status,
+        StatusCode::OK,
+        "the account page is not charged: {}",
+        page.text
+    );
+}
+
 macro_rules! on_both_backends {
     ($($case:ident),+ $(,)?) => {
         mod sqlite {
@@ -748,4 +1322,12 @@ on_both_backends!(
     reset_finish_refusal_keeps_the_ceremony_and_the_link,
     signin_finish_refusal_keeps_the_ceremony_and_mints_no_session,
     account_registration_is_charged_to_the_session_user,
+    setup_finish_refusal_keeps_the_ceremony_and_the_token,
+    setup_finish_charge_failure_fails_closed_and_keeps_the_ceremony,
+    account_add_finish_refusal_keeps_the_ceremony_and_checks_origin_first,
+    account_charge_failure_fails_closed_and_spends_no_ceremony,
+    cleanup_failure_neither_refuses_nor_miscounts,
+    unknown_credential_signin_shares_one_threshold_with_known_accounts,
+    stored_keys_are_bounded_shapes_with_no_secret,
+    throttling_leaves_a_live_session_readable,
 );

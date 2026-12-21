@@ -56,6 +56,9 @@ pub struct TestServer {
     pub app_state: AppState,
     /// The one-hour setup link, present while no administrator exists.
     pub setup_link: Option<Url>,
+    backend: Backend,
+    /// The database this server uses, for the test-only fault and read helpers below.
+    database_url: String,
     _data_dir: tempfile::TempDir,
     postgres_schema: Option<PostgresSchema>,
     task: JoinHandle<()>,
@@ -151,7 +154,7 @@ impl TestServer {
                 data_dir.path().display().to_string(),
             ),
             ("HATID_ISSUER".to_owned(), issuer.clone()),
-            ("HATID_DATABASE_URL".to_owned(), database_url),
+            ("HATID_DATABASE_URL".to_owned(), database_url.clone()),
         ]);
         let mut config = Config::load(None, &env).expect("test configuration");
         if let Some(rate_limits) = options.rate_limits {
@@ -176,10 +179,158 @@ impl TestServer {
             base: Url::parse(&format!("{issuer}/")).expect("issuer URL"),
             app_state,
             setup_link,
+            backend,
+            database_url,
             _data_dir: data_dir,
             postgres_schema,
             task,
         })
+    }
+}
+
+/// A `rate_limits` statement a test database fault refuses. Faults are triggers on the table, in
+/// the disposable database this server created. No production code path is changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RateFault {
+    /// Every charge, an insert or an update of a bucket row, in `scope`, or in every scope when
+    /// `scope` is `None`.
+    Charge {
+        /// The scope to refuse, such as `"account"`. Only lowercase letters and `-` are allowed.
+        scope: Option<&'static str>,
+    },
+    /// Every delete. Bounded cleanup of expired windows is the only code that deletes rows.
+    Cleanup,
+}
+
+/// The PostgreSQL function every fault trigger calls. It raises, so the statement fails.
+const FAULT_FUNCTION: &str = "CREATE OR REPLACE FUNCTION hatid_test_fault() RETURNS trigger \
+    LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'test fault'; END $$";
+
+impl TestServer {
+    /// Makes this server's `rate_limits` table refuse `fault` until [`TestServer::clear_rate_limit_faults`].
+    pub async fn inject_rate_limit_fault(&self, fault: RateFault) {
+        let statements = match (self.backend, fault) {
+            (Backend::Sqlite, RateFault::Charge { scope }) => {
+                let when = scope_guard(scope, "NEW");
+                vec![
+                    format!(
+                        "CREATE TRIGGER hatid_test_fault_charge_insert BEFORE INSERT ON rate_limits {when} \
+                         BEGIN SELECT RAISE(ABORT, 'test fault'); END"
+                    ),
+                    format!(
+                        "CREATE TRIGGER hatid_test_fault_charge_update BEFORE UPDATE ON rate_limits {when} \
+                         BEGIN SELECT RAISE(ABORT, 'test fault'); END"
+                    ),
+                ]
+            }
+            (Backend::Sqlite, RateFault::Cleanup) => vec![
+                "CREATE TRIGGER hatid_test_fault_cleanup BEFORE DELETE ON rate_limits \
+                 BEGIN SELECT RAISE(ABORT, 'test fault'); END"
+                    .to_owned(),
+            ],
+            (Backend::Postgres, RateFault::Charge { scope }) => {
+                let when = scope_guard(scope, "NEW");
+                vec![
+                    FAULT_FUNCTION.to_owned(),
+                    format!(
+                        "CREATE TRIGGER hatid_test_fault_charge BEFORE INSERT OR UPDATE ON rate_limits \
+                         FOR EACH ROW {when} EXECUTE FUNCTION hatid_test_fault()"
+                    ),
+                ]
+            }
+            (Backend::Postgres, RateFault::Cleanup) => vec![
+                FAULT_FUNCTION.to_owned(),
+                "CREATE TRIGGER hatid_test_fault_cleanup BEFORE DELETE ON rate_limits \
+                 FOR EACH ROW EXECUTE FUNCTION hatid_test_fault()"
+                    .to_owned(),
+            ],
+        };
+        self.run_statements(&statements).await;
+    }
+
+    /// Removes every fault [`TestServer::inject_rate_limit_fault`] installed.
+    pub async fn clear_rate_limit_faults(&self) {
+        let statements = match self.backend {
+            Backend::Sqlite => vec![
+                "DROP TRIGGER IF EXISTS hatid_test_fault_charge_insert".to_owned(),
+                "DROP TRIGGER IF EXISTS hatid_test_fault_charge_update".to_owned(),
+                "DROP TRIGGER IF EXISTS hatid_test_fault_cleanup".to_owned(),
+            ],
+            Backend::Postgres => vec![
+                "DROP TRIGGER IF EXISTS hatid_test_fault_charge ON rate_limits".to_owned(),
+                "DROP TRIGGER IF EXISTS hatid_test_fault_cleanup ON rate_limits".to_owned(),
+            ],
+        };
+        self.run_statements(&statements).await;
+    }
+
+    /// Every `(scope, bucket)` pair stored in `rate_limits`, read straight from the database. The
+    /// count and window are left out, so a test asserts only what the key table holds.
+    pub async fn rate_limit_keys(&self) -> Vec<(String, String)> {
+        const SELECT: &str = "SELECT scope, bucket FROM rate_limits ORDER BY scope, bucket";
+        match self.backend {
+            Backend::Sqlite => {
+                let mut conn = sqlx::SqliteConnection::connect(&self.database_url)
+                    .await
+                    .expect("open the test database");
+                sqlx::query_as::<_, (String, String)>(SELECT)
+                    .fetch_all(&mut conn)
+                    .await
+                    .expect("read the rate-limit keys")
+            }
+            Backend::Postgres => {
+                let mut conn = sqlx::PgConnection::connect(&self.database_url)
+                    .await
+                    .expect("open the test database");
+                sqlx::query_as::<_, (String, String)>(SELECT)
+                    .fetch_all(&mut conn)
+                    .await
+                    .expect("read the rate-limit keys")
+            }
+        }
+    }
+
+    /// Runs `statements` one at a time, each on a fresh connection to this server's database.
+    async fn run_statements(&self, statements: &[String]) {
+        match self.backend {
+            Backend::Sqlite => {
+                let mut conn = sqlx::SqliteConnection::connect(&self.database_url)
+                    .await
+                    .expect("open the test database");
+                for statement in statements {
+                    sqlx::query(sqlx::AssertSqlSafe(statement.clone()))
+                        .execute(&mut conn)
+                        .await
+                        .expect("run a test database statement");
+                }
+            }
+            Backend::Postgres => {
+                let mut conn = sqlx::PgConnection::connect(&self.database_url)
+                    .await
+                    .expect("open the test database");
+                for statement in statements {
+                    sqlx::query(sqlx::AssertSqlSafe(statement.clone()))
+                        .execute(&mut conn)
+                        .await
+                        .expect("run a test database statement");
+                }
+            }
+        }
+    }
+}
+
+/// A `WHEN` clause that limits a trigger to rows in `scope`, or nothing for every scope. The scope
+/// is a literal the tests pass, so it is checked here before it reaches SQL.
+fn scope_guard(scope: Option<&str>, row: &str) -> String {
+    match scope {
+        None => String::new(),
+        Some(scope) => {
+            assert!(
+                !scope.is_empty() && scope.bytes().all(|b| b.is_ascii_lowercase() || b == b'-'),
+                "a fault scope is a fixed lowercase literal"
+            );
+            format!("WHEN ({row}.scope = '{scope}')")
+        }
     }
 }
 
