@@ -42,20 +42,43 @@ impl Serving {
 
     /// The setup token from the banner's link, once the banner has been printed.
     async fn banner_token(&self) -> String {
-        let text = wait_for(|| {
-            let text = self.stdout();
-            text.contains("First-run setup").then_some(text)
-        })
-        .await;
-        let start = text
-            .find("token=")
-            .expect("the banner carries a setup link")
-            + "token=".len();
-        text[start..]
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-            .collect()
+        // Snapshots taken mid-banner are retried; the token is read only from a complete line.
+        wait_for(|| setup_token(&self.stdout())).await
     }
+}
+
+/// The setup token from a banner snapshot, or `None` until the complete link line is present. The
+/// banner prints its heading and its link with separate writes, so a snapshot can hold the heading
+/// alone, or a link that is still being written; only a finished line (ending in a newline) counts.
+fn setup_token(text: &str) -> Option<String> {
+    let start = text.find("token=")? + "token=".len();
+    let rest = &text[start..];
+    if !rest.contains('\n') {
+        return None;
+    }
+    let token: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    (!token.is_empty()).then_some(token)
+}
+
+#[test]
+fn setup_token_waits_for_the_complete_link_line() {
+    // The heading alone, a partly written link and an empty token are all incomplete.
+    assert_eq!(setup_token("First-run setup: open this link\n"), None);
+    assert_eq!(
+        setup_token("First-run setup\nhttps://h/setup?token=abc"),
+        None
+    );
+    assert_eq!(
+        setup_token("First-run setup\nhttps://h/setup?token=\n"),
+        None
+    );
+    assert_eq!(
+        setup_token("First-run setup\nhttps://h/setup?token=abc-_9\nexpires\n").as_deref(),
+        Some("abc-_9")
+    );
 }
 
 /// Polls `check` until it returns `Some`, up to the deadline, and returns the value.
@@ -305,7 +328,11 @@ fn run_to_exit(
         if started.elapsed() > DEADLINE {
             let _ = child.kill();
             let _ = child.wait();
-            panic!("hatid-server did not exit within {DEADLINE:?}; it ignored the invalid setting");
+            panic!(
+                "hatid-server did not exit within {DEADLINE:?}. If this is the wrong-password test, \
+                 the PostgreSQL fixture accepted the altered password (trust authentication); that \
+                 test needs password authentication over TCP"
+            );
         }
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -325,6 +352,9 @@ fn invalid_log_settings_are_refused_without_echo() {
     }
 }
 
+/// Prerequisite: the PostgreSQL fixture must require a password over TCP (as the justfile and CI
+/// fixtures do). Under `trust` authentication any password is accepted, the server keeps running,
+/// and the run times out; the panic in `run_to_exit` says so.
 #[tokio::test]
 async fn postgres_authentication_failure_does_not_echo_the_password() {
     if test_database_present(Backend::Postgres).is_none() {

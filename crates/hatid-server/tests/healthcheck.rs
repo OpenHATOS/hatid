@@ -151,13 +151,25 @@ async fn check_probe_fails_when_nothing_listens() {
 }
 
 async fn check_probe_does_not_follow_a_redirect() {
-    let (addr, accepted) = raw_listener(|mut stream| async move {
+    // The redirect target is a live listener that answers 200 and counts its connections. If the
+    // probe followed the redirect, it would connect here, succeed, and exit 0.
+    let (target, followed) = raw_listener(|mut stream| async move {
         drain_head(&mut stream).await;
         let _ = stream
-            .write_all(
-                b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/readyz\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-            )
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             .await;
+    })
+    .await;
+    let location = format!("http://{target}/readyz");
+    let (addr, accepted) = raw_listener(move |mut stream| {
+        let location = location.clone();
+        async move {
+            drain_head(&mut stream).await;
+            let response = format!(
+                "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+        }
     })
     .await;
     let run = run_probe(&addr.to_string(), &[]).await;
@@ -168,7 +180,12 @@ async fn check_probe_does_not_follow_a_redirect() {
     assert_eq!(
         accepted.load(Ordering::SeqCst),
         1,
-        "exactly one request, no follow-up"
+        "exactly one request to the redirecting listener"
+    );
+    assert_eq!(
+        followed.load(Ordering::SeqCst),
+        0,
+        "the redirect target was contacted"
     );
 }
 

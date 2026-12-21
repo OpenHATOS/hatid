@@ -342,13 +342,23 @@ written to a `.partial` name first, and is renamed only when `tar` succeeds, so 
 looks complete:
 
 ```sh
-docker run --rm --network none --user 0:0 -v hatid-postgres_pgdata:/data:ro --entrypoint tar "$PGIMG" \
-  -C /data --numeric-owner -cpf - . > "$BACKUP_DIR/pgdata.tar.partial" \
-  && mv "$BACKUP_DIR/pgdata.tar.partial" "$BACKUP_DIR/pgdata.tar"
-docker run --rm --network none --user 0:0 -v hatid-postgres_hatid-data:/data:ro --entrypoint tar "$PGIMG" \
-  -C /data --numeric-owner -cpf - . > "$BACKUP_DIR/hatid-data.tar.partial" \
-  && mv "$BACKUP_DIR/hatid-data.tar.partial" "$BACKUP_DIR/hatid-data.tar"
+(
+  for v in hatid-postgres_pgdata hatid-postgres_hatid-data; do
+    found=$(docker volume ls -q --filter "name=^${v}\$") || exit 1
+    [ "$found" = "$v" ] || { echo "volume $v is missing; stop and check the stack" >&2; exit 1; }
+  done
+  docker run --rm --network none --user 0:0 -v hatid-postgres_pgdata:/data:ro --entrypoint tar "$PGIMG" \
+    -C /data --numeric-owner -cpf - . > "$BACKUP_DIR/pgdata.tar.partial" || exit 1
+  mv "$BACKUP_DIR/pgdata.tar.partial" "$BACKUP_DIR/pgdata.tar" || exit 1
+  docker run --rm --network none --user 0:0 -v hatid-postgres_hatid-data:/data:ro --entrypoint tar "$PGIMG" \
+    -C /data --numeric-owner -cpf - . > "$BACKUP_DIR/hatid-data.tar.partial" || exit 1
+  mv "$BACKUP_DIR/hatid-data.tar.partial" "$BACKUP_DIR/hatid-data.tar" || exit 1
+) || { echo "backup stopped; the archives are incomplete, so do not use them" >&2; false; }
 ```
+
+A missing source volume stops the backup before any helper starts. Without this check, Docker would
+create an empty volume and archive it as if it were the data. Each archive is renamed only after its
+`tar` succeeds.
 
 Check that both `.tar` files exist and that no `.partial` file is left. Then start the stack again
 if it should keep running: `docker compose -f deploy/compose/docker-compose.postgres.yml start`.
@@ -361,9 +371,24 @@ Only one volume is involved, and `hatid` is the only service:
 docker compose -f deploy/compose/docker-compose.yml stop
 docker compose -f deploy/compose/docker-compose.yml ps -a            # hatid: exited, not running
 docker volume ls --format '{{.Name}}' | grep '^hatid_'               # expect hatid_hatid-data
-docker run --rm --network none --user 0:0 -v hatid_hatid-data:/data:ro --entrypoint tar "$PGIMG" \
-  -C /data --numeric-owner -cpf - . > "$BACKUP_DIR/hatid-data.tar.partial" \
-  && mv "$BACKUP_DIR/hatid-data.tar.partial" "$BACKUP_DIR/hatid-data.tar"
+```
+
+Archive the volume with the helper. A missing volume or a failed archive stops the backup, and the
+archive is renamed only after `tar` succeeds:
+
+```sh
+(
+  found=$(docker volume ls -q --filter "name=^hatid_hatid-data\$") || exit 1
+  [ "$found" = hatid_hatid-data ] || { echo "volume hatid_hatid-data is missing; stop and check the stack" >&2; exit 1; }
+  docker run --rm --network none --user 0:0 -v hatid_hatid-data:/data:ro --entrypoint tar "$PGIMG" \
+    -C /data --numeric-owner -cpf - . > "$BACKUP_DIR/hatid-data.tar.partial" || exit 1
+  mv "$BACKUP_DIR/hatid-data.tar.partial" "$BACKUP_DIR/hatid-data.tar" || exit 1
+) || { echo "backup stopped; the archive is incomplete, so do not use it" >&2; false; }
+```
+
+If the stack should keep running, start it again whether or not the archive succeeded:
+
+```sh
 docker compose -f deploy/compose/docker-compose.yml start
 ```
 
@@ -415,50 +440,49 @@ volumes and no networks. Any existing resource means the name is taken, so pick 
 ```sh
 NEW=hatid-restore-$(openssl rand -hex 4)
 (
-  set -e
-  ps_out=$(docker ps -aq --filter label=com.docker.compose.project="$NEW")
-  [ -z "$ps_out" ]
-  vol_out=$(docker volume ls -q --filter label=com.docker.compose.project="$NEW")
-  [ -z "$vol_out" ]
-  net_out=$(docker network ls -q --filter label=com.docker.compose.project="$NEW")
-  [ -z "$net_out" ]
+  ps_out=$(docker ps -aq --filter label=com.docker.compose.project="$NEW") || exit 1
+  [ -z "$ps_out" ] || exit 1
+  vol_out=$(docker volume ls -q --filter label=com.docker.compose.project="$NEW") || exit 1
+  [ -z "$vol_out" ] || exit 1
+  net_out=$(docker network ls -q --filter label=com.docker.compose.project="$NEW") || exit 1
+  [ -z "$net_out" ] || exit 1
   # A volume or network with the expected name is also a taken name, labelled or not.
   for v in "${NEW}_pgdata" "${NEW}_hatid-data"; do
-    if docker volume inspect "$v" >/dev/null 2>&1; then false; fi
+    names=$(docker volume ls -q --filter "name=^${v}\$") || exit 1
+    [ -z "$names" ] || exit 1
   done
-  if docker network inspect "${NEW}_default" >/dev/null 2>&1; then false; fi
+  names=$(docker network ls -q --filter "name=^${NEW}_default\$") || exit 1
+  [ -z "$names" ] || exit 1
 ) && echo "project $NEW is unused" || { echo "project $NEW is in use or could not be checked; choose another name" >&2; false; }
 ```
 
-The subshell stops at the first failed check, and the final `false` makes the whole command fail if
-any check fails. A failing `docker` command also fails, so an unreachable engine is never read as
+Each check ends with `|| exit 1`, so the first failed check, or a failed `docker` command, stops the
+subshell and the command reports failure. The explicit `exit` is needed: bash ignores `set -e` inside
+a subshell that is the left side of `&&` or `||`. A failing `docker` command is never read as
 "unused". Do not continue with the next steps unless this prints `is unused`.
-
-Then create the project's containers and volumes, without starting them:
-
-```sh
-docker compose -p "$NEW" -f deploy/compose/docker-compose.postgres.yml up --no-start --no-build
-```
 
 ### Restoring into the new volumes
 
 Each new volume must be empty before the archive is extracted, so that nothing is overwritten. The
 check lists every entry with `ls -A`, including hidden files and directories, and it stops the whole
-restore at the first non-empty volume or failed command. The extraction runs in the same subshell,
-so it cannot start after a failed check. The archives keep their numeric owners (`--numeric-owner`),
+restore at the first non-empty volume or failed command. Every listing and extraction ends with `|| exit 1`,
+so a failed check, a missing archive or a failed extraction stops the restore before the next step
+runs. The archives keep their numeric owners (`--numeric-owner`),
 and `tar` keeps their modes (`-p`). Use the same archive names as the backup:
 
 ```sh
 (
-  set -e
+  docker compose -p "$NEW" -f deploy/compose/docker-compose.postgres.yml up --no-start --no-build || exit 1
   for v in "${NEW}_pgdata" "${NEW}_hatid-data"; do
-    listing=$(docker run --rm --network none --user 0:0 -v "$v":/data:ro --entrypoint sh "$PGIMG" -c 'ls -A /data')
+    found=$(docker volume ls -q --filter label=com.docker.compose.project="$NEW" --filter "name=^${v}\$") || exit 1
+    [ "$found" = "$v" ] || { echo "volume $v was not created for project $NEW; stop" >&2; exit 1; }
+    listing=$(docker run --rm --network none --user 0:0 -v "$v":/data:ro --entrypoint sh "$PGIMG" -c 'ls -A /data') || exit 1
     [ -z "$listing" ] || { echo "volume $v is not empty; stop and choose another project name" >&2; exit 1; }
   done
   docker run --rm -i --network none --user 0:0 -v "${NEW}_pgdata":/data --entrypoint tar "$PGIMG" \
-    -C /data --numeric-owner -xpf - < "$BACKUP_DIR/pgdata.tar"
+    -C /data --numeric-owner -xpf - < "$BACKUP_DIR/pgdata.tar" || exit 1
   docker run --rm -i --network none --user 0:0 -v "${NEW}_hatid-data":/data --entrypoint tar "$PGIMG" \
-    -C /data --numeric-owner -xpf - < "$BACKUP_DIR/hatid-data.tar"
+    -C /data --numeric-owner -xpf - < "$BACKUP_DIR/hatid-data.tar" || exit 1
 ) || { echo "restore stopped; do not start project $NEW, and choose another name for a new restore" >&2; false; }
 ```
 
@@ -472,17 +496,19 @@ starts the restored project successfully.
 ### Restoring the SQLite stack
 
 The SQLite stack has one volume, `${NEW}_hatid-data`, and `hatid` as its only service. The source
-stack must still be stopped. Create the project without starting it, then run the same empty check
-and extraction on that one volume:
+stack must still be stopped. The block creates the project without starting it, checks that the
+volume was created for this project, then runs the same empty check and extraction on that one
+volume:
 
 ```sh
-docker compose -p "$NEW" -f deploy/compose/docker-compose.yml up --no-start --no-build
 (
-  set -e
-  listing=$(docker run --rm --network none --user 0:0 -v "${NEW}_hatid-data":/data:ro --entrypoint sh "$PGIMG" -c 'ls -A /data')
+  docker compose -p "$NEW" -f deploy/compose/docker-compose.yml up --no-start --no-build || exit 1
+  found=$(docker volume ls -q --filter label=com.docker.compose.project="$NEW" --filter "name=^${NEW}_hatid-data\$") || exit 1
+  [ "$found" = "${NEW}_hatid-data" ] || { echo "volume ${NEW}_hatid-data was not created for project $NEW; stop" >&2; exit 1; }
+  listing=$(docker run --rm --network none --user 0:0 -v "${NEW}_hatid-data":/data:ro --entrypoint sh "$PGIMG" -c 'ls -A /data') || exit 1
   [ -z "$listing" ] || { echo "volume ${NEW}_hatid-data is not empty; stop and choose another project name" >&2; exit 1; }
   docker run --rm -i --network none --user 0:0 -v "${NEW}_hatid-data":/data --entrypoint tar "$PGIMG" \
-    -C /data --numeric-owner -xpf - < "$BACKUP_DIR/hatid-data.tar"
+    -C /data --numeric-owner -xpf - < "$BACKUP_DIR/hatid-data.tar" || exit 1
 ) || { echo "restore stopped; do not start project $NEW" >&2; false; }
 ```
 
