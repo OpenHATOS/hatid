@@ -443,6 +443,78 @@ async function ownerOf(S, volume) {
     '--entrypoint', 'stat', S.pgImage, '-c', '%u:%g %a', '/data'], 'stat');
 }
 
+// Startup failure categories. Each pattern matches the server's own fixed error wording (or the
+// OS error text it carries). The container log is read in memory, matched, and never printed:
+// only the category names leave this function.
+const FAILURE_CATEGORIES = [
+  ['loader', /error while loading shared librar|cannot open shared object|exec format error|OCI runtime|exec .*no such file/i],
+  ['key', /master key|sealed data cannot be opened|signing key is unusable|no active signing key/i],
+  ['read-only', /read-only file system|os error 30\b/i],
+  ['permission', /permission denied|operation not permitted|os error 13\b/i],
+  ['ownership', /not owned by the current user|parent directory is not trusted|is not a directory|replaced while its mode/i],
+  ['database', /database error|migration failed|insecure database connection|unable to open database|sqlx/i],
+  ['config', /cannot read config file|cannot parse config|insecure issuer|invalid issuer|invalid listen address|no data directory|must be an absolute path|rate limit|log format must be/i],
+];
+
+function classifyFailure(logText) {
+  const hits = FAILURE_CATEGORIES.filter(([, pattern]) => pattern.test(logText)).map(([name]) => name);
+  return hits.length ? hits.join(',') : 'unknown';
+}
+
+// Symbolic mode such as "rwxr-x---" as octal ("750"). Set-ID and sticky bits are not in this form.
+function symbolicToOctal(symbolic) {
+  let bits = 0;
+  for (let i = 0; i < 9; i++) bits = bits * 2 + (symbolic[i] === '-' ? 0 : 1);
+  return bits.toString(8).padStart(3, '0');
+}
+
+// Numeric owner, group and mode of the image's /var/lib/hatid, from the filesystem export of a
+// created container that is never started, then removed. `cp` is not used: its archive root does
+// not carry the directory's own mode. Only the one entry is read from the export.
+async function imageDataDirMeta(S) {
+  const id = (await engineOk(S, ['create', ...helperArgs(S, 'imgdir'), '--pull=never', S.image], 'create image')).trim();
+  const exportFile = path.join(S.tmp, `imgdir-${rand()}.tar`);
+  try {
+    const fh = await fsp.open(exportFile, 'w', 0o600);
+    try {
+      const r = await engine(S, ['export', id], { stdout: fh.fd });
+      if (r.code !== 0) throw new Error('image filesystem cannot be exported');
+    } finally {
+      await fh.close();
+    }
+    const listing = await run('tar', ['-tvf', exportFile, '--numeric-owner']);
+    const entry = lines(listing.stdout).find(l => /\svar\/lib\/hatid\/$/.test(l));
+    const m = entry && entry.match(/^d([rwx-]{9})\s+(\d+)\/(\d+)\s/);
+    if (!m) throw new Error('image data directory entry not found');
+    return `${m[2]}:${m[3]} ${symbolicToOctal(m[1])}`;
+  } finally {
+    await engine(S, ['rm', '-f', id]);
+    await fsp.rm(exportFile, { force: true });
+  }
+}
+
+// After a failed start: fixed fields only. Container state, failure categories from the in-memory
+// log, the numeric owner and mode of the project's data volume, and the image's data directory.
+// No log text, setup link, token, code, password or environment value is printed.
+async function reportStartupFailure(S, service = 'hatid') {
+  const f = { state: 'unavailable', categories: 'unavailable', volume: 'unavailable', image: 'unavailable' };
+  try {
+    const id = await containerId(S, service);
+    f.state = (await engineOk(S, ['inspect', '--format', 'status={{.State.Status}} exit={{.State.ExitCode}} restarts={{.RestartCount}}', id], 'inspect')).trim();
+  } catch {}
+  try {
+    f.categories = classifyFailure(await hatidLogs(S, service));
+  } catch {}
+  try {
+    const [dataVolume] = await listVolumes(S, S.project, ['hatid-data']);
+    f.volume = await ownerOf(S, dataVolume);
+  } catch {}
+  try {
+    f.image = await imageDataDirMeta(S);
+  } catch {}
+  console.log(`DIAG stage=${stage} service=${service} ${f.state} categories=${f.categories} volume_uid_gid_mode="${f.volume}" image_dir_uid_gid_mode="${f.image}"`);
+}
+
 // A project name must be ours: fixed prefix, engine-safe characters, random suffix. Nothing
 // with that label may exist before this run creates it.
 async function assertAbsent(S, project) {
@@ -613,7 +685,21 @@ async function runStore(store, ctx, browser) {
     await assertAbsent(S, S.project);
     S.claimed = true; // from here on this run owns the project name and may remove it
     await compose(S, 'up', ['-d', '--no-build'], { label: 'up-1' });
-    await waitHealthy(S, 'hatid');
+    // The named volume takes the image directory's owner and mode when a container first starts
+    // (checked on local Podman: a volume that has not been mounted by hatid is 0:0 755). So this
+    // check runs right after the first start and before the health wait: the volume's numeric owner
+    // and mode must be the image's 65532:65532 700. The server does not change an existing
+    // directory's owner or mode, so a bad volume shows here, not after a restart loop.
+    const [dataVolume] = await listVolumes(S, S.project, ['hatid-data']);
+    const started = await ownerOf(S, dataVolume);
+    if (started !== '65532:65532 700') throw new Error(`hatid-data volume is ${started} after first start, expected 65532:65532 700`);
+    mark(`${store} volume owner`, `hatid-data ${started}`);
+    try {
+      await waitHealthy(S, 'hatid');
+    } catch (err) {
+      await reportStartupFailure(S, 'hatid');
+      throw err;
+    }
     if (store === 'postgres') await waitHealthy(S, 'postgres');
     mark(`${store} first start`, `project=${S.project}`);
     await readiness(S, `${store} readiness`);

@@ -86,6 +86,15 @@ or `FAIL stage=... error=...`. The output never contains setup links, tokens, co
 keys, cookie values, URLs or response bodies. Compose output is kept in memory only. Failure
 messages are redacted before they are printed.
 
+Right after the first `up -d`, and before the health wait, the run checks the numeric owner and mode
+of its `hatid-data` volume. It must be `65532:65532 700`, or the run fails. This is not a check
+before the start: on Podman a named volume takes the image directory's owner and mode only when a
+container first starts. If a first start fails, one `DIAG` line is printed with fixed fields only: container
+status, exit code and restart count; failure categories (`loader`, `key`, `read-only`,
+`permission`, `ownership`, `database`, `config`, or `unknown`) matched in memory against the
+server's own error wording; the volume's numeric owner and mode; and the image's data directory
+owner and mode. No log text is printed.
+
 Exit status is 0 only when every lifecycle check passes and every claimed project is removed. A
 cleanup failure is reported as `FAIL stage=cleanup` and fails the run.
 
