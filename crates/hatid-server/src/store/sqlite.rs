@@ -25,9 +25,9 @@ use super::{
     unique_violation,
 };
 use super::{
-    CLIENT_CHANGED, CLIENT_TAKEN, PUBLIC_CLIENT_HAS_NO_SECRET, USER_DISABLED, admits_client,
-    admits_code_issue, admits_credential, client_allows_redirect, client_allows_scope, jti_hash,
-    refuse_built_in, refuse_inconsistent,
+    CLIENT_CHANGED, CLIENT_TAKEN, CodeAdmission, PUBLIC_CLIENT_HAS_NO_SECRET, USER_DISABLED,
+    admits_client, admits_code_issue, admits_credential, client_allows_redirect,
+    client_allows_scope, jti_hash, refuse_built_in, refuse_inconsistent,
 };
 use crate::oidc::ACCESS_TOKEN_TTL;
 
@@ -2232,7 +2232,7 @@ impl Store for SqliteStore {
         let Some(client) = client_in_tx(&mut tx, &tenant, &code.client_id).await? else {
             return Err(StoreError::Conflict(CLIENT_CHANGED.to_owned()));
         };
-        if !admits_code_issue(&client, &code) {
+        if !admits_code_issue(&client, &code, CodeAdmission::SkipConsent) {
             return Err(StoreError::Conflict(CLIENT_CHANGED.to_owned()));
         }
         // The code is linked to the session it was validated against, inside this transaction.
@@ -2244,6 +2244,30 @@ impl Store for SqliteStore {
         insert_auth_code_tx(&mut tx, &code, Some(session_public_id)).await?;
         tx.commit().await?;
         Ok(true)
+    }
+
+    async fn create_consent_request(
+        &self,
+        _tenant: &TenantId,
+        _user: &UserId,
+        _session: &SecretHash,
+        _request: super::NewConsentRequest,
+    ) -> Result<Option<Uuid>, StoreError> {
+        Err(StoreError::Conflict(
+            "consent is not implemented yet".to_owned(),
+        ))
+    }
+
+    async fn decide_consent(
+        &self,
+        _tenant: &TenantId,
+        _pending: Uuid,
+        _session: &SecretHash,
+        _decision: super::ConsentDecision,
+    ) -> Result<super::ConsentOutcome, StoreError> {
+        Err(StoreError::Conflict(
+            "consent is not implemented yet".to_owned(),
+        ))
     }
 
     async fn update_user_audited(
