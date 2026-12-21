@@ -113,18 +113,26 @@ pub async fn finish(
     State(state): State<AppState>,
     Json(request): Json<FinishRequest>,
 ) -> Result<Response, ApiError> {
-    let pending: AuthenticateState =
-        take_ceremony(&state, "authenticate", request.ceremony_id).await?;
-
+    // The presented credential resolves to its stored owner before the ceremony is taken, so the
+    // account is charged even when the ceremony later fails. A refused charge spends nothing.
     let rejected = || ApiError::new(StatusCode::UNAUTHORIZED, SIGNIN_FAILED);
     let credential_id = encode_credential_id(request.credential.get_credential_id());
-    let row = state
+    let owner = state
         .store
         .all_passkeys(&state.tenant.id)
         .await?
         .into_iter()
-        .find(|row| row.credential_id == credential_id)
-        .ok_or_else(rejected)?;
+        .find(|row| row.credential_id == credential_id);
+    crate::rate_limit::charge_resolved_account(
+        &state,
+        owner.as_ref().map(|row| &row.user_id),
+        "signin",
+        &credential_id,
+    )
+    .await?;
+    let pending: AuthenticateState =
+        take_ceremony(&state, "authenticate", request.ceremony_id).await?;
+    let row = owner.ok_or_else(rejected)?;
 
     // The assertion must name the credential's owner in its user handle. Without this check, a
     // valid credential could sign in under an account it was not registered to, or with no handle.

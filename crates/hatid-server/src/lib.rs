@@ -19,6 +19,7 @@ pub mod crypto;
 pub mod data_dir;
 pub mod enrollment;
 pub mod oidc;
+pub mod rate_limit;
 pub mod session;
 pub mod store;
 #[cfg(feature = "test-support")]
@@ -29,7 +30,7 @@ use bootstrap::{Bootstrap, BootstrapError};
 use config::Config;
 use crypto::master_key::MasterKey;
 use crypto::signing::{Keyring, SigningError};
-use store::{DynStore, StoreError, TenantRow};
+use store::{DynStore, RateClock, StoreError, TenantRow};
 
 /// What every request handler shares.
 #[derive(Clone)]
@@ -44,6 +45,9 @@ pub struct AppState {
     pub webauthn: Arc<Webauthn>,
     /// The effective configuration.
     pub config: Arc<Config>,
+    /// The clock that rate-limit windows are judged against. Production reads the real time; tests
+    /// pass a controlled clock so window expiry is exact without sleeping.
+    pub rate_clock: RateClock,
 }
 
 /// Why the server could not be built.
@@ -92,6 +96,21 @@ pub async fn build_state(
     config: Config,
     master: MasterKey,
 ) -> Result<(AppState, Bootstrap), BuildError> {
+    let clock: RateClock = Arc::new(store::now);
+    build_state_with_clock(config, master, clock).await
+}
+
+/// The same construction as [`build_state`], with rate-limit windows judged against `rate_clock`.
+/// Tests use it to move time forward; the server binary always uses [`build_state`].
+///
+/// # Errors
+///
+/// Returns the same errors as [`build_state`].
+pub async fn build_state_with_clock(
+    config: Config,
+    master: MasterKey,
+    rate_clock: RateClock,
+) -> Result<(AppState, Bootstrap), BuildError> {
     let webauthn = passkey_relying_party(&config)?;
     let store = store::connect(&config.database_url).await?;
     let boot = bootstrap::run(&store, &master, &config).await?;
@@ -102,6 +121,7 @@ pub async fn build_state(
         keyring: Arc::new(keyring),
         webauthn: Arc::new(webauthn),
         config: Arc::new(config),
+        rate_clock,
     };
     Ok((state, boot))
 }
@@ -131,6 +151,20 @@ pub async fn build_app_with_state(
     master: MasterKey,
 ) -> Result<(Router, Bootstrap, AppState), BuildError> {
     let (state, boot) = build_state(config, master).await?;
+    Ok((web::router(state.clone()), boot, state))
+}
+
+/// [`build_app_with_state`] on a caller's rate-limit clock. Only tests call it.
+///
+/// # Errors
+///
+/// Returns the same errors as [`build_state`].
+pub async fn build_app_with_state_and_clock(
+    config: Config,
+    master: MasterKey,
+    rate_clock: RateClock,
+) -> Result<(Router, Bootstrap, AppState), BuildError> {
+    let (state, boot) = build_state_with_clock(config, master, rate_clock).await?;
     Ok((web::router(state.clone()), boot, state))
 }
 

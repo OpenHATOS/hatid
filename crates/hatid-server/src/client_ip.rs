@@ -9,9 +9,9 @@ use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::str::FromStr;
 
 use axum::extract::{ConnectInfo, FromRequestParts};
-use axum::http::StatusCode;
 use axum::http::header::{CACHE_CONTROL, HeaderName};
 use axum::http::request::Parts;
+use axum::http::{Extensions, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 
 use crate::AppState;
@@ -184,23 +184,32 @@ impl IntoResponse for ClientIpUnavailable {
     }
 }
 
-/// The extractor's logic, without the future wrapper.
-fn client_from_parts(parts: &Parts, state: &AppState) -> Result<ClientIp, ClientIpUnavailable> {
-    let peer = parts
-        .extensions
+/// The client address of a request, from its extensions and headers. Shared by the extractor and the
+/// browser rate-limit gate, so both key on the same address.
+///
+/// # Errors
+///
+/// Returns [`ClientIpUnavailable`] when the request carries no `ConnectInfo`.
+pub fn client_ip_of(
+    extensions: &Extensions,
+    headers: &HeaderMap,
+    state: &AppState,
+) -> Result<IpAddr, ClientIpUnavailable> {
+    let peer = extensions
         .get::<ConnectInfo<SocketAddr>>()
         .map(|info| info.0.ip())
         .ok_or(ClientIpUnavailable)?;
-    let mut lines = parts.headers.get_all(&X_FORWARDED_FOR).iter();
+    let mut lines = headers.get_all(&X_FORWARDED_FOR).iter();
     let forwarded = match (lines.next(), lines.next()) {
         (Some(line), None) => line.to_str().ok(),
         _ => None,
     };
-    Ok(ClientIp(client_ip(
-        peer,
-        forwarded,
-        &state.config.trusted_proxies,
-    )))
+    Ok(client_ip(peer, forwarded, &state.config.trusted_proxies))
+}
+
+/// The extractor's logic, without the future wrapper.
+fn client_from_parts(parts: &Parts, state: &AppState) -> Result<ClientIp, ClientIpUnavailable> {
+    client_ip_of(&parts.extensions, &parts.headers, state).map(ClientIp)
 }
 
 impl FromRequestParts<AppState> for ClientIp {

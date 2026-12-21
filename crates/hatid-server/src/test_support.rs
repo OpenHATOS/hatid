@@ -13,6 +13,7 @@
 )]
 
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -29,11 +30,14 @@ use url::Url;
 use uuid::Uuid;
 use webauthn_rs::prelude::RegisterPublicKeyCredential;
 
+use time::OffsetDateTime;
+
 use crate::bootstrap::Bootstrap;
-use crate::config::Config;
+use crate::client_ip::Cidr;
+use crate::config::{Config, RateLimits};
 use crate::crypto::master_key::MasterKey;
-use crate::store::PasskeyRow;
-use crate::{AppState, build_app_with_state, web};
+use crate::store::{PasskeyRow, RateClock, now};
+use crate::{AppState, build_app_with_state_and_clock, web};
 
 /// Which database backend a test server uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,11 +70,57 @@ impl Drop for TestServer {
     }
 }
 
+/// Settings a test server starts with besides its backend. The default is the production
+/// configuration: default rate limits, no trusted proxies, and the real clock.
+#[derive(Default)]
+pub struct TestOptions {
+    /// Replaces the rate limits, for tests that need a small, exact limit.
+    pub rate_limits: Option<RateLimits>,
+    /// The trusted proxy ranges, as the configuration file would list them.
+    pub trusted_proxies: Vec<Cidr>,
+    /// The clock rate-limit windows use. `None` means the real time.
+    pub rate_clock: Option<RateClock>,
+}
+
+/// A clock a test moves by hand. Rate-limit windows read it through [`ManualClock::clock`].
+#[derive(Clone)]
+pub struct ManualClock {
+    now: Arc<Mutex<OffsetDateTime>>,
+}
+
+impl ManualClock {
+    /// A clock that reads `start` until it is moved.
+    #[must_use]
+    pub fn starting_at(start: OffsetDateTime) -> Self {
+        Self {
+            now: Arc::new(Mutex::new(start)),
+        }
+    }
+
+    /// Moves the clock forward by `by`.
+    pub fn advance(&self, by: time::Duration) {
+        let mut now = self.now.lock().expect("the test clock is not poisoned");
+        *now += by;
+    }
+
+    /// The clock as the server reads it.
+    #[must_use]
+    pub fn clock(&self) -> RateClock {
+        let now = Arc::clone(&self.now);
+        Arc::new(move || *now.lock().expect("the test clock is not poisoned"))
+    }
+}
+
 impl TestServer {
     /// Starts a server on a fresh loopback port and a fresh database. Returns `None` for
     /// [`Backend::Postgres`] when `HATID_TEST_POSTGRES_URL` is unset. The router comes from
-    /// [`build_app_with_state`], the same construction the server binary uses.
+    /// [`build_app_with_state_and_clock`], the same construction the server binary uses.
     pub async fn try_start(backend: Backend) -> Option<TestServer> {
+        Self::try_start_with(backend, TestOptions::default()).await
+    }
+
+    /// [`TestServer::try_start`] with the settings in `options`.
+    pub async fn try_start_with(backend: Backend, options: TestOptions) -> Option<TestServer> {
         let data_dir = tempfile::tempdir().expect("create a temporary data directory");
         let (database_url, postgres_schema) = match backend {
             Backend::Sqlite => (
@@ -103,11 +153,16 @@ impl TestServer {
             ("HATID_ISSUER".to_owned(), issuer.clone()),
             ("HATID_DATABASE_URL".to_owned(), database_url),
         ]);
-        let config = Config::load(None, &env).expect("test configuration");
+        let mut config = Config::load(None, &env).expect("test configuration");
+        if let Some(rate_limits) = options.rate_limits {
+            config.rate_limits = rate_limits;
+        }
+        config.trusted_proxies = options.trusted_proxies;
         let master =
             MasterKey::load_or_create(&config.data_dir, None).expect("create a master key");
+        let rate_clock: RateClock = options.rate_clock.unwrap_or_else(|| Arc::new(now));
         let (router, Bootstrap { setup_link, .. }, app_state) =
-            build_app_with_state(config, master)
+            build_app_with_state_and_clock(config, master, rate_clock)
                 .await
                 .expect("bootstrap the test server");
 

@@ -141,11 +141,18 @@ pub async fn start(
     Json(request): Json<StartRequest>,
 ) -> Result<Json<Started<CreationChallengeResponse>>, ApiError> {
     let token_hash = SecretHash::of(&request.token);
-    let user = state
+    let owner = state
         .store
         .peek_enrollment(&state.tenant.id, &token_hash)
-        .await?
-        .ok_or_else(|| ApiError::new(StatusCode::GONE, ENROLLMENT_LINK_INVALID))?;
+        .await?;
+    crate::rate_limit::charge_resolved_account(
+        &state,
+        owner.as_ref().map(|user| &user.id),
+        "enroll",
+        token_hash.as_str(),
+    )
+    .await?;
+    let user = owner.ok_or_else(|| ApiError::new(StatusCode::GONE, ENROLLMENT_LINK_INVALID))?;
 
     let display_name = user
         .display_name
@@ -184,8 +191,19 @@ pub async fn finish(
     State(state): State<AppState>,
     Json(request): Json<FinishRequest>,
 ) -> Result<Response, ApiError> {
-    let pending: EnrollState = take_ceremony(&state, "enroll", request.ceremony_id).await?;
     let token_hash = SecretHash::of(&request.token);
+    let owner = state
+        .store
+        .peek_enrollment(&state.tenant.id, &token_hash)
+        .await?;
+    crate::rate_limit::charge_resolved_account(
+        &state,
+        owner.as_ref().map(|user| &user.id),
+        "enroll",
+        token_hash.as_str(),
+    )
+    .await?;
+    let pending: EnrollState = take_ceremony(&state, "enroll", request.ceremony_id).await?;
     if token_hash.as_str() != pending.token_hash {
         return Err(ApiError::new(StatusCode::GONE, CEREMONY_EXPIRED));
     }
