@@ -18,9 +18,9 @@ use crate::{Context, Failure};
 const SECRET_NOTE: &str = "The secret is shown once. hatid keeps only a hash of it, so store it now. \
      `hatid app rotate-secret <client ID>` replaces it, and the old secret stops working at once.";
 
-/// Printed with a client that requires consent. Until #19 lands, `/authorize` refuses such a client.
-const CONSENT_NOTE: &str = "Interactive consent is not implemented yet (#19). Until it is, /authorize \
-     refuses this application with consent_required. Change it with `hatid app update <client ID> --skip-consent`.";
+/// Printed with a client that requires consent. Each authorization asks the user on a consent page.
+const CONSENT_NOTE: &str = "Consent is required for each authorization: the user is asked on a consent page every \
+     time, and nothing is remembered. Change it with `hatid app update <client ID> --skip-consent`.";
 
 /// The consent setting a `--skip-consent` or `--require-consent` flag names. `None` means neither flag was
 /// given, so the stored setting is kept.
@@ -478,9 +478,14 @@ mod tests {
     #[test]
     fn a_client_that_requires_consent_says_so_and_names_the_planned_change() {
         let text = render_client(&client("Strict", "public", false));
-        assert!(text.contains("Skip consent: no."), "{text}");
-        assert!(text.contains("#19"), "{text}");
+        assert!(
+            text.contains(
+                "Skip consent: no. Consent is required for each authorization: the user is asked on a consent page every time, and nothing is remembered."
+            ),
+            "{text}"
+        );
         assert!(text.contains("--skip-consent"), "{text}");
+        assert!(!text.contains("#19"), "{text}");
     }
 
     #[test]

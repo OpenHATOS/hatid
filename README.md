@@ -170,7 +170,7 @@ The admin API does not read the claim. On each call it checks that the access to
 
 ### Scope of this release
 
-Service accounts and interactive consent are not part of these commands. The consent screen is tracked in issue #19. Tokens verified offline cannot be revoked before they expire; see Lifetimes of tokens.
+Service accounts are not part of these commands. A client that requires consent shows its users a consent page on each authorization; see Consent under Registering applications. Tokens verified offline cannot be revoked before they expire; see Lifetimes of tokens.
 
 ## Registering applications
 
@@ -229,7 +229,29 @@ When `update` names a list flag, the list replaces the whole list. For example, 
 
 ### Consent
 
-`skip_consent` is `true` by default, because a registered application is first-party (design §5.4). `--require-consent` stores `false`. The consent screen is not implemented yet (#19), so until then `/authorize` refuses an application that requires consent with `consent_required`. An application that requires consent cannot sign users in. Change it back with `hatid app update <client ID> --skip-consent`. Given alone, `--skip-consent` or `--require-consent` changes only the consent setting.
+`skip_consent` is `true` by default, because a registered application is first-party (design §5.4), and such an application skips the consent page. `--require-consent` stores `false`. An application that requires consent shows the signed-in user a consent page on each authorization. The page names the application and lists the permissions it would get. The user chooses:
+
+- **Allow** issues the code and sends the browser to the application's redirect URI with the `state` the application sent.
+- **Deny** sends the browser to the same redirect URI with `error=access_denied` and the same `state`. No code is issued.
+
+A consent request is one-shot and bound to the session that opened it. Its pending state, including the `state`, `nonce` and PKCE challenge, stays on the server. The browser sees only an opaque ID in the consent path. The request expires five minutes after it is made. The first successful decision, Allow or Deny, ends it, so a repeated decision gets no code and no redirect. If the session ends, is revoked or changes before the decision, the request is refused with a local page and no redirect, and the application must start the sign-in again. Nothing is remembered: an approval is not stored, so the next authorization asks again. A consent decision is not written to the audit log in this release.
+
+Allow and Deny are checked differently:
+
+- **Allow** is accepted only if the request still matches the current state. The granted scopes are recomputed from the application's current registration and the user's current administrator membership, and they must equal the scopes shown on the page. The consent setting must be unchanged, the redirect URI and grant must still be registered, and the sign-in must still satisfy `max_age`. Otherwise the request is refused with a local page and no redirect.
+- **Deny** is accepted as long as the session is still live and bound to the request, and the redirect URI is still registered with a canonical origin. A change to the grant, scopes, consent setting, administrator membership or `max_age` does not block a denial, because a denial issues no code and grants nothing.
+
+A consent request needs a redirect URI with a canonical origin, which is HTTPS, or HTTP on a numeric loopback address. Any other redirect gets a local error page and no redirect. A failure to store the request is a local `500` page, also with no redirect. The consent page is served with `Cache-Control: no-store`. Its form always posts to this server's own consent endpoint. The page's Content Security Policy allows the canonical origin of the redirect URI only, so the browser can follow the redirect after the decision. It does not allow the form to post to any other origin.
+
+The `prompt` and `max_age` parameters of `/authorize` behave as follows:
+
+- `prompt=none` never shows a sign-in page or a consent page for a valid, trusted request. Without a live session that satisfies `max_age`, it answers `login_required`. For an application that requires consent, it answers `consent_required`. Both go to the redirect URI with the `state`. A request that cannot be routed safely, such as an unknown client or an unregistered or non-canonical redirect, still gets a local error page. `prompt=none` cannot be combined with another prompt value, and doing so is `invalid_request`.
+- `prompt=login` requires a fresh sign-in even when a session exists, and that sign-in completes the request.
+- `prompt=consent` shows the consent page even to an application that skips it. `prompt=login consent` signs in once and then shows the consent page.
+- `max_age` works as before. A session older than `max_age` seconds signs in again, and `max_age=0` always requires a fresh sign-in.
+- Other `prompt` values are ignored.
+
+Change consent back with `hatid app update <client ID> --skip-consent`. Given alone, `--skip-consent` or `--require-consent` changes only the consent setting.
 
 ### Updating, deleting and the built-in client
 

@@ -1989,8 +1989,9 @@ async fn refuse_invalid_registrations(sandbox: &Sandbox) {
     .await;
     assert_eq!(strict.status.code(), Some(0), "{}", stderr_text(&strict));
     assert!(
-        stdout_text(&strict).contains("#19"),
-        "the strict application output names #19"
+        stdout_text(&strict)
+            .contains("Skip consent: no. Consent is required for each authorization"),
+        "the strict application output says consent is required for each authorization"
     );
 }
 
@@ -2168,7 +2169,8 @@ async fn app_clients_authorize_on(backend: Backend) {
     public_client_flow(&server, &browser, &sandbox).await;
     confidential_client_flow(&server, &browser, &sandbox).await;
 
-    // A client that requires consent gets no code until interactive consent exists (#19).
+    // A client that requires consent: every authorization stops at its consent page, and only the user's
+    // decision there issues a code or a denial.
     let strict = run(sandbox.command(&[
         "--json",
         "app",
@@ -2180,16 +2182,217 @@ async fn app_clients_authorize_on(backend: Backend) {
     ]))
     .await;
     assert_eq!(strict.status.code(), Some(0), "{}", stderr_text(&strict));
-    let strict_id = stdout_json(&strict)["client"]["id"]
+    let strict_json = stdout_json(&strict);
+    let strict_id = strict_json["client"]["id"]
         .as_str()
         .expect("the strict client's ID")
         .to_owned();
-    assert!(
-        code_for(&server, &browser, &strict_id, APP_REDIRECT, FLOW_SCOPE)
-            .await
-            .is_none(),
-        "a client that requires consent gets no code before #19"
+    let strict_secret = strict_json["client_secret"]
+        .as_str()
+        .expect("the strict client's one-time secret")
+        .to_owned();
+    consent_required_flow(&server, &browser, &strict_id, &strict_secret).await;
+}
+
+/// Starts an authorization for `client_id` and returns the consent form's action. Before the decision the
+/// answer is a local consent path with no code, no state and no redirect to the application. The page is
+/// then fetched with the signed-in browser's session.
+async fn open_consent(server: &TestServer, browser: &reqwest::Client, client_id: &str) -> String {
+    let (status, location) =
+        authorize_location(server, browser, client_id, APP_REDIRECT, FLOW_SCOPE).await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::FOUND,
+        "a client that requires consent is sent to its consent page"
     );
+    let consent = location.expect("the consent redirect has a location");
+    assert!(
+        consent.starts_with("/consent/")
+            && !consent.contains("code=")
+            && !consent.contains("state="),
+        "the consent redirect is the local consent path, with no code or state"
+    );
+
+    let page = browser
+        .get(server.base.join(&consent).expect("the consent path"))
+        .send()
+        .await
+        .expect("send the consent page");
+    assert_eq!(
+        page.status(),
+        reqwest::StatusCode::OK,
+        "the consent page loads with the session cookie"
+    );
+    let html = page.text().await.expect("the consent page body");
+    assert!(
+        html.contains("Allow Strict to use your account?"),
+        "the consent page names the application"
+    );
+    let action = form_action(&html);
+    assert_eq!(action, consent, "the consent form posts to its own path");
+    action
+}
+
+/// A client that requires consent is authorized only by the user's decision on its consent page. Allow issues a
+/// code that redeems with the client secret, and a second decision on that request is refused with no redirect.
+/// A new request that is denied returns `access_denied` with the same state and no code. The assertions name
+/// the step only, so no URL, body, code or token is printed.
+async fn consent_required_flow(
+    server: &TestServer,
+    browser: &reqwest::Client,
+    client_id: &str,
+    secret: &str,
+) {
+    let action = open_consent(server, browser, client_id).await;
+
+    let allowed = decision_target(&decide(server, browser, &action, "approve").await);
+    assert!(
+        query_value(&allowed, "error").is_none(),
+        "an approval carries no error"
+    );
+    assert_eq!(
+        query_value(&allowed, "state").as_deref(),
+        Some("xyz"),
+        "an approval returns the exact state"
+    );
+    let code = query_value(&allowed, "code").expect("an approval carries a code");
+    let (status, issued) = token_at(
+        server,
+        Some(basic_for(client_id, secret)),
+        &[
+            ("grant_type", "authorization_code"),
+            ("code", code.as_str()),
+            ("redirect_uri", APP_REDIRECT),
+            ("code_verifier", VERIFIER),
+        ],
+    )
+    .await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::OK,
+        "the approved code redeems with the client secret"
+    );
+    assert!(
+        issued["access_token"].is_string(),
+        "the redemption issues an access token"
+    );
+
+    let replay = decide(server, browser, &action, "approve").await;
+    assert_eq!(
+        replay.status(),
+        reqwest::StatusCode::BAD_REQUEST,
+        "a second decision on the same request is refused"
+    );
+    assert!(
+        replay.headers().get("location").is_none(),
+        "a refused decision has no redirect"
+    );
+
+    let action = open_consent(server, browser, client_id).await;
+    let denied = decision_target(&decide(server, browser, &action, "deny").await);
+    assert_eq!(
+        query_value(&denied, "error").as_deref(),
+        Some("access_denied"),
+        "a denial returns access_denied"
+    );
+    assert_eq!(
+        query_value(&denied, "state").as_deref(),
+        Some("xyz"),
+        "a denial returns the exact state"
+    );
+    assert!(
+        query_value(&denied, "code").is_none(),
+        "a denial carries no code"
+    );
+}
+
+/// What `/authorize` answers for `client_id` as the signed-in `browser`: the status and the `Location`, if any.
+async fn authorize_location(
+    server: &TestServer,
+    browser: &reqwest::Client,
+    client_id: &str,
+    redirect: &str,
+    scope: &str,
+) -> (reqwest::StatusCode, Option<String>) {
+    let mut url = server.base.join("authorize").expect("the authorize path");
+    url.query_pairs_mut().extend_pairs([
+        ("response_type", "code"),
+        ("client_id", client_id),
+        ("redirect_uri", redirect),
+        ("scope", scope),
+        ("state", "xyz"),
+        ("code_challenge", CHALLENGE),
+        ("code_challenge_method", "S256"),
+    ]);
+    let response = browser.get(url).send().await.expect("send /authorize");
+    let status = response.status();
+    let location = response
+        .headers()
+        .get("location")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    (status, location)
+}
+
+/// Posts a consent decision to `action` from the server's own origin, as the consent form does.
+async fn decide(
+    server: &TestServer,
+    browser: &reqwest::Client,
+    action: &str,
+    decision: &str,
+) -> reqwest::Response {
+    let body = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("decision", decision)
+        .finish();
+    browser
+        .post(server.base.join(action).expect("the consent path"))
+        .header(
+            reqwest::header::ORIGIN,
+            server.base.origin().ascii_serialization(),
+        )
+        .header(
+            reqwest::header::CONTENT_TYPE,
+            "application/x-www-form-urlencoded",
+        )
+        .body(body)
+        .send()
+        .await
+        .expect("send the consent decision")
+}
+
+/// The redirect a decision returns. It must be a `302` to the registered redirect URI.
+fn decision_target(response: &reqwest::Response) -> url::Url {
+    assert_eq!(
+        response.status(),
+        reqwest::StatusCode::FOUND,
+        "a decision redirects to the application"
+    );
+    let location = response
+        .headers()
+        .get("location")
+        .and_then(|value| value.to_str().ok())
+        .expect("a decision names its redirect")
+        .to_owned();
+    let target = url::Url::parse(&location).expect("the decision redirect is an absolute URL");
+    assert!(
+        target.as_str().starts_with(APP_REDIRECT),
+        "the decision returns to the registered redirect"
+    );
+    target
+}
+
+fn query_value(target: &url::Url, key: &str) -> Option<String> {
+    target
+        .query_pairs()
+        .find_map(|(name, value)| (name == key).then(|| value.into_owned()))
+}
+
+/// The consent form's action, read from its attribute. The page itself is never printed.
+fn form_action(html: &str) -> String {
+    const MARK: &str = "action=\"";
+    let start = html.find(MARK).expect("the consent page has a form") + MARK.len();
+    let length = html[start..].find('"').expect("the form action is quoted");
+    html[start..start + length].to_owned()
 }
 
 /// A public application, made by the CLI, completes code, PKCE, and refresh through `/authorize` and

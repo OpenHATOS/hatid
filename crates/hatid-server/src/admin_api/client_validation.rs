@@ -19,8 +19,8 @@
 //! - **Scopes**: at least one, from the scopes the discovery document advertises, each once. The defaults are
 //!   the standard scopes. `hatid:admin` is never a default: it is accepted only when an administrator names it
 //!   explicitly, and a user still gets it only while a member of `hatid-admins`.
-//! - **Consent**: `skip_consent` is stored as given. The interactive consent screen is not implemented yet, so
-//!   a client that does not skip consent is refused at `/authorize` with `consent_required`.
+//! - **Consent**: `skip_consent` is stored as given. A client that does not skip consent shows the user a consent
+//!   page on each authorization, and the user's decision is not remembered.
 //! - **Secret rotation**: only a confidential client has a secret to rotate.
 //!
 //! Every check returns the field it failed on, and all failures are collected, so a request is reported in one

@@ -423,11 +423,11 @@ struct Issued<'a> {
     no_interaction: bool,
 }
 
-/// The local page for a client whose registration changed while the request was processed.
 /// The local page for a sign-in whose session ended before its consent request could be stored.
 const SESSION_ENDED: &str = "The sign-in ended before the request could be completed. Start the sign-in again from the application.";
 /// The fixed diagnostic for a consent request that could not be stored. The database detail is not shown or logged.
 const CONSENT_NOT_STORED: &str = "the consent request could not be stored";
+/// The local page for a client whose registration changed while the request was processed.
 const REGISTRATION_CHANGED: &str = "The application's registration changed while this request was processed. Start the sign-in again from the application.";
 
 /// Turns the store's answer to a code issue into the response. A lost session keeps the sign-in path. A
