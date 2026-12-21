@@ -32,7 +32,7 @@ use std::collections::HashSet;
 use serde_json::json;
 use url::Url;
 
-use crate::store::ClientPatch;
+use crate::store::{ClientPatch, ClientRow, valid_service_scopes};
 
 /// The longest display name, in characters.
 pub const MAX_NAME_CHARS: usize = 100;
@@ -177,6 +177,134 @@ pub fn validate_new(input: &NewClient<'_>) -> Result<ValidClient, Vec<FieldError
         }),
         _ => Err(errors),
     }
+}
+
+/// Validate a machine caller or resource registration, preserving human defaults separately.
+///
+/// # Errors
+///
+/// Returns the invalid registration fields.
+pub fn validate_service_new(
+    input: &NewClient<'_>,
+    target: Option<&str>,
+) -> Result<ValidClient, Vec<FieldError>> {
+    let mut errors = Vec::new();
+    let name = check_name(input.name, &mut errors);
+    if input.client_type != "confidential" {
+        errors.push(FieldError::new("client_type", "must be confidential"));
+    }
+    if !input.redirect_uris.is_empty() {
+        errors.push(FieldError::new("redirect_uris", "must be empty"));
+    }
+    if input
+        .post_logout_redirect_uris
+        .is_some_and(|v| !v.is_empty())
+    {
+        errors.push(FieldError::new(
+            "post_logout_redirect_uris",
+            "must be empty",
+        ));
+    }
+    let grants = input.grant_types.unwrap_or_default();
+    let scopes = input.scopes.unwrap_or_default();
+    if let Some(id) = target {
+        if uuid::Uuid::parse_str(id)
+            .ok()
+            .is_none_or(|u| u.to_string() != id)
+        {
+            errors.push(FieldError::new(
+                "target_client_id",
+                "must be a canonical UUID",
+            ));
+        }
+        if grants.len() != 1 || grants[0] != "client_credentials" {
+            errors.push(FieldError::new(
+                "grant_types",
+                "must contain only client_credentials",
+            ));
+        }
+        if !valid_service_scopes(scopes) {
+            errors.push(FieldError::new("scopes", "invalid service scopes"));
+        }
+    } else {
+        if input.grant_types.is_none() || !grants.is_empty() {
+            errors.push(FieldError::new("grant_types", "must be explicitly empty"));
+        }
+        if input.scopes.is_none() || !scopes.is_empty() {
+            errors.push(FieldError::new("scopes", "must be explicitly empty"));
+        }
+    }
+    let Some(name) = name else {
+        return Err(errors);
+    };
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    Ok(ValidClient {
+        name,
+        client_type: "confidential".into(),
+        redirect_uris_json: "[]".into(),
+        grant_types_json: json!(grants).to_string(),
+        scopes_json: json!(scopes).to_string(),
+        skip_consent: false,
+        post_logout_redirect_uris_json: "[]".into(),
+    })
+}
+
+/// Validate an update to an existing machine or resource registration.
+///
+/// # Errors
+///
+/// Returns the invalid update fields.
+pub fn validate_service_update(
+    row: &ClientRow,
+    update: &ClientUpdate<'_>,
+) -> Result<ClientPatch, Vec<FieldError>> {
+    let mut errors = Vec::new();
+    if update.client_type.is_some_and(|v| v != row.client_type) {
+        errors.push(FieldError::new("client_type", "cannot change"));
+    }
+    if update.redirect_uris.is_some() {
+        errors.push(FieldError::new("redirect_uris", "cannot change"));
+    }
+    if update.grant_types.is_some() {
+        errors.push(FieldError::new("grant_types", "cannot change"));
+    }
+    if update.skip_consent.is_some() {
+        errors.push(FieldError::new("skip_consent", "cannot change"));
+    }
+    if update.post_logout_redirect_uris.is_some() {
+        errors.push(FieldError::new(
+            "post_logout_redirect_uris",
+            "cannot change",
+        ));
+    }
+    if update.name.is_none() && update.scopes.is_none() {
+        errors.push(FieldError::new("update", "no allowed field to change"));
+    }
+    let name = update.name.and_then(|v| check_name(v, &mut errors));
+    let scopes_json = update.scopes.and_then(|v| {
+        if row.target_client_id.is_none() || !valid_service_scopes(v) {
+            errors.push(FieldError::new(
+                "scopes",
+                "cannot change or invalid service scopes",
+            ));
+            None
+        } else {
+            Some(json!(v).to_string())
+        }
+    });
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    Ok(ClientPatch {
+        name,
+        scopes_json,
+        redirect_uris_json: None,
+        grant_types_json: None,
+        skip_consent: None,
+        post_logout_redirect_uris_json: None,
+    })
 }
 
 /// Checks an update against the client's current type. The update must name at least one field, and a
