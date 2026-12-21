@@ -37,7 +37,14 @@ const HOSTILE_NAME: &str = "<img src=x onerror=alert(1)>Kit & \"Co\"";
 /// The administrator scope, which a member's request may carry.
 const ADMIN: &str = "hatid:admin";
 /// The scopes every browser client is registered for.
-const REGISTERED: [&str; 5] = ["openid", "profile", "email", "offline_access", ADMIN];
+const REGISTERED: [&str; 6] = [
+    "openid",
+    "profile",
+    "email",
+    "groups",
+    "offline_access",
+    ADMIN,
+];
 /// The path a sign-in sends an anonymous visitor to, so the confirmation page comes back.
 const SIGNIN_FOR_DEVICE: &str = "/signin?return_to=%2Fdevice";
 /// The text a decision form carries as its opaque ceremony field.
@@ -474,6 +481,28 @@ async fn non_member_gets_the_reduced_grant_it_was_shown(backend: Backend) {
         shown.offers_allow(),
         "the reduced grant is approvable and offered"
     );
+    assert!(
+        shown.body.contains("stable account identifier"),
+        "openid explains the identifier"
+    );
+    assert!(
+        shown.body.contains("username and optional display name"),
+        "profile explains its disclosure"
+    );
+    assert!(
+        !shown.body.contains("current group names"),
+        "ungranted groups are not described"
+    );
+    assert!(
+        shown
+            .body
+            .contains("Administrator access (hatid:admin) is not included"),
+        "reduced grant is explained"
+    );
+    assert!(
+        !shown.body.contains("current administrator membership"),
+        "omitted admin power is not described"
+    );
     let ceremony = shown.confirmation().expect("a ceremony");
     let decided = decide_with(&server, &member, &ceremony, "approve").await;
     assert_eq!(
@@ -825,6 +854,10 @@ async fn deny_only_prompt_cannot_be_allowed_by_form_data(backend: Backend) {
     assert!(
         !shown.offers_allow(),
         "an unapprovable grant offers no Allow"
+    );
+    assert!(
+        shown.body.contains("the only choice is Deny"),
+        "deny-only reason is shown"
     );
     let ceremony = shown
         .confirmation()
@@ -1240,6 +1273,66 @@ async fn a_throttled_account_is_refused_with_retry_after_and_spends_nothing(back
     );
 }
 
+async fn scope_descriptions_follow_the_device_grant(backend: Backend) {
+    let Some(server) = start(backend).await else {
+        return;
+    };
+    let (admin, _passkey) = register_admin_with_passkey(&server, "browser-scope-copy").await;
+    for (scope, present, absent) in [
+        (
+            "openid",
+            "stable account identifier",
+            "username and optional display name",
+        ),
+        (
+            "openid email groups",
+            "current group names",
+            "username and optional display name",
+        ),
+        (
+            "profile",
+            "no ID token or profile, email or group data through UserInfo",
+            "username and optional display name",
+        ),
+        (
+            "openid hatid:admin",
+            "current administrator membership",
+            "current group names",
+        ),
+    ] {
+        let (_device, code) = initiate(&server, PUBLIC, Some(scope)).await;
+        let shown = submit_code(&server, &admin, &code, Some(&origin_of(&server))).await;
+        assert!(shown.offers_allow(), "scope prompt permits approval");
+        assert!(
+            scope
+                .split_whitespace()
+                .all(|item| shown.body.contains(item)),
+            "exact granted scope names are shown"
+        );
+        assert!(shown.body.contains(present), "granted scope is explained");
+        assert!(
+            !shown.body.contains(absent),
+            "ungranted scope is not described"
+        );
+        if scope == "profile" {
+            assert!(
+                !shown.body.contains("profile —"),
+                "scope without description has no separator"
+            );
+            assert!(
+                shown.body.contains("stable account identifier for access"),
+                "access identifier is explained"
+            );
+        }
+        if scope.contains("email") {
+            assert!(
+                shown.body.contains("even if unverified"),
+                "email verification is explained"
+            );
+        }
+    }
+}
+
 macro_rules! on_both_backends {
     ($($case:ident),+ $(,)?) => {
         mod sqlite {
@@ -1265,6 +1358,7 @@ macro_rules! on_both_backends {
 }
 
 on_both_backends!(
+    scope_descriptions_follow_the_device_grant,
     admin_approves_and_the_cli_polls_tokens,
     ordinary_member_approves_without_admin,
     non_member_gets_the_reduced_grant_it_was_shown,

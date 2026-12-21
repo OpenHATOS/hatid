@@ -2,17 +2,20 @@
 {% block title %}Allow access{% endblock %}
 {% block content %}
   <h1>Allow {{ client_name }} to use your account?</h1>
-  <p>This app asked to sign you in. It gets only the permissions listed below.</p>
+  <p>This app requested the permissions listed below.</p>
   <dl>
     <dt>App</dt>
     <dd>{{ client_name }}</dd>
     <dt>Identifier</dt>
     <dd>{{ client_id }}</dd>
   </dl>
+  {% if !has_openid %}
+  <p>The app receives a stable account identifier for access. It receives no ID token or profile, email or group data through UserInfo.</p>
+  {% endif %}
   <p>Permissions:</p>
   <ul>
     {% for scope in scopes %}
-    <li>{{ scope }}</li>
+    <li>{{ scope }}{% include "scope_description.html" %}</li>
     {% endfor %}
   </ul>
   <form method="post" action="{{ action }}">

@@ -66,7 +66,7 @@ fn app(name: &str, redirect: &str) -> ClientRow {
         secret_hash: None,
         redirect_uris_json: json!([redirect]).to_string(),
         grant_types_json: json!(["authorization_code"]).to_string(),
-        scopes_json: json!(["openid", "profile", "hatid:admin"]).to_string(),
+        scopes_json: json!(["openid", "profile", "email", "groups", "hatid:admin"]).to_string(),
         post_logout_redirect_uris_json: "[]".to_owned(),
         skip_consent: false,
     }
@@ -122,6 +122,10 @@ async fn live(server: &TestServer, user: &UserId) -> String {
 
 /// A pending request for `user`'s session `raw`, for the registered client `APP` and `REDIRECT`.
 async fn request_for(server: &TestServer, user: &UserId, raw: &str) -> Uuid {
+    request_with_scope(server, user, raw, REQUESTED).await
+}
+
+async fn request_with_scope(server: &TestServer, user: &UserId, raw: &str, scope: &str) -> Uuid {
     server
         .app_state
         .store
@@ -132,7 +136,7 @@ async fn request_for(server: &TestServer, user: &UserId, raw: &str) -> Uuid {
             NewConsentRequest {
                 client_id: APP.to_owned(),
                 redirect_uri: REDIRECT.to_owned(),
-                requested_scope: REQUESTED.to_owned(),
+                requested_scope: scope.to_owned(),
                 state: Some(STATE.to_owned()),
                 nonce: Some(NONCE.to_owned()),
                 code_challenge: Some(challenge()),
@@ -348,6 +352,18 @@ async fn the_page_escapes_the_name_shows_granted_scopes_and_leaks_no_secret(back
     assert!(
         !body.contains("hatid:admin"),
         "a scope the user was not granted is not shown"
+    );
+    assert!(
+        body.contains("stable account identifier"),
+        "openid explains the identifier"
+    );
+    assert!(
+        body.contains("username and optional display name"),
+        "profile explains its disclosure"
+    );
+    assert!(
+        !body.contains("current group names"),
+        "ungranted groups are not described"
     );
     let cookie_hash = SecretHash::of(&seeded.raw);
     for secret in [
@@ -778,6 +794,58 @@ async fn the_body_is_typed_and_bounded_before_any_change(backend: Backend) {
     assert_eq!(with_charset.headers()[CACHE_CONTROL], "no-store");
 }
 
+async fn scope_descriptions_follow_the_grant(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let seeded = seed(&server, APP_NAME).await;
+    let client = browser(Some(&seeded.raw));
+    for (scope, present, absent) in [
+        (
+            "openid",
+            "stable account identifier",
+            "username and optional display name",
+        ),
+        (
+            "openid email groups",
+            "current group names",
+            "username and optional display name",
+        ),
+        (
+            "profile",
+            "no ID token or profile, email or group data through UserInfo",
+            "username and optional display name",
+        ),
+    ] {
+        let pending = request_with_scope(&server, &seeded.user, &seeded.raw, scope).await;
+        let response = view(&server, &client, pending).await;
+        assert!(response.status().is_success(), "scope prompt is available");
+        let body = response.text().await.expect("page body");
+        assert!(
+            scope.split_whitespace().all(|item| body.contains(item)),
+            "exact granted scope names are shown"
+        );
+        assert!(body.contains(present), "granted scope is explained");
+        assert!(!body.contains(absent), "ungranted scope is not described");
+        if scope == "profile" {
+            assert!(
+                !body.contains("profile —"),
+                "scope without description has no separator"
+            );
+            assert!(
+                body.contains("stable account identifier for access"),
+                "access identifier is explained"
+            );
+        }
+        if scope.contains("email") {
+            assert!(
+                body.contains("even if unverified"),
+                "email verification is explained"
+            );
+        }
+    }
+}
+
 macro_rules! on_both_backends {
     ($($case:ident),+ $(,)?) => {
         mod sqlite {
@@ -803,6 +871,7 @@ macro_rules! on_both_backends {
 }
 
 on_both_backends!(
+    scope_descriptions_follow_the_grant,
     the_page_shows_the_request_and_repeats_without_consuming,
     the_page_escapes_the_name_shows_granted_scopes_and_leaks_no_secret,
     approval_issues_one_code_that_redeems_once_with_pkce_and_nonce,
