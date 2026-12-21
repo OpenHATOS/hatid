@@ -167,7 +167,8 @@ pub fn commit_sign_in_with(
 mod tests {
     use std::path::{Path, PathBuf};
 
-    use hatid::client::{FileStore, TokenStore};
+    use crate::test_keyring::token_store;
+    use hatid::client::TokenStore;
     use time::OffsetDateTime;
 
     use super::*;
@@ -195,8 +196,8 @@ mod tests {
     )]
     fn open_fake(kind: StoreKind, dir: &Path) -> Result<Box<dyn TokenStore>, Failure> {
         Ok(match kind {
-            StoreKind::Keyring => Box::new(FileStore::new(dir.join("fake-keyring"))),
-            StoreKind::File => Box::new(FileStore::new(dir.join("tokens"))),
+            StoreKind::Keyring => token_store(dir.join("fake-keyring")),
+            StoreKind::File => token_store(dir.join("tokens")),
         })
     }
 
@@ -351,6 +352,7 @@ mod tests {
 
     /// An opener that must never be reached: a login whose state directory cannot be synced stops
     /// before any store is opened.
+    #[cfg(unix)]
     fn open_must_not_be_called(
         _kind: StoreKind,
         _dir: &Path,

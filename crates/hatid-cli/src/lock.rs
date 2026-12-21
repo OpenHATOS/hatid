@@ -26,17 +26,32 @@
 //! synced is the one the link names.
 //!
 //! Compatibility policy (Unix). A directory this code makes is made only inside its nearest existing
-//! ancestor, and that ancestor must be readable: it is opened before anything is made, so a command
-//! stops with nothing created when it cannot read it. The sync needs to read each directory it
-//! syncs, so an ancestor the user can search but not read cannot be synced. Such an ancestor is
-//! skipped, but only when opening it for reading is refused, and only above the configuration
-//! directory: that directory itself must always sync. A sync error after a successful open is never
-//! skipped. Nothing is ever created in a skipped ancestor,
-//! so no entry this code made is left unsynced there. A configuration directory that already exists
-//! under a search-only ancestor therefore works as before, and that ancestor is never changed. Every
-//! acquire syncs every readable ancestor again, so a retry covers an earlier attempt.
+//! ancestor, and that ancestor must be a readable directory. It is opened before anything is made, so
+//! a command stops with nothing created when that ancestor is not a directory or cannot be read. A
+//! link to a directory is followed, as it always was. The sync needs to read each directory it syncs,
+//! so an ancestor the user can search but not read cannot be synced. Such an ancestor is skipped, but
+//! only when opening it for reading is refused, and only above the configuration directory: that
+//! directory itself must always sync. A sync error after a successful open is never skipped. A
+//! configuration directory that already exists under a search-only ancestor therefore works as
+//! before, and that ancestor is never changed.
+//!
+//! Retry scope (Unix). Every acquire syncs every ancestor it can read, bottom up, so a retry re-syncs
+//! the readable ancestors that an earlier attempt may have left unsynced. It does not cover an entry
+//! that an earlier interrupted attempt created in an ancestor that is unreadable when the retry runs.
+//! That ancestor is skipped, so the entry is not confirmed durable. This module keeps no durable
+//! marker of such an entry. Its durability is therefore established only after the operator restores
+//! read permission on that ancestor and another acquire runs. The tests do not simulate a power loss,
+//! and no durable completion is claimed for that combined case.
+//!
+//! The lock file itself is opened without following a final link, and it must be a regular file. Only
+//! that final component is not followed: an existing link in the directory path is followed, as above.
+//! Because the directory is trusted, no other user can plant an entry in it, so the lock file's owner
+//! and mode are not checked. Its contents are never read or written, so it holds no secret. A process
+//! running as the same user can still replace entries in the directory; that is outside this
+//! protection. On Windows the lock file is checked before it is opened, not with a no-follow open, so
+//! a link created between the check and the open is not refused; see [`open_lock_file`].
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -50,10 +65,12 @@ pub struct StateLock {
 
 impl StateLock {
     /// Waits until no other process holds the lock. Creates the directory (owner-only on Unix) and
-    /// the lock file (owner read and write only) when they are missing.
+    /// the lock file (owner read and write only) when they are missing. On Unix a lock file that is a
+    /// link, or any other entry that is not a regular file, is refused and is never followed.
     ///
     /// # Errors
-    /// Returns a failure when the directory or the lock file cannot be created or locked.
+    /// Returns a failure when the directory or the lock file cannot be created or locked, or when the
+    /// lock file is not a regular file.
     pub fn acquire(hatid_dir: &Path) -> Result<Self, Failure> {
         Self::acquire_with(hatid_dir, profile::sync_dir)
     }
@@ -79,9 +96,11 @@ impl StateLock {
 /// directory on the way is synced once, and every entry created on the way is covered.
 ///
 /// An existing ancestor above the configuration directory that cannot be opened for reading (a
-/// permission refusal at open) is skipped: nothing is ever made in such an ancestor (see `make_dir`),
-/// so there is no entry of this code to make durable there. Only that open is skipped. A sync error
-/// after a successful open, and any error for the configuration directory itself, always fails.
+/// permission refusal at open) is skipped. This run never makes an entry in such an ancestor, because
+/// nothing is made under an ancestor that cannot be read (see `make_dir`). An entry an earlier
+/// interrupted attempt made there, while it was readable, is not synced by this run; the module docs
+/// state that scope. Only that open is skipped. A sync error after a successful open, and any error
+/// for the configuration directory itself, always fails.
 fn sync_chain(hatid_dir: &Path, sync: &impl Fn(&Path) -> io::Result<()>) -> Result<(), Failure> {
     let canonical: PathBuf =
         fs::canonicalize(hatid_dir).map_err(|err| failure("resolve", hatid_dir, &err))?;
@@ -104,7 +123,9 @@ fn sync_chain(hatid_dir: &Path, sync: &impl Fn(&Path) -> io::Result<()>) -> Resu
 fn open_for_read(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
-        File::open(dir).map(drop)
+        profile::open_directory(dir)
+            .map(drop)
+            .map_err(io::Error::from)
     }
     #[cfg(not(unix))]
     {
@@ -166,25 +187,34 @@ fn make_dir(dir: &Path) -> io::Result<()> {
 }
 
 /// Opens, for reading, the nearest ancestor of `dir` that exists, and returns the handle so it stays
-/// open while `dir` is made. An ancestor that cannot be read is an error: no directory is made under
-/// it, so nothing the sync needs is left unreadable.
+/// open while `dir` is made. The open is as a directory only, so an ancestor that is a file, or a named
+/// pipe that would make the open wait for a writer, is refused. A link to a directory is followed. An
+/// ancestor that is not a directory or cannot be read is an error: no directory is made under it, so
+/// nothing the sync needs is left unreadable.
 #[cfg(unix)]
 fn hold_nearest_existing_ancestor(dir: &Path) -> io::Result<File> {
+    use rustix::io::Errno;
     for ancestor in dir.ancestors().skip(1) {
-        match fs::metadata(ancestor) {
-            Ok(_) => {
-                return File::open(ancestor).map_err(|err| {
-                    io::Error::new(
-                        err.kind(),
-                        format!(
-                            "{} cannot be read, so nothing is made under it: {err}",
-                            ancestor.display()
-                        ),
-                    )
-                });
+        match profile::open_directory(ancestor) {
+            Ok(fd) => return Ok(File::from(fd)),
+            // Not there yet: the next ancestor up is the nearest one that exists.
+            Err(Errno::NOENT) => {}
+            Err(Errno::NOTDIR) => {
+                return Err(io::Error::other(format!(
+                    "{} is not a directory, so nothing is made under it",
+                    ancestor.display()
+                )));
             }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(err) => return Err(err),
+            Err(err) => {
+                let err = io::Error::from(err);
+                return Err(io::Error::new(
+                    err.kind(),
+                    format!(
+                        "{} cannot be read, so nothing is made under it: {err}",
+                        ancestor.display()
+                    ),
+                ));
+            }
         }
     }
     Err(io::Error::new(
@@ -193,26 +223,54 @@ fn hold_nearest_existing_ancestor(dir: &Path) -> io::Result<File> {
     ))
 }
 
+/// Opens the lock file, creating it owner read and write only when it is missing. The final component
+/// is not followed (`O_NOFOLLOW`), so a link is refused and nothing is created or locked through it.
+/// The open is non-blocking, so a named pipe is opened and then refused by the type check rather than
+/// waited on. Nothing is truncated: the file is only locked.
 #[cfg(unix)]
 fn open_lock_file(path: &Path) -> io::Result<File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(path)
+    use rustix::fs::{Mode, OFlags};
+    let oflags =
+        OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let fd = match rustix::fs::open(path, oflags, Mode::RUSR | Mode::WUSR) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::LOOP) => {
+            return Err(io::Error::other(
+                "the lock file is a link, which is never followed",
+            ));
+        }
+        Err(err) => return Err(err.into()),
+    };
+    let file = File::from(fd);
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("the lock file is not a regular file"));
+    }
+    Ok(file)
 }
 
+/// Windows has no no-follow open in `std`, and no new dependency is added for one. So an existing link or
+/// other non-regular entry is refused before the open, and the opened handle is checked as well. A link
+/// that is created between the check and the open is not caught here.
 #[cfg(not(unix))]
 fn open_lock_file(path: &Path) -> io::Result<File> {
-    OpenOptions::new()
+    match fs::symlink_metadata(path) {
+        Ok(meta) if !meta.is_file() => {
+            return Err(io::Error::other("the lock file is not a regular file"));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    let file = fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(path)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("the lock file is not a regular file"));
+    }
+    Ok(file)
 }
 
 #[cfg(test)]
@@ -436,6 +494,196 @@ mod tests {
         assert!(
             other.is_err(),
             "a sync error that is not a permission error fails"
+        );
+    }
+
+    #[cfg(unix)]
+    fn make_fifo(path: &Path) {
+        rustix::fs::mkfifoat(
+            rustix::fs::CWD,
+            path,
+            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+        )
+        .expect("make the FIFO");
+    }
+
+    /// Runs `StateLock::acquire` on a worker thread and waits at most ten seconds, so a call that
+    /// would block on a named pipe fails the test instead of hanging it. If the worker is still
+    /// blocked, a writer is opened on `fifo` to release it when a reader is waiting, and the test fails.
+    #[cfg(unix)]
+    fn acquire_within_timeout(hatid: &Path, fifo: &Path) -> Result<(), Failure> {
+        let (sent, received) = std::sync::mpsc::channel();
+        let hatid = hatid.to_owned();
+        std::thread::spawn(move || {
+            let _ = sent.send(StateLock::acquire(&hatid).map(drop));
+        });
+        let Ok(result) = received.recv_timeout(std::time::Duration::from_secs(10)) else {
+            let _ = rustix::fs::open(
+                fifo,
+                rustix::fs::OFlags::WRONLY | rustix::fs::OFlags::NONBLOCK,
+                rustix::fs::Mode::empty(),
+            );
+            panic!("acquire blocked on the named pipe {}", fifo.display());
+        };
+        result
+    }
+
+    /// A lock file that is a link is refused, and the link is not followed: its target is not
+    /// changed and nothing is locked through it. A refused acquire leaves the target free to lock.
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_file_that_is_a_link_is_refused_and_its_target_is_untouched() {
+        let (_root, base) = canonical_base();
+        let hatid = base.join("hatid");
+        make_private_dir(&hatid);
+        let target = base.join("target");
+        fs::write(&target, "untouched").expect("write the target");
+        std::os::unix::fs::symlink(&target, hatid.join("lock")).expect("link the lock file");
+
+        let err = StateLock::acquire(&hatid).expect_err("a lock file that is a link is refused");
+
+        assert!(format!("{err:?}").contains("link"), "{err:?}");
+        assert_eq!(
+            fs::read_to_string(&target).expect("read the target"),
+            "untouched"
+        );
+        File::open(&target)
+            .expect("open the target")
+            .try_lock()
+            .expect("the refused acquire took no lock on the target");
+    }
+
+    /// A dangling lock link creates nothing at the path it names. An open that followed the link with
+    /// create would make the target file.
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_lock_link_creates_nothing_at_its_target() {
+        let (_root, base) = canonical_base();
+        let hatid = base.join("hatid");
+        make_private_dir(&hatid);
+        let missing = base.join("missing");
+        std::os::unix::fs::symlink(&missing, hatid.join("lock")).expect("link the lock file");
+
+        StateLock::acquire(&hatid).expect_err("a dangling lock link is refused");
+
+        assert!(!missing.exists(), "nothing was created through the link");
+    }
+
+    /// A lock file that is a named pipe is refused without blocking.
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_file_that_is_a_fifo_is_refused_without_blocking() {
+        let (_root, base) = canonical_base();
+        let hatid = base.join("hatid");
+        make_private_dir(&hatid);
+        let lock = hatid.join("lock");
+        make_fifo(&lock);
+
+        let err =
+            acquire_within_timeout(&hatid, &lock).expect_err("a named pipe is not a lock file");
+
+        assert!(format!("{err:?}").contains("regular file"), "{err:?}");
+    }
+
+    /// An ancestor that is a named pipe is refused without blocking. Opening it for reading would wait
+    /// for a writer, so the ancestor must be opened as a directory only. Nothing is made.
+    #[cfg(unix)]
+    #[test]
+    fn an_ancestor_that_is_a_fifo_is_refused_without_blocking_and_nothing_is_made() {
+        use std::os::unix::fs::FileTypeExt;
+        let (_root, base) = canonical_base();
+        let fifo = base.join("fifo");
+        make_fifo(&fifo);
+        let hatid = fifo.join("hatid");
+
+        let err = acquire_within_timeout(&hatid, &fifo)
+            .expect_err("a named pipe is not a directory to make entries in");
+
+        assert!(format!("{err:?}").contains("is not a directory"), "{err:?}");
+        assert!(
+            fs::symlink_metadata(&fifo)
+                .expect("stat the FIFO")
+                .file_type()
+                .is_fifo(),
+            "the named pipe is left as it was"
+        );
+    }
+
+    /// An ancestor that is a regular file is refused before anything is made.
+    #[cfg(unix)]
+    #[test]
+    fn an_ancestor_that_is_a_regular_file_is_refused_and_nothing_is_made() {
+        let (_root, base) = canonical_base();
+        let file = base.join("file");
+        fs::write(&file, "not a directory").expect("write the file");
+
+        let err = StateLock::acquire(&file.join("hatid"))
+            .expect_err("a regular file is not a directory to make entries in");
+
+        assert!(format!("{err:?}").contains("is not a directory"), "{err:?}");
+        assert_eq!(
+            fs::read_to_string(&file).expect("read the file"),
+            "not a directory"
+        );
+    }
+
+    /// A directory made under a link that is the nearest existing ancestor is made in the directory the
+    /// link names, and the link itself is kept.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_made_under_an_alias_is_created_in_the_directory_it_names() {
+        let (_root, base) = canonical_base();
+        let real = base.join("real");
+        make_private_dir(&real);
+        std::os::unix::fs::symlink(&real, base.join("link")).expect("link");
+
+        StateLock::acquire(&base.join("link").join("new").join("hatid"))
+            .expect("acquire through an alias that is the nearest ancestor");
+
+        assert!(real.join("new").join("hatid").join("lock").is_file());
+        assert!(
+            fs::symlink_metadata(base.join("link"))
+                .expect("stat the alias")
+                .file_type()
+                .is_symlink(),
+            "the alias is kept"
+        );
+    }
+
+    /// Pins the retry boundary documented in the module. A first attempt creates `a` in a readable
+    /// parent, and its sync of `a` fails. The parent then loses read permission before the retry. The
+    /// retry succeeds and syncs `a` and `hatid`, but it cannot sync the parent, so the entry for `a` in
+    /// the parent is not confirmed durable. Nothing records it for a later attempt. Root reads any
+    /// directory, so the case is skipped for root.
+    #[cfg(unix)]
+    #[test]
+    fn a_retry_after_an_ancestor_became_unreadable_skips_it_and_does_not_confirm_it() {
+        use std::os::unix::fs::PermissionsExt;
+        if rustix::process::geteuid().is_root() {
+            eprintln!("skipped: root can read a directory without read permission");
+            return;
+        }
+        let (_root, base) = canonical_base();
+        let parent = base.join("parent");
+        make_private_dir(&parent);
+        let a = parent.join("a");
+        let hatid = a.join("hatid");
+
+        let (first, _) = acquire_recording(&hatid, Some(&a));
+        first.expect_err("the failed sync fails the first attempt");
+
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o300)).expect("chmod");
+        let (retry, synced) = acquire_recording(&hatid, None);
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).expect("chmod");
+
+        retry.expect("the retry acquires: an unreadable ancestor is skipped");
+        assert!(
+            synced.contains(&hatid) && synced.contains(&a),
+            "the retry syncs the directories it can read: {synced:?}"
+        );
+        assert!(
+            !synced.contains(&parent),
+            "the unreadable ancestor is not synced: {synced:?}"
         );
     }
 }

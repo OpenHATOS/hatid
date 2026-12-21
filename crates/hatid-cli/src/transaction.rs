@@ -292,6 +292,7 @@ pub fn ensure_trusted_dir(hatid_dir: &Path) -> Result<(), Failure> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn untrusted_journal(path: &Path) -> Failure {
     Failure::Error(format!(
         "the switch journal {} is not trusted: it must be a regular file that only you can read and write, and not a link; nothing was removed; if no sign-in change is running, remove that file",
@@ -679,11 +680,13 @@ fn canonicalize_allowing_missing(path: &Path) -> io::Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
+    #[cfg(unix)]
     use std::ffi::OsStr;
     use std::fs;
     use std::path::PathBuf;
 
-    use hatid::client::{ClientError, FileStore, TokenSet, TokenStore};
+    use crate::test_keyring::token_store;
+    use hatid::client::{ClientError, TokenSet, TokenStore};
     use time::OffsetDateTime;
 
     use super::*;
@@ -699,8 +702,8 @@ mod tests {
     )]
     fn open_fake(kind: StoreKind, dir: &Path) -> Result<Box<dyn TokenStore>, Failure> {
         Ok(match kind {
-            StoreKind::Keyring => Box::new(FileStore::new(dir.join("fake-keyring"))),
-            StoreKind::File => Box::new(FileStore::new(dir.join("tokens"))),
+            StoreKind::Keyring => token_store(dir.join("fake-keyring")),
+            StoreKind::File => token_store(dir.join("tokens")),
         })
     }
 
@@ -788,6 +791,7 @@ mod tests {
     }
 
     /// The journal text naming one legacy plain file credential of `default`.
+    #[cfg(unix)]
     const LEGACY_DEFAULT_JOURNAL: &str =
         "version = 1\n[[refs]]\nprofile = \"default\"\nstore = \"file\"\nkey = \"default\"\n";
 
@@ -1371,6 +1375,7 @@ mod tests {
 
     /// The journal entry for a legacy plain file credential, as an earlier change would have written it.
     /// A legacy twin of `Work` in the configuration is the case that makes its removal unsafe.
+    #[cfg(unix)] // needs a case-sensitive directory for two names that differ only by case
     #[test]
     fn a_legacy_plain_removal_is_kept_while_a_legacy_case_twin_exists_after_the_slot_is_published()
     {
@@ -1386,7 +1391,7 @@ mod tests {
              [profiles.Work]\nserver = \"http://localhost:8080\"\nstore = \"keyring\"\n"
         );
         write_private(&profile::config_file(&hatid_dir), &text);
-        let store = FileStore::new(hatid_dir.join("tokens"));
+        let store = token_store(hatid_dir.join("tokens"));
         store
             .save("work", &tokens("legacy-work"))
             .expect("the legacy credential");
@@ -1566,10 +1571,12 @@ mod tests {
 
     /// A store that keeps its tokens but refuses every save, as the owner-only check does on a file
     /// system that cannot keep files owner-only.
+    #[cfg(unix)]
     struct RefusesSaves {
-        inner: FileStore,
+        inner: Box<dyn TokenStore>,
     }
 
+    #[cfg(unix)]
     impl TokenStore for RefusesSaves {
         fn load(&self, profile: &str) -> Result<Option<TokenSet>, ClientError> {
             self.inner.load(profile)
@@ -1586,11 +1593,12 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn open_refusing_files(kind: StoreKind, dir: &Path) -> Result<Box<dyn TokenStore>, Failure> {
         match kind {
             StoreKind::Keyring => open_fake(kind, dir),
             StoreKind::File => Ok(Box::new(RefusesSaves {
-                inner: FileStore::new(dir.join("tokens")),
+                inner: token_store(dir.join("tokens")),
             })),
         }
     }
@@ -1653,7 +1661,7 @@ mod tests {
     /// replaced: a real file-system failure, not an injected one.
     #[cfg(unix)]
     struct LocksDirAfterSave {
-        inner: FileStore,
+        inner: Box<dyn TokenStore>,
         dir: PathBuf,
     }
 
@@ -1682,7 +1690,7 @@ mod tests {
         match kind {
             StoreKind::Keyring => open_fake(kind, dir),
             StoreKind::File => Ok(Box::new(LocksDirAfterSave {
-                inner: FileStore::new(dir.join("tokens")),
+                inner: token_store(dir.join("tokens")),
                 dir: dir.to_owned(),
             })),
         }
@@ -1804,6 +1812,7 @@ mod tests {
 
     /// A malformed entry whose name differs from a legacy profile only by case may name that profile's
     /// file, so the removal waits until the configuration is repaired.
+    #[cfg(unix)] // needs a case-sensitive directory for two names that differ only by case
     #[test]
     fn a_malformed_case_twin_still_holds_back_a_legacy_removal() {
         let root = tempfile::tempdir().expect("a temporary directory");
@@ -1816,7 +1825,7 @@ mod tests {
              [profiles.Work]\nserver = \"http://localhost:8080\"\nlayout = 3\n"
         );
         write_private(&profile::config_file(&hatid_dir), &text);
-        let store = FileStore::new(hatid_dir.join("tokens"));
+        let store = token_store(hatid_dir.join("tokens"));
         store
             .save("work", &tokens("legacy-work"))
             .expect("the legacy credential");

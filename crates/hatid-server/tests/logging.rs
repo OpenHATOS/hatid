@@ -112,6 +112,7 @@ fn serve(dir: &Path, database_url: &str, extra_env: &[(&str, &str)]) -> Serving 
     let mut cmd = Command::new(BIN);
     cmd.arg("serve")
         .env_clear()
+        .envs(child_base_env())
         .env("PATH", std::env::var("PATH").unwrap_or_default())
         .env("HATID_DATA_DIR", dir)
         .env("HATID_DATABASE_URL", database_url)
@@ -304,6 +305,7 @@ fn run_to_exit(
     let mut cmd = Command::new(BIN);
     cmd.args(args)
         .env_clear()
+        .envs(child_base_env())
         .env("PATH", std::env::var("PATH").unwrap_or_default())
         .env("HATID_DATA_DIR", dir)
         .env("HATID_DATABASE_URL", "sqlite::memory:")

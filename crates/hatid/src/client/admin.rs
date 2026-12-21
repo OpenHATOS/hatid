@@ -705,6 +705,31 @@ mod tests {
     }
 
     #[test]
+    fn the_request_guard_refuses_remote_http_and_builds_loopback_http() {
+        // Checked at the request itself, not only through `join_path`: remote plain http gets no
+        // request at all, and loopback plain http is built with the bearer token. Nothing is sent.
+        let client = AdminClient::new(url("https://id.example.test"), "token".to_owned());
+        let refused = client.request_to(
+            reqwest::Method::GET,
+            url("http://id.example.test/api/v1/whoami"),
+        );
+        assert!(
+            matches!(refused, Err(ClientError::UnsafeUrl { .. })),
+            "remote plain http must be refused at the request"
+        );
+        let built = client
+            .request_to(
+                reqwest::Method::GET,
+                url("http://127.0.0.1:9/api/v1/whoami"),
+            )
+            .expect("a loopback http request is built")
+            .build()
+            .expect("a built request");
+        assert_eq!(built.url().as_str(), "http://127.0.0.1:9/api/v1/whoami");
+        assert!(built.headers().contains_key(reqwest::header::AUTHORIZATION));
+    }
+
+    #[test]
     fn debug_hides_the_access_token() {
         let client = AdminClient::new(url("https://id.example.test"), "bearer-secret".to_owned());
         let debug = format!("{client:?}");

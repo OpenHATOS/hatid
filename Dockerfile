@@ -47,6 +47,12 @@ ARG HATID_REVISION=unknown
 COPY --from=builder /src/target/release/hatid-server /usr/local/bin/hatid-server
 COPY --from=builder --chown=65532:65532 /staging/ /var/lib/
 
+# The license texts of this repository, byte for byte, for anyone who receives this image. The
+# server and CLI are AGPL-3.0-only (LICENSE). The library crate is MIT OR Apache-2.0 (LICENSE-MIT and
+# LICENSE-APACHE). They are copied from the build context, which allows only these three files at the
+# top level. Notices that the base image ships are kept as they are. See docs/container-image.md.
+COPY LICENSE LICENSE-MIT LICENSE-APACHE /usr/share/licenses/hatid/
+
 ENV HATID_CONTAINER=1 \
     HATID_DATA_DIR=/var/lib/hatid \
     HATID_LISTEN=0.0.0.0:8080

@@ -54,6 +54,27 @@ jobs:
         env:
           HATID_TEST_ENGINE: docker
 
+  # Non-Unix build and tests on a native Windows (MSVC) runner. SQLite tests only: PostgreSQL cases
+  # skip when HATID_TEST_POSTGRES_URL is unset, and the Linux `ci` job runs them. Unix-only test
+  # binaries (`cfg(unix)`) compile to no tests here, so the CLI integration suite and the
+  # Unix permission tests are not covered on Windows.
+  windows:
+    name: Windows native check and tests (SQLite only)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - run: cargo check --workspace --all-features --all-targets --locked
+      - run: cargo test --workspace --all-features --locked --no-fail-fast
+      # Opt-in real Credential Manager round trip: a fresh random profile, removed by a guard.
+      - name: Windows Credential Manager round trip (opt-in)
+        run: cargo test -p hatid-cli --test windows_keyring --locked -- --nocapture
+        env:
+          HATID_TEST_WINDOWS_KEYRING: "1"
+
   # Builds the release image from this commit and runs the deployment smoke against it: the
   # Compose recovery path for SQLite and PostgreSQL over HTTP and HTTPS, and the remote PostgreSQL
   # TLS checks. Read-only: no secrets, no registry login, nothing is pushed.
@@ -78,6 +99,8 @@ jobs:
           docker pull "$pg_image" >/dev/null
       - name: Build the release image
         run: docker build -t hatid:ci .
+      - name: Check the image's license files and user
+        run: bash scripts/check-image-licenses.sh hatid:ci docker
       - name: Compose recovery smoke over HTTP
         run: node deploy/compose/smoke/recovery-smoke.cjs --engine docker-compose --store sqlite,postgres --transport http
         env:

@@ -508,6 +508,7 @@ mod tests {
         let exe = std::env::current_exe().expect("the test binary path");
         let output = std::process::Command::new(exe)
             .env_clear()
+            .envs(crate::test_support::child_base_env())
             .env(CHILD_MARKER, "1")
             .env(CHILD_URL, url)
             .envs(env.iter().copied())

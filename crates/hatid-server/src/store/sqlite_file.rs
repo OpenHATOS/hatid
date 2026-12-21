@@ -22,15 +22,27 @@
 //!   whether the name already exists:
 //!   - A new name: the directory is opened, and the handle is held, before anything is created. If it
 //!     cannot be opened for reading (for example, mode `0300`, search only), the open fails and no
-//!     temporary file or entry is made, on every attempt and for every racing creator. After the new
-//!     name is published, the held handle is synced, and the open fails if that fails. A racing
-//!     creator that loses the link syncs the same way before it reports success, so it never reports
-//!     a name that is not yet durable.
-//!   - An existing name: this call publishes nothing. Its directory is synced when it can be opened for
-//!     reading, so the entry a racing or crashed creator left is made durable as well. A directory
-//!     that cannot be read is not an error for an existing file: the file is opened as before, and
-//!     nothing is claimed about how it was published. Any other error from the open or the sync is
-//!     returned. No mode is changed, neither the directory's nor the file's.
+//!     temporary file or entry is made, on every attempt and for every racing creator. The temporary
+//!     file is created, linked and unlinked by name relative to that held handle (`openat`, `linkat`,
+//!     `unlinkat`), so the file goes into the directory that is synced, even if the configured path
+//!     has been moved and replaced in the meantime. After the new name is published, the held handle
+//!     is synced, and the open fails if that fails. A racing creator that loses the link syncs the
+//!     same way before it reports success, so it never reports a name that is not yet durable.
+//!   - An existing name: this call publishes nothing. The entry is looked up in the held directory,
+//!     and that directory is synced, so the entry a racing or crashed creator left is made durable as
+//!     well. A directory that cannot be read is not an error for an existing file: the file is opened
+//!     as before, and nothing is claimed about how it was published. Any other error from the open or
+//!     the sync is returned. No mode is changed, neither the directory's nor the file's.
+//!   - Identity: the device and inode of the held directory are compared with the configured parent
+//!     path, following symbolic links, before anything is published and again after the sync. A
+//!     parent that was replaced (moved aside and another directory put at its path) is refused with an
+//!     error, and no success is reported. A configured parent that is a symbolic link to a directory
+//!     still works, because the directory it names is the one held and compared.
+//!   - The boundary: the identity check is made at two instants, not continuously. A parent replaced
+//!     after the second check is not detected by this call, and the file it published stays in the
+//!     directory that was held. The operator must keep the configured path stable while the database
+//!     is created. A parent that cannot be read has no held identity: an existing file is accepted as
+//!     before, and no durability is claimed for it. Nothing here simulates a power loss.
 //!
 //! Which names are handled follows SQLite's own rules for the name it is given:
 //!
@@ -58,13 +70,16 @@
 //! before. A file system without hard links cannot publish a new file, and the open fails with that
 //! file system's error, rather than falling back to an unprotected create.
 
-use std::fs::{self, File, OpenOptions};
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, File};
 use std::io;
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use rustix::fs::{AtFlags, Mode, OFlags};
+use rustix::io::Errno;
 use sqlx::ConnectOptions as _;
 use sqlx::sqlite::SqliteConnectOptions;
 
@@ -78,6 +93,7 @@ const TEMP_ATTEMPTS: u32 = 16;
 /// cannot take every path: it panics on a name whose first segment has a colon.
 const FLAGS_ONLY_NAME: &str = "hatid.db";
 
+const PARENT_REPLACED: &str = "the directory of the database file was replaced while the file was made, so the file is not confirmed durable at its path; keep the configured path stable and start again";
 const DANGLING: &str =
     "database path is a dangling symbolic link; create its target first, or remove the link";
 const QUERY_REFUSED: &str = "a file: URI with query options cannot create a new database privately; use a plain path, or create the file first";
@@ -501,30 +517,143 @@ fn query_has_key(url: &url::Url, key: &str) -> bool {
 /// module documentation describes. An existing entry is not changed, and a dangling symbolic link is
 /// refused.
 fn ensure(path: &Path) -> io::Result<()> {
+    let name = leaf_name(path)?;
     let parent = parent_of(path);
+    // The parent is opened once. Its identity is what durability is about: every check, the
+    // publication and the sync go through this handle, never through the path. A configured parent
+    // that is a symbolic link is followed here, so the directory it names is the one held.
+    let dir = match open_parent(parent) {
+        Ok(dir) => dir,
+        // A parent that cannot be read cannot be held, so nothing is published under it. An existing
+        // file is still opened as before, with no claim about its durability.
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+            return ensure_unheld(path, err);
+        }
+        Err(err) => return Err(err),
+    };
+    let held = dir.metadata()?;
+    seam(Seam::AfterOpen);
+    // Before publishing: if the configured path no longer names the held directory, nothing is made.
+    verify_parent(parent, &held)?;
+    match rustix::fs::statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+        // An entry that exists is used as it is. The open must reach a real file: a dangling link
+        // would make SQLite create its target under the umask.
+        Ok(_) => {
+            if !entry_resolves_at(&dir, name)? {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, DANGLING));
+            }
+        }
+        Err(Errno::NOENT) => {
+            // A racing creator that loses the link finds the entry, and passes the same checks.
+            publish_new_at(&dir, name)?;
+            if !entry_resolves_at(&dir, name)? {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, DANGLING));
+            }
+        }
+        Err(err) => return Err(err.into()),
+    }
+    seam(Seam::BeforeVerify);
+    dir.sync_all()?;
+    // After the sync: a parent replaced since the check has not been synced, so success is refused.
+    verify_parent(parent, &held)
+}
+
+/// Opens `parent` as a held directory. The open is non-blocking and must reach a directory: a named
+/// pipe or a regular file is refused at once, where a plain read-open of a pipe would wait for a
+/// writer. A symbolic link to a directory is followed, as the path is opened by name.
+fn open_parent(parent: &Path) -> io::Result<File> {
+    let fd = rustix::fs::open(
+        parent,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    Ok(File::from(fd))
+}
+
+/// The file name of `path`, which is the entry made in its parent.
+fn leaf_name(path: &Path) -> io::Result<&OsStr> {
+    path.file_name().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "database path has no file name",
+        )
+    })
+}
+
+/// [`ensure`] for a parent that cannot be opened for reading. An existing file is accepted, with no
+/// sync claimed. A missing file returns `open_err`, and nothing is made.
+fn ensure_unheld(path: &Path, open_err: io::Error) -> io::Result<()> {
     match fs::symlink_metadata(path) {
         Ok(_) => {
-            // The open must reach a real file. A dangling link would make SQLite create its target
-            // under the umask.
-            if !entry_resolves(path)? {
-                return Err(io::Error::new(io::ErrorKind::InvalidInput, DANGLING));
+            if entry_resolves(path)? {
+                Ok(())
+            } else {
+                Err(io::Error::new(io::ErrorKind::InvalidInput, DANGLING))
             }
-            sync_existing_dir(parent)
         }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            // The directory is opened before anything is published, so a directory that cannot be
-            // opened fails here, with no temporary name or entry made. The handle is held until the
-            // new name has been synced. A racing creator that loses the link does the same below.
-            let dir = File::open(parent)?;
-            publish_new(path)?;
-            if !entry_resolves(path)? {
-                return Err(io::Error::new(io::ErrorKind::InvalidInput, DANGLING));
-            }
-            dir.sync_all()
-        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Err(open_err),
         Err(err) => Err(err),
     }
 }
+
+/// Checks that the configured `parent` path still names the directory that is held, by device and
+/// inode, following symbolic links. A replaced parent is refused with an error that names no path.
+fn verify_parent(parent: &Path, held: &fs::Metadata) -> io::Result<()> {
+    let now = fs::metadata(parent)?;
+    if now.dev() == held.dev() && now.ino() == held.ino() {
+        Ok(())
+    } else {
+        Err(io::Error::other(PARENT_REPLACED))
+    }
+}
+
+/// Whether `name` in the held directory resolves to an existing file, following symbolic links.
+fn entry_resolves_at(dir: &File, name: &OsStr) -> io::Result<bool> {
+    match rustix::fs::statat(dir, name, AtFlags::empty()) {
+        Ok(_) => Ok(true),
+        Err(Errno::NOENT) => Ok(false),
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// The points inside [`ensure`] where a test can replace the parent directory.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Seam {
+    /// After the parent is opened, before anything is published.
+    AfterOpen,
+    /// After the new name is published, before the held directory is synced and the result returned.
+    BeforeVerify,
+}
+
+#[cfg(test)]
+type SeamHook = Box<dyn FnOnce()>;
+
+#[cfg(test)]
+thread_local! {
+    static SEAM: std::cell::RefCell<Option<(Seam, SeamHook)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Runs the test hook registered for `point`, if there is one. Outside tests this does nothing.
+#[cfg(test)]
+fn seam(point: Seam) {
+    let hook = SEAM.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        match slot.take() {
+            Some((registered, hook)) if registered == point => Some(hook),
+            other => {
+                *slot = other;
+                None
+            }
+        }
+    });
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+#[cfg(not(test))]
+fn seam(_point: Seam) {}
 
 /// Whether `path` names an existing file, following symbolic links. A dangling link does not.
 fn entry_resolves(path: &Path) -> io::Result<bool> {
@@ -535,15 +664,17 @@ fn entry_resolves(path: &Path) -> io::Result<bool> {
     }
 }
 
-/// Publishes a new owner-only file at `path`, through a temporary name this call creates. A racing
-/// creator that publishes first is not an error here: the caller checks the entry afterwards.
-fn publish_new(path: &Path) -> io::Result<()> {
+/// Publishes a new owner-only file as `name` in the held directory `dir`, through a temporary name
+/// this call creates in that directory. Every step is relative to `dir`, so a configured path that
+/// has been replaced since the directory was opened receives nothing. A racing creator that publishes
+/// first is not an error here: the caller checks the entry afterwards.
+fn publish_new_at(dir: &File, name: &OsStr) -> io::Result<()> {
     for _ in 0..TEMP_ATTEMPTS {
         let mut suffix = [0u8; 9];
         rand::fill(&mut suffix[..]);
-        let temp = path.with_file_name(format!("{TEMP_PREFIX}{}", URL_SAFE_NO_PAD.encode(suffix)));
-        match create_empty_private(&temp) {
-            Ok(()) => return publish_owned(path, &temp),
+        let temp = OsString::from(format!("{TEMP_PREFIX}{}", URL_SAFE_NO_PAD.encode(suffix)));
+        match create_empty_private_at(dir, &temp) {
+            Ok(()) => return publish_owned_at(dir, &temp, name),
             // A name that exists belongs to someone else, so it is not touched; another name is tried.
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
             Err(err) => return Err(err),
@@ -555,29 +686,34 @@ fn publish_new(path: &Path) -> io::Result<()> {
     ))
 }
 
-/// Links the temporary file this call created to `path`, then removes the temporary name. The name
-/// is removed whether the link worked or not, because this call created it.
-fn publish_owned(path: &Path, temp: &Path) -> io::Result<()> {
-    let linked = fs::hard_link(temp, path);
-    let removed = fs::remove_file(temp);
+/// Links the temporary file this call created to `name` in `dir`, then removes the temporary name.
+/// The name is removed whether the link worked or not, because this call created it.
+fn publish_owned_at(dir: &File, temp: &OsStr, name: &OsStr) -> io::Result<()> {
+    let linked = rustix::fs::linkat(dir, temp, dir, name, AtFlags::empty());
+    let removed = rustix::fs::unlinkat(dir, temp, AtFlags::empty()).map_err(io::Error::from);
     match linked {
-        Ok(()) => removed,
-        // A racing creator published first, and its file is the one to use.
-        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => removed,
-        Err(err) => Err(err),
+        // A racing creator that published first is the file to use, so it is not an error.
+        Ok(()) | Err(Errno::EXIST) => removed,
+        Err(err) => Err(err.into()),
     }
 }
 
-/// Creates `path` exclusively, owner-only, and syncs it. If this call created it and a later step
-/// fails, the file it created is removed. A name that already exists is an error, and is left as
-/// it is. The mode is also set on the open file, because the umask filters the mode given to `open`.
-fn create_empty_private(path: &Path) -> io::Result<()> {
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true).mode(FILE_MODE);
-    let file = options.open(path)?;
+/// Creates `temp` in `dir` exclusively, owner-only, and syncs it. If this call created it and a later
+/// step fails, the file it created is removed, relative to `dir`. A name that already exists is an
+/// error, and is left as it is. The mode is also set on the open file, because the umask filters the
+/// mode given to `open`.
+fn create_empty_private_at(dir: &File, temp: &OsStr) -> io::Result<()> {
+    let fd = rustix::fs::openat(
+        dir,
+        temp,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_raw_mode(FILE_MODE),
+    )
+    .map_err(io::Error::from)?;
+    let file = File::from(fd);
     let result = restrict_handle(&file).and_then(|()| file.sync_all());
     if let Err(err) = result {
-        let _ = fs::remove_file(path);
+        let _ = rustix::fs::unlinkat(dir, temp, AtFlags::empty());
         return Err(err);
     }
     Ok(())
@@ -595,17 +731,6 @@ fn parent_of(path: &Path) -> &Path {
     }
 }
 
-/// Syncs the directory of an entry that already exists, when the directory can be opened for reading.
-/// A search-only directory is not an error here: the existing file is opened as before, and nothing
-/// is claimed about how it came to exist. Any other error from the open or the sync is returned.
-fn sync_existing_dir(dir: &Path) -> io::Result<()> {
-    match File::open(dir) {
-        Ok(handle) => handle.sync_all(),
-        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => Ok(()),
-        Err(err) => Err(err),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -617,7 +742,9 @@ mod tests {
     use sqlx::ConnectOptions as _;
     use sqlx::sqlite::SqliteConnectOptions;
 
-    use super::{Plan, create_empty_private, create_private, ensure, plan, publish_new};
+    use super::{
+        Plan, SEAM, Seam, create_empty_private_at, create_private, ensure, plan, publish_new_at,
+    };
 
     const CHILD_TEST: &str = "HATID_SQLITE_FILE_UNIT_CHILD";
     const CHILD_DIR: &str = "HATID_SQLITE_FILE_UNIT_DIR";
@@ -889,7 +1016,9 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let other = dir.path().join("someone-else");
         fs::write(&other, b"not ours").expect("another process's file");
-        let err = create_empty_private(&other).expect_err("an existing name is not created");
+        let held = fs::File::open(dir.path()).expect("the held directory");
+        let err = create_empty_private_at(&held, "someone-else".as_ref())
+            .expect_err("an existing name is not created");
         assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
         assert_eq!(fs::read(&other).expect("still there"), b"not ours");
     }
@@ -902,7 +1031,8 @@ mod tests {
         let target = dir.path().join("target.db");
         let link = dir.path().join("link.db");
         symlink(&target, &link).expect("symlink");
-        publish_new(&link).expect("the race loser publishes nothing new");
+        let held = fs::File::open(dir.path()).expect("the held directory");
+        publish_new_at(&held, "link.db".as_ref()).expect("the race loser publishes nothing new");
         let err = ensure(&link).expect_err("a dangling link is refused");
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
         assert!(!target.exists(), "the target is not created");
@@ -1198,6 +1328,161 @@ mod tests {
         assert_eq!(
             fs::metadata(&db).expect("database").permissions().mode() & 0o7777,
             0o600
+        );
+    }
+
+    /// Registers `hook` to run at `point` in the next [`ensure`] on this thread.
+    fn set_seam(point: Seam, hook: impl FnOnce() + 'static) {
+        SEAM.with(|slot| *slot.borrow_mut() = Some((point, Box::new(hook))));
+    }
+
+    /// Moves the directory at `parent` aside to `moved`, and puts a new empty directory at `parent`.
+    /// This is the operator's rename-and-replace of a configured parent path.
+    fn replace_dir(parent: &Path, moved: &Path) {
+        fs::rename(parent, moved).expect("move the directory aside");
+        make_dir(parent);
+    }
+
+    /// The parent is replaced after it is opened and before anything is published. The database must
+    /// not be created in the replacement, and the call must not report success. The replacement and
+    /// the moved directory both stay empty.
+    #[test]
+    fn a_parent_replaced_after_open_is_refused_and_nothing_is_made() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let parent = dir.path().join("parent");
+        let moved = dir.path().join("moved");
+        make_dir(&parent);
+        let db = parent.join("hatid.db");
+        set_seam(Seam::AfterOpen, {
+            let (parent, moved) = (parent.clone(), moved.clone());
+            move || replace_dir(&parent, &moved)
+        });
+        let result = ensure(&db);
+        assert!(
+            result.is_err(),
+            "a replaced parent is refused, not reported durable: {result:?}"
+        );
+        assert!(
+            entries(&parent).is_empty(),
+            "the replacement got no entry: {:?}",
+            entries(&parent)
+        );
+        assert!(
+            entries(&moved).is_empty(),
+            "the moved directory got no entry: {:?}",
+            entries(&moved)
+        );
+    }
+
+    /// The parent is replaced after the new name is published and before the directory is synced. The
+    /// call must refuse, because the configured path no longer names the synced directory. The file
+    /// stays where it was published, in the moved directory, and is not deleted. The replacement gets
+    /// nothing.
+    #[test]
+    fn a_parent_replaced_after_publication_is_not_reported_as_durable() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let parent = dir.path().join("parent");
+        let moved = dir.path().join("moved");
+        make_dir(&parent);
+        let db = parent.join("hatid.db");
+        set_seam(Seam::BeforeVerify, {
+            let (parent, moved) = (parent.clone(), moved.clone());
+            move || replace_dir(&parent, &moved)
+        });
+        let result = ensure(&db);
+        assert!(
+            result.is_err(),
+            "a replaced parent is refused, not reported durable: {result:?}"
+        );
+        assert!(
+            entries(&parent).is_empty(),
+            "the replacement got no entry: {:?}",
+            entries(&parent)
+        );
+        assert_eq!(
+            entries(&moved),
+            ["hatid.db"],
+            "the published file stays where it was made"
+        );
+    }
+
+    /// A configured parent that is a symbolic link to a real directory still works: the database is
+    /// created in the directory the link names, and the call succeeds.
+    #[test]
+    fn a_parent_alias_creates_the_database_in_the_directory_it_names() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let real = dir.path().join("real");
+        let alias = dir.path().join("alias");
+        make_dir(&real);
+        symlink(&real, &alias).expect("symlink");
+        ensure(&alias.join("hatid.db")).expect("the alias is followed as before");
+        assert_eq!(entries(&real), ["hatid.db"]);
+        assert_eq!(
+            fs::metadata(real.join("hatid.db"))
+                .expect("database")
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o600
+        );
+    }
+
+    /// A configured parent that is a named pipe is refused at once. Opening a pipe for reading waits
+    /// for a writer, so an open that is not made non-blocking would hang here, before `SQLx` runs. The
+    /// worker is bounded: if the open blocks, the test opens the pipe for writing, which releases the
+    /// blocked open, and then fails.
+    #[test]
+    fn a_fifo_parent_is_refused_without_blocking() {
+        use std::os::unix::fs::FileTypeExt as _;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        use rustix::fs::{Mode, OFlags};
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let parent = dir.path().join("parent");
+        rustix::fs::mkfifoat(rustix::fs::CWD, &parent, Mode::from_raw_mode(0o600))
+            .expect("make the fifo");
+        let db = parent.join("hatid.db");
+        let (sent, received) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            // The receiver may have given up; a late result is then dropped.
+            let _ = sent.send(ensure(&db).is_err());
+        });
+        if let Ok(refused) = received.recv_timeout(Duration::from_secs(10)) {
+            assert!(refused, "a fifo parent is refused, not accepted");
+            worker.join().expect("the worker finishes");
+        } else {
+            // Release the blocked read open so the worker can end. The write end is then dropped.
+            let _ = rustix::fs::open(
+                &parent,
+                OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            );
+            panic!("opening a fifo parent blocked instead of being refused");
+        }
+        assert!(
+            fs::symlink_metadata(&parent)
+                .expect("the fifo is still there")
+                .file_type()
+                .is_fifo(),
+            "the fifo is not removed or replaced"
+        );
+    }
+
+    /// A configured parent that is a regular file is refused. Nothing is created, and the file is
+    /// left as it was.
+    #[test]
+    fn a_regular_file_parent_is_refused_and_left_alone() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let parent = dir.path().join("not-a-directory");
+        fs::write(&parent, b"keep").expect("the regular file");
+        let result = ensure(&parent.join("hatid.db"));
+        assert!(result.is_err(), "a regular-file parent is refused");
+        assert_eq!(
+            fs::read(&parent).expect("the file is still readable"),
+            b"keep",
+            "the file is unchanged"
         );
     }
 }

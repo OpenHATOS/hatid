@@ -21,6 +21,7 @@ const KEY_LEN: usize = 32;
 const NONCE_LEN: usize = 12;
 const KEY_FILE: &str = "master.key";
 /// The owner-only mode of the key file.
+#[cfg(unix)]
 const KEY_MODE: u32 = 0o600;
 
 /// The 256-bit key that seals secrets at rest. `Debug` never shows the key bytes.
@@ -145,8 +146,9 @@ impl MasterKey {
         // The key goes to a private temporary file first, is synced, and is then published with
         // a hard link. The link fails if the final path already exists, so a reader never sees a
         // partial key, and a racing creator loads the key that won.
-        let mut key = [0u8; KEY_LEN];
-        rand::fill(&mut key[..]);
+        // Drawn from the same thread-local CSPRNG as `rand::fill`, as `KEY_LEN` random bytes. No
+        // zero-filled intermediate exists to be mistaken for key material.
+        let key: [u8; KEY_LEN] = rand::random();
         let mut suffix = [0u8; 9];
         rand::fill(&mut suffix[..]);
         let temp =
@@ -201,8 +203,11 @@ fn restrict_handle(_file: &std::fs::File) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
+    #[cfg(unix)]
+    use std::path::PathBuf;
 
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD;
@@ -212,11 +217,14 @@ mod tests {
 
     /// The case a child test process should run, and the directory it should use. Both are set
     /// only by the parent test that spawns the child.
+    #[cfg(unix)]
     const CHILD_CASE: &str = "HATID_MASTER_KEY_TEST_CHILD_CASE";
+    #[cfg(unix)]
     const CHILD_DIR: &str = "HATID_MASTER_KEY_TEST_CHILD_DIR";
 
     /// The directory for `case`, when this process is the child that the parent test spawned for
     /// `case`. In an ordinary test run it is `None`, and the child test does nothing.
+    #[cfg(unix)]
     fn child_dir(case: &str) -> Option<PathBuf> {
         let requested = std::env::var_os(CHILD_CASE)?;
         if requested != case {
@@ -228,6 +236,7 @@ mod tests {
     /// Runs the test `test` in a child test process whose shell has umask `umask`, then waits for
     /// it. The umask is set only in the child's shell. This process's umask is never changed,
     /// because the tests share one process and run in parallel.
+    #[cfg(unix)]
     fn run_under_umask(umask: &str, test: &str, case: &str, dir: &Path) {
         let status = std::process::Command::new("sh")
             .arg("-c")
@@ -245,10 +254,12 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     fn set_mode(path: &Path, mode: u32) {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("chmod");
     }
 
+    #[cfg(unix)]
     fn mode_of(path: &Path) -> u32 {
         std::fs::metadata(path)
             .expect("metadata")
@@ -268,6 +279,7 @@ mod tests {
 
     /// Whether this process can read a directory its owner has closed. A root process can, so
     /// the tests that rely on the permission check are skipped there.
+    #[cfg(unix)]
     fn can_read_anyway(dir: &Path) -> bool {
         std::fs::File::open(dir).is_ok()
     }
@@ -284,6 +296,7 @@ mod tests {
         assert_eq!(loaded.open(&sealed).expect("open"), b"x".to_vec());
     }
 
+    #[cfg(unix)]
     #[test]
     fn existing_data_dir_keeps_its_mode() {
         let root = tempdir().expect("temp dir");
@@ -342,6 +355,7 @@ mod tests {
                 .expect("second key opens first key's output"),
             b"secret payload"
         );
+        #[cfg(unix)]
         assert_eq!(mode_of(&dir.path().join(KEY_FILE)), 0o600);
     }
 
@@ -381,6 +395,7 @@ mod tests {
         let data_dir = root.path().join("a").join("data");
         let encoded = STANDARD.encode([3u8; 32]);
         MasterKey::load_or_create(&data_dir, Some(encoded.as_str())).expect("env key");
+        #[cfg(unix)]
         assert_eq!(mode_of(&data_dir), 0o700);
         assert!(!data_dir.join(KEY_FILE).exists());
     }
@@ -429,6 +444,7 @@ mod tests {
         assert!(matches!(key.open(&[0u8; 5]), Err(MasterKeyError::Open)));
     }
 
+    #[cfg(unix)]
     #[test]
     fn unopenable_data_dir_is_an_error() {
         let root = tempdir().expect("temp dir");
@@ -455,6 +471,7 @@ mod tests {
     /// parent must be opened for reading, because the sync of the chain needs it too. Both the first
     /// call and a retry fail, and neither makes anything or reports a durable key. Once the parent is
     /// openable, a retry succeeds.
+    #[cfg(unix)]
     #[test]
     fn retry_while_the_parent_is_unopenable_is_still_an_error() {
         let root = tempdir().expect("temp dir");
@@ -490,6 +507,7 @@ mod tests {
 
     /// Racing creators under an unopenable parent must all fail, rather than some of them
     /// reporting a durable key that the failed sync never covered.
+    #[cfg(unix)]
     #[test]
     fn racing_creators_with_an_unopenable_parent_all_fail() {
         let root = tempdir().expect("temp dir");
@@ -527,6 +545,7 @@ mod tests {
 
     /// A directory an owner has closed on purpose, and the directory above it, are left exactly as
     /// they are. The call fails, because the directory cannot be entered.
+    #[cfg(unix)]
     #[test]
     fn an_intentionally_closed_ancestor_is_left_alone() {
         let root = tempdir().expect("temp dir");
@@ -547,6 +566,7 @@ mod tests {
 
     /// A symbolic link in the path is followed, and its target keeps its mode. The directories made
     /// below it are owner-only.
+    #[cfg(unix)]
     #[test]
     fn a_symlinked_ancestor_keeps_its_target_mode() {
         let root = tempdir().expect("temp dir");
@@ -564,6 +584,7 @@ mod tests {
 
     /// A dangling symbolic link where the data directory should be is refused, and nothing is
     /// created at the link's target.
+    #[cfg(unix)]
     #[test]
     fn a_dangling_symlink_at_the_data_dir_is_refused() {
         let root = tempdir().expect("temp dir");
@@ -577,6 +598,7 @@ mod tests {
     }
 
     /// A key file that its owner cannot read is reported and left alone. It is not repaired.
+    #[cfg(unix)]
     #[test]
     fn an_unreadable_key_file_is_reported_and_left_alone() {
         let dir = tempdir().expect("temp dir");
@@ -597,6 +619,7 @@ mod tests {
 
     /// Creators under each umask produce owner-only directories and key file, and agree on a key.
     /// The umasks include ones that strip owner bits from directories and files.
+    #[cfg(unix)]
     #[test]
     fn racing_creators_under_restrictive_umasks_agree() {
         let root = tempdir().expect("temp dir");
@@ -610,6 +633,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn new_directories_are_owner_only_under_restrictive_umasks() {
         let root = tempdir().expect("temp dir");
@@ -628,6 +652,7 @@ mod tests {
     /// symbolic link to an owner-only or trusted directory is followed. Each case runs under a
     /// restrictive umask, where a new directory needs a mode change by name, so the trust check is
     /// what keeps that change away from a directory another user can write.
+    #[cfg(unix)]
     #[test]
     fn parents_are_trusted_before_a_mode_is_changed_by_name() {
         let root = tempdir().expect("temp dir");
@@ -645,6 +670,7 @@ mod tests {
     }
 
     /// The body of the child test for `trusted`. The parent test has made `base` owner-only.
+    #[cfg(unix)]
     #[test]
     fn child_trusted_parents() {
         let Some(base) = child_dir("trusted") else {
@@ -701,6 +727,7 @@ mod tests {
     }
 
     /// The body of the child test for `nested`: creates nested directories under the child's umask.
+    #[cfg(unix)]
     #[test]
     fn child_new_directories() {
         let Some(root) = child_dir("nested") else {
@@ -720,6 +747,7 @@ mod tests {
 
     /// The body of the child test for `race`: eight creators race on fresh nested directories, many
     /// times over, under the child's umask.
+    #[cfg(unix)]
     #[test]
     fn child_racing_creators() {
         let Some(root) = child_dir("race") else {

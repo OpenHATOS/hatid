@@ -15,11 +15,33 @@ use thiserror::Error;
 /// by the server as not ready instead of as a silent timeout here.
 pub const PROBE_DEADLINE: Duration = Duration::from_secs(5);
 
-/// Why the probe failed. The text is fixed: no address, status, body or error detail is shown,
-/// because a health check's output is often stored with logs.
-#[derive(Debug, Error)]
-#[error("readiness probe failed")]
-pub struct ProbeError;
+/// Why the probe failed. Each category is a fixed word, so a hosted log can say which step failed
+/// without any address, status, body, or error detail. A health check's output is often stored
+/// with logs, so no raw value ever appears here.
+#[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeError {
+    /// The configuration could not be loaded.
+    #[error("readiness probe failed: config")]
+    Config,
+    /// The HTTP client could not be built.
+    #[error("readiness probe failed: client")]
+    Client,
+    /// The connection or the response did not finish within the deadline.
+    #[error("readiness probe failed: timeout")]
+    Timeout,
+    /// The TCP connection to the probed socket was refused or could not be made.
+    #[error("readiness probe failed: connect")]
+    Connect,
+    /// The server answered with a redirect, which is never readiness.
+    #[error("readiness probe failed: redirect")]
+    Redirect,
+    /// The server answered with a status other than 200.
+    #[error("readiness probe failed: status")]
+    Status,
+    /// The request failed in some other way after the client was built.
+    #[error("readiness probe failed: request")]
+    Request,
+}
 
 /// The reserved name the probe requests. It is never resolved: the client maps it to the exact
 /// target socket, so no DNS lookup happens and a URL cannot change the address.
@@ -59,13 +81,23 @@ pub async fn readyz(listen: SocketAddr) -> Result<(), ProbeError> {
         // The exact socket, scope and port included; the reserved name is never looked up.
         .resolve(PROBE_HOST, target)
         .build()
-        .map_err(|_| ProbeError)?;
+        .map_err(|_| ProbeError::Client)?;
     let url = format!("http://{PROBE_HOST}:{}/readyz", target.port());
-    let response = client.get(url).send().await.map_err(|_| ProbeError)?;
+    let response = client.get(url).send().await.map_err(|err| {
+        if err.is_timeout() {
+            ProbeError::Timeout
+        } else if err.is_connect() {
+            ProbeError::Connect
+        } else {
+            ProbeError::Request
+        }
+    })?;
     if response.status() == StatusCode::OK {
         Ok(())
+    } else if response.status().is_redirection() {
+        Err(ProbeError::Redirect)
     } else {
-        Err(ProbeError)
+        Err(ProbeError::Status)
     }
 }
 
@@ -111,6 +143,17 @@ mod tests {
 
     #[test]
     fn probe_error_text_is_fixed() {
-        assert_eq!(ProbeError.to_string(), "readiness probe failed");
+        assert_eq!(
+            ProbeError::Connect.to_string(),
+            "readiness probe failed: connect"
+        );
+        assert_eq!(
+            ProbeError::Status.to_string(),
+            "readiness probe failed: status"
+        );
+        assert_eq!(
+            ProbeError::Config.to_string(),
+            "readiness probe failed: config"
+        );
     }
 }

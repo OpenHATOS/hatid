@@ -486,6 +486,23 @@ fn cookie_client() -> reqwest::Client {
         .expect("build an HTTP client")
 }
 
+/// The variables a child process keeps after `env_clear()`, besides the ones a test sets itself.
+///
+/// On Windows, Winsock and the system hosts lookup are located through `SystemRoot`, so a child
+/// with no `SystemRoot` cannot resolve `localhost` or open a socket. `TEMP` and `TMP` are the
+/// Windows temporary directory. Everything else stays cleared, including proxy and PostgreSQL
+/// settings, so a child sees only what its test sets. Unix needs none of these, so it gets none.
+#[must_use]
+pub fn child_base_env() -> Vec<(&'static str, String)> {
+    #[cfg(windows)]
+    const KEYS: &[&str] = &["SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "TEMP", "TMP"];
+    #[cfg(not(windows))]
+    const KEYS: &[&str] = &[];
+    KEYS.iter()
+        .filter_map(|&key| std::env::var(key).ok().map(|value| (key, value)))
+        .collect()
+}
+
 /// A client with no cookie store that does not follow redirects.
 pub fn plain_client() -> reqwest::Client {
     reqwest::Client::builder()

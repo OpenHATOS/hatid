@@ -6,6 +6,10 @@
 !Cargo.lock
 !crates
 !crates/**
+# The repository license texts, copied into the image under /usr/share/licenses/hatid/.
+!LICENSE
+!LICENSE-MIT
+!LICENSE-APACHE
 
 # Generated and local files under the allowed paths are never build inputs.
 **/target

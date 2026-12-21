@@ -38,6 +38,29 @@ use crate::oidc::{ACCESS_TOKEN_TTL, AUTH_CODE_TTL};
 const TIMESTAMP_FORMAT: &[time::format_description::FormatItem<'static>] =
     format_description!("[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:9]Z");
 
+/// Test seam for [`SqliteStore::open_probed`]. [`StatementProbe::arm`] makes the next pool
+/// acquisition send one notification when the first statement on that connection starts running
+/// in SQLite. A single acquisition takes the armed state, so the probe is one-shot.
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct StatementProbe {
+    armed: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+}
+
+#[cfg(test)]
+impl StatementProbe {
+    /// Arms the next acquisition and returns the receiver that fires when its first statement runs.
+    pub(super) fn arm(&self) -> tokio::sync::oneshot::Receiver<()> {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        *self.armed.lock().expect("statement probe") = Some(sender);
+        receiver
+    }
+
+    fn take_armed(&self) -> Option<tokio::sync::oneshot::Sender<()>> {
+        self.armed.lock().expect("statement probe").take()
+    }
+}
+
 pub(super) struct SqliteStore {
     pool: SqlitePool,
     /// Connections taken by the test seam `hold_every_connection_for_tests`, released on drop.
@@ -84,6 +107,46 @@ impl SqliteStore {
             .max_connections(1)
             .idle_timeout(None)
             .max_lifetime(None)
+            .connect_with(options)
+            .await?;
+        Self::migrated(pool).await
+    }
+
+    /// Opens a file-backed database through a one-connection pool whose `before_acquire` hook
+    /// reports the first SQL statement sent on the connection after `probe` is armed. The hook
+    /// runs after the pool's health ping and before the connection is handed to the caller, so an
+    /// observed statement is the one the caller issued, not the ping.
+    #[cfg(test)]
+    pub(super) async fn open_probed(
+        url: &str,
+        probe: std::sync::Arc<StatementProbe>,
+    ) -> Result<Self, StoreError> {
+        let options = SqliteConnectOptions::from_str(url)?
+            .foreign_keys(true)
+            .disable_statement_logging();
+        #[cfg(unix)]
+        let options = sqlite_file::create_private(options)?;
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .before_acquire(move |conn, _meta| {
+                let probe = probe.clone();
+                Box::pin(async move {
+                    let armed = probe.take_armed();
+                    if let Some(sender) = armed {
+                        let mut handle = conn.lock_handle().await?;
+                        let mut sender = Some(sender);
+                        // Returning true lets the statement continue (sqlx maps the return value
+                        // to "do not interrupt"). The callback runs once; afterwards it does nothing.
+                        handle.set_progress_handler(1, move || {
+                            if let Some(sender) = sender.take() {
+                                let _ = sender.send(());
+                            }
+                            true
+                        });
+                    }
+                    Ok(true)
+                })
+            })
             .connect_with(options)
             .await?;
         Self::migrated(pool).await

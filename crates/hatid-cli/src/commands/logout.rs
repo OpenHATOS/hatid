@@ -130,9 +130,10 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
+    use crate::test_keyring::token_store;
     use base64::Engine as _;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    use hatid::client::{ClientError, FileStore, TokenSet, TokenStore};
+    use hatid::client::{ClientError, TokenSet, TokenStore};
     use time::OffsetDateTime;
     use url::Url;
 
@@ -157,8 +158,8 @@ mod tests {
     )]
     fn open_fake(kind: StoreKind, dir: &Path) -> Result<Box<dyn TokenStore>, Failure> {
         Ok(match kind {
-            StoreKind::Keyring => Box::new(FileStore::new(dir.join("fake-keyring"))),
-            StoreKind::File => Box::new(FileStore::new(dir.join("tokens"))),
+            StoreKind::Keyring => token_store(dir.join("fake-keyring")),
+            StoreKind::File => token_store(dir.join("tokens")),
         })
     }
 
@@ -169,7 +170,7 @@ mod tests {
     ) -> Result<Box<dyn TokenStore>, Failure> {
         match kind {
             StoreKind::Keyring => Err(Failure::Error("the keyring is unavailable".to_owned())),
-            StoreKind::File => Ok(Box::new(FileStore::new(dir.join("tokens")))),
+            StoreKind::File => Ok(token_store(dir.join("tokens"))),
         }
     }
 
@@ -293,14 +294,14 @@ mod tests {
             "[profiles.default]\nserver = \"http://localhost:8080\"\n",
         )
         .expect("write a legacy configuration");
-        FileStore::new(hatid_dir.join("tokens"))
+        token_store(hatid_dir.join("tokens"))
             .save("default", &tokens("legacy"))
             .expect("store the legacy credential");
 
         run(&ctx(&hatid_dir, open_fake, true)).expect("logout");
 
         assert_eq!(
-            FileStore::new(hatid_dir.join("tokens"))
+            token_store(hatid_dir.join("tokens"))
                 .load("default")
                 .expect("read"),
             None
@@ -904,7 +905,7 @@ mod tests {
     }
 
     /// A file store whose removals fail, as a keyring that refuses to clear does.
-    struct RefusesDelete(FileStore);
+    struct RefusesDelete(Box<dyn TokenStore>);
 
     impl TokenStore for RefusesDelete {
         fn load(&self, profile: &str) -> Result<Option<TokenSet>, ClientError> {
@@ -926,8 +927,8 @@ mod tests {
     )]
     fn open_refusing_delete(kind: StoreKind, dir: &Path) -> Result<Box<dyn TokenStore>, Failure> {
         Ok(match kind {
-            StoreKind::Keyring => Box::new(FileStore::new(dir.join("fake-keyring"))),
-            StoreKind::File => Box::new(RefusesDelete(FileStore::new(dir.join("tokens")))),
+            StoreKind::Keyring => token_store(dir.join("fake-keyring")),
+            StoreKind::File => Box::new(RefusesDelete(token_store(dir.join("tokens")))),
         })
     }
 
