@@ -395,10 +395,10 @@ trusted_proxies = ["10.0.0.1"]
 
 - Each limit uses a fixed window of 15 minutes. The first charge in a window starts it, and the window ends 15 minutes later. A charge at or after the window end starts a new window, and its count begins again at 1.
 - The client address is charged for every browser passkey POST and every token-endpoint request, including malformed and refused ones. The account and client charges apply only after the presented identity is parsed: the account once the credential, link or session user is known, the OAuth client once its ID is read. A request that fails before that point counts only against the address limit. A success does not reset a count.
-- Each count stops at one more than its limit, so a refused attempt does not raise it further. Limits differ by flow, so a bucket can be charged under more than one cap. A live count is never lowered by a charge: a charge under a lower cap keeps a count that is already above it, and only raises a count that is below its cap. Counts therefore only rise within a window.
+- With matching limits, each count stops at one more than its limit, so a refused attempt does not raise it further. Replicas with different configurations, for example during a staggered configuration change, can charge a bucket under different caps. A live count is never lowered by a charge: a charge under a lower cap keeps a count that is already above it, and only raises a count that is below its cap. Counts therefore only rise within a window.
 - Requests that run at the same moment are counted one at a time, so exactly the limit's worth is admitted in a window.
 - Replicas that share a database need synchronized clocks, because the window end is set from each replica's clock.
-- Replicas that share a database also contend for its write lock on every charge. Charges queue behind one another rather than fail. This is an operational limit of a shared database, and the rate-limit store does not add capacity to it.
+- Charges contend for the database writer lock on SQLite and the bucket row lock on PostgreSQL. Contention can delay requests, and a database timeout fails closed. The rate-limit store shares the available database capacity with other operations.
 - The `rate_limits` table comes from migration 0011. It has no downgrade, and an older binary is not supported against the upgraded schema. Upgrade every replica before any replica restarts, using the existing migration framework.
 
 ### Which attempts are charged

@@ -11378,11 +11378,11 @@ macro_rules! contract_cases {
 }
 
 // ---- Rate limits under contention: fresh clock after a lock wait, simultaneous charges, purge races
-// and populated upgrades (issue #17). Each held-lock test pins the racing call with one poll, so it is
-// queued behind the rival's lock before the test moves the clock or releases the lock.
+// and populated upgrades (issue #17). The SQLite cases poll a racing call while a rival holds the
+// write lock; a pending poll may still be waiting for pool acquisition. The PostgreSQL cases
+// confirm lock waits explicitly.
 
-/// A clock the test moves. A charge or purge reads it after it holds its lock, so moving it while the
-/// call is queued decides which window the call judges.
+/// A clock the test moves to control which window a charge or purge judges.
 #[derive(Clone)]
 struct MovableClock(Arc<Mutex<OffsetDateTime>>);
 
@@ -11445,7 +11445,7 @@ fn sqlite_timestamp_text(at: OffsetDateTime) -> String {
 }
 
 #[tokio::test]
-async fn sqlite_rate_limit_charge_queued_behind_a_write_lock_starts_a_fresh_window() {
+async fn sqlite_rate_limit_charge_pending_at_window_end_starts_a_fresh_window() {
     let dir = tempfile::tempdir().expect("temp dir");
     let url = format!("sqlite://{}/hatid.db?mode=rwc", dir.path().display());
     let store: DynStore = Arc::new(
@@ -11461,7 +11461,7 @@ async fn sqlite_rate_limit_charge_queued_behind_a_write_lock_starts_a_fresh_wind
     let first = charge_at(&store, &tenant.id, &key, window, RATE_CAP, now()).await;
     assert_eq!(first.count, 1, "the first charge opens the window");
 
-    // A rival holds the write lock. The queued charge is pinned behind it, so it has read no clock yet.
+    // Poll the charge while a rival holds the write lock.
     let mut rival = sqlx::SqliteConnection::connect(&url)
         .await
         .expect("rival connection");
@@ -11473,9 +11473,9 @@ async fn sqlite_rate_limit_charge_queued_behind_a_write_lock_starts_a_fresh_wind
         Box::pin(store.charge_rate_limit(&tenant.id, &key, window, RATE_CAP, &rate_clock));
     assert!(
         first_poll_is_pending(&mut queued).await,
-        "the charge must wait behind the rival's write lock"
+        "the charge is pending while the rival holds the write lock"
     );
-    // The first window ends while the charge waits. Its clock is read only after the lock is granted.
+    // Move the clock past the first window before allowing the charge to complete.
     let later = first.window_end + Duration::seconds(1);
     clock.set(later);
     sqlx::query("COMMIT")
@@ -11486,7 +11486,7 @@ async fn sqlite_rate_limit_charge_queued_behind_a_write_lock_starts_a_fresh_wind
     let charge = queued.await.expect("queued charge");
     assert_eq!(
         charge.count, 1,
-        "a charge that waited past the window end starts a fresh window, not a count in the expired one"
+        "the charge starts a fresh window at the advanced time"
     );
     assert_eq!(
         charge.window_end,
@@ -11634,11 +11634,10 @@ async fn postgres_rate_limit_simultaneous_first_charges_ignore_repeatable_read_d
     );
 }
 
-/// A charge cancelled while it is still queued for the write lock, before `BEGIN IMMEDIATE` is granted.
-/// It leaves no lock behind and no count. This covers queued cancellation only. Cancellation after the
-/// transaction is acquired is handled by the existing RAII guard, which this stage does not change.
+/// Drop a pending charge while a rival holds the write lock. Assert that no count or lock remains.
+/// The first poll does not establish that `BEGIN IMMEDIATE` reached the lock.
 #[tokio::test]
-async fn sqlite_rate_limit_charge_cancelled_while_queued_leaves_no_lock_behind() {
+async fn sqlite_rate_limit_charge_dropped_while_pending_leaves_no_lock_behind() {
     let dir = tempfile::tempdir().expect("temp dir");
     let url = format!("sqlite://{}/hatid.db?mode=rwc", dir.path().display());
     let store: DynStore = Arc::new(
@@ -11664,7 +11663,7 @@ async fn sqlite_rate_limit_charge_cancelled_while_queued_leaves_no_lock_behind()
         Box::pin(store.charge_rate_limit(&tenant.id, &key, window, RATE_CAP, &rate_clock));
     assert!(
         first_poll_is_pending(&mut queued).await,
-        "the charge must wait behind the rival's write lock"
+        "the charge is pending while the rival holds the write lock"
     );
     drop(queued);
     sqlx::query("COMMIT")
@@ -11681,11 +11680,10 @@ async fn sqlite_rate_limit_charge_cancelled_while_queued_leaves_no_lock_behind()
     assert_eq!(next.window_end, first.window_end, "in the same window");
 }
 
-/// Purge queued behind a refresh. The purge reads its clock before it waits for the write lock, so it
-/// judges the old window ended. While it waits, the rival starts a new window that ends later than the
-/// purge's clock. The purge must delete nothing, and the refreshed window must keep its count.
+/// Poll a purge while a rival holds the write lock, then refresh the window before releasing it.
+/// Assert that completion of the purge leaves the refreshed window intact.
 #[tokio::test]
-async fn sqlite_rate_limit_purge_queued_behind_a_refresh_keeps_the_live_window() {
+async fn sqlite_rate_limit_pending_purge_keeps_the_refreshed_window() {
     let dir = tempfile::tempdir().expect("temp dir");
     let url = format!("sqlite://{}/hatid.db?mode=rwc", dir.path().display());
     let store: DynStore = Arc::new(
@@ -11711,7 +11709,7 @@ async fn sqlite_rate_limit_purge_queued_behind_a_refresh_keeps_the_live_window()
     let mut purge = Box::pin(store.delete_expired_rate_limits(&tenant.id, &rate_clock, 100));
     assert!(
         first_poll_is_pending(&mut purge).await,
-        "the purge must wait behind the rival's write lock"
+        "the purge is pending while the rival holds the write lock"
     );
 
     let refreshed_end = expired_at + window;
@@ -11731,10 +11729,7 @@ async fn sqlite_rate_limit_purge_queued_behind_a_refresh_keeps_the_live_window()
         .expect("rival releases the write lock");
 
     let removed = purge.await.expect("purge");
-    assert_eq!(
-        removed, 0,
-        "a purge that waited past a refresh deletes no live window"
-    );
+    assert_eq!(removed, 0, "the purge deletes no refreshed window");
     let next = charge_at(&store, &tenant.id, &key, window, RATE_CAP, expired_at).await;
     assert_eq!(next.count, 2, "the refreshed window kept its count");
     assert_eq!(next.window_end, refreshed_end, "and its end");
