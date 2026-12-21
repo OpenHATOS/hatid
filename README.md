@@ -401,10 +401,10 @@ trusted_proxies = ["10.0.0.1"]
 
 ### Which attempts are charged
 
-- **Browser passkey routes.** Sign-in, setup, enrollment, reset and passkey registration from the account page. Each `POST` is charged to the client address before its body is read, so a malformed request counts too. Setup is charged to the address only, because no account exists yet.
+- **Browser passkey routes.** The ceremony `start` and `finish` POST requests for sign-in, setup, enrollment, reset and passkey registration from the account page are charged to the client address before their bodies are read, so a malformed request counts too. Setup is charged to the address only, because no account exists yet.
 - **Account charge.** Sign-in finish is charged to the account that owns the presented credential, not to the user handle the client claims. Enrollment and reset, start and finish, are charged to the owner of the presented link. Account passkey registration, start and finish, is charged to the signed-in account. An unknown credential or link is charged to one of 256 shards, `unknown.000` to `unknown.255`, under the same threshold as a known account. A shard is chosen from the first two bytes of a SHA-256 over a fixed domain label, the flow name, a zero byte and the presented value, taken modulo 256. One value always lands in the same shard. Different values can share a shard, and each shard has its own count.
 - **Token endpoints.** `POST /token` and `POST /revoke` are charged to the client address first, on every request, successful or not. The OAuth client is charged next, after its ID is read from the request and before its secret is compared or any grant, refresh token or family is changed. A missing or unregistered client is charged to one of the same 256 shards. A registered and an unregistered client therefore face the same threshold.
-- **Not charged.** Page reads, such as the sign-in, setup, enrollment, reset and account pages. Also the admin API, health checks, discovery, sign-out and session revocation.
+- **Not charged.** Page renders, including GET reads and setup, enrollment and reset form-fallback requests. Passkey removal, the admin API, health checks, discovery, sign-out and session revocation are also uncharged.
 
 ### What a refusal does
 
@@ -412,7 +412,7 @@ A refused request gets status 429, a `Retry-After` header with the seconds to th
 
 A refusal spends nothing. A sign-in ceremony, enrollment or reset link, setup token, authorization code or refresh token is left unspent. If it is still valid when the window ends, it works then. If it has expired in the meantime, request a new one. A refusal does not extend or renew any of them. A valid session cookie is not changed. A refused revoke leaves the token family usable.
 
-If a charge cannot be written, the request fails closed, and nothing is spent or changed. A browser route returns status 500 with `{"error":"The server could not finish this request. Try again."}`. A token endpoint returns status 500 with `{"error":"server_error"}`. Both carry `Cache-Control: no-store`. A protected route that gets no peer address, which a correctly started server never does, fails the same way before any key is made: the browser routes send the generic 500 above, and the token endpoints send the `server_error` response.
+If a charge cannot be written, the request fails closed, and nothing is spent or changed. A browser route returns status 500 with `{"error":"The server could not finish this request. Try again."}`. A token endpoint returns status 500 with `{"error":"server_error"}`. Both carry `Cache-Control: no-store`. A protected route that gets no peer address, which a correctly started server never does, fails before any key is made. Browser routes return plain text (`The request could not be processed.`) with status 500, and token endpoints return the `server_error` JSON response. Both carry `Cache-Control: no-store`.
 
 ### Client address and trusted proxies
 
