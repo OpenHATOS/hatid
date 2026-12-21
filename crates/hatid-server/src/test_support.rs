@@ -332,6 +332,48 @@ impl TestServer {
         }
     }
 
+    /// Every device grant row, read straight from the database. Only the stored columns a test may check are
+    /// read: the two hashes, the client, the requested scope, the state and the interval. No raw code is stored,
+    /// so a test can assert that none of these texts is a raw device or user code.
+    pub async fn device_grant_rows(&self) -> Vec<DeviceGrantRecord> {
+        const SELECT: &str = "SELECT device_code_hash, user_code_hash, client_id, requested_scope, state, \
+             CAST(interval_secs AS BIGINT) FROM device_grants ORDER BY device_code_hash";
+        let rows = match self.backend {
+            Backend::Sqlite => {
+                let mut conn = sqlx::SqliteConnection::connect(&self.database_url)
+                    .await
+                    .expect("open the test database");
+                sqlx::query_as::<_, (String, String, String, String, String, i64)>(SELECT)
+                    .fetch_all(&mut conn)
+                    .await
+                    .expect("read the device grants")
+            }
+            Backend::Postgres => {
+                let mut conn = sqlx::PgConnection::connect(&self.database_url)
+                    .await
+                    .expect("open the test database");
+                sqlx::query_as::<_, (String, String, String, String, String, i64)>(SELECT)
+                    .fetch_all(&mut conn)
+                    .await
+                    .expect("read the device grants")
+            }
+        };
+        rows.into_iter()
+            .map(
+                |(device_code_hash, user_code_hash, client_id, requested_scope, state, interval)| {
+                    DeviceGrantRecord {
+                        device_code_hash,
+                        user_code_hash,
+                        client_id,
+                        requested_scope,
+                        state,
+                        interval_secs: interval,
+                    }
+                },
+            )
+            .collect()
+    }
+
     /// Runs `statements` one at a time, each on a fresh connection to this server's database.
     async fn run_statements(&self, statements: &[String]) {
         match self.backend {
@@ -441,6 +483,23 @@ impl Drop for TestDatabase {
             schema.drop_best_effort();
         }
     }
+}
+
+/// One stored device grant, as the database holds it. The codes appear only as hashes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceGrantRecord {
+    /// Hex digest of the device code under its domain.
+    pub device_code_hash: String,
+    /// Hex digest of the canonical user code under the user-code key.
+    pub user_code_hash: String,
+    /// The client the grant was made for.
+    pub client_id: String,
+    /// The requested scope, as stored.
+    pub requested_scope: String,
+    /// `pending`, `approved`, `denied` or `consumed`.
+    pub state: String,
+    /// The polling interval the row carries.
+    pub interval_secs: i64,
 }
 
 /// A fresh database on `backend`: a SQLite file under `data_dir`, or a new PostgreSQL schema.
