@@ -10,17 +10,27 @@ POSIX shell with `openssl`, `tar`, `mktemp` and `stat`.
 
 ## What is and is not published yet
 
-No hatid image is published. The `ghcr.io/openhatos/hatid` names below are the planned form of the
-first preview tag. They do not exist until the publish workflow has run, and that run is a separate
-checkpoint. Until then, build the image locally (`up --build`) or use a local image such as
-`localhost/hatid:dev`. Do not pull a `ghcr.io` name from this guide and expect it to resolve.
+No hatid image is published by this guide's examples until the publish workflow
+(`.github/workflows/publish-image.yml`) has run successfully on `main` and its clean-runner verify
+job has passed. Until then, the `ghcr.io/openhatos/hatid` names below do not resolve. Build the image
+locally (`up --build`) or use a local image such as `localhost/hatid:dev`.
 
-A published image is always named by an exact versioned tag, and preferably by its digest:
+The workflow is started by hand, only on `main`. Each run pushes one new, immutable preview tag and
+never a `latest` or stable tag. The tag combines the version, the full commit SHA, and the run ID and
+attempt, so a re-run cannot overwrite an earlier tag:
 
 ```text
-ghcr.io/openhatos/hatid:0.1.0-preview.<full commit SHA>        (planned tag form)
-ghcr.io/openhatos/hatid@sha256:<digest of that tag>            (pin form, preferred once published)
+ghcr.io/openhatos/hatid:0.1.0-preview.<full commit SHA>.<run ID>.<run attempt>   (tag form)
+ghcr.io/openhatos/hatid@sha256:<digest of that tag>                              (pin form, preferred)
 ```
+
+The run's job summary prints the exact tag and digest. Use the digest form for installs.
+
+Package visibility: the first GHCR package for a repository is private by default, and making the
+repository public does not make its package public. Anonymous pull works only after an organization
+owner sets the package to public in the package settings. The workflow does not change visibility.
+Until that has been done and checked, pulling needs a token with `read:packages` for an account that
+can read the package (`docker login ghcr.io`).
 
 Never use `latest` or another floating tag. A digest pin does not change when the tag is moved.
 
@@ -38,7 +48,7 @@ HATID_IMAGE=localhost/hatid:dev docker compose -f deploy/compose/docker-compose.
 The same form works for a published image after `pull`:
 
 ```sh
-export HATID_IMAGE=ghcr.io/openhatos/hatid:0.1.0-preview.<full commit SHA>
+export HATID_IMAGE=ghcr.io/openhatos/hatid:0.1.0-preview.<full commit SHA>.<run ID>.<run attempt>
 docker compose -f deploy/compose/docker-compose.yml pull hatid
 docker compose -f deploy/compose/docker-compose.yml up -d --no-build
 ```

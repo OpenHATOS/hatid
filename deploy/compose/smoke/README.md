@@ -141,12 +141,27 @@ must already be present, and it is never pulled.
 
 Recorded runs with this image (podman 6.2.1, `localhost/hatid:dev` ID `163ae7180114`): two passes,
 both with `PASS remote-pg-tls ... elapsed=6s` and 14 stage markers, with no container, network,
-volume or temporary directory left behind. The Docker engine is not yet exercised: that happens in
-hosted CI.
+volume or temporary directory left behind.
+
+## Hosted CI (Docker engine)
+
+These checks run in GitHub Actions, not on a developer machine. The Docker engine has not been run
+locally here, so the hosted results are the only evidence for it until a run is recorded.
+
+- `ci.yml`, job `deployment` (pull request and main, read-only, no secrets): builds `hatid:ci` from
+  the commit with `docker build -t hatid:ci .`, pulls the PostgreSQL image pinned in
+  `docker-compose.postgres.yml`, then runs `recovery-smoke.cjs --engine docker-compose` over HTTP and
+  HTTPS for both stores, and `remote-pg-tls.sh --engine docker`.
+- `publish-image.yml` (manual, `main` only): see the operator guide. Its verify job runs the same
+  recovery smoke and remote TLS smoke on a new runner, against the pushed digest, with no build.
+- `scripts/ci-smoke-setup.sh` installs `libnss3-tools`, and `playwright@1.62.1` into a temp directory
+  with `--ignore-scripts`. It uses the runner's `google-chrome`, or the pinned Playwright Chromium.
+
+No hosted run is recorded in this file yet.
 
 ## Not covered
 
-- The Docker Compose engine (not yet exercised).
-- A published image pulled from a registry. The run uses the local image only.
+- The Docker Compose engine on a developer machine (checked only by the hosted jobs above).
+- A published image pulled from a registry, until the publish workflow and its verify job have run.
 - Second-user enrollment, and the proxy's trusted peer address in a real deployment.
 - The old-Compose baseline upgrade on the same `pgdata`.

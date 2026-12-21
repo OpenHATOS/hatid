@@ -49,7 +49,7 @@ The Compose files read these variables from the shell or from a `.env` file next
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `HATID_IMAGE` | `hatid:dev` | The image to run. The default is the local build made by `up --build`. A published image must be an exact versioned tag such as `ghcr.io/openhatos/hatid:0.1.0-preview.<full commit SHA>`, never `latest` or another floating tag. |
+| `HATID_IMAGE` | `hatid:dev` | The image to run. The default is the local build made by `up --build`. A published image must be an exact versioned tag such as `ghcr.io/openhatos/hatid:0.1.0-preview.<full commit SHA>.<run ID>.<run attempt>`, never `latest` or another floating tag. |
 | `HATID_PORT` | `8080` | The host port, bound to `127.0.0.1`. |
 | `HATID_ISSUER` | `http://localhost:8080` | The public URL users type. Set it before the first start. |
 | `HATID_PG_PASSWORD_FILE` | `deploy/compose/secrets/postgres_password` | PostgreSQL stack only. The file that holds the bootstrap password for a new `pgdata` volume. The path is relative to `deploy/compose/`. |
@@ -77,7 +77,7 @@ The built-in PostgreSQL URL uses the Unix socket with no password, which matches
 To run a published image without building (the image must already be published, and must be pulled or present locally):
 
 ```sh
-export HATID_IMAGE=ghcr.io/openhatos/hatid:0.1.0-preview.<full commit SHA>
+export HATID_IMAGE=ghcr.io/openhatos/hatid:0.1.0-preview.<full commit SHA>.<run ID>.<run attempt>
 docker compose -f deploy/compose/docker-compose.yml pull hatid
 docker compose -f deploy/compose/docker-compose.yml up -d --no-build
 ```
