@@ -341,6 +341,113 @@ impl TestServer {
         }
     }
 
+    /// The attempt count summed over every bucket in `scope`, read straight from the database. A stored count is
+    /// capped one above its limit, so a test compares counts only while they stay below that cap. No key or window
+    /// is returned.
+    pub async fn rate_limit_charges_for_tests(&self, scope: &str) -> i64 {
+        match self.backend {
+            Backend::Sqlite => {
+                const SQL: &str = "SELECT CAST(COALESCE(SUM(count), 0) AS BIGINT) FROM rate_limits WHERE scope = ?1";
+                let mut conn = sqlx::SqliteConnection::connect(&self.database_url)
+                    .await
+                    .expect("open the test database");
+                sqlx::query_scalar::<_, i64>(SQL)
+                    .bind(scope)
+                    .fetch_one(&mut conn)
+                    .await
+                    .expect("read the rate-limit charges")
+            }
+            Backend::Postgres => {
+                const SQL: &str = "SELECT CAST(COALESCE(SUM(count), 0) AS BIGINT) FROM rate_limits WHERE scope = $1";
+                let mut conn = sqlx::PgConnection::connect(&self.database_url)
+                    .await
+                    .expect("open the test database");
+                sqlx::query_scalar::<_, i64>(SQL)
+                    .bind(scope)
+                    .fetch_one(&mut conn)
+                    .await
+                    .expect("read the rate-limit charges")
+            }
+        }
+    }
+
+    /// The stored expiry of the one-use device confirmation `id`, or `None` when no such ceremony is stored. Only
+    /// the expiry is read, so a test can assert the time bound without the state or the binding.
+    pub async fn device_confirmation_expiry_for_tests(&self, id: Uuid) -> Option<OffsetDateTime> {
+        match self.backend {
+            Backend::Sqlite => {
+                const SQL: &str = "SELECT expires_at FROM webauthn_ceremonies WHERE id = ?1 AND kind = 'device_confirm'";
+                let mut conn = sqlx::SqliteConnection::connect(&self.database_url)
+                    .await
+                    .expect("open the test database");
+                let text: Option<String> = sqlx::query_scalar(SQL)
+                    .bind(id.to_string())
+                    .fetch_optional(&mut conn)
+                    .await
+                    .expect("read the device confirmation");
+                text.map(|text| {
+                    OffsetDateTime::parse(&text, &time::format_description::well_known::Rfc3339)
+                        .expect("a stored expiry is RFC 3339")
+                })
+            }
+            Backend::Postgres => {
+                const SQL: &str = "SELECT expires_at FROM webauthn_ceremonies WHERE id = $1 AND kind = 'device_confirm'";
+                let mut conn = sqlx::PgConnection::connect(&self.database_url)
+                    .await
+                    .expect("open the test database");
+                sqlx::query_scalar::<_, OffsetDateTime>(SQL)
+                    .bind(id)
+                    .fetch_optional(&mut conn)
+                    .await
+                    .expect("read the device confirmation")
+            }
+        }
+    }
+
+    /// Moves a device confirmation's expiry, as a fixture, so a test refuses an expired one without waiting. Only that
+    /// column changes, and the value is written in the store's own timestamp layout.
+    pub async fn set_device_confirmation_expiry_for_tests(
+        &self,
+        id: Uuid,
+        expires_at: OffsetDateTime,
+    ) {
+        const LAYOUT: &[time::format_description::FormatItem<'static>] = time::macros::format_description!(
+            "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:9]Z"
+        );
+        match self.backend {
+            Backend::Sqlite => {
+                let text = expires_at
+                    .to_offset(time::UtcOffset::UTC)
+                    .format(LAYOUT)
+                    .expect("a UTC timestamp always formats");
+                let mut conn = sqlx::SqliteConnection::connect(&self.database_url)
+                    .await
+                    .expect("open the test database");
+                sqlx::query(
+                    "UPDATE webauthn_ceremonies SET expires_at = ?1 WHERE id = ?2 AND kind = 'device_confirm'",
+                )
+                .bind(text)
+                .bind(id.to_string())
+                .execute(&mut conn)
+                .await
+                .expect("move the device confirmation");
+            }
+            Backend::Postgres => {
+                let mut conn = sqlx::PgConnection::connect(&self.database_url)
+                    .await
+                    .expect("open the test database");
+                sqlx::query(
+                    "UPDATE webauthn_ceremonies SET expires_at = $1 WHERE id = $2 AND kind = 'device_confirm'",
+                )
+                .bind(expires_at)
+                .bind(id)
+                .execute(&mut conn)
+                .await
+                .expect("move the device confirmation");
+            }
+        }
+    }
+
     /// Moves a device grant's next poll time and its expiry, as a fixture, so no test waits for an interval or an
     /// expiry. Only those two columns change. The SQLite text uses the store's own timestamp layout.
     pub async fn set_device_grant_times_for_tests(
