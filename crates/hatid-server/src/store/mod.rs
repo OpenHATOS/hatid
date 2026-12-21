@@ -360,6 +360,8 @@ pub enum Membership {
 /// An OAuth client. Its primary key is `(tenant, id)`, so the tenant comes from the method call.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ClientRow {
+    /// Immutable service audience, when present.
+    pub target_client_id: Option<String>,
     /// Client identifier, such as `hatid-cli`.
     pub id: String,
     /// Display name.
@@ -380,11 +382,57 @@ pub struct ClientRow {
     pub post_logout_redirect_uris_json: String,
 }
 
+impl ClientRow {
+    /// Whether this row is an untargeted confidential resource with no capabilities.
+    #[must_use]
+    pub fn is_resource_only(&self) -> bool {
+        self.client_type == "confidential"
+            && self.target_client_id.is_none()
+            && [
+                &self.redirect_uris_json,
+                &self.grant_types_json,
+                &self.scopes_json,
+                &self.post_logout_redirect_uris_json,
+            ]
+            .iter()
+            .all(|value| serde_json::from_str::<Vec<String>>(value).is_ok_and(|v| v.is_empty()))
+    }
+}
+
+/// Validate a machine client's explicit application scope allowlist.
+#[must_use]
+pub fn valid_service_scopes(scopes: &[String]) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    !scopes.is_empty()
+        && scopes.len() <= 32
+        && scopes.iter().all(|scope| {
+            let bytes = scope.as_bytes();
+            !bytes.is_empty()
+                && bytes.len() <= 64
+                && bytes[0].is_ascii_lowercase()
+                && bytes.iter().all(|b| {
+                    b.is_ascii_lowercase()
+                        || b.is_ascii_digit()
+                        || matches!(b, b':' | b'.' | b'_' | b'-')
+                })
+                && !matches!(
+                    scope.as_str(),
+                    "openid" | "profile" | "email" | "offline_access" | "groups"
+                )
+                && !scope.starts_with("hatid:")
+                && seen.insert(scope)
+        })
+}
+
 // Manual `Debug`: the stored secret hash is shown only as present or absent.
 impl fmt::Debug for ClientRow {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ClientRow")
             .field("id", &self.id)
+            .field(
+                "target_client_id",
+                &redacted_option(self.target_client_id.as_deref()),
+            )
             .field("name", &self.name)
             .field("client_type", &self.client_type)
             .field("secret_hash", &redacted_option(self.secret_hash.as_deref()))
@@ -2684,6 +2732,43 @@ pub(super) fn unique_violation(err: sqlx::Error, message: &str) -> StoreError {
 #[cfg(test)]
 mod tests {
     use super::{connect, hash_secret};
+
+    #[test]
+    fn service_scope_fixture_and_resource_shape() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../hatid/tests/fixtures/api-audiences-v1.json"
+        ))
+        .expect("fixture");
+        for case in fixture["scope_registration"].as_array().expect("cases") {
+            let scopes: Vec<String> =
+                serde_json::from_value(case["scopes"].clone()).expect("scopes");
+            assert_eq!(
+                super::valid_service_scopes(&scopes),
+                case["valid"].as_bool().expect("valid")
+            );
+        }
+        let mut row = super::ClientRow {
+            target_client_id: None,
+            id: String::new(),
+            name: String::new(),
+            client_type: "confidential".into(),
+            secret_hash: None,
+            redirect_uris_json: "[]".into(),
+            grant_types_json: "[]".into(),
+            scopes_json: "[]".into(),
+            skip_consent: false,
+            post_logout_redirect_uris_json: "[]".into(),
+        };
+        assert!(row.is_resource_only());
+        row.scopes_json = "[null]".into();
+        assert!(!row.is_resource_only());
+        row.scopes_json = "[]".into();
+        row.target_client_id = Some("synthetic".into());
+        assert!(!row.is_resource_only());
+        row.target_client_id = None;
+        row.client_type = "public".into();
+        assert!(!row.is_resource_only());
+    }
 
     #[test]
     fn hash_secret_is_sha256_lowercase_hex() {

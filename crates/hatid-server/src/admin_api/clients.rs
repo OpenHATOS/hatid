@@ -64,6 +64,9 @@ pub(crate) async fn create(
 ) -> Result<Response, Failure> {
     let Json(request) =
         body.map_err(|rejection| Failure::invalid_request(&rejection.body_text()))?;
+    if request.target_client_id.is_some() {
+        return Err(Failure::validation("target_client_id: unsupported"));
+    }
     let valid = client_validation::validate_new(&NewClient {
         name: &request.name,
         client_type: &request.client_type,
@@ -84,6 +87,7 @@ pub(crate) async fn create(
         (None, None)
     };
     let row = ClientRow {
+        target_client_id: None,
         id: id.clone(),
         name: valid.name,
         client_type: valid.client_type,
@@ -303,6 +307,7 @@ fn changed_fields(request: &UpdateClientRequest) -> Vec<&'static str> {
 /// The API view of a stored client. It has no field for the secret hash, so it cannot leak.
 fn client_view(row: &ClientRow) -> Result<Client, Failure> {
     Ok(Client {
+        target_client_id: row.target_client_id.clone(),
         id: ClientId(row.id.clone()),
         name: row.name.clone(),
         client_type: row.client_type.clone(),

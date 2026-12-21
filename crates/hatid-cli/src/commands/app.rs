@@ -46,6 +46,7 @@ pub fn new_request(
     post_logout_redirect_uris: Vec<String>,
 ) -> CreateClientRequest {
     CreateClientRequest {
+        target_client_id: None,
         name,
         client_type,
         redirect_uris,
@@ -292,6 +293,7 @@ mod tests {
 
     fn client(name: &str, client_type: &str, skip_consent: bool) -> Client {
         Client {
+            target_client_id: None,
             id: ClientId("8f3c2a1e-6b4d-4e2a-9c1f-0d5e7a9b2c3d".to_owned()),
             name: name.to_owned(),
             client_type: client_type.to_owned(),

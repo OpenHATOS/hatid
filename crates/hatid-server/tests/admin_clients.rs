@@ -481,7 +481,7 @@ async fn create_validation_refusals_write_nothing(backend: Backend) {
     let (admin, _passkey) = register_admin_with_passkey(&server, "alice").await;
     let auth = bearer_for(&server, &admin, ADMIN_REQUEST).await;
 
-    let cases: [(&str, Value, StatusCode); 13] = [
+    let cases: [(&str, Value, StatusCode); 14] = [
         (
             "a fragment",
             json!({"name": "a", "client_type": "public", "redirect_uris": ["https://app.example.test/cb#x"]}),
@@ -541,6 +541,11 @@ async fn create_validation_refusals_write_nothing(backend: Backend) {
             "a caller-chosen identifier",
             json!({"id": CLI_CLIENT_ID, "name": "a", "client_type": "public", "redirect_uris": [APP_REDIRECT]}),
             StatusCode::BAD_REQUEST,
+        ),
+        (
+            "a target before service registration is enabled",
+            json!({"name": "a", "client_type": "confidential", "redirect_uris": [APP_REDIRECT], "target_client_id": "synthetic"}),
+            StatusCode::UNPROCESSABLE_ENTITY,
         ),
         (
             "an unknown field",
@@ -1264,6 +1269,7 @@ async fn rotation_refuses_a_malformed_stored_row_before_writing(backend: Backend
     let auth = bearer_for(&server, &admin, ADMIN_REQUEST).await;
     let tenant = server.app_state.tenant.id.clone();
     let before = hatid_server::store::ClientRow {
+        target_client_id: None,
         id: "legacy-vault".to_owned(),
         name: "Legacy".to_owned(),
         client_type: "confidential".to_owned(),

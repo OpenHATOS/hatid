@@ -286,7 +286,7 @@ impl SqliteStore {
         // A plain INSERT: a clash with an existing ID is refused, never written over.
         sqlx::query(
             "INSERT INTO clients (id, tenant_id, name, client_type, secret_hash, redirect_uris_json, \
-             grant_types_json, scopes_json, skip_consent, post_logout_redirect_uris_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+             grant_types_json, scopes_json, skip_consent, post_logout_redirect_uris_json, target_client_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         )
         .bind(client.id)
         .bind(&tenant_text)
@@ -298,6 +298,7 @@ impl SqliteStore {
         .bind(client.scopes_json)
         .bind(client.skip_consent)
         .bind(client.post_logout_redirect_uris_json)
+        .bind(client.target_client_id)
         .execute(&mut *tx)
         .await
         .map_err(|err| unique_violation(err, CLIENT_TAKEN))?;
@@ -613,6 +614,7 @@ fn client_from_row(row: &SqliteRow) -> Result<ClientRow, sqlx::Error> {
         scopes_json: row.try_get("scopes_json")?,
         skip_consent: row.try_get("skip_consent")?,
         post_logout_redirect_uris_json: row.try_get("post_logout_redirect_uris_json")?,
+        target_client_id: row.try_get("target_client_id")?,
     })
 }
 
@@ -1340,7 +1342,7 @@ async fn client_in_tx(
 ) -> Result<Option<ClientRow>, StoreError> {
     let row = sqlx::query(
         "SELECT id, name, client_type, secret_hash, redirect_uris_json, grant_types_json, \
-         scopes_json, skip_consent, post_logout_redirect_uris_json FROM clients WHERE tenant_id = ?1 AND id = ?2",
+         scopes_json, skip_consent, post_logout_redirect_uris_json, target_client_id FROM clients WHERE tenant_id = ?1 AND id = ?2",
     )
     .bind(tenant)
     .bind(client_id)
@@ -3731,13 +3733,13 @@ impl Store for SqliteStore {
     async fn upsert_client(&self, tenant: &TenantId, client: ClientRow) -> Result<(), StoreError> {
         sqlx::query(
             "INSERT INTO clients (id, tenant_id, name, client_type, secret_hash, redirect_uris_json, \
-             grant_types_json, scopes_json, skip_consent, post_logout_redirect_uris_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) \
+             grant_types_json, scopes_json, skip_consent, post_logout_redirect_uris_json, target_client_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
              ON CONFLICT (tenant_id, id) DO UPDATE SET name = excluded.name, \
              client_type = excluded.client_type, secret_hash = excluded.secret_hash, \
              redirect_uris_json = excluded.redirect_uris_json, \
              grant_types_json = excluded.grant_types_json, scopes_json = excluded.scopes_json, \
              skip_consent = excluded.skip_consent, \
-             post_logout_redirect_uris_json = excluded.post_logout_redirect_uris_json",
+             post_logout_redirect_uris_json = excluded.post_logout_redirect_uris_json, target_client_id = excluded.target_client_id",
         )
         .bind(client.id)
         .bind(tenant.0.to_string())
@@ -3749,6 +3751,7 @@ impl Store for SqliteStore {
         .bind(client.scopes_json)
         .bind(client.skip_consent)
         .bind(client.post_logout_redirect_uris_json)
+        .bind(client.target_client_id)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -3757,7 +3760,7 @@ impl Store for SqliteStore {
     async fn list_clients(&self, tenant: &TenantId) -> Result<Vec<ClientRow>, StoreError> {
         let rows = sqlx::query(
             "SELECT id, name, client_type, secret_hash, redirect_uris_json, grant_types_json, \
-             scopes_json, skip_consent, post_logout_redirect_uris_json FROM clients WHERE tenant_id = ?1 ORDER BY name, id",
+             scopes_json, skip_consent, post_logout_redirect_uris_json, target_client_id FROM clients WHERE tenant_id = ?1 ORDER BY name, id",
         )
         .bind(tenant.0.to_string())
         .fetch_all(&self.pool)
@@ -3906,7 +3909,7 @@ impl Store for SqliteStore {
     ) -> Result<Option<ClientRow>, StoreError> {
         let row = sqlx::query(
             "SELECT id, name, client_type, secret_hash, redirect_uris_json, grant_types_json, \
-             scopes_json, skip_consent, post_logout_redirect_uris_json FROM clients WHERE tenant_id = ?1 AND id = ?2",
+             scopes_json, skip_consent, post_logout_redirect_uris_json, target_client_id FROM clients WHERE tenant_id = ?1 AND id = ?2",
         )
         .bind(tenant.0.to_string())
         .bind(client_id)
@@ -5582,6 +5585,7 @@ mod refresh_family_tests {
 
     fn client(id: &str) -> ClientRow {
         ClientRow {
+            target_client_id: None,
             id: id.to_owned(),
             name: id.to_owned(),
             client_type: "public".to_owned(),
@@ -5867,8 +5871,7 @@ mod refresh_family_tests {
     async fn legacy_refresh_rows_are_grouped_by_their_exact_tuple() {
         let dir = tempfile::tempdir().expect("temp dir");
         let url = file_url(dir.path());
-        let tenant_uuid = Uuid::new_v4();
-        let user_uuid = Uuid::new_v4();
+        let (tenant_uuid, user_uuid) = (Uuid::new_v4(), Uuid::new_v4());
         {
             let pool = SqlitePoolOptions::new()
                 .connect(&url)
@@ -5883,12 +5886,12 @@ mod refresh_family_tests {
         }
 
         let store = SqliteStore::open(&url).await.expect("migrate to version 4");
-        // The legacy tokens belong to `hatid-cli`. A replay acts only for a client that is still registered
-        // and admits the refresh grant, so the built-in client is registered as the bootstrap would.
+        // Register the built-in client so the legacy refresh grant remains admissible.
         store
             .upsert_client(
                 &TenantId(tenant_uuid),
                 ClientRow {
+                    target_client_id: None,
                     id: "hatid-cli".to_owned(),
                     name: "hatid CLI".to_owned(),
                     client_type: "public".to_owned(),
@@ -6051,6 +6054,7 @@ mod lifecycle_fixture_tests {
             .upsert_client(
                 &tenant,
                 ClientRow {
+                    target_client_id: None,
                     id: CLIENT.to_owned(),
                     name: "hatid CLI".to_owned(),
                     client_type: "public".to_owned(),

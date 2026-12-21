@@ -771,6 +771,7 @@ mod tests {
             .upsert_client(
                 &tenant,
                 ClientRow {
+                    target_client_id: None,
                     id: "prompt-app".to_owned(),
                     name: "Prompt App".to_owned(),
                     client_type: "public".to_owned(),

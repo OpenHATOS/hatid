@@ -255,7 +255,7 @@ impl PgStore {
         // A plain INSERT: a clash with an existing ID is refused, never written over.
         sqlx::query(
             "INSERT INTO clients (id, tenant_id, name, client_type, secret_hash, redirect_uris_json, \
-             grant_types_json, scopes_json, skip_consent, post_logout_redirect_uris_json) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+             grant_types_json, scopes_json, skip_consent, post_logout_redirect_uris_json, target_client_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
         )
         .bind(client.id)
         .bind(tenant.0)
@@ -267,6 +267,7 @@ impl PgStore {
         .bind(client.scopes_json)
         .bind(client.skip_consent)
         .bind(client.post_logout_redirect_uris_json)
+        .bind(client.target_client_id)
         .execute(&mut *tx)
         .await
         .map_err(|err| unique_violation(err, CLIENT_TAKEN))?;
@@ -466,6 +467,7 @@ fn client_from_row(row: &PgRow) -> Result<ClientRow, sqlx::Error> {
         scopes_json: row.try_get("scopes_json")?,
         skip_consent: row.try_get("skip_consent")?,
         post_logout_redirect_uris_json: row.try_get("post_logout_redirect_uris_json")?,
+        target_client_id: row.try_get("target_client_id")?,
     })
 }
 
@@ -885,7 +887,7 @@ async fn client_locked_tx(
 ) -> Result<Option<ClientRow>, StoreError> {
     let row = sqlx::query(
         "SELECT id, name, client_type, secret_hash, redirect_uris_json, grant_types_json, \
-         scopes_json, skip_consent, post_logout_redirect_uris_json FROM clients WHERE tenant_id = $1 AND id = $2 FOR UPDATE",
+         scopes_json, skip_consent, post_logout_redirect_uris_json, target_client_id FROM clients WHERE tenant_id = $1 AND id = $2 FOR UPDATE",
     )
     .bind(tenant)
     .bind(client_id)
@@ -904,7 +906,7 @@ async fn client_shared_tx(
 ) -> Result<Option<ClientRow>, StoreError> {
     let row = sqlx::query(
         "SELECT id, name, client_type, secret_hash, redirect_uris_json, grant_types_json, \
-         scopes_json, skip_consent, post_logout_redirect_uris_json FROM clients WHERE tenant_id = $1 AND id = $2 FOR SHARE",
+         scopes_json, skip_consent, post_logout_redirect_uris_json, target_client_id FROM clients WHERE tenant_id = $1 AND id = $2 FOR SHARE",
     )
     .bind(tenant)
     .bind(client_id)
@@ -1927,7 +1929,7 @@ async fn client_read_tx(
 ) -> Result<Option<ClientRow>, StoreError> {
     let row = sqlx::query(
         "SELECT id, name, client_type, secret_hash, redirect_uris_json, grant_types_json, \
-         scopes_json, skip_consent, post_logout_redirect_uris_json FROM clients WHERE tenant_id = $1 AND id = $2",
+         scopes_json, skip_consent, post_logout_redirect_uris_json, target_client_id FROM clients WHERE tenant_id = $1 AND id = $2",
     )
     .bind(tenant)
     .bind(client_id)
@@ -3840,13 +3842,13 @@ impl Store for PgStore {
     async fn upsert_client(&self, tenant: &TenantId, client: ClientRow) -> Result<(), StoreError> {
         sqlx::query(
             "INSERT INTO clients (id, tenant_id, name, client_type, secret_hash, redirect_uris_json, \
-             grant_types_json, scopes_json, skip_consent, post_logout_redirect_uris_json) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
+             grant_types_json, scopes_json, skip_consent, post_logout_redirect_uris_json, target_client_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) \
              ON CONFLICT (tenant_id, id) DO UPDATE SET name = EXCLUDED.name, \
              client_type = EXCLUDED.client_type, secret_hash = EXCLUDED.secret_hash, \
              redirect_uris_json = EXCLUDED.redirect_uris_json, \
              grant_types_json = EXCLUDED.grant_types_json, scopes_json = EXCLUDED.scopes_json, \
              skip_consent = EXCLUDED.skip_consent, \
-             post_logout_redirect_uris_json = EXCLUDED.post_logout_redirect_uris_json",
+             post_logout_redirect_uris_json = EXCLUDED.post_logout_redirect_uris_json, target_client_id = EXCLUDED.target_client_id",
         )
         .bind(client.id)
         .bind(tenant.0)
@@ -3858,6 +3860,7 @@ impl Store for PgStore {
         .bind(client.scopes_json)
         .bind(client.skip_consent)
         .bind(client.post_logout_redirect_uris_json)
+        .bind(client.target_client_id)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -3866,7 +3869,7 @@ impl Store for PgStore {
     async fn list_clients(&self, tenant: &TenantId) -> Result<Vec<ClientRow>, StoreError> {
         let rows = sqlx::query(
             "SELECT id, name, client_type, secret_hash, redirect_uris_json, grant_types_json, \
-             scopes_json, skip_consent, post_logout_redirect_uris_json FROM clients WHERE tenant_id = $1 ORDER BY name, id",
+             scopes_json, skip_consent, post_logout_redirect_uris_json, target_client_id FROM clients WHERE tenant_id = $1 ORDER BY name, id",
         )
         .bind(tenant.0)
         .fetch_all(&self.pool)
@@ -4015,7 +4018,7 @@ impl Store for PgStore {
     ) -> Result<Option<ClientRow>, StoreError> {
         let row = sqlx::query(
             "SELECT id, name, client_type, secret_hash, redirect_uris_json, grant_types_json, \
-             scopes_json, skip_consent, post_logout_redirect_uris_json FROM clients WHERE tenant_id = $1 AND id = $2",
+             scopes_json, skip_consent, post_logout_redirect_uris_json, target_client_id FROM clients WHERE tenant_id = $1 AND id = $2",
         )
         .bind(tenant.0)
         .bind(client_id)

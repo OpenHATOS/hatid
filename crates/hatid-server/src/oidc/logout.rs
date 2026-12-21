@@ -758,6 +758,7 @@ mod tests {
             .upsert_client(
                 tenant,
                 ClientRow {
+                    target_client_id: None,
                     id: LOGOUT_CLIENT.to_owned(),
                     name: LOGOUT_CLIENT.to_owned(),
                     client_type: "public".to_owned(),

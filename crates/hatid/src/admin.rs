@@ -382,6 +382,9 @@ pub struct MembershipChange {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreateClientRequest {
+    /// Immutable service audience, when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_client_id: Option<String>,
     /// Display name, 1 to 100 characters. It is never the identifier.
     pub name: String,
     /// `public` (no secret, PKCE required) or `confidential` (one secret, shown once).
@@ -437,6 +440,9 @@ pub struct UpdateClientRequest {
 /// An OAuth client as the admin API reports it. It never carries a secret or a secret's hash.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Client {
+    /// Immutable service audience, when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_client_id: Option<String>,
     pub id: ClientId,
     pub name: String,
     /// `public` or `confidential`.
@@ -552,6 +558,7 @@ mod tests {
 
     fn sample_client() -> Client {
         Client {
+            target_client_id: None,
             id: ClientId("8f3c2a1e-6b4d-4e2a-9c1f-0d5e7a9b2c3d".to_owned()),
             name: "Vault".to_owned(),
             client_type: "confidential".to_owned(),
@@ -621,6 +628,27 @@ mod tests {
     }
 
     #[test]
+    fn absent_target_is_omitted_from_client_wire_shapes() {
+        let client = sample_client();
+        assert!(
+            serde_json::to_value(&client)
+                .unwrap()
+                .get("target_client_id")
+                .is_none()
+        );
+        let request: CreateClientRequest = serde_json::from_value(
+            serde_json::json!({"name":"App", "client_type":"public", "redirect_uris":[]}),
+        )
+        .unwrap();
+        assert!(
+            serde_json::to_value(&request)
+                .unwrap()
+                .get("target_client_id")
+                .is_none()
+        );
+    }
+
+    #[test]
     fn create_request_refuses_a_caller_chosen_identifier() {
         let body = serde_json::json!({
             "id": "hatid-cli",
@@ -665,6 +693,7 @@ mod post_logout_redirect_tests {
     #[test]
     fn a_client_response_carries_its_post_logout_list() {
         let client = Client {
+            target_client_id: None,
             id: ClientId("8f3c2a1e-6b4d-4e2a-9c1f-0d5e7a9b2c3d".to_owned()),
             name: "Vault".to_owned(),
             client_type: "public".to_owned(),
@@ -684,6 +713,7 @@ mod post_logout_redirect_tests {
     #[test]
     fn a_create_request_omits_the_field_unless_it_is_named() {
         let request = CreateClientRequest {
+            target_client_id: None,
             name: "Notes".to_owned(),
             client_type: "public".to_owned(),
             redirect_uris: vec!["https://app.example.test/cb".to_owned()],
