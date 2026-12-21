@@ -5,6 +5,8 @@ An SSO system: a self-hosted OpenID Connect identity provider.
 
 Prerequisite: the `hatid` command-line client. Install it once from this repository with `cargo install --path crates/hatid-cli`.
 
+No hatid image is published yet. The quick start builds the image locally. For deployment, pinning, HTTPS in front of hatid, PostgreSQL over TLS, upgrades, backup and restore, read the [operator guide](deploy/compose/README.md). Its published-image examples are the planned form and do not resolve until the publish workflow has run and its clean-runner verify job has passed.
+
 Run the server in a container (podman or docker), from the repository root:
 
 ```sh
@@ -17,16 +19,76 @@ hatid login --server http://localhost:8080
 2. `logs` shows the first-run setup banner once the server is ready. If it is not there yet, run the command again. Open the setup link in the banner to register the first administrator with a passkey. The link is valid for one hour; for a new one, run `docker compose -f deploy/compose/docker-compose.yml exec hatid /usr/local/bin/hatid-server setup-link`.
 3. `hatid login` signs in through the browser and saves the server for later commands. Run it after the administrator exists.
 
-To use PostgreSQL 17 instead of SQLite, start `deploy/compose/docker-compose.postgres.yml` in place of the file above. hatid reaches that database over a Unix socket shared by the two containers, so the stack needs no TLS setting and no network path to PostgreSQL. Change its development password before the stack is reachable from anywhere else.
+To use PostgreSQL 17 instead of SQLite, create the bootstrap password file, then start `deploy/compose/docker-compose.postgres.yml` in place of the file above:
+
+```sh
+umask 077 && mkdir -p deploy/compose/secrets && openssl rand -base64 32 > deploy/compose/secrets/postgres_password
+docker compose -f deploy/compose/docker-compose.postgres.yml up -d --build
+```
+
+hatid reaches that database over a Unix socket shared by the two containers. The PostgreSQL container has no network and publishes no port, so the stack needs no TLS setting and no network path to PostgreSQL. The password file sets the database password only when the `pgdata` volume is first created. An existing `pgdata` volume keeps the password it already has, and the file does not change it. Compose refuses to start while the file is missing, so keep it, and back it up with the database. `deploy/compose/secrets/` is git-ignored.
+
+How the file reaches PostgreSQL: it is bind-mounted read-only at `/run/secrets/postgres_password` with `create_host_path: false`, so a missing file is an error and no directory is created. The mount carries the SELinux `Z` label, which relabels only that one file for this container. The PostgreSQL container starts its entrypoint as root, which reads the file and exports `POSTGRES_PASSWORD` before the image's own start-up runs. The image otherwise reads `*_FILE` secrets as the `postgres` user, which cannot read a `0600` file owned by your account under rootless Podman. The password is therefore present in the PostgreSQL process environment, though it is not in the container configuration that `podman inspect` shows. Keep the file at mode `0600`.
+
+Inside the PostgreSQL container, the image's `pg_hba.conf` trusts loopback TCP (`host all all 127.0.0.1/32 trust`) and the socket. The container has no network, so only processes inside it can reach that TCP port. Trust on the socket is the same posture described above.
+
+Run a published image instead of building one with the variables described in [Images and settings](#images-and-settings).
 
 Notes for a real deployment:
 
 - The default stack serves plain HTTP on loopback only. It is for local use. To reach it from other machines, put a TLS-terminating reverse proxy in front of it and set `HATID_ISSUER` to the public `https://` address. Do not publish the plain HTTP port broadly.
 - `HATID_ISSUER` is the URL users type, and it must match what the browser sees. Set it to your public `https://` address. Passkeys need HTTPS everywhere except `localhost`.
 - The issuer must be an origin with no path, such as `https://id.example.org`. The server serves every endpoint at the root, so it refuses to start with an issuer like `https://example.org/auth`. A reverse proxy must serve hatid at the root of its own host.
-- The issuer is fixed by the first start. The first start stores the issuer in the database, for its default tenant. Every later start must use the same `HATID_ISSUER`; a start with a different issuer is refused before it writes anything, and the message shows the stored issuer. Set `HATID_ISSUER` before the first start. Changing the issuer of an existing database is not supported yet; that migration is pending (issue #27). If a start is refused, set `HATID_ISSUER` back to the stored value and restart. The first passkey still locks the issuer, which decides whether a setup link is an automatic first-setup link or a recovery link.
+- The issuer is fixed by the first start. The first start stores the issuer in the database, for its default tenant. Every later start must use the same `HATID_ISSUER`; a start with a different issuer is refused, and the message shows the stored issuer. The refusal does not mean nothing was written: startup steps such as migrations and key preparation can run before the issuer check. The operator guide covers what to do with a refused restore. Set `HATID_ISSUER` before the first start. Changing the issuer of an existing database is not supported yet; that migration is pending (issue #27). If a start is refused, set `HATID_ISSUER` back to the stored value and restart. The first passkey still locks the issuer, which decides whether a setup link is an automatic first-setup link or a recovery link.
 - To use another host port, set `HATID_PORT` and `HATID_ISSUER` together, for example `HATID_PORT=18080 HATID_ISSUER=http://localhost:18080`.
 - `down` keeps the volumes. The `hatid-data` volume holds the master key that seals your data; back it up. `down -v` deletes it.
+
+## Images and settings
+
+The Compose files read these variables from the shell or from a `.env` file next to them. All are optional except that the PostgreSQL stack needs its password file.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `HATID_IMAGE` | `hatid:dev` | The image to run. The default is the local build made by `up --build`. A published image must be an exact versioned tag such as `ghcr.io/openhatos/hatid:0.1.0-preview.<full commit SHA>.<run ID>.<run attempt>`, never `latest` or another floating tag. |
+| `HATID_PORT` | `8080` | The host port, bound to `127.0.0.1`. |
+| `HATID_ISSUER` | `http://localhost:8080` | The public URL users type. Set it before the first start. |
+| `HATID_PG_PASSWORD_FILE` | `deploy/compose/secrets/postgres_password` | PostgreSQL stack only. The file that holds the bootstrap password for a new `pgdata` volume. The path is relative to `deploy/compose/`. |
+| `HATID_TRUSTED_PROXIES` | blank (no proxy trusted) | Comma-separated peer addresses or CIDRs of the reverse proxy whose `X-Forwarded-For` hatid will read. Blank trusts nothing. Set it only when a proxy in front of hatid is the peer. |
+| `HATID_LOG_LEVEL` | `info` | `error`, `warn`, `info`, `debug` or `trace`. See [Health checks and logging](#health-checks-and-logging). |
+| `HATID_LOG_FORMAT` | automatic | `text` or `json`. Unset means JSON when stderr is not a terminal, which is the case in a container. The Compose files do not forward it, so set it in an override file as shown below. |
+
+To set a variable that the Compose files do not forward, or to use a different PostgreSQL authentication setup, put it in an override file and pass both files with `-f`. The base files are not edited. For example, to log JSON and trust a proxy at `172.19.0.2`:
+
+```yaml
+# deploy/compose/override.yml (keep it out of git if it holds a password)
+services:
+  hatid:
+    environment:
+      HATID_LOG_FORMAT: json
+      HATID_TRUSTED_PROXIES: 172.19.0.2
+```
+
+```sh
+docker compose -f deploy/compose/docker-compose.yml -f deploy/compose/override.yml up -d --no-build
+```
+
+The built-in PostgreSQL URL uses the Unix socket with no password, which matches the image's default local `trust` rule. If you change `pg_hba.conf` to require a password for local connections (`scram-sha-256`), the URL must carry it. Put the full URL in a protected override file, with the password percent-encoded (for example `%40` for `@`, `%2F` for `/`), and keep the socket host: `postgres://hatid:<percent-encoded password>@localhost/hatid?host=/var/run/postgresql`. Do not put the password in the base file. Changing the authentication method of an existing `pgdata` volume is a manual step; hatid does not migrate it and never rewrites `pg_hba.conf` or the role password.
+
+To run a published image without building (the image must already be published and verified: its run must have passed the publish workflow's clean-runner verify job, which writes a "Verified preview image" summary. A pushed tag alone is not enough. The image must also be pulled or present locally):
+
+```sh
+export HATID_IMAGE=ghcr.io/openhatos/hatid:0.1.0-preview.<full commit SHA>.<run ID>.<run attempt>
+docker compose -f deploy/compose/docker-compose.yml pull hatid
+docker compose -f deploy/compose/docker-compose.yml up -d --no-build
+```
+
+The same `--no-build` form works with `docker-compose.postgres.yml`. Do not use `up --build` with a published `HATID_IMAGE`: it would retag the local build under that name.
+
+The `hatid` container runs as UID 65532 with a read-only root filesystem, no Linux capabilities and `no-new-privileges`. Its writable paths are the `hatid-data` volume and a bounded in-memory `/tmp` (64 MiB, `noexec`, `nosuid`, `nodev`), which SQLite and its helpers need for temporary files. Nothing else is writable. The `/tmp` tmpfs is ephemeral: it is erased when the container stops and holds no data or backups. In the PostgreSQL stack, hatid also mounts the `pgsocket` volume read-only: connecting to the socket does not need write access to the volume. Its health comes from `hatid-server healthcheck`, so `docker compose ps` shows `healthy` once `/readyz` answers. The PostgreSQL container is the official image and is not hardened in the same way, because its entrypoint needs root to initialise the data directory. Its health check probes TCP on `127.0.0.1` inside that container, so it reports healthy only after the real server starts, not during the temporary init server.
+
+The base images are pinned by digest: the Rust builder and the distroless runtime in the `Dockerfile`, and PostgreSQL 17 in `docker-compose.postgres.yml`. The pins are the registry digests read on 2026-12-21. To update one, resolve the new digest, change the pin, and rebuild. The PostgreSQL pin does not move to a new major version by itself. A new major version needs a dump, a restore into a new volume, and its own test. A new digest of the same major version can be applied by changing the pin, but make that a deliberate change. Repeated builds from the same locked inputs use the same base and dependency inputs. They are not guaranteed to produce byte-identical images, because timestamps and layer metadata can differ.
+
+Never run `docker compose down -v` on a stack that holds data. It deletes the volumes, including the master key in `hatid-data`. `down` alone keeps them.
 
 ## Creating and enrolling users
 
@@ -555,6 +617,23 @@ The key count is bounded in part only:
 - Each account has one budget. An attacker who presents credentials for a known account can use up its budget for the window and block that account's passkey attempts for up to 15 minutes. The address limit slows one source but does not stop a distributed attack.
 - Shards are shared across the flows that use them, and different values can share one. A refusal from a shard can therefore refuse an unrelated unknown request for the same window.
 - Rate-limit refusals write no audit event in this release. A sign-in that the limiter admits and that then fails is recorded as `user.signin.failure` with a fixed reason and no request data; a successful passkey sign-in is recorded as `user.signin`.
+
+## Health checks and logging
+
+`GET /healthz` answers `ok` whenever the process runs. It reads no database, so it is a liveness check only.
+
+`GET /readyz` runs one trivial query on the live database, bounded to 2 seconds. It answers `200` with `ready`, or `503` with `not ready`, and never caches the answer. It writes nothing and charges no rate limit. A probe that fails once does not change any state, so retrying is safe.
+
+`hatid-server healthcheck` is the probe for container health checks. It reads the same configuration as the server, connects directly to the listening address (an unspecified address such as `0.0.0.0` probes loopback), and requests `/readyz` with no proxy and no redirect. It exits 0 only for an exact `200` within 5 seconds. On any other outcome it exits 1 and prints the single line `hatid-server: readiness probe failed` to stderr. It creates no files and opens no database.
+
+Logs go to stderr. The following settings choose what is logged. An environment variable overrides the TOML file.
+
+| TOML key | Environment variable | Default | Meaning |
+| --- | --- | --- | --- |
+| `log_level` | `HATID_LOG_LEVEL` | `info` | The most verbose level for hatid's own crates: `error`, `warn`, `info`, `debug` or `trace`. Every other crate, such as the database driver, the HTTP stack and the HTTP client, is capped at `warn`, whatever the level. |
+| `log_format` | `HATID_LOG_FORMAT` | automatic | `text` or `json`. Unset means JSON when stderr is not a terminal, and text when it is. |
+
+An unknown level or format stops the server at start with a fixed message that names the setting and does not repeat the value. SQL statement logging is disabled, and dependency logging is capped at `warn` to avoid verbose database and HTTP diagnostics. The first-run setup link is printed once in a box on stdout, in the same form as before; the corresponding structured warning records only that a link was issued. Process output can contain operational error details and the bootstrap credential, so restrict access to it. Metrics are not part of this release.
 
 ## Crates
 

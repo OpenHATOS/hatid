@@ -666,6 +666,25 @@ impl fmt::Debug for SigningKeyRow {
 /// Tenant-scoped persistence. Each method runs in one statement or one transaction.
 #[async_trait]
 pub trait Store: Send + Sync {
+    /// Runs one trivial query to show that the database answers. It reads and writes no rows. The
+    /// readiness probe calls it under a time budget.
+    async fn ping(&self) -> Result<(), StoreError>;
+
+    /// Test seam: closes the connection pool, so every later query fails at once. Production never
+    /// calls it.
+    #[cfg(feature = "test-support")]
+    async fn close_pool_for_tests(&self) {}
+
+    /// Test seam: takes every pooled connection, so the next query waits for one. Production never
+    /// calls it.
+    #[cfg(feature = "test-support")]
+    async fn hold_every_connection_for_tests(&self) {}
+
+    /// Test seam: returns the connections taken by `hold_every_connection_for_tests`. Production never
+    /// calls it.
+    #[cfg(feature = "test-support")]
+    async fn release_held_connections_for_tests(&self) {}
+
     /// Returns the tenant with slug `default`, if bootstrap has created it.
     async fn default_tenant(&self) -> Result<Option<TenantRow>, StoreError>;
     /// Creates a tenant with a new ID and an unlocked issuer.

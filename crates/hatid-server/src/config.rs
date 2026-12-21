@@ -47,6 +47,75 @@ pub struct Config {
     pub trusted_proxies: Vec<Cidr>,
     /// Attempts allowed per fixed 15-minute window, for each rate-limit scope.
     pub rate_limits: RateLimits,
+    /// The most verbose level logged for this server's own crates. Dependencies are capped at
+    /// `warn`. Defaults to `info`.
+    pub log_level: LogLevel,
+    /// The log line format. `None` selects JSON when stderr is not a terminal and text when it is.
+    pub log_format: Option<LogFormat>,
+}
+
+/// The log levels an operator may choose, from least to most verbose. Dependencies are never more
+/// verbose than `warn`, so no level turns on request, URL or SQL logging from them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogLevel {
+    /// Errors only.
+    Error,
+    /// Warnings and errors.
+    Warn,
+    /// The default: startup, shutdown and warnings.
+    Info,
+    /// Adds debugging detail from this server's own crates.
+    Debug,
+    /// The most detail from this server's own crates. Still no SQL statements and no credentials.
+    Trace,
+}
+
+impl LogLevel {
+    /// Parses the level name exactly: `error`, `warn`, `info`, `debug` or `trace`.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "error" => Some(Self::Error),
+            "warn" => Some(Self::Warn),
+            "info" => Some(Self::Info),
+            "debug" => Some(Self::Debug),
+            "trace" => Some(Self::Trace),
+            _ => None,
+        }
+    }
+
+    /// The matching `tracing` level.
+    #[must_use]
+    pub fn to_tracing(self) -> tracing::Level {
+        match self {
+            Self::Error => tracing::Level::ERROR,
+            Self::Warn => tracing::Level::WARN,
+            Self::Info => tracing::Level::INFO,
+            Self::Debug => tracing::Level::DEBUG,
+            Self::Trace => tracing::Level::TRACE,
+        }
+    }
+}
+
+/// The log line formats an operator may choose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogFormat {
+    /// Human-readable lines.
+    Text,
+    /// One JSON object per line, for log collectors.
+    Json,
+}
+
+impl LogFormat {
+    /// Parses the format name exactly: `text` or `json`.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "text" => Some(Self::Text),
+            "json" => Some(Self::Json),
+            _ => None,
+        }
+    }
 }
 
 /// Attempts allowed per fixed window, for each rate-limit scope. Each value is in
@@ -84,6 +153,8 @@ impl fmt::Debug for Config {
             .field("data_dir", &self.data_dir)
             .field("trusted_proxies", &self.trusted_proxies)
             .field("rate_limits", &self.rate_limits)
+            .field("log_level", &self.log_level)
+            .field("log_format", &self.log_format)
             .finish()
     }
 }
@@ -131,6 +202,14 @@ pub enum ConfigError {
     /// are refused. The name is the setting's key, never the value.
     #[error("rate limit {0} must be a whole number from 1 to 10000")]
     InvalidRateLimit(&'static str),
+    /// The log level is not one of the five names. The value is not included.
+    #[error(
+        "log level must be one of error, warn, info, debug or trace (set HATID_LOG_LEVEL or log_level)"
+    )]
+    InvalidLogLevel,
+    /// The log format is not `text` or `json`. The value is not included.
+    #[error("log format must be text or json (set HATID_LOG_FORMAT or log_format)")]
+    InvalidLogFormat,
 }
 
 /// The keys the TOML file may set. Unknown keys are an error so typos surface.
@@ -147,6 +226,8 @@ struct FileConfig {
     rate_limit_account: Option<i64>,
     rate_limit_token_ip: Option<i64>,
     rate_limit_client: Option<i64>,
+    log_level: Option<String>,
+    log_format: Option<String>,
 }
 
 impl Config {
@@ -248,6 +329,15 @@ impl Config {
             )?,
         };
 
+        let log_level = match env.get("HATID_LOG_LEVEL").or(file.log_level.as_ref()) {
+            Some(raw) => LogLevel::parse(raw).ok_or(ConfigError::InvalidLogLevel)?,
+            None => LogLevel::Info,
+        };
+        let log_format = match env.get("HATID_LOG_FORMAT").or(file.log_format.as_ref()) {
+            Some(raw) => Some(LogFormat::parse(raw).ok_or(ConfigError::InvalidLogFormat)?),
+            None => None,
+        };
+
         Ok(Config {
             listen,
             issuer,
@@ -255,6 +345,8 @@ impl Config {
             data_dir,
             trusted_proxies,
             rate_limits,
+            log_level,
+            log_format,
         })
     }
 }
@@ -827,5 +919,98 @@ mod tests {
         let file = temp_toml("rate_limit_account = 99999999999999999999999\n");
         let err = Config::load(Some(file.path()), &HashMap::new()).unwrap_err();
         assert!(matches!(err, ConfigError::Parse { .. }), "{err:?}");
+    }
+}
+
+#[cfg(test)]
+mod log_settings_tests {
+    use super::*;
+
+    fn temp_toml(contents: &str) -> tempfile::NamedTempFile {
+        let file = tempfile::Builder::new()
+            .suffix(".toml")
+            .tempfile()
+            .expect("create temp config file");
+        std::fs::write(file.path(), contents).expect("write temp config file");
+        file
+    }
+
+    fn env(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn logging_defaults_to_info_and_automatic_format() {
+        let cfg = Config::load(None, &HashMap::new()).expect("defaults load");
+        assert_eq!(cfg.log_level, LogLevel::Info);
+        assert_eq!(cfg.log_format, None);
+    }
+
+    #[test]
+    fn logging_env_selects_level_and_format() {
+        let cfg = Config::load(
+            None,
+            &env(&[("HATID_LOG_LEVEL", " debug "), ("HATID_LOG_FORMAT", "json")]),
+        )
+        .expect("load");
+        assert_eq!(cfg.log_level, LogLevel::Debug);
+        assert_eq!(cfg.log_format, Some(LogFormat::Json));
+    }
+
+    #[test]
+    fn every_level_name_is_accepted_and_nothing_else() {
+        for (name, level) in [
+            ("error", LogLevel::Error),
+            ("warn", LogLevel::Warn),
+            ("info", LogLevel::Info),
+            ("debug", LogLevel::Debug),
+            ("trace", LogLevel::Trace),
+        ] {
+            let cfg = Config::load(None, &env(&[("HATID_LOG_LEVEL", name)])).expect(name);
+            assert_eq!(cfg.log_level, level, "{name}");
+        }
+        for bad in ["", "INFO", "information", "info,hatid=trace", "0"] {
+            let err = Config::load(None, &env(&[("HATID_LOG_LEVEL", bad)])).unwrap_err();
+            assert!(matches!(err, ConfigError::InvalidLogLevel), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn invalid_logging_values_are_refused_without_echo() {
+        let err = Config::load(None, &env(&[("HATID_LOG_LEVEL", "loud-marker")])).unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("HATID_LOG_LEVEL"), "{text}");
+        assert!(!text.contains("loud-marker"), "{text}");
+
+        let err = Config::load(None, &env(&[("HATID_LOG_FORMAT", "xml-marker")])).unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("HATID_LOG_FORMAT"), "{text}");
+        assert!(!text.contains("xml-marker"), "{text}");
+    }
+
+    #[test]
+    fn logging_file_keys_apply_and_env_overrides_them() {
+        let file = temp_toml("log_level = \"warn\"\nlog_format = \"text\"\n");
+        let cfg = Config::load(Some(file.path()), &HashMap::new()).expect("file load");
+        assert_eq!(cfg.log_level, LogLevel::Warn);
+        assert_eq!(cfg.log_format, Some(LogFormat::Text));
+
+        let cfg = Config::load(
+            Some(file.path()),
+            &env(&[("HATID_LOG_LEVEL", "error"), ("HATID_LOG_FORMAT", "json")]),
+        )
+        .expect("env load");
+        assert_eq!(cfg.log_level, LogLevel::Error);
+        assert_eq!(cfg.log_format, Some(LogFormat::Json));
+    }
+
+    #[test]
+    fn invalid_logging_file_values_are_refused() {
+        let file = temp_toml("log_level = \"loud\"\n");
+        let err = Config::load(Some(file.path()), &HashMap::new()).unwrap_err();
+        assert!(matches!(err, ConfigError::InvalidLogLevel));
     }
 }

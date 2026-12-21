@@ -1,0 +1,240 @@
+# Publishes the hatid release image to GHCR as an immutable preview tag, from main only.
+#
+# Started by hand (workflow_dispatch) on main. Nothing else starts it: no pull request, push, or
+# schedule runs it. The image is built and smoke-tested before it is pushed. Each run pushes
+# one new tag, 0.1.0-preview.<full SHA>.<run id>.<run attempt>, and never a latest or stable tag.
+#
+# The verify job runs on a new runner. It pulls the pushed image by digest, with no build, and runs
+# the Compose recovery smoke and the remote PostgreSQL TLS smoke against that digest.
+#
+# Job permissions: publish has packages:write for the push, and verify has packages:read. The
+# workflow token is used only through the step env and `docker login --password-stdin`, with a
+# private Docker config that is removed at the end of the step.
+
+name: Publish image
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-hatid-image
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Build, smoke and push the preview image
+    if: github.ref == 'refs/heads/main' && github.repository == 'OpenHATOS/hatid'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      revision: ${{ steps.meta.outputs.revision }}
+      image_ref: ${{ steps.push.outputs.image_ref }}
+      image_digest: ${{ steps.push.outputs.image_digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Validate the source and derive the tag
+        id: meta
+        env:
+          EXPECTED_SHA: ${{ github.sha }}
+          SOURCE_REF: ${{ github.ref }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          test "$SOURCE_REF" = "refs/heads/main"
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          version="$(python3 -I scripts/release_metadata.py version)"
+          tag="$(python3 -I scripts/release_metadata.py preview-tag "$version" "$EXPECTED_SHA" "$RUN_ID" "$RUN_ATTEMPT")"
+          {
+            echo "version=$version"
+            echo "revision=$EXPECTED_SHA"
+            echo "image_ref=ghcr.io/openhatos/hatid:$tag"
+          } >> "$GITHUB_OUTPUT"
+          echo "validated version $version at the exact main commit"
+
+      - name: Build the release image
+        env:
+          HATID_VERSION: ${{ steps.meta.outputs.version }}
+          HATID_REVISION: ${{ steps.meta.outputs.revision }}
+          IMAGE_REF: ${{ steps.meta.outputs.image_ref }}
+        run: |
+          set -euo pipefail
+          docker build \
+            --build-arg "HATID_VERSION=$HATID_VERSION" \
+            --build-arg "HATID_REVISION=$HATID_REVISION" \
+            -t "$IMAGE_REF" .
+
+      - name: Check the image labels and user before the push
+        env:
+          HATID_VERSION: ${{ steps.meta.outputs.version }}
+          HATID_REVISION: ${{ steps.meta.outputs.revision }}
+          IMAGE_REF: ${{ steps.meta.outputs.image_ref }}
+        run: |
+          set -euo pipefail
+          docker image inspect "$IMAGE_REF" \
+            | python3 -I scripts/release_metadata.py verify-labels "$HATID_VERSION" "$HATID_REVISION"
+
+      - name: Check that the built image becomes ready before the push
+        env:
+          IMAGE_REF: ${{ steps.meta.outputs.image_ref }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          # Logs are never printed: the first start prints a setup link, and this log is public.
+          name="hatid-ready-$RUN_ID-$RUN_ATTEMPT"
+          cleanup() { docker rm -f -v "$name" >/dev/null 2>&1 || true; }
+          trap cleanup EXIT
+          docker run -d --name "$name" \
+            --user 65532:65532 --read-only --tmpfs /tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777 --cap-drop ALL \
+            --security-opt no-new-privileges:true \
+            -e HATID_ISSUER=http://localhost:8080 \
+            -p 127.0.0.1:18080:8080 \
+            "$IMAGE_REF" >/dev/null
+          ready=0
+          for _ in $(seq 60); do
+            if curl -fsS -o /dev/null http://127.0.0.1:18080/readyz; then
+              ready=1
+              break
+            fi
+            sleep 1
+          done
+          if [ "$ready" -ne 1 ]; then
+            echo "FAIL stage=readiness error=not-ready-after-60s" >&2
+            exit 1
+          fi
+          docker exec "$name" /usr/local/bin/hatid-server healthcheck >/dev/null
+          echo "readiness and healthcheck passed"
+
+      - name: Push the exact tag and record the digest
+        id: push
+        env:
+          IMAGE_REF: ${{ steps.meta.outputs.image_ref }}
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          umask 077
+          cfg="$(mktemp -d "$RUNNER_TEMP/docker-config.XXXXXXXX")"
+          chmod 0700 "$cfg"
+          trap 'rm -rf "$cfg"' EXIT
+          export DOCKER_CONFIG="$cfg"
+          printf '%s' "$REGISTRY_TOKEN" \
+            | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin >/dev/null
+          # The tag is unique per run and attempt. An existing tag means a collision, so stop.
+          if docker manifest inspect "$IMAGE_REF" >/dev/null 2>&1; then
+            echo "FAIL stage=push error=tag-already-exists" >&2
+            exit 1
+          fi
+          docker push "$IMAGE_REF" >/dev/null
+          digest_ref="$(docker image inspect "$IMAGE_REF" \
+            --format '{{range .RepoDigests}}{{println .}}{{end}}' \
+            | python3 -I scripts/release_metadata.py select-digest)"
+          {
+            echo "image_ref=$IMAGE_REF"
+            echo "image_digest=$digest_ref"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "### Published preview image (verification pending)"
+            echo
+            echo "- Tag: \`$IMAGE_REF\`"
+            echo "- Digest: \`$digest_ref\`"
+            echo "- Status: published, verification pending. Do not install this image until the verify job passes."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  verify:
+    name: Clean runner pull and deployment smoke (published digest)
+    needs: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: read
+    env:
+      PUBLISHED_DIGEST_REF: ${{ needs.publish.outputs.image_digest }}
+      EXPECTED_VERSION: ${{ needs.publish.outputs.version }}
+      EXPECTED_REVISION: ${{ needs.publish.outputs.revision }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Install test-only smoke tools
+        run: bash scripts/ci-smoke-setup.sh
+
+      - name: Log in to GHCR and pull the published digest
+        env:
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          umask 077
+          cfg="$(mktemp -d "$RUNNER_TEMP/docker-config.XXXXXXXX")"
+          chmod 0700 "$cfg"
+          echo "DOCKER_CONFIG=$cfg" >> "$GITHUB_ENV"
+          printf '%s' "$REGISTRY_TOKEN" \
+            | DOCKER_CONFIG="$cfg" docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin >/dev/null
+          printf '%s\n' "$PUBLISHED_DIGEST_REF" | python3 -I scripts/release_metadata.py select-digest >/dev/null
+          DOCKER_CONFIG="$cfg" docker pull "$PUBLISHED_DIGEST_REF" >/dev/null
+
+      - name: Check the pulled image's digest, user and labels
+        run: |
+          set -euo pipefail
+          repo_digests="$(docker image inspect "$PUBLISHED_DIGEST_REF" \
+            --format '{{range .RepoDigests}}{{println .}}{{end}}')"
+          grep -Fxq "$PUBLISHED_DIGEST_REF" <<< "$repo_digests"
+          docker image inspect "$PUBLISHED_DIGEST_REF" \
+            | python3 -I scripts/release_metadata.py verify-labels "$EXPECTED_VERSION" "$EXPECTED_REVISION"
+
+      - name: Pull the pinned PostgreSQL image
+        run: |
+          set -euo pipefail
+          pg_image="$(python3 -I scripts/release_metadata.py postgres-image)"
+          docker pull "$pg_image" >/dev/null
+
+      - name: Compose recovery smoke over HTTP (published digest, no build)
+        run: node deploy/compose/smoke/recovery-smoke.cjs --engine docker-compose --store sqlite,postgres --transport http
+        env:
+          HATID_IMAGE: ${{ env.PUBLISHED_DIGEST_REF }}
+
+      - name: Compose recovery smoke over HTTPS (published digest, no build)
+        run: node deploy/compose/smoke/recovery-smoke.cjs --engine docker-compose --store sqlite,postgres --transport https
+        env:
+          HATID_IMAGE: ${{ env.PUBLISHED_DIGEST_REF }}
+
+      - name: Remote PostgreSQL TLS smoke (published digest)
+        run: deploy/compose/smoke/remote-pg-tls.sh --engine docker
+        env:
+          HATID_IMAGE: ${{ env.PUBLISHED_DIGEST_REF }}
+
+      - name: Remove the Docker login
+        if: always()
+        run: |
+          set -euo pipefail
+          if [ -n "${DOCKER_CONFIG:-}" ]; then
+            rm -rf "$DOCKER_CONFIG"
+          fi
+
+      # Runs only when every step above has passed: a failed smoke stops the job before this step.
+      - name: Report the verified digest and the fixed result
+        run: |
+          set -euo pipefail
+          {
+            echo "### Verified preview image"
+            echo
+            echo "- Digest: \`$PUBLISHED_DIGEST_REF\`"
+            echo "- Version: \`$EXPECTED_VERSION\`"
+            echo "- Revision: \`$EXPECTED_REVISION\`"
+            echo "- Status: verified on a clean runner (pull by digest, labels, Compose recovery smoke over HTTP and HTTPS, remote PostgreSQL TLS smoke)."
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "PASS published-image clean-runner"

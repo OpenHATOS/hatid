@@ -1,27 +1,47 @@
 # hatid with PostgreSQL 17. This file stands alone: pass it with -f instead of merging it with
 # docker-compose.yml. Run from the repository root:
 #
+#   umask 077 && mkdir -p deploy/compose/secrets && openssl rand -base64 32 > deploy/compose/secrets/postgres_password
 #   docker compose -f deploy/compose/docker-compose.postgres.yml up -d --build
 #
-# The database password below is a development default. Change it before the stack is reachable
-# from anywhere else. PostgreSQL is not published to the host; only hatid is, and only on
-# 127.0.0.1. The server speaks plain HTTP, so for network access put a TLS-terminating reverse proxy
-# in front of it and set HATID_ISSUER to the public https URL.
+# The bootstrap password is read from a file, never from this file. Compose refuses to start while
+# that file is missing. Set HATID_PG_PASSWORD_FILE to use a file somewhere else. The password sets
+# the hatid role only when the pgdata volume is first created. An existing pgdata volume keeps the
+# password it already has, and this file does not change it.
 #
-# hatid reaches PostgreSQL over a Unix socket in the pgsocket volume, which only these two services
-# share. The socket is local, so no TCP path and no TLS are needed. The URL keeps the same role and
-# password as before, so an existing pgdata volume still works: the server decides whether a local
-# connection needs the password (pg_hba.conf `local` lines), and the official image's default is
-# trust. A PostgreSQL on another host is a different deployment: see the TLS policy in README.md.
+# Published image, no build: set HATID_IMAGE to an exact versioned tag, never a floating one, then
+# run `pull hatid` and `up -d --no-build` as in docker-compose.yml.
+#
+# PostgreSQL is not published to the host, and its container has no network at all. Only hatid
+# publishes a port, on 127.0.0.1. hatid reaches PostgreSQL over a Unix socket in the pgsocket
+# volume, which only these two services mount. The socket is local, so the connection needs no TCP
+# path and no TLS. The image's pg_hba.conf accepts local socket connections without a password
+# (`local all all trust`), so the URL carries no password. A PostgreSQL on another host is a
+# different deployment: see the TLS policy in README.md.
+#
+# The healthcheck probes real TCP on 127.0.0.1 inside the PostgreSQL container. The entrypoint's
+# temporary init server listens only on the socket, so it does not pass this check.
 name: hatid-postgres
 
 services:
   postgres:
-    image: postgres:17
+    # Pinned by the index digest read on 2026-12-21. Update it on purpose, not by tag.
+    image: docker.io/library/postgres:17@sha256:1b1eb5b6a5814539681da4115da7c68dba070af277f94e0a771b05d3b2ff4b3a
     restart: unless-stopped
+    # No network: nothing can reach PostgreSQL over TCP from outside this container. Its loopback
+    # interface still works, which is what the healthcheck and the socket need.
+    network_mode: none
+    # The root process reads the bootstrap password file and exports it for the image entrypoint.
+    # The image's own *_FILE handling runs as the postgres user, which cannot read a 0600 file owned
+    # by the operator under rootless Podman, so the file is read here as root instead.
+    entrypoint:
+      - /bin/sh
+      - -c
+      - 'POSTGRES_PASSWORD="$(cat /run/secrets/postgres_password)" && export POSTGRES_PASSWORD && exec docker-entrypoint.sh "$@"'
+      - postgres-entrypoint
+    command: ["postgres"]
     environment:
       POSTGRES_USER: hatid
-      POSTGRES_PASSWORD: hatid
       POSTGRES_DB: hatid
     healthcheck:
       # Probe TCP on 127.0.0.1:5432 explicitly. The default pg_isready target is the Unix socket,
@@ -33,24 +53,54 @@ services:
     volumes:
       - pgdata:/var/lib/postgresql/data
       - pgsocket:/var/run/postgresql
+      # The operator's password file, bound alone and read-only. create_host_path false makes a
+      # missing file a startup error instead of a created directory. :Z relabels this one file for
+      # this container (SELinux); nothing else is relabelled.
+      - type: bind
+        source: ${HATID_PG_PASSWORD_FILE:-./secrets/postgres_password}
+        target: /run/secrets/postgres_password
+        read_only: true
+        bind:
+          create_host_path: false
+          selinux: Z
 
   hatid:
     build:
       context: ../..
       dockerfile: Dockerfile
-    image: hatid:dev
+    image: ${HATID_IMAGE:-hatid:dev}
     restart: unless-stopped
     depends_on:
       postgres:
         condition: service_healthy
+    user: "65532:65532"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     ports:
       - "127.0.0.1:${HATID_PORT:-8080}:8080"
     environment:
-      HATID_ISSUER: ${HATID_ISSUER:-http://localhost:8080}
-      HATID_DATABASE_URL: postgres://hatid:hatid@localhost:5432/hatid?host=/var/run/postgresql
+      - HATID_ISSUER=${HATID_ISSUER:-http://localhost:8080}
+      - HATID_DATABASE_URL=postgres://hatid@localhost/hatid?host=/var/run/postgresql
+      # Blank means no reverse proxy is trusted (the secure default). See docker-compose.yml.
+      - HATID_TRUSTED_PROXIES=${HATID_TRUSTED_PROXIES:-}
+      - HATID_LOG_LEVEL=${HATID_LOG_LEVEL:-info}
+      # HATID_LOG_FORMAT is not forwarded here: podman-compose drops a bare name, and an empty value
+      # is invalid. To set it, use an override file (see README, Images and settings).
     volumes:
       - hatid-data:/var/lib/hatid
-      - pgsocket:/var/run/postgresql
+      # Read-only: hatid only connects to the socket. Connecting needs no write access to the volume.
+      - pgsocket:/var/run/postgresql:ro
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/hatid-server", "healthcheck"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
 
 volumes:
   pgdata:

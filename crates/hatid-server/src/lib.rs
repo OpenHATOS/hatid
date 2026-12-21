@@ -19,6 +19,7 @@ pub mod crypto;
 pub mod data_dir;
 pub mod enrollment;
 pub mod oidc;
+pub mod probe;
 pub mod rate_limit;
 pub mod session;
 pub mod store;

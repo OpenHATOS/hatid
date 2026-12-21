@@ -53,3 +53,40 @@ jobs:
       - run: bash scripts/test-pg-tls.sh postgres_tls
         env:
           HATID_TEST_ENGINE: docker
+
+  # Builds the release image from this commit and runs the deployment smoke against it: the
+  # Compose recovery path for SQLite and PostgreSQL over HTTP and HTTPS, and the remote PostgreSQL
+  # TLS checks. Read-only: no secrets, no registry login, nothing is pushed.
+  deployment:
+    name: Docker deployment smoke (Compose recovery, HTTPS, remote TLS)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install test-only smoke tools
+        run: bash scripts/ci-smoke-setup.sh
+      - name: Restore and backup doc command blocks (mocked engine)
+        run: bash scripts/test-restore-doc.sh
+      - name: Smoke signal cleanup (mocked engine, real smoke script)
+        run: node deploy/compose/smoke/signal-cleanup-test.cjs
+      - name: Pull the pinned PostgreSQL image
+        run: |
+          set -euo pipefail
+          pg_image="$(python3 -I scripts/release_metadata.py postgres-image)"
+          docker pull "$pg_image" >/dev/null
+      - name: Build the release image
+        run: docker build -t hatid:ci .
+      - name: Compose recovery smoke over HTTP
+        run: node deploy/compose/smoke/recovery-smoke.cjs --engine docker-compose --store sqlite,postgres --transport http
+        env:
+          HATID_IMAGE: hatid:ci
+      - name: Compose recovery smoke over HTTPS
+        run: node deploy/compose/smoke/recovery-smoke.cjs --engine docker-compose --store sqlite,postgres --transport https
+        env:
+          HATID_IMAGE: hatid:ci
+      - name: Remote PostgreSQL TLS smoke
+        run: deploy/compose/smoke/remote-pg-tls.sh --engine docker
+        env:
+          HATID_IMAGE: hatid:ci

@@ -56,7 +56,7 @@ p256 = { version = "0.14", default-features = false, features = ["ecdsa", "pkcs8
 rand = "0.10"
 # Logging
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "json"] }
 # Test fixtures and async test runtime
 assert_cmd = "2"
 tempfile = "3"

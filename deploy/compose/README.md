@@ -1,0 +1,608 @@
+# Operator guide: deploying and recovering hatid with Compose
+
+This guide covers running hatid with the files in this directory: how to start it, how to pin an
+image, how to keep its secrets, how to put HTTPS in front of it, how to upgrade and roll back, and
+how to back up and restore. The short start is in the [repository README](../../README.md#quick-start).
+Settings are listed in [Images and settings](../../README.md#images-and-settings).
+
+Run every command from the repository root unless a step says otherwise. The commands assume a
+POSIX shell with `openssl`, `tar`, `mktemp` and `stat`.
+
+## What is and is not published yet
+
+No hatid image is published by this guide's examples until the publish workflow
+(`.github/workflows/publish-image.yml`) has run successfully on `main` and its clean-runner verify
+job has passed. Until then, the `ghcr.io/openhatos/hatid` names below do not resolve. Build the image
+locally (`up --build`) or use a local image such as `localhost/hatid:dev`.
+
+The workflow is started by hand, only on `main`. Each run pushes one new, immutable preview tag and
+never a `latest` or stable tag. The tag combines the version, the full commit SHA, and the run ID and
+attempt, so a re-run cannot overwrite an earlier tag:
+
+```text
+ghcr.io/openhatos/hatid:0.1.0-preview.<full commit SHA>.<run ID>.<run attempt>   (tag form)
+ghcr.io/openhatos/hatid@sha256:<digest of that tag>                              (pin form, preferred)
+```
+
+The run's job summary prints the exact tag and digest. Use the digest form for installs.
+
+Package visibility: the first GHCR package for a repository is private by default, and making the
+repository public does not make its package public. Anonymous pull works only after an organization
+owner sets the package to public in the package settings. The workflow does not change visibility.
+Until that has been done and checked, pulling needs a token with `read:packages` for an account that
+can read the package (`docker login ghcr.io`).
+
+Never use `latest` or another floating tag. A digest pin does not change when the tag is moved.
+
+## Local start, no build
+
+Build once, or load an image you already have, then start without building. `--no-build` makes
+Compose use the image named by `HATID_IMAGE` and fail if it is missing, so it cannot silently build
+or retag:
+
+```sh
+HATID_IMAGE=localhost/hatid:dev docker compose -f deploy/compose/docker-compose.yml up -d --no-build
+HATID_IMAGE=localhost/hatid:dev docker compose -f deploy/compose/docker-compose.yml ps -a
+```
+
+The same form works for a published image after `pull`. Use a tag only after its run has passed the
+verify job. The push step's summary records a tag and digest as published, verification pending. Its
+verify job then writes a "Verified preview image" summary with the digest, version and revision. Do not
+install a digest before that second summary exists:
+
+```sh
+export HATID_IMAGE=ghcr.io/openhatos/hatid:0.1.0-preview.<full commit SHA>.<run ID>.<run attempt>
+docker compose -f deploy/compose/docker-compose.yml pull hatid
+docker compose -f deploy/compose/docker-compose.yml up -d --no-build
+```
+
+Do not run `up --build` with a published `HATID_IMAGE`. It would retag the local build under that
+name.
+
+## Pinning the version and the digest
+
+1. Choose the exact tag, then record its digest, with `docker buildx imagetools inspect <tag>` or
+   `docker image inspect --format '{{index .RepoDigests 0}}' <tag>` after `pull`.
+2. Put the digest form in `HATID_IMAGE`, either in your shell or in a `.env` file next to the
+   Compose files. A `.env` file that holds only the image name and digest holds no secret, so it may
+   be kept under version control. Never put a secret in a file under version control. Alternatively,
+   record only the digest in your change log.
+3. Run `docker compose -f deploy/compose/docker-compose.yml config --images` and check that the line
+   it prints carries the `@sha256:` form. Do not run the full `config` command to check this: it
+   prints the resolved environment, including any password or database URL in your override files.
+   `config --images` prints only the image names. After the stack has started, also check the image
+   that the engine actually runs, with `docker image inspect --format '{{index .RepoDigests 0}}'`
+   on the image name, or the equivalent for your engine.
+4. Run `up -d --no-build`. Compose then runs the same bytes on every start, until you change the pin.
+
+The image user is fixed: the container runs as UID and GID `65532`. Its root filesystem is read-only,
+it has no Linux capabilities, and `no-new-privileges` is set. Its writable paths are the data
+volume and a bounded `/tmp`: a 64 MiB in-memory tmpfs with `noexec`, `nosuid` and `nodev`, set in
+the Compose files and in every direct `docker run` example here. Nothing else is writable. The root
+filesystem and the image owner are unchanged. The `/tmp` tmpfs is ephemeral: it is erased when the
+container stops, it holds no data and no backups, and the backup helpers never archive it. Your
+data and its backups live only in the named volumes.
+
+## Secrets and files
+
+There are three kinds of secret. Keep each in its own file, mode `0600`, owned by the account that
+runs Compose. Create files with a restrictive umask, and write secrets to a file, never to a
+terminal or a log:
+
+| Secret | Where it lives | What it is for |
+| --- | --- | --- |
+| PostgreSQL bootstrap password | `deploy/compose/secrets/postgres_password` (git-ignored), or `HATID_PG_PASSWORD_FILE` | Sets the `hatid` role when a `pgdata` volume is first created. |
+| Master key (`HATID_MASTER_KEY`), optional | `deploy/compose/secrets/master.key`, or your secret store | Seals data at rest. See below. |
+| Database URL with a password, remote PostgreSQL only | A protected override file | Connects hatid to a database on another host. See the PostgreSQL section. |
+
+Create the PostgreSQL password file, and check its mode:
+
+```sh
+umask 077 && mkdir -p deploy/compose/secrets && openssl rand -base64 32 > deploy/compose/secrets/postgres_password
+stat -c '%a %U' deploy/compose/secrets/postgres_password   # expect: 600 <your user>
+```
+
+On SELinux hosts, the PostgreSQL stack binds that one file into the container with `create_host_path:
+false` and the SELinux `Z` label. A missing file is an error, not a created directory. The label
+applies to that file only. If you keep the secret elsewhere, set `HATID_PG_PASSWORD_FILE` to its
+path. The file must be readable by your account, and the label is relabelled to match the container.
+
+**The password is not rotated automatically.** It applies only when `pgdata` is first created. An
+existing `pgdata` volume keeps the password it already has, whatever the file now says. Changing
+the file does not change the database, and hatid never rewrites the role password or `pg_hba.conf`.
+To change the database password, change it inside PostgreSQL and then update the file to match, as a
+planned step. Keep the file that matches the `pgdata` you restore, too: Compose refuses to start
+without it.
+
+**Master key.** By default hatid creates a random 32-byte key on the first start, in `master.key`
+inside the `hatid-data` volume, mode `0600`. That file is the only copy, so it is part of every
+backup of `hatid-data`. You may supply the key yourself instead. Generate it into a private file or
+your secret store, not onto a terminal:
+
+```sh
+umask 077 && mkdir -p deploy/compose/secrets && openssl rand -base64 32 > deploy/compose/secrets/master.key
+```
+
+hatid has no file setting for the key, so it reaches the container only through the
+`HATID_MASTER_KEY` variable. Surrounding whitespace is ignored, and any other length or encoding is
+refused. When the variable is set, it wins over the file. Pass it from the file with a protected
+override file that holds no value:
+
+```yaml
+# deploy/compose/override.master-key.yml  (keep it out of git only if it holds a value; this one does not)
+services:
+  hatid:
+    environment:
+      HATID_MASTER_KEY: ${HATID_MASTER_KEY:?read it from deploy/compose/secrets/master.key}
+```
+
+```sh
+HATID_MASTER_KEY="$(cat deploy/compose/secrets/master.key)" \
+  docker compose -f deploy/compose/docker-compose.yml -f deploy/compose/override.master-key.yml up -d --no-build
+```
+
+The value is then part of the container's configuration, which anyone who can inspect the
+container can read. Limit who can run `docker inspect` or `podman inspect` on the host.
+
+A key must be the same on every instance that uses one database. If you run more than one hatid
+process against one PostgreSQL database, give all of them the same `HATID_MASTER_KEY`. A key that
+differs between instances makes data sealed by one unreadable by the others. Do not generate a new
+key on a restore: restore the original key with the data it sealed.
+
+## HTTPS in front of hatid
+
+The default stack serves plain HTTP on `127.0.0.1` only. For any other use, put a TLS-terminating
+reverse proxy in front of it on the same host, and set `HATID_ISSUER` to the public `https://`
+address before the first start.
+
+- **Issuer.** `HATID_ISSUER` is the exact URL users type, for example `https://id.example.org`. It is
+  fixed by the first start, which stores it in the database. Later starts must use the same value.
+  There is no issuer migration: changing a stored issuer is pending (issue #27). Choose the public
+  address before the first setup link is used. The examples in this guide use a host with no path.
+  That is how this guide deploys hatid, not a general statement about issuer paths.
+- **Passkeys** need HTTPS everywhere except `localhost`, so the public address must be `https`.
+- **Trusted proxy.** hatid ignores `X-Forwarded-For` unless the TCP peer is a trusted proxy.
+  `HATID_TRUSTED_PROXIES` is blank by default, which trusts no proxy. Leave it blank until you have
+  verified the exact peer address that hatid sees from your proxy, and then set only that address or
+  CIDR. The server does not log the peer address by default, and the peer is not guaranteed to be the
+  network gateway under every rootless network mode. Verify it with your engine's network diagnostics,
+  for example by checking the source address the engine presents for a connection from the proxy, on a
+  disposable test deployment. Until then, blank means the rate limits count the proxy as the client.
+  The server's own tests cover trust handling (issue #17). The smoke test in `smoke/` does not prove the
+  peer address of your proxy.
+- **The host is a trust boundary.** The published port is bound to `127.0.0.1`, so the reverse proxy
+  can reach it, but so can every local user and process on that host. Do not rely on loopback to keep
+  local users out. Trust the host itself, and nothing on it that you do not trust.
+
+### Example Nginx server block on the same host
+
+```nginx
+server {
+    listen 443 ssl;
+    http2 on;
+    server_name id.example.org;
+
+    ssl_certificate     /etc/pki/tls/certs/id.example.org.fullchain.pem;
+    ssl_certificate_key /etc/pki/tls/private/id.example.org.key;
+
+    # Setup and recovery links carry a token in the query string. Keep query strings out of the
+    # access log. Disable the access log, or use a private format that records only $uri.
+    access_log off;
+    # Restrict the error log to root (mode 0640). Errors can echo request lines, so keep it private.
+    error_log /var/log/nginx/id.example.org.error.log warn;
+
+    # The health routes are for monitors only. The aggregate readiness check runs a database query on
+    # every call, so it is not served to the public. The image's own health check does not use this
+    # proxy: it probes hatid directly inside the container. Add your monitor's address to the allow
+    # list, or leave the list as it is for loopback monitors on this host. Everything else gets 403.
+    location ~ ^/(readyz|healthz)$ {
+        allow 127.0.0.1;
+        allow ::1;
+        # allow 203.0.113.10;   # example: an external monitor's address, one line per monitor
+        deny all;
+        proxy_pass http://127.0.0.1:8080;
+        proxy_set_header X-Forwarded-For   $remote_addr;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header Host              $host;
+        proxy_set_header Forwarded         "";
+    }
+
+    location / {
+        # hatid is published on 127.0.0.1 only. Do not change this to a broader address.
+        proxy_pass http://127.0.0.1:8080;
+        # Overwrite, never append: a client cannot supply its own forwarding values.
+        proxy_set_header X-Forwarded-For   $remote_addr;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header Host              $host;
+        proxy_set_header Forwarded         "";
+    }
+}
+```
+
+Use `HATID_PORT=8080` and `HATID_ISSUER=https://id.example.org` for that proxy. The certificate
+paths are examples. Check the configuration with `nginx -t` before reloading.
+
+Only the reverse proxy may reach the published port. Do not publish the plain HTTP port on another
+interface, and do not put the setup link, the logs or the `master.key` path into any page the proxy
+serves. Setup links are printed to the container logs, so restrict who can read `docker compose logs`.
+
+### Health checks
+
+- `/healthz` answers when the process is alive. It is a liveness check only.
+- `/readyz` runs a bounded database check, a short ping with a deadline. It shows that the database
+  answered in time. It is not proof that every request or operation works. Use it for load balancers
+  and for your own checks, and test real sign-ins as well.
+- The container health check runs `hatid-server healthcheck`. It requests `/readyz` on the listening
+  address, with no proxy and no redirect, and it exits 0 only for an exact `200` within 5 seconds.
+  On failure it prints the single line `hatid-server: readiness probe failed` to stderr and exits 1.
+  `docker compose ps` shows `healthy` once it passes.
+
+The example proxy above serves `/readyz` and `/healthz` only to the addresses on its allow list. Check
+readiness inside the host, with `docker compose exec hatid /usr/local/bin/hatid-server healthcheck`
+(exit 0 means ready) or from a loopback monitor. Check the public address with a real sign-in and
+`/jwks`. Do not expose the raw app port to make checks easier.
+
+## PostgreSQL
+
+### Bundled PostgreSQL 17 (default for the PostgreSQL stack)
+
+Start the stack with `docker-compose.postgres.yml`. The PostgreSQL container has no network at all.
+It publishes no host port. hatid reaches it through a Unix socket in the `pgsocket` volume, which
+only the two services mount, and which hatid mounts read-only. The bundled image's `pg_hba.conf`
+trusts local socket connections, so the URL carries no password and needs no TLS. This is the
+local-socket posture the image's defaults give, and nothing else can reach the database.
+
+The PostgreSQL image is pinned by digest in the Compose file. Its major version is 17. A new major
+version needs a logical dump and restore, not a changed pin.
+
+### Remote PostgreSQL with verify-full
+
+Use this only for a PostgreSQL server on another host. Do not use the bundled service for it. Start
+from the SQLite base file, `docker-compose.yml`, which has no PostgreSQL service, and add a protected
+override that sets the database URL. The override must not be in version control, because it holds a
+password.
+
+Use `sslmode=verify-full` for a remote server, and nothing weaker:
+
+- `verify-full` is the default when `sslmode` is unset, and it is the only mode this guide documents
+  for a remote server. It verifies both the certificate chain and the host name.
+- Do not use `verify-ca` or `require` for a remote server. They verify less, and they are not what
+  this guide sets up. The server accepts them with a warning, which is a server behaviour, not an
+  endorsement.
+- `disable`, `allow` and `prefer` are refused. They can send data in cleartext.
+- A certificate that is not trusted by the bundled public roots needs your CA. Mount the CA read-only
+  and point to it with `sslrootcert` in the URL. Do not disable checks to get past an error.
+
+The `sslrootcert` path is the path inside the hatid container. The password is percent-encoded
+(`%40` for `@`, `%2F` for `/`, `%3A` for `:`, `%25` for `%`). The bind mount carries the SELinux
+`Z` label on SELinux hosts:
+
+```yaml
+# deploy/compose/override.remote-pg.yml   (mode 0600; keep it out of git, it holds a password)
+services:
+  hatid:
+    environment:
+      HATID_DATABASE_URL: postgres://hatid:<percent-encoded password>@db.example.org:5432/hatid?sslmode=verify-full&sslrootcert=/run/secrets/pg-ca.pem
+    volumes:
+      - ./secrets/pg-ca.pem:/run/secrets/pg-ca.pem:ro,Z
+```
+
+```sh
+umask 077 && docker compose -f deploy/compose/docker-compose.yml -f deploy/compose/override.remote-pg.yml up -d --no-build
+```
+
+The `hatid-data` volume still holds the master key, so it stays in the stack. The database host name
+must match the certificate's name. Use the server's name, not an IP address, unless the certificate
+lists that address.
+
+Verify the remote path before you rely on it: `hatid-server healthcheck` must exit 0 inside the hatid
+container, `/jwks` must answer through your public URL, a real sign-in must succeed, and a wrong CA or a
+wrong host name must fail. The committed smoke `deploy/compose/smoke/remote-pg-tls.sh`
+tests this with the release image and a PostgreSQL 17 server on a private network, and it can be run
+against your own image. See the smoke README for its checks and output. A passing run on this
+repository's image is recorded there; it covers the container configuration and the network path,
+not your certificates or your database host.
+
+## Upgrades
+
+hatid runs its database migrations at startup, from the image. Upgrade a deployment like this:
+
+1. Read the release notes for the target version. Check whether it changes the database schema and
+   whether it needs a manual step.
+2. If you run more than one hatid instance against one database, all of them must run the same
+   image digest (issue #19). Upgrade them together, not one at a time with mixed versions.
+3. Stop the stack, so that the data is quiet and consistent. For the PostgreSQL stack, stop both
+   services, with `docker compose -f deploy/compose/docker-compose.postgres.yml stop`, because the
+   physical backup needs PostgreSQL stopped too. For SQLite, stop `hatid`. Confirm with `ps -a`.
+4. Take a backup of the data volumes, as described below. Do this before every upgrade. In the same
+   backup directory, record the current image digest and copy the exact Compose files, any override
+   files and the reverse proxy configuration you run. A rollback needs these exact files, so keep
+   them with the backup, not in the working tree.
+5. Pin the new image by digest (see above), keep the volumes, and start with `up -d --no-build`.
+6. Check readiness inside the host (`hatid-server healthcheck`), `/jwks` through the public URL, and a
+   real sign-in.
+
+**Downgrade is not supported.** An older binary must not run against a database that a newer
+version has migrated. A failed upgrade is rolled back this way instead:
+
+1. Stop the new stack.
+2. Restore the backup taken in step 4 into a new project with new volumes, as in the restore section.
+   The database and the master key come from the same backup. Restore both together, never one from
+   the old backup and the other from the new.
+3. Put back the exact Compose files, override files and proxy configuration recorded in step 4, and
+   start the old image digest recorded there against that restored data.
+4. Check the old version the way it was built to be checked, then restore traffic. See the next
+   section for images that predate the readiness probe.
+
+Never point an old binary at an upgraded database, and never restore a database without the master
+key it was sealed with.
+
+### Rolling back to an image without the readiness probe
+
+The current Compose files run `hatid-server healthcheck` as the container health check. An image
+built before that probe has no such command, so Compose marks the service unhealthy, and a
+health-gated load balancer keeps it out of service even when it works. For an image older than the
+readiness change, add an override file that turns the health check off for the `hatid` service, and
+pass it after the Compose file:
+
+```yaml
+# deploy/compose/override.rollback-legacy.yml   (only for an image that has no hatid-server healthcheck)
+services:
+  hatid:
+    healthcheck:
+      disable: true
+```
+
+```sh
+umask 077 && docker compose -f deploy/compose/docker-compose.yml -f deploy/compose/override.rollback-legacy.yml up -d --no-build
+```
+
+Use the recorded Compose files from step 4 when they match the old version. The override is still
+needed if the current files are used. Do not treat `/readyz` as the check for such an image, because
+the old version may not serve it. Verify a real passkey sign-in through the public URL, and check that `/jwks`
+answers for your configured issuer, before you send users to the old version.
+Point any health-gated load balancer back at the instance only after that sign-in succeeds.
+
+## Backup
+
+Back up with the stack stopped, so the files are consistent. The project name comes from the
+`name:` line in each Compose file: `hatid` for SQLite and `hatid-postgres` for the PostgreSQL stack.
+Volumes are named `<project>_<volume>`. Check the names first.
+
+### Preparing a backup
+
+Create a unique backup directory with mode `0700`. `mktemp -d` creates it with a new name each time,
+so an earlier backup is never overwritten:
+
+```sh
+umask 077
+BACKUP_DIR="$(mktemp -d "$HOME/hatid-backup.XXXXXXXX")"
+chmod 0700 "$BACKUP_DIR"
+set -o noclobber   # a redirect may not replace an existing archive
+PGIMG=docker.io/library/postgres:17@sha256:1b1eb5b6a5814539681da4115da7c68dba070af277f94e0a771b05d3b2ff4b3a
+```
+
+`$HOME/hatid-backup.*` is an example. Use storage you control.
+
+### PostgreSQL stack
+
+Stop both services, then confirm that both are stopped. `ps` alone hides exited containers, so use
+`ps -a`:
+
+```sh
+docker compose -f deploy/compose/docker-compose.postgres.yml stop
+docker compose -f deploy/compose/docker-compose.postgres.yml ps -a    # both services: exited, not running
+docker volume ls --format '{{.Name}}' | grep '^hatid-postgres_'        # expect hatid-postgres_pgdata and hatid-postgres_hatid-data
+```
+
+Archive each volume with the pinned PostgreSQL image as the helper. The helper has no network, runs
+only in its own container, and reads the volume read-only. Numeric owners are kept. Each archive is
+written to a `.partial` name first, and is renamed only when `tar` succeeds, so a failed archive never
+looks complete:
+
+```sh
+(
+  for v in hatid-postgres_pgdata hatid-postgres_hatid-data; do
+    found=$(docker volume ls -q --filter "name=^${v}\$") || exit 1
+    [ "$found" = "$v" ] || { echo "volume $v is missing; stop and check the stack" >&2; exit 1; }
+  done
+  docker run --rm --network none --user 0:0 -v hatid-postgres_pgdata:/data:ro --entrypoint tar "$PGIMG" \
+    -C /data --numeric-owner -cpf - . > "$BACKUP_DIR/pgdata.tar.partial" || exit 1
+  mv "$BACKUP_DIR/pgdata.tar.partial" "$BACKUP_DIR/pgdata.tar" || exit 1
+  docker run --rm --network none --user 0:0 -v hatid-postgres_hatid-data:/data:ro --entrypoint tar "$PGIMG" \
+    -C /data --numeric-owner -cpf - . > "$BACKUP_DIR/hatid-data.tar.partial" || exit 1
+  mv "$BACKUP_DIR/hatid-data.tar.partial" "$BACKUP_DIR/hatid-data.tar" || exit 1
+) || { echo "backup stopped; the archives are incomplete, so do not use them" >&2; false; }
+```
+
+A missing source volume stops the backup before any helper starts. Without this check, Docker would
+create an empty volume and archive it as if it were the data. Each archive is renamed only after its
+`tar` succeeds.
+
+Check that both `.tar` files exist and that no `.partial` file is left. Then start the stack again
+if it should keep running: `docker compose -f deploy/compose/docker-compose.postgres.yml start`.
+
+### SQLite stack
+
+Only one volume is involved, and `hatid` is the only service:
+
+```sh
+docker compose -f deploy/compose/docker-compose.yml stop
+docker compose -f deploy/compose/docker-compose.yml ps -a            # hatid: exited, not running
+docker volume ls --format '{{.Name}}' | grep '^hatid_'               # expect hatid_hatid-data
+```
+
+Archive the volume with the helper. A missing volume or a failed archive stops the backup, and the
+archive is renamed only after `tar` succeeds:
+
+```sh
+(
+  found=$(docker volume ls -q --filter "name=^hatid_hatid-data\$") || exit 1
+  [ "$found" = hatid_hatid-data ] || { echo "volume hatid_hatid-data is missing; stop and check the stack" >&2; exit 1; }
+  docker run --rm --network none --user 0:0 -v hatid_hatid-data:/data:ro --entrypoint tar "$PGIMG" \
+    -C /data --numeric-owner -cpf - . > "$BACKUP_DIR/hatid-data.tar.partial" || exit 1
+  mv "$BACKUP_DIR/hatid-data.tar.partial" "$BACKUP_DIR/hatid-data.tar" || exit 1
+) || { echo "backup stopped; the archive is incomplete, so do not use it" >&2; false; }
+```
+
+If the stack should keep running, start it again whether or not the archive succeeded:
+
+```sh
+docker compose -f deploy/compose/docker-compose.yml start
+```
+
+### Confidentiality
+
+The `hatid-data` archive holds the master key, and the `pgdata` archive holds the database password
+hash and the data. Treat both as secret. Keep `$BACKUP_DIR` at mode `0700`, and the archives at mode
+`0600`. Encrypt them or keep them offline, and never copy them into a shared location. Never print
+them. Do not archive the `pgsocket` volume: it holds a socket and no data.
+
+Do not use `down -v`, `volume rm` or `system prune --volumes` on a stack that holds data. Those
+commands delete the only copy of the master key and the database.
+
+### Remote PostgreSQL backup
+
+When the database is on another host, the physical volume copy above does not apply. Take a logical
+dump. It must use the same role that hatid connects as, with the privileges hatid needs, over a
+connection that is verified with `verify-full` and your CA. Keep the password out of the command line,
+for example in `PGPASSWORD` or a `0600` `~/.pgpass`:
+
+```sh
+pg_dump --format=custom --no-owner \
+  --file="$BACKUP_DIR/hatid.dump.partial" \
+  "postgres://hatid@db.example.org:5432/hatid?sslmode=verify-full&sslrootcert=$HOME/hatid-pg-ca.pem" \
+  && mv "$BACKUP_DIR/hatid.dump.partial" "$BACKUP_DIR/hatid.dump"
+```
+
+Stop hatid before the dump so the data is quiet. The dump holds the data, but not the master key.
+Save the master key separately, in the same secret store or file as before, and keep the two
+together. Restore with `pg_restore` into an empty database owned by the same role. Use the same
+master key, and never generate a new one. A physical copy of a remote database is a separate
+procedure, and only with a server that runs the same major version as the restore target.
+
+## Restore
+
+Restore into a new Compose project with new volumes, so the old stack is never touched. The issuer
+must be unchanged, the PostgreSQL major version must match, and the master key must be the one that
+sealed the data.
+
+Before you restore, the source stack must stay stopped. You may restore into a new project while it
+is stopped, but do not start the restored project on the same published port while the source is
+running. Do not run two copies of hatid that share an issuer and a port.
+
+### Choosing a project name that is unused
+
+Choose a random project name, and confirm that nothing carries its label yet: no containers, no
+volumes and no networks. Any existing resource means the name is taken, so pick another:
+
+```sh
+NEW=hatid-restore-$(openssl rand -hex 4)
+(
+  ps_out=$(docker ps -aq --filter label=com.docker.compose.project="$NEW") || exit 1
+  [ -z "$ps_out" ] || exit 1
+  vol_out=$(docker volume ls -q --filter label=com.docker.compose.project="$NEW") || exit 1
+  [ -z "$vol_out" ] || exit 1
+  net_out=$(docker network ls -q --filter label=com.docker.compose.project="$NEW") || exit 1
+  [ -z "$net_out" ] || exit 1
+  # A volume or network with the expected name is also a taken name, labelled or not.
+  for v in "${NEW}_pgdata" "${NEW}_hatid-data"; do
+    names=$(docker volume ls -q --filter "name=^${v}\$") || exit 1
+    [ -z "$names" ] || exit 1
+  done
+  names=$(docker network ls -q --filter "name=^${NEW}_default\$") || exit 1
+  [ -z "$names" ] || exit 1
+) && echo "project $NEW is unused" || { echo "project $NEW is in use or could not be checked; choose another name" >&2; false; }
+```
+
+Each check ends with `|| exit 1`, so the first failed check, or a failed `docker` command, stops the
+subshell and the command reports failure. The explicit `exit` is needed: bash ignores `set -e` inside
+a subshell that is the left side of `&&` or `||`. A failing `docker` command is never read as
+"unused". Do not continue with the next steps unless this prints `is unused`.
+
+### Restoring into the new volumes
+
+Each new volume must be empty before the archive is extracted, so that nothing is overwritten. The
+check lists every entry with `ls -A`, including hidden files and directories, and it stops the whole
+restore at the first non-empty volume or failed command. Every listing and extraction ends with `|| exit 1`,
+so a failed check, a missing archive or a failed extraction stops the restore before the next step
+runs. The archives keep their numeric owners (`--numeric-owner`),
+and `tar` keeps their modes (`-p`). Use the same archive names as the backup:
+
+```sh
+(
+  docker compose -p "$NEW" -f deploy/compose/docker-compose.postgres.yml up --no-start --no-build || exit 1
+  for v in "${NEW}_pgdata" "${NEW}_hatid-data"; do
+    found=$(docker volume ls -q --filter label=com.docker.compose.project="$NEW" --filter "name=^${v}\$") || exit 1
+    [ "$found" = "$v" ] || { echo "volume $v was not created for project $NEW; stop" >&2; exit 1; }
+    listing=$(docker run --rm --network none --user 0:0 -v "$v":/data:ro --entrypoint sh "$PGIMG" -c 'ls -A /data') || exit 1
+    [ -z "$listing" ] || { echo "volume $v is not empty; stop and choose another project name" >&2; exit 1; }
+  done
+  docker run --rm -i --network none --user 0:0 -v "${NEW}_pgdata":/data --entrypoint tar "$PGIMG" \
+    -C /data --numeric-owner -xpf - < "$BACKUP_DIR/pgdata.tar" || exit 1
+  docker run --rm -i --network none --user 0:0 -v "${NEW}_hatid-data":/data --entrypoint tar "$PGIMG" \
+    -C /data --numeric-owner -xpf - < "$BACKUP_DIR/hatid-data.tar" || exit 1
+) || { echo "restore stopped; do not start project $NEW, and choose another name for a new restore" >&2; false; }
+```
+
+A fresh volume created by `up --no-start` passes this check. When a container first mounts an empty
+named volume, Docker and Podman copy in the image's content at that path. The `pgdata` and
+`hatid-data` paths hold empty directories in their images, so no entries are copied and `ls -A`
+prints nothing. If the check lists anything, the volume already holds data, and that is a reason to
+stop, not to extract over it. The recovery smoke restores both stacks into volumes made this way and
+starts the restored project successfully.
+
+### Restoring the SQLite stack
+
+The SQLite stack has one volume, `${NEW}_hatid-data`, and `hatid` as its only service. The source
+stack must still be stopped. The block creates the project without starting it, checks that the
+volume was created for this project, then runs the same empty check and extraction on that one
+volume:
+
+```sh
+(
+  docker compose -p "$NEW" -f deploy/compose/docker-compose.yml up --no-start --no-build || exit 1
+  found=$(docker volume ls -q --filter label=com.docker.compose.project="$NEW" --filter "name=^${NEW}_hatid-data\$") || exit 1
+  [ "$found" = "${NEW}_hatid-data" ] || { echo "volume ${NEW}_hatid-data was not created for project $NEW; stop" >&2; exit 1; }
+  listing=$(docker run --rm --network none --user 0:0 -v "${NEW}_hatid-data":/data:ro --entrypoint sh "$PGIMG" -c 'ls -A /data') || exit 1
+  [ -z "$listing" ] || { echo "volume ${NEW}_hatid-data is not empty; stop and choose another project name" >&2; exit 1; }
+  docker run --rm -i --network none --user 0:0 -v "${NEW}_hatid-data":/data --entrypoint tar "$PGIMG" \
+    -C /data --numeric-owner -xpf - < "$BACKUP_DIR/hatid-data.tar" || exit 1
+) || { echo "restore stopped; do not start project $NEW" >&2; false; }
+```
+
+The SQLite volume holds the master key, and it is restored with its owner and mode unchanged.
+
+### Starting the restored project
+
+Start the restored project only when the source is stopped. Use the same `HATID_ISSUER` and
+`HATID_PORT` as the source, and the same image digest. Keep the secret file that matches `pgdata`:
+
+```sh
+docker compose -p "$NEW" -f deploy/compose/docker-compose.postgres.yml up -d --no-build
+docker compose -p "$NEW" -f deploy/compose/docker-compose.postgres.yml ps -a
+```
+
+The restored project must become healthy (`hatid-server healthcheck` passes in its container), and
+`/jwks` must match the value recorded before the backup. A fresh passkey sign-in with an existing credential must work. It must print no new setup
+link. Only after those checks, decide what to do with the old project. Remove it with `down` and by
+name, after you confirm you no longer need its volumes.
+
+### When a restore refuses to start
+
+A start with a different `HATID_ISSUER` than the stored one is refused, and the message shows the stored
+issuer. The refusal does not promise that nothing was written. Startup steps such as migrations, and
+the preparation of key material, can run before the issuer check. So after a refused start, treat that
+project's volumes as used. Do not start it again with a corrected issuer as a repair. Restore again
+from the archives into a fresh project with a new name, using the stored issuer.
+
+## Upgrade and recovery checklist
+
+- The public `https` issuer is set, and it is the same in every restore.
+- The image is pinned by digest. The image user is 65532.
+- The source stack is stopped before the restored project starts on the same port.
+- Both archives exist, mode `0600`, in a `0700` directory, and their key and database come from the
+  same backup. No `.partial` file is left.
+- The PostgreSQL password file in place matches the `pgdata` you restore.
+- The restore has been tested into a new project before you rely on it.
+- Nothing from the restored data is printed to logs or chat.

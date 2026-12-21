@@ -1,6 +1,18 @@
-# hatid with SQLite, one container. Run from the repository root:
+# hatid with SQLite, one container. Run from the repository root.
+#
+# Local build (the default; builds and tags hatid:dev):
 #
 #   docker compose -f deploy/compose/docker-compose.yml up -d --build
+#
+# Published image, no build. HATID_IMAGE must name an exact versioned tag, never a floating one:
+#
+#   HATID_IMAGE=ghcr.io/openhatos/hatid:0.1.0-preview.<full commit SHA>.<run ID>.<run attempt> \
+#     docker compose -f deploy/compose/docker-compose.yml pull hatid
+#   HATID_IMAGE=ghcr.io/openhatos/hatid:0.1.0-preview.<full commit SHA>.<run ID>.<run attempt> \
+#     docker compose -f deploy/compose/docker-compose.yml up -d --no-build
+#
+# Do not run `up --build` with a published HATID_IMAGE: it would retag the local build under that
+# name.
 #
 # The host port is published on 127.0.0.1 only. The server speaks plain HTTP, so this stack is for
 # local use. For network access, put a TLS-terminating reverse proxy in front of it and set
@@ -8,6 +20,10 @@
 #
 # HATID_PORT is the host port and HATID_ISSUER is the URL users type. Change them together, for
 # example: HATID_PORT=18080 HATID_ISSUER=http://localhost:18080
+#
+# The container runs as UID 65532 with a read-only root filesystem, no capabilities and
+# no-new-privileges. Its writable paths are the hatid-data volume and a bounded in-memory /tmp
+# (64 MiB, noexec, nosuid, nodev). SQLite and its helpers need a writable temporary directory.
 name: hatid
 
 services:
@@ -15,14 +31,35 @@ services:
     build:
       context: ../..
       dockerfile: Dockerfile
-    image: hatid:dev
+    image: ${HATID_IMAGE:-hatid:dev}
     restart: unless-stopped
+    user: "65532:65532"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     ports:
       - "127.0.0.1:${HATID_PORT:-8080}:8080"
     environment:
-      HATID_ISSUER: ${HATID_ISSUER:-http://localhost:8080}
+      - HATID_ISSUER=${HATID_ISSUER:-http://localhost:8080}
+      # Blank means no reverse proxy is trusted (the secure default). Set it to the proxy's exact
+      # peer address or CIDR list to trust X-Forwarded-For from that peer only.
+      - HATID_TRUSTED_PROXIES=${HATID_TRUSTED_PROXIES:-}
+      - HATID_LOG_LEVEL=${HATID_LOG_LEVEL:-info}
+      # HATID_LOG_FORMAT is not forwarded here: podman-compose drops a bare name, and an empty value
+      # is invalid. To set it, use an override file (see README, Images and settings).
     volumes:
       - hatid-data:/var/lib/hatid
+    healthcheck:
+      # The same probe as the image HEALTHCHECK: exit 0 only when /readyz answers 200.
+      test: ["CMD", "/usr/local/bin/hatid-server", "healthcheck"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
 
 volumes:
   hatid-data:
