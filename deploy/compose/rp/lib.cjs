@@ -40,11 +40,15 @@ const mark = (label, detail = '') => console.log(`[${elapsed()}s] ${label} ok${d
 const lines = text => text.split('\n').map(s => s.trim()).filter(Boolean);
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
+// Children this process started and has not yet seen exit. A signal stops them (see killLive).
+const live = new Set();
+
 // Spawns a child with a hard deadline. Output is captured and never printed. stdin/stdout may be an open file
 // descriptor number instead (archive and restore stream through files); then no output is captured.
 function run(cmd, args, { env, timeoutMs = 600000, stdin = 'ignore', stdout = 'pipe' } = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(cmd, args, { env, stdio: [stdin, stdout, 'pipe'] });
+    live.add(child);
     let out = '';
     let err = '';
     const timer = setTimeout(() => {
@@ -55,13 +59,64 @@ function run(cmd, args, { env, timeoutMs = 600000, stdin = 'ignore', stdout = 'p
     child.stderr.on('data', c => (err += c));
     child.on('error', e => {
       clearTimeout(timer);
+      live.delete(child);
       reject(e);
     });
     child.on('close', code => {
       clearTimeout(timer);
+      live.delete(child);
       resolve({ code, stdout: out, stderr: err });
     });
   });
+}
+
+// Stops the children this process started, for a signal. Cleanup children started afterwards are not affected.
+function killLive() {
+  for (const child of live) {
+    try {
+      child.kill('SIGTERM');
+    } catch (_) {
+      /* already gone */
+    }
+  }
+}
+
+// Resources this run created. own() returns an entry whose run() performs its release once: every caller gets the same
+// promise, so the normal path and a signal path cannot release one thing twice. A failed release is recorded by name, and
+// releaseOwned() runs everything newest first, so the run can exit nonzero. Entries added while a pass runs are released
+// by the next pass.
+const owned = [];
+const failedReleases = new Set();
+function own(name, release) {
+  const entry = {
+    promise: null,
+    run() {
+      entry.promise ??= Promise.resolve()
+        .then(release)
+        .catch(err => {
+          failedReleases.add(name);
+          throw err;
+        });
+      return entry.promise;
+    },
+  };
+  owned.push(entry);
+  return entry;
+}
+async function releaseOwned() {
+  const released = new Set();
+  for (;;) {
+    const pending = owned.filter(e => !released.has(e)).reverse();
+    if (pending.length === 0) break;
+    for (const entry of pending) {
+      released.add(entry);
+      await entry.run().catch(() => {});
+    }
+  }
+  return leftovers();
+}
+function leftovers() {
+  return [...failedReleases];
 }
 
 function need(name) {
@@ -475,7 +530,7 @@ async function adminApi(S, access, method, pathname, json) {
 
 
 module.exports = {
-  run, need, baseEnv, freePort, get, startProxy, makeTls, isolatedBrowserHome, passkeyContext, Stack,
+  run, killLive, own, releaseOwned, leftovers, need, baseEnv, freePort, get, startProxy, makeTls, isolatedBrowserHome, passkeyContext, Stack,
   parseSetupLink, hatidLogs, createAdmin, assertSecureSession, parseIdToken, passkeySignIn, whoami, adminApi,
   mark, elapsed, b64url, rand, lines, sleep, STORES, COMPOSE_DIR, PROJECT_LABEL, CLIENT_ID, ADMIN_SCOPE,
   USER_SCOPE, SESSION_COOKIE, UUID, ADMIN_USER,

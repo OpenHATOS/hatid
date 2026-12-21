@@ -5,6 +5,9 @@
 // real enrollment page. Both users then sign in through the real /authorize flow with their own passkey in
 // separate browser contexts. The second user is checked to be refused the admin API.
 // Helpers live in ./lib.cjs. Output is stage markers and a final PASS or FAIL line.
+// Inputs are validated before anything is created. Every created resource is released in one finally path, a
+// release failure makes the run exit nonzero, and SIGINT or SIGTERM stops tracked children, releases the run's own
+// resources, and exits 130 or 143.
 //
 // Usage (from the repository root):
 //   HATID_IMAGE=ghcr.io/openhatos/hatid@sha256:319b8a49a4ad6dc1a67079ea1a2cff607c075a1a3ca7adaac6ae1c4352fee93a \
@@ -12,7 +15,7 @@
 //   node deploy/compose/rp/hatid-rp-bringup.cjs [--engine podman-compose] [--store sqlite,postgres]
 
 const { chromium } = require('playwright');
-const crypto = require('node:crypto');
+const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const http = require('node:http');
 const os = require('node:os');
@@ -20,10 +23,13 @@ const path = require('node:path');
 const L = require('./lib.cjs');
 const { run, need, baseEnv, freePort, get, startProxy, makeTls, isolatedBrowserHome, passkeyContext, Stack,
   createAdmin, assertSecureSession, passkeySignIn, whoami, adminApi, mark, elapsed, b64url, rand, ADMIN_SCOPE,
-  USER_SCOPE, ADMIN_USER, STORES } = L;
+  USER_SCOPE, ADMIN_USER, STORES, own, releaseOwned, killLive, leftovers } = L;
 
 const SECOND_USER = 'rp-bob';
 const SECOND_EMAIL = 'rp-bob@rp-smoke.example.invalid';
+const EXIT_FOR_SIGNAL = { SIGINT: 130, SIGTERM: 143 };
+let interrupted = null;
+
 async function runStore(store, ctx, browser) {
   const tmp = ctx.tmp;
   const port = await freePort();
@@ -32,7 +38,9 @@ async function runStore(store, ctx, browser) {
   const pgPasswordFile = path.join(tmp, `${store}-pgpw`);
   if (store === 'postgres') await fsp.writeFile(pgPasswordFile, `${b64url(32)}\n`, { mode: 0o600 });
   const S = new Stack({ store, engine: ctx.engine, image: ctx.image, pgPasswordFile, tmp, transport: 'https', port, proxyPort, ca: ctx.tls.caPem, callbackPort: ctx.callbackPort, env: baseEnv() });
+  const stackEntry = own(`${store} stack`, () => S.teardown());
   let proxy = null;
+  const proxyEntry = own(`${store} proxy`, () => (proxy ? proxy.close() : undefined));
   let stage = `${store}:start`;
   try {
     proxy = await startProxy({ cert: ctx.tls.leafCert, key: ctx.tls.leafKey, listenPort: proxyPort, upstreamPort: port });
@@ -91,13 +99,26 @@ async function runStore(store, ctx, browser) {
     await bob.context.close();
     await admin.context.close();
     stage = `${store}:teardown`;
-    await S.teardown();
+    await stackEntry.run();
     mark(`${store} project removed`);
     return { ok: true };
   } finally {
-    if (proxy) await proxy.close().catch(() => {});
-    if (S.claimed) await S.teardown().catch(() => {});
+    await proxyEntry.run().catch(() => {});
+    await stackEntry.run().catch(() => {});
   }
+}
+
+// A signal stops the children this run started, releases its own resources, prints one FAIL line and exits.
+// A repeated signal changes nothing: the release already running is not stopped.
+function onSignal(signal) {
+  if (interrupted) return;
+  interrupted = signal;
+  console.log(`signal ${signal} received: stopping work and removing this run's resources`);
+  killLive();
+  releaseOwned().then(left => {
+    console.log(`FAIL error=interrupted by ${signal}${left.length ? `; cleanup did not complete: ${left.join(', ')}` : ''}`);
+    process.exit(EXIT_FOR_SIGNAL[signal]);
+  });
 }
 
 async function main() {
@@ -111,23 +132,35 @@ async function main() {
   const stores = (opt('--store') || 'sqlite,postgres').split(',');
   for (const s of stores) if (!STORES[s]) throw new Error('unknown store');
   const image = need('HATID_IMAGE');
+  const chrome = need('HATID_SMOKE_CHROME');
+  await fsp.access(chrome, fs.constants.X_OK).catch(() => {
+    throw new Error('HATID_SMOKE_CHROME is not an executable file');
+  });
   if (process.env.NODE_TLS_REJECT_UNAUTHORIZED === '0') throw new Error('NODE_TLS_REJECT_UNAUTHORIZED=0 is refused');
 
-  const tmpBase = process.env.HATID_SMOKE_TMPDIR || os.tmpdir();
-  const tmp = await fsp.mkdtemp(path.join(tmpBase, 'hatid-rp-'));
-  await fsp.chmod(tmp, 0o700);
-  const tls = await makeTls(tmp);
-  const homeEnv = await isolatedBrowserHome(tmp, tls.caPem);
-  const callbackPort = await freePort();
-  const callbackServer = http.createServer((req, res) => {
-    res.writeHead(200, { 'content-type': 'text/plain' });
-    res.end('ok');
-  });
-  await new Promise(r => callbackServer.listen(callbackPort, '127.0.0.1', r));
+  // Installed before anything is created, so a signal at any later point reaches the release path.
+  for (const signal of Object.keys(EXIT_FOR_SIGNAL)) process.on(signal, () => onSignal(signal));
 
-  const browser = await chromium.launch({ executablePath: need('HATID_SMOKE_CHROME'), args: ['--no-sandbox'], env: homeEnv });
   let failed = null;
+  let left = [];
   try {
+    const tmpBase = process.env.HATID_SMOKE_TMPDIR || os.tmpdir();
+    // Only a missing parent is created, with mode 0700. An existing directory keeps its own mode.
+    await fsp.mkdir(tmpBase, { recursive: true, mode: 0o700 });
+    const tmp = await fsp.mkdtemp(path.join(tmpBase, 'hatid-rp-'));
+    own('temporary directory', () => fsp.rm(tmp, { recursive: true, force: true }));
+    await fsp.chmod(tmp, 0o700);
+    const tls = await makeTls(tmp);
+    const homeEnv = await isolatedBrowserHome(tmp, tls.caPem);
+    const callbackPort = await freePort();
+    const callbackServer = http.createServer((req, res) => {
+      res.writeHead(200, { 'content-type': 'text/plain' });
+      res.end('ok');
+    });
+    await new Promise(r => callbackServer.listen(callbackPort, '127.0.0.1', r));
+    own('callback server', () => new Promise((res, rej) => callbackServer.close(e => (e ? rej(e) : res()))));
+    const browser = await chromium.launch({ executablePath: chrome, args: ['--no-sandbox'], env: homeEnv });
+    own('browser', () => browser.close());
     for (const store of stores) {
       await runStore(store, { engine, image, tls, tmp, callbackPort }, browser);
       mark(`${store} complete`);
@@ -135,18 +168,21 @@ async function main() {
   } catch (err) {
     failed = err;
   } finally {
-    await browser.close().catch(() => {});
-    await new Promise(r => callbackServer.close(r));
-    await fsp.rm(tmp, { recursive: true, force: true });
+    left = await releaseOwned();
   }
+  if (interrupted) return;
   if (failed) {
-    console.log(`FAIL error=${failed.message.replace(/https?:\/\/\S+/g, '[URL redacted]')}`);
+    console.log(`FAIL error=${String(failed.message).split("\n")[0].replace(/https?:\/\/\S+/g, '[URL redacted]')}`);
+    process.exit(1);
+  }
+  if (left.length) {
+    console.log(`FAIL error=cleanup did not complete: ${left.join(', ')}`);
     process.exit(1);
   }
   console.log(`PASS stores=${stores.join(',')} transport=https engine=${engine} elapsed=${elapsed()}s`);
 }
 
 main().catch(err => {
-  console.log(`FAIL error=${String(err.message).replace(/https?:\/\/\S+/g, '[URL redacted]')}`);
+  console.log(`FAIL error=${String(err.message).split("\n")[0].replace(/https?:\/\/\S+/g, '[URL redacted]')}`);
   process.exit(1);
 });

@@ -130,9 +130,29 @@ Hatid image and Grafana OSS 13.0.2 under rootless Podman.
 - Recovery: both original user passkeys worked through fresh Grafana callbacks after restart and fresh-project
   Hatid restore, preserving verified subjects, Grafana IDs, roles and byte-identical JWKS.
 - Compatibility: the tested Grafana UserInfo HTTP client needed the private CA in `SSL_CERT_FILE` in addition to
-  `tls_client_ca`. The bootstrap administrator needed a verified email. Viewer requests to the legacy dashboard
-  mutation and org-users endpoints returned HTTP 200 HTML, so the test relies on the role and permission listings
-  and absence of a JSON user list; the HTML response alone cannot demonstrate mutation authorization.
+  `tls_client_ca`. The bootstrap administrator needed a verified email.
+- Viewer refusals, measured on Grafana 13.0.2 from its real origin (corrected, see below): the Viewer's dashboard
+  create and org user list return a JSON `403`. The server-admin user list returns a JSON `404` for the org Admin
+  (who is not a server admin) and for the Viewer. The checks require these statuses and JSON, not an absent list.
+
+### Defect found in review, and the correction
+
+An earlier version of these checks reported Viewer requests as `HTTP 200` non-JSON responses, and CP3 read the
+Viewer's permission listing as absent. Both were false. After the Viewer's direct Hatid passkey sign-in, the page
+was left on the loopback callback stub, so its relative requests never reached Grafana. The `200` came from that
+stub. The run at `a06942e` still passed, so the test was not valid for those checks. The fix:
+
+- Every Grafana request goes to the exact Grafana origin, and is refused if the page is on any other origin.
+- After the Viewer's direct sign-in, the page returns to Grafana, and the identity and Viewer role are read again.
+- Permission listings count only as real JSON objects. A missing, redirected or HTML response fails.
+- Refused sign-in (CP4): the passkey button must be clicked, and Hatid's finish response must be `401`. A
+  silent timeout or a click failure now fails the check.
+- Admin logout (CP4): the sid-named session must be the only one that ends. Every other session listed before
+  logout must still be active after a fresh sign-in. The replayed old cookie must return `401` on Grafana.
+
+The corrected quick run (CP2, CP3, logout) for both stores is in `../reports/issue-21-cr-fix-quick-logout-only2.log`.
+The defect run at `a06942e` is in `../reports/issue-21-cr-baseline-head-logout-only.log`. It printed `LOGOUT-ONLY result=ok`
+with the Viewer statuses above, which is the false pass.
 
 ### Limits
 

@@ -20,13 +20,15 @@
 
 const { chromium } = require('playwright');
 const crypto = require('node:crypto');
+const fs = require('node:fs');
 const fsp = require('node:fs/promises');
+const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
 const L = require('./lib.cjs');
 const { run, need, baseEnv, freePort, get, startProxy, makeTls, isolatedBrowserHome, passkeyContext, Stack,
   createAdmin, assertSecureSession, passkeySignIn, whoami, adminApi, hatidLogs, mark, elapsed, b64url, rand, sleep,
-  ADMIN_SCOPE, USER_SCOPE, ADMIN_USER, STORES, PROJECT_LABEL, CLIENT_ID } = L;
+  ADMIN_SCOPE, USER_SCOPE, ADMIN_USER, STORES, PROJECT_LABEL, CLIENT_ID, own, releaseOwned, killLive, leftovers } = L;
 
 // Pinned by digest, as pulled and recorded in CP0 (Grafana OSS 13.0.2).
 const GRAFANA_IMAGE = 'docker.io/grafana/grafana-oss@sha256:5dad0df181cb644a14e13617b913b261a54f7d4fd4510721dba420929f35bea2';
@@ -228,11 +230,14 @@ async function grafanaSignIn(S, G, who, obs) {
   throw new Error(`grafana sign-in did not complete (left on ${where} ${end.pathname}; hatid routes: ${routes}; grafana errors: ${categories})`);
 }
 
-// Same-origin fetch in the browser, so Grafana's own session cookie and CSRF rules apply.
-async function grafanaCall(page, pathname, method = 'GET', body = null) {
-  return page.evaluate(async ({ pathname, method, body }) => {
+// Same-origin fetch in the browser, so Grafana's own session cookie and CSRF rules apply. The page must already be on the
+// run's exact Grafana origin, and the request goes to that origin, never to a relative path on whatever page is open. On any
+// other page nothing is sent and the call throws. Callers pass G.url.
+async function grafanaCall(page, origin, pathname, method = 'GET', body = null) {
+  return page.evaluate(async ({ origin, pathname, method, body }) => {
+    if (window.location.origin !== origin) throw new Error('page is not on the expected grafana origin');
     // redirect: 'manual' so a redirect to a login page is seen, not followed into an HTML 200.
-    const r = await fetch(pathname, {
+    const r = await fetch(origin + pathname, {
       method, credentials: 'same-origin', redirect: 'manual',
       headers: body ? { accept: 'application/json', 'content-type': 'application/json' } : { accept: 'application/json' },
       body: body ? JSON.stringify(body) : undefined,
@@ -243,7 +248,7 @@ async function grafanaCall(page, pathname, method = 'GET', body = null) {
       try { json = await r.json(); } catch (_) { /* malformed JSON */ }
     }
     return { status: r.status, redirected: r.type === 'opaqueredirect', contentType, json };
-  }, { pathname, method, body });
+  }, { origin, pathname, method, body });
 }
 
 async function ok(promise, what, codes = [200, 201, 204]) {
@@ -324,22 +329,27 @@ async function grafanaLogout(S, G, who) {
   return where;
 }
 
-// A fresh Grafana sign-in that must be refused. Hatid's passkey page is answered, and no authorization code may come
-// back to Grafana. An OAuth error redirect back to Grafana is a refusal, not a sign-in. Returns the browser's end class.
+// A fresh Grafana sign-in that Hatid must refuse. The refusal is proven, not inferred from silence: the passkey button
+// must really be clicked, and Hatid's own passkey finish request (the trusted issuer, this path, POST) must answer 401.
+// Only the status is read. No response body is read or printed. No authorization code may come back to Grafana, and
+// the browser must stay on Hatid. Returns the browser's end class.
+const SIGNIN_FINISH = '/signin/passkey/finish';
 async function grafanaSignInRefused(S, G, who) {
   await who.page.goto(`${G.url}/login`);
   await who.page.getByText('Sign in with Hatid', { exact: true }).click();
-  const deadline = Date.now() + 25000;
-  let clicked = false;
-  while (Date.now() < deadline) {
-    const u = new URL(who.page.url());
-    if (u.origin === G.url && u.pathname.startsWith('/login/generic_oauth') && u.searchParams.has('code')) throw new Error('hatid returned an authorization code for a refused sign-in');
-    if (u.origin === S.issuer && u.pathname === '/signin' && !clicked) {
-      clicked = true;
-      await who.page.getByRole('button', { name: 'Sign in with a passkey' }).click().catch(() => {});
-    }
-    await sleep(500);
-  }
+  await who.page.waitForURL(u => u.origin === S.issuer && u.pathname === '/signin', { timeout: 30000 });
+  const finishSeen = who.page.waitForResponse(r => {
+    const u = new URL(r.url());
+    return r.request().method() === 'POST' && u.origin === S.issuer && u.pathname === SIGNIN_FINISH;
+  }, { timeout: 60000 });
+  await who.page.getByRole('button', { name: 'Sign in with a passkey' }).click();
+  const finish = await finishSeen;
+  if (finish.status() !== 401) throw fail(`hatid passkey finish returned ${finish.status()}, expected 401 for a disabled user`);
+  // A code, if one were issued, would be redirected to Grafana's callback. Wait for the browser to settle, then look.
+  await sleep(1500);
+  const u = new URL(who.page.url());
+  if (u.origin === G.url && u.pathname.startsWith('/login/generic_oauth')) throw fail('the browser reached the grafana callback for a refused sign-in');
+  if (u.origin !== S.issuer) throw fail('the browser left hatid after a refused sign-in');
   return classify(who.page.url(), G, S);
 }
 
@@ -410,42 +420,42 @@ async function adminLogoutCheck(c) {
     const tokA = await freshAdminToken(S, st);
     step = 'list sessions before logout';
     const beforeIds = await activeSessionIds(S, tokA, adminId);
-    // The admin can hold more than one active session (the bootstrap CLI login and the Grafana login are separate),
-    // so the logout is judged by which of these ids stop being active, not by a single count.
-    if (beforeIds.length < 1) throw fail('admin has no active session before logout');
-    // Preconditions as booleans only: whether the token exposes a sid claim, and whether it names the listed session.
+    // The linked token must name, by its sid, one of the admin's listed sessions, and at least one other listed session
+    // must exist. Both sets are fixed here, from the listing before logout. The unrelated set is never derived from the
+    // sessions that ended.
     const claims = tokenClaims(tokA);
-    const sidClaim = claims && typeof claims.sid === 'string' ? claims.sid : null;
-    const precond = `token_is_jwt=${claims ? 'yes' : 'no'} sid_claim=${sidClaim ? 'present' : 'absent'} sid_is_listed_id=${sidClaim && beforeIds.includes(sidClaim) ? 'yes' : 'no'}`;
+    const sid = claims && typeof claims.sid === 'string' ? claims.sid : null;
+    if (!sid || !beforeIds.includes(sid)) throw fail('the linked token sid is absent or not an active session before logout');
+    const unrelated = beforeIds.filter(id => id !== sid);
+    if (unrelated.length < 1) throw fail('no unrelated active admin session before logout');
     step = 'grafana logout';
     const localCookies = (await admin.context.cookies(G.url)).filter(x => x.name === 'grafana_session');
     if (localCookies.length !== 1) throw fail('admin has no single grafana session cookie to check');
     resetObserver(obs);
-    const adminOut = await grafanaLogout(S, G, admin);
+    await grafanaLogout(S, G, admin);
     const logoutGrants = grantSummary(obs);
     // The bootstrap-family token shares the Hatid session with the Grafana login, so logout must end it: 401 expected.
     step = 'linked token after logout';
     const linked = await adminApi(S, tokA, 'GET', `/api/v1/users/${adminId}/sessions`);
     if (linked.status !== 401) throw fail(`token from the admin bootstrap family returned ${linked.status} after grafana logout, expected 401`);
-    // Replay of the old local cookie comes before any new sign-in, so a fresh sign-in cannot mask it.
+    // Replay of the old local cookie comes before any new sign-in, so a fresh sign-in cannot mask it. The page is moved to
+    // the exact Grafana origin first, and the replayed cookie is sent with that load. Grafana must answer 401 with no session.
     step = 'replay old cookie';
     await admin.context.addCookies(localCookies);
-    const replay = await grafanaCall(admin.page, '/api/user');
-    if (loginOf(replay) === ADMIN_USER) throw fail('grafana restored the admin session from the old local cookie');
-    // A fresh passkey sign-in creates a new Hatid session. The old public session id must no longer be active.
+    await admin.page.goto(`${G.url}/login`, { waitUntil: 'load' });
+    const replay = await grafanaCall(admin.page, G.url, '/api/user');
+    if (replay.status !== 401 || loginOf(replay)) throw fail(`replayed local cookie returned ${replay.status} on grafana, expected 401 with no session`);
+    // A fresh passkey sign-in creates a new Hatid session. The sid-named session must no longer be active, and every
+    // unrelated session fixed before logout must still be active.
     step = 'fresh passkey sign-in';
     const fresh = await passkeySignIn(S, admin, ADMIN_SCOPE);
     step = 'list sessions after fresh sign-in';
     const afterIds = await activeSessionIds(S, fresh.access, adminId);
-    // Ids that were active before logout and are no longer active now. Logout must have ended at least one of them.
     const endedIds = beforeIds.filter(id => !afterIds.includes(id));
-    if (endedIds.length < 1) throw fail('logout ended no session that was active before it');
-    if (sidClaim && !endedIds.includes(sidClaim)) throw fail('the session named by the linked token sid is still active');
-    // Unrelated sessions active before logout must still be active after the fresh sign-in.
-    const preserved = beforeIds.filter(id => !endedIds.includes(id));
-    if (!preserved.every(id => afterIds.includes(id))) throw fail('an unrelated admin session was ended by logout');
-    const sidEnded = sidClaim ? (endedIds.includes(sidClaim) ? 'yes' : 'no') : 'n/a';
-    return `precondition: ${precond}; active before logout=${beforeIds.length}; ended by logout=${endedIds.length}; unrelated preserved=${preserved.length}; sid-named session ended=${sidEnded}; linked token status=${linked.status}; replayed local cookie grafana status=${replay.status}; active after fresh sign-in=${afterIds.length}; grants during logout: ${logoutGrants}`;
+    if (endedIds.length !== 1 || endedIds[0] !== sid) throw fail('logout did not end exactly the session named by the linked token sid');
+    if (!unrelated.every(id => afterIds.includes(id))) throw fail('an unrelated admin session was ended by logout');
+    const preserved = unrelated.filter(id => afterIds.includes(id)).length;
+    return `precondition: token_is_jwt=${claims ? 'yes' : 'no'} sid_listed_before=yes unrelated_before=${unrelated.length}; active before logout=${beforeIds.length}; ended by logout=${endedIds.length}; unrelated preserved=${preserved}/${unrelated.length}; sid-named session ended=yes; linked token status=${linked.status}; replayed local cookie grafana status=${replay.status}; active after fresh sign-in=${afterIds.length}; grants during logout: ${logoutGrants}`;
   } catch (e) {
     const plainMsg = e && !e.fixed && /^[A-Za-z0-9 ()'.,=:-]{1,160}$/.test(String(e.message || '')) ? `: ${e.message}` : '';
     const fixedMsg = e && e.fixed ? ` (${e.message})` : '';
@@ -539,7 +549,7 @@ async function cp4(c, store) {
         else await page.reload({ waitUntil: 'load' });
       } catch (_) { /* a navigation error is counted by the grant checks, not printed */ }
       first = false;
-      last = await grafanaCall(page, '/api/user');
+      last = await grafanaCall(page, G.url, '/api/user');
       if (done(last)) break;
       await sleep(5000);
     }
@@ -555,20 +565,20 @@ async function cp4(c, store) {
     const acceptedNow = () => grantWithRefresh(obs, 'refresh_token', 200) >= 1;
     await pollWindow(admin.page, obs, acceptedNow);
     if (!acceptedNow()) {
-      const rot = await grafanaCall(admin.page, '/api/user/auth-tokens/rotate', 'POST');
+      const rot = await grafanaCall(admin.page, G.url, '/api/user/auth-tokens/rotate', 'POST');
       adminRotate = `status=${rot.status} grants: ${grantSummary(obs)}`;
       mark(`${store} CP4 explicit session rotate POST (diagnostic, after the natural window)`, adminRotate);
-      await grafanaCall(admin.page, '/api/user').catch(() => null);
+      await grafanaCall(admin.page, G.url, '/api/user').catch(() => null);
       await sleep(5000);
       adminVia = 'explicit-rotate';
     }
-    const aMe = await grafanaCall(admin.page, '/api/user');
+    const aMe = await grafanaCall(admin.page, G.url, '/api/user');
     if (loginOf(aMe) !== ADMIN_USER) throw fail('admin grafana request after expiry was not served');
     if (!acceptedNow()) {
       const errDelta = errorDelta(errBase, await grafanaErrorCounts(G).catch(() => ({})));
       throw fail(`grafana made no accepted refresh token request with a refresh token for admin after expiry (error categories since expiry: ${errDelta})`);
     }
-    const aOrgs = await grafanaCall(admin.page, '/api/user/orgs');
+    const aOrgs = await grafanaCall(admin.page, G.url, '/api/user/orgs');
     const aRole = ((aOrgs.json) || []).find(o => o.orgId === aMe.json.orgId);
     if (!aRole || aRole.role !== 'Admin') throw fail('admin org role is not Admin after refresh');
     return `via=${adminVia} grants: ${grantSummary(obs)}`;
@@ -597,8 +607,10 @@ async function cp4(c, store) {
     const bobOut = await grafanaLogout(S, G, bob);
     resetObserver(obs);
     const bobEnd = await grafanaSignInRefused(S, G, bob);
-    const bobAfter = await grafanaCall(bob.page, '/api/user');
-    if (loginOf(bobAfter) === SECOND_USER) throw fail('disabled bob has a grafana session after a refused sign-in');
+    // The refused sign-in left the page on Hatid. Grafana is asked from its own origin, with no session expected: 401.
+    await bob.page.goto(`${G.url}/login`, { waitUntil: 'load' });
+    const bobAfter = await grafanaCall(bob.page, G.url, '/api/user');
+    if (bobAfter.status !== 401 || loginOf(bobAfter)) throw fail(`disabled bob has a grafana session or an unexpected answer (status ${bobAfter.status})`);
     if (grantCount(obs, 'authorization_code', OK) > 0) throw fail('hatid issued an authorization code to the disabled user');
     return `logout ended at ${bobOut}; sign-in ended at ${bobEnd}; grafana status=${bobAfter.status}; authorize=${obs.seen.authorize}`;
   });
@@ -609,8 +621,8 @@ async function cp4(c, store) {
     if (en.body.enabled !== true) throw fail('bob not enabled after enable');
     resetObserver(obs);
     await grafanaSignIn(S, G, bob, obs);
-    const bMe2 = await grafanaCall(bob.page, '/api/user');
-    const bOrgs2 = await grafanaCall(bob.page, '/api/user/orgs');
+    const bMe2 = await grafanaCall(bob.page, G.url, '/api/user');
+    const bOrgs2 = await grafanaCall(bob.page, G.url, '/api/user/orgs');
     if (loginOf(bMe2) !== SECOND_USER) throw fail('re-enabled bob did not sign in as its identity');
     const bRole2 = ((bOrgs2.json) || []).find(o => o.orgId === bMe2.json.orgId);
     if (!bRole2 || bRole2.role !== 'Viewer') throw fail('re-enabled bob org role is not Viewer');
@@ -622,7 +634,7 @@ async function cp4(c, store) {
     const carolOut = await grafanaLogout(S, G, carol);
     resetObserver(obs);
     await grafanaSignIn(S, G, carol, obs);
-    const carolBack = await grafanaCall(carol.page, '/api/user');
+    const carolBack = await grafanaCall(carol.page, G.url, '/api/user');
     if (loginOf(carolBack) !== UNMAPPED_USER) throw fail('revoked-family carol could not sign in fresh');
     return `logout ended at ${carolOut}; grants: ${grantSummary(obs)}`;
   });
@@ -665,8 +677,8 @@ async function freshGrafanaSignIn(S, G, u, obs) {
   await grafanaSignIn(S, G, u.who, obs);
   const cb = grantWithRefresh(obs, 'authorization_code', 200);
   if (cb < 1) throw new Error(`${u.login}: the callback issued no authorization code with a refresh token`);
-  const me = await grafanaCall(u.who.page, '/api/user');
-  const orgs = await grafanaCall(u.who.page, '/api/user/orgs');
+  const me = await grafanaCall(u.who.page, G.url, '/api/user');
+  const orgs = await grafanaCall(u.who.page, G.url, '/api/user/orgs');
   if (me.status !== 200 || me.json.login !== u.login) throw new Error(`${u.login}: grafana identity is not this user`);
   if (u.grafanaId === undefined) u.grafanaId = me.json.id;
   if (me.json.id !== u.grafanaId) throw new Error(`${u.login}: grafana user id changed`);
@@ -725,6 +737,7 @@ async function cp5(c, store) {
   await S.assertStopped(SERVICES[store]);
   const R = new Stack({ store, engine: S.engine, image: S.image, pgPasswordFile: S.pgPasswordFile, tmp, transport: 'https',
     port: S.port, proxyPort: S.proxyPort, ca: S.ca, callbackPort: S.callbackPort, env: S.env });
+  const rEntry = own(`${store} restored stack`, () => R.teardown());
   if (R.project === S.project || R.issuer !== S.issuer) throw new Error('restore project must be new with the same issuer');
   await R.assertAbsent();
   R.claimed = true;
@@ -751,8 +764,10 @@ async function cp5(c, store) {
     for (const u of users) await freshSignIn(R, G, u, obs, 'after restore', store);
     done = true;
   } finally {
-    if (done) await R.teardown();
-    else await R.teardown().catch(() => {});
+    // A failed teardown of the restored project is a failure of the run (the release records it), even after a pass.
+    const torn = rEntry.run();
+    if (done) await torn;
+    else await torn.catch(() => {});
   }
   mark(`${store} CP5 restored project removed`);
 }
@@ -768,11 +783,17 @@ async function runStore(store, ctx, browser) {
   const S = new Stack({ store, engine: 'podman-compose', image: ctx.image, pgPasswordFile, tmp, transport: 'https', port, proxyPort, ca: tls.caPem, callbackPort, env: baseEnv() });
   const G = { name: '', dir: path.join(tmp, `${store}-grafana`), data: path.join(tmp, `${store}-grafana-data`), url: `https://localhost:${gTls}`, gHttp, gTls, started: false };
   G.name = `${S.project}-grafana`;
+  // Every resource this store creates is registered before it is created, so a signal or a failure releases it. Each
+  // release runs once; the explicit calls below and the registry share it.
+  const stackEntry = own(`${store} hatid stack`, () => S.teardown());
+  const grafanaEntry = own(`${store} grafana container`, () => stopGrafana(G));
   const obs = newObserver();
   // Taken right after each Grafana sign-in returns, so never earlier than the real access-token issue time (CP4 wait).
   const issued = {};
   let proxy = null;
   let gProxy = null;
+  const proxyEntry = own(`${store} hatid proxy`, () => (proxy ? proxy.close() : undefined));
+  const gProxyEntry = own(`${store} grafana proxy`, () => (gProxy ? gProxy.close() : undefined));
   let admin = null;
   let bob = null;
   let carol = null;
@@ -853,8 +874,8 @@ async function runStore(store, ctx, browser) {
     await grafanaSignIn(S, G, admin, obs);
     issued.admin = Date.now();
     if (grantWithRefresh(obs, 'authorization_code', 200) < 1) throw new Error('authorization code response carried no refresh token (proxy presence check)');
-    const me = await grafanaCall(admin.page, '/api/user');
-    const orgs = await grafanaCall(admin.page, '/api/user/orgs');
+    const me = await grafanaCall(admin.page, G.url, '/api/user');
+    const orgs = await grafanaCall(admin.page, G.url, '/api/user/orgs');
     if (me.status !== 200 || me.json.login !== ADMIN_USER) throw new Error('admin did not sign in as the admin identity');
     mark(`${store} CP2 admin signed in to grafana through the callback`, 'Hatid passkey, PKCE, validated id token');
 
@@ -868,8 +889,8 @@ async function runStore(store, ctx, browser) {
     stage = `${store}:cp3-second-user`;
     await grafanaSignIn(S, G, bob, obs);
     issued.bob = Date.now();
-    const bobMe = await grafanaCall(bob.page, '/api/user');
-    const bobOrgs = await grafanaCall(bob.page, '/api/user/orgs');
+    const bobMe = await grafanaCall(bob.page, G.url, '/api/user');
+    const bobOrgs = await grafanaCall(bob.page, G.url, '/api/user/orgs');
     if (bobMe.status !== 200 || bobMe.json.login !== SECOND_USER) throw new Error('second user did not sign in as its own identity');
     const bobRole = (bobOrgs.json || []).find(o => o.orgId === bobMe.json.orgId);
     if (!bobRole || bobRole.role !== 'Viewer') throw new Error(`second user org role is not Viewer (got ${bobRole ? bobRole.role : 'none'})`);
@@ -888,8 +909,8 @@ async function runStore(store, ctx, browser) {
     await carol.page.getByRole('button', { name: /Register a passkey for/ }).click();
     await carol.page.waitForURL(u => u.origin === S.issuer && u.pathname === '/signin', { timeout: 30000 });
     await grafanaSignIn(S, G, carol, obs);
-    const carolMe = await grafanaCall(carol.page, '/api/user');
-    const carolOrgs = await grafanaCall(carol.page, '/api/user/orgs');
+    const carolMe = await grafanaCall(carol.page, G.url, '/api/user');
+    const carolOrgs = await grafanaCall(carol.page, G.url, '/api/user/orgs');
     if (carolMe.status !== 200 || carolMe.json.login !== UNMAPPED_USER) throw new Error('unmapped user did not sign in as its own identity');
     issued.carol = Date.now();
     if (!carolCreated.body || !carolCreated.body.user || typeof carolCreated.body.user.id !== 'string') throw new Error('unmapped user create returned no id');
@@ -898,8 +919,10 @@ async function runStore(store, ctx, browser) {
     // so the unmapped user signs in but holds no role. Strict denial is not configured or tested.
     const carolRole = (carolOrgs.json || []).find(o => o.orgId === carolMe.json.orgId);
     if (!carolRole || carolRole.role !== 'None') throw new Error(`unmapped user org role is not None (got ${carolRole ? carolRole.role : 'none'})`);
-    const carolPerms = await grafanaCall(carol.page, '/api/access-control/user/permissions');
-    if (!carolPerms.json || Object.keys(carolPerms.json).includes('dashboards:create')) throw new Error('unmapped user holds dashboards:create');
+    const carolPerms = await grafanaCall(carol.page, G.url, '/api/access-control/user/permissions');
+    // Same rule as the other listings: only a real JSON object counts as a permission listing.
+    if (!(carolPerms.status === 200 && !carolPerms.redirected && carolPerms.contentType.includes('application/json') && carolPerms.json !== null && typeof carolPerms.json === 'object' && !Array.isArray(carolPerms.json))) throw new Error(`unmapped user permission listing is not a JSON object (status ${carolPerms.status})`);
+    if (Object.keys(carolPerms.json).includes('dashboards:create')) throw new Error('unmapped user holds dashboards:create');
     mark(`${store} CP3 unmapped user signs in with no role, no dashboards:create`, 'strict denial not tested');
 
     // Snapshot of the proxy counters: only Grafana's three real logins, before any Hatid preflight below.
@@ -916,6 +939,17 @@ async function runStore(store, ctx, browser) {
     if (!adminGroups.includes(ADMIN_GROUP)) throw new Error('admin groups claim lacks the admin group');
     mark(`${store} groups claim matches memberships`, 'admin: admin group; second user: viewer group only');
 
+    // The direct passkey sign-in above left Bob's page on the loopback callback stub, so its relative requests would not
+    // reach Grafana. The page goes back to the exact Grafana origin (Bob's Grafana session cookie is still live), and his
+    // identity and role are read from Grafana again before any probe.
+    await bob.page.goto(`${G.url}/`, { waitUntil: 'load' });
+    const bobBack = await grafanaCall(bob.page, G.url, '/api/user');
+    const bobBackOrgs = await grafanaCall(bob.page, G.url, '/api/user/orgs');
+    if (bobBack.status !== 200 || bobBack.json.login !== SECOND_USER) throw new Error('second user is not signed in to grafana after returning to grafana');
+    const bobBackRole = (bobBackOrgs.json || []).find(o => o.orgId === bobBack.json.orgId);
+    if (!bobBackRole || bobBackRole.role !== 'Viewer') throw new Error(`second user org role is not Viewer after returning to grafana (got ${bobBackRole ? bobBackRole.role : 'none'})`);
+    mark(`${store} second user back on the grafana origin`, 'identity and Viewer role read from grafana again');
+
     // Operations negative: an Editor-level action succeeds for the Admin and is refused for the Viewer.
     stage = `${store}:operations`;
     // Success needs a real JSON 200. A refusal needs a real JSON 403. A redirect or HTML page is neither.
@@ -923,30 +957,36 @@ async function runStore(store, ctx, browser) {
     const describe = r => `status=${r.status} redirected=${r.redirected} json=${r.contentType.includes('application/json')}`;
     const probe = `rp-probe-${rand()}`;
     const dash = (title) => ({ dashboard: { title, panels: [] }, overwrite: false });
-    const adminMake = await grafanaCall(admin.page, '/api/dashboards/db', 'POST', dash(probe));
-    const bobMake = await grafanaCall(bob.page, '/api/dashboards/db', 'POST', dash(`${probe}-viewer`));
-    const adminOrgUsers = await grafanaCall(admin.page, '/api/org/users');
-    const bobOrgUsers = await grafanaCall(bob.page, '/api/org/users');
+    const adminMake = await grafanaCall(admin.page, G.url, '/api/dashboards/db', 'POST', dash(probe));
+    const bobMake = await grafanaCall(bob.page, G.url, '/api/dashboards/db', 'POST', dash(`${probe}-viewer`));
+    const adminOrgUsers = await grafanaCall(admin.page, G.url, '/api/org/users');
+    const bobOrgUsers = await grafanaCall(bob.page, G.url, '/api/org/users');
     // Descriptors only (status, redirect, content type class). Bodies are never printed.
     mark(`${store} diagnostic responses`, `dashboard admin: ${describe(adminMake)}; dashboard viewer: ${describe(bobMake)}; org users admin: ${describe(adminOrgUsers)}; org users viewer: ${describe(bobOrgUsers)}`);
     if (!jsonOk(adminMake) || !adminMake.json.uid) throw new Error(`admin dashboard create not a JSON success (${describe(adminMake)})`);
     if (!jsonOk(adminOrgUsers) || !Array.isArray(adminOrgUsers.json)) throw new Error(`admin org users read not a JSON list (${describe(adminOrgUsers)})`);
-    // Endpoint ambiguity, recorded not hidden: the viewer gets 200 non-JSON here, not a JSON 403. The check is that
-    // the viewer never receives the org user list as JSON. The permission listing below is the main negative.
-    if (jsonOk(bobOrgUsers) && Array.isArray(bobOrgUsers.json)) throw new Error('viewer received the org user list as JSON');
-    const hasCreate = r => Boolean(r.json && typeof r.json === 'object' && Object.keys(r.json).includes('dashboards:create'));
-    const adminPerms = await grafanaCall(admin.page, '/api/access-control/user/permissions');
-    const bobPerms = await grafanaCall(bob.page, '/api/access-control/user/permissions');
+    // The viewer is refused both operations with Grafana's own JSON 403, measured on Grafana 13.0.2 from the real origin.
+    const refusedJson = r => r.status === 403 && !r.redirected && r.contentType.includes('application/json');
+    if (!refusedJson(bobMake)) throw new Error(`viewer dashboard create not refused with a JSON 403 (${describe(bobMake)})`);
+    if (!refusedJson(bobOrgUsers)) throw new Error(`viewer org user list not refused with a JSON 403 (${describe(bobOrgUsers)})`);
+    // A permission listing counts only as a real JSON object: a redirect, an HTML page, null or an array is not a listing.
+    const permsObject = r => jsonOk(r) && r.json !== null && typeof r.json === 'object' && !Array.isArray(r.json);
+    const hasCreate = r => permsObject(r) && Object.keys(r.json).includes('dashboards:create');
+    const adminPerms = await grafanaCall(admin.page, G.url, '/api/access-control/user/permissions');
+    const bobPerms = await grafanaCall(bob.page, G.url, '/api/access-control/user/permissions');
+    if (!permsObject(adminPerms)) throw new Error(`admin permission listing is not a JSON object (${describe(adminPerms)})`);
+    if (!permsObject(bobPerms)) throw new Error(`viewer permission listing is not a JSON object (${describe(bobPerms)})`);
     if (!hasCreate(adminPerms)) throw new Error('admin lacks dashboards:create in its own permission listing');
     if (hasCreate(bobPerms)) throw new Error('viewer holds dashboards:create in its own permission listing');
     mark(`${store} operations: admin reads org users as JSON, viewer does not`, `permissions: admin dashboards:create=true viewer=false; admin dashboard ${describe(adminMake)}`);
 
     stage = `${store}:server-admin-negative`;
-    const adminSrv = await grafanaCall(admin.page, '/api/admin/users');
-    const bobSrv = await grafanaCall(bob.page, '/api/admin/users');
-    // Same endpoint ambiguity as the org users read: the check is that no server-admin user list comes back as JSON.
-    const listed = r => jsonOk(r) && Array.isArray(r.json);
-    if (listed(adminSrv) || listed(bobSrv)) throw new Error('org admin or viewer received the grafana server-admin user list');
+    const adminSrv = await grafanaCall(admin.page, G.url, '/api/admin/users');
+    const bobSrv = await grafanaCall(bob.page, G.url, '/api/admin/users');
+    // Measured on Grafana 13.0.2 from the real origin: the org Admin (not a server admin) and the Viewer both get a JSON 404
+    // for the server-admin user list. A refusal must be 403 or 404 with JSON. Anything else, including a list, fails.
+    const srvRefused = r => [403, 404].includes(r.status) && !r.redirected && r.contentType.includes('application/json');
+    if (!srvRefused(adminSrv) || !srvRefused(bobSrv)) throw new Error(`server-admin user list not refused with a JSON 403/404 (admin ${describe(adminSrv)}; viewer ${describe(bobSrv)})`);
     mark(`${store} server-admin user list not returned as JSON to org admin or viewer`, `admin ${describe(adminSrv)}; viewer ${describe(bobSrv)}`);
 
     // The admin reads the org user list in the Grafana UI. Each assertion is scoped to the row of one user.
@@ -988,21 +1028,35 @@ async function runStore(store, ctx, browser) {
     await carol.context.close();
     await bob.context.close();
     await admin.context.close();
-    await stopGrafana(G);
-    if (gProxy) await gProxy.close();
-    gProxy = null;
-    await S.teardown();
+    await grafanaEntry.run();
+    await gProxyEntry.run();
+    await stackEntry.run();
     mark(`${store} project and grafana removed`);
     return { ok: true };
   } finally {
     if (admin) await admin.context.close().catch(() => {});
     if (bob) await bob.context.close().catch(() => {});
     if (carol) await carol.context.close().catch(() => {});
-    await stopGrafana(G).catch(() => {});
-    if (gProxy) await gProxy.close().catch(() => {});
-    if (proxy) await proxy.close().catch(() => {});
-    if (S.claimed) await S.teardown().catch(() => {});
+    await grafanaEntry.run().catch(() => {});
+    await gProxyEntry.run().catch(() => {});
+    await proxyEntry.run().catch(() => {});
+    await stackEntry.run().catch(() => {});
   }
+}
+
+// A signal stops the children this run started, releases its own resources, prints one FAIL line and exits 130 (SIGINT)
+// or 143 (SIGTERM). A repeated signal changes nothing: the release already running is not stopped. No PASS line is printed.
+const EXIT_FOR_SIGNAL = { SIGINT: 130, SIGTERM: 143 };
+let interrupted = null;
+function onSignal(signal) {
+  if (interrupted) return;
+  interrupted = signal;
+  console.log(`signal ${signal} received: stopping work and removing this run's resources`);
+  killLive();
+  releaseOwned().then(left => {
+    console.log(`FAIL error=interrupted by ${signal}${left.length ? '; cleanup did not complete' : ''}`);
+    process.exit(EXIT_FOR_SIGNAL[signal]);
+  });
 }
 
 async function main() {
@@ -1015,34 +1069,50 @@ async function main() {
   const stores = (opt('--store') || 'sqlite,postgres').split(',');
   for (const s of stores) if (!STORES[s]) throw new Error('unknown store');
   const image = need('HATID_IMAGE');
+  const chrome = need('HATID_SMOKE_CHROME');
+  await fsp.access(chrome, fs.constants.X_OK).catch(() => {
+    throw new Error('HATID_SMOKE_CHROME is not an executable file');
+  });
   if (process.env.NODE_TLS_REJECT_UNAUTHORIZED === '0') throw new Error('NODE_TLS_REJECT_UNAUTHORIZED=0 is refused');
 
-  const tmpBase = process.env.HATID_SMOKE_TMPDIR || os.tmpdir();
-  const tmp = await fsp.mkdtemp(path.join(tmpBase, 'hatid-rp-g-'));
-  await fsp.chmod(tmp, 0o700);
-  const tls = await makeTls(tmp);
-  const homeEnv = await isolatedBrowserHome(tmp, tls.caPem);
-  const callbackPort = await freePort();
-  const http = require('node:http');
-  const callbackServer = http.createServer((req, res) => { res.writeHead(200, { 'content-type': 'text/plain' }); res.end('ok'); });
-  await new Promise(r => callbackServer.listen(callbackPort, '127.0.0.1', r));
+  // Installed before anything is created, so a signal at any later point reaches the release path.
+  for (const signal of Object.keys(EXIT_FOR_SIGNAL)) process.on(signal, () => onSignal(signal));
 
-  const browser = await chromium.launch({ executablePath: need('HATID_SMOKE_CHROME'), args: ['--no-sandbox'], env: homeEnv });
   let failed = null;
+  let left = [];
   try {
+    const tmpBase = process.env.HATID_SMOKE_TMPDIR || os.tmpdir();
+    // Only a missing parent is created, with mode 0700. An existing directory keeps its own mode.
+    await fsp.mkdir(tmpBase, { recursive: true, mode: 0o700 });
+    const tmp = await fsp.mkdtemp(path.join(tmpBase, 'hatid-rp-g-'));
+    own('temporary directory', () => fsp.rm(tmp, { recursive: true, force: true }));
+    await fsp.chmod(tmp, 0o700);
+    const tls = await makeTls(tmp);
+    const homeEnv = await isolatedBrowserHome(tmp, tls.caPem);
+    const callbackPort = await freePort();
+    const callbackServer = http.createServer((req, res) => { res.writeHead(200, { 'content-type': 'text/plain' }); res.end('ok'); });
+    await new Promise(r => callbackServer.listen(callbackPort, '127.0.0.1', r));
+    own('callback server', () => new Promise((res, rej) => callbackServer.close(e => (e ? rej(e) : res()))));
+    const browser = await chromium.launch({ executablePath: chrome, args: ['--no-sandbox'], env: homeEnv });
+    own('browser', () => browser.close());
     for (const store of stores) {
+      if (interrupted) break;
       await runStore(store, { image, tls, tmp, callbackPort, cp4: CP4, cp5: CP5, logoutOnly: LOGOUT_ONLY }, browser);
       mark(`${store} complete`);
     }
   } catch (err) {
     failed = err;
   } finally {
-    await browser.close().catch(() => {});
-    await new Promise(r => callbackServer.close(r));
-    await fsp.rm(tmp, { recursive: true, force: true });
+    left = await releaseOwned();
   }
+  if (interrupted) return;
+  if (left.length) console.log(`cleanup did not complete: ${left.join(', ')}`);
   if (failed) {
-    console.log(`FAIL error=${String(failed.message).replace(/https?:\/\/\S+/g, '[URL redacted]')}`);
+    console.log(`FAIL error=${String(failed.message).split("\n")[0].replace(/https?:\/\/\S+/g, '[URL redacted]')}`);
+    process.exit(1);
+  }
+  if (left.length) {
+    console.log('FAIL error=cleanup did not complete');
     process.exit(1);
   }
   if (LOGOUT_ONLY) {
@@ -1058,6 +1128,6 @@ async function main() {
 }
 
 main().catch(err => {
-  console.log(`FAIL error=${String(err.message).replace(/https?:\/\/\S+/g, '[URL redacted]')}`);
+  console.log(`FAIL error=${String(err.message).split("\n")[0].replace(/https?:\/\/\S+/g, '[URL redacted]')}`);
   process.exit(1);
 });
