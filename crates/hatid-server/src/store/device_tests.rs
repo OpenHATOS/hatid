@@ -17,8 +17,9 @@ use time::{Duration, OffsetDateTime};
 
 use super::sqlite::encode_ts;
 use super::{
-    DEVICE_PROOF_MISMATCH, DeviceDecision, DeviceDecisionOutcome, DeviceIssue, DevicePoll,
-    SessionRow, now,
+    DEVICE_INTERVAL_SECS, DEVICE_INTERVAL_STEP_SECS, DEVICE_MAX_INTERVAL_SECS,
+    DEVICE_PROOF_MISMATCH, DEVICE_SUCCESSOR_MISMATCH, DeviceDecision, DeviceDecisionOutcome,
+    DeviceIssue, DevicePoll, SessionRow, now,
 };
 
 use super::contract_tests::{
@@ -2786,4 +2787,740 @@ postgres_device_state_cases!(
     pg_concurrent_decisions_have_one_winner,
     pg_purge_is_bounded_oldest_first_and_keeps_the_retention_window,
     pg_purge_skips_rows_locked_elsewhere,
+    pg_pending_polls_slow_down_then_pend,
+    pg_slow_down_is_cumulative_and_capped_at_120,
+    pg_denied_poll_is_access_denied_until_expiry,
+    pg_another_clients_poll_is_invalid_grant_and_changes_nothing,
+    pg_approved_poll_without_proof_retries_and_writes_nothing,
+    pg_proof_issues_once_with_successor_audit_and_no_replay,
+    pg_wrong_proof_is_refused_and_spends_nothing,
+    pg_successor_mismatch_and_failed_insert_roll_back,
+    pg_peek_is_some_only_for_a_live_approval_and_never_writes,
+    pg_invalidated_after_peek_refuses_at_poll_and_spends_nothing,
+    pg_concurrent_polls_with_proof_issue_once,
+    pg_poll_waits_for_a_held_user_lock_then_issues,
 );
+
+// PostgreSQL peek and proof-gated poll (issue #22 CP1 parity, reviewer P1 and the 25.1 advice). The same contract as
+// the SQLite cases above, under READ COMMITTED with explicit locks. Refusals are checked against the whole device and
+// audit tables, and the issue against the refresh table as well.
+
+/// A tenant with its own slug, so one test can hold several approvals. Registers the device client and the other one.
+async fn pg_tenant(store: &DynStore, slug: &str) -> (TenantId, UserId) {
+    let tenant = new_tenant(store, slug).await;
+    let user = new_user_in(store, &tenant.id, "alice").await;
+    let grants = json!(["authorization_code", "refresh_token", DEVICE_CODE_GRANT]);
+    store
+        .upsert_client(&tenant.id, app_row(APP, "Device App", &grants))
+        .await
+        .expect("register the device client");
+    store
+        .upsert_client(&tenant.id, app_row(OTHER, "Other App", &grants))
+        .await
+        .expect("register the other client");
+    (tenant.id, user.id)
+}
+
+/// A pending grant for `code` in a fresh tenant, approved by a live session. Returns what the poll cases need.
+async fn pg_approved(
+    store: &DynStore,
+    pool: &sqlx::postgres::PgPool,
+    slug: &str,
+    code: &str,
+    requested: &str,
+) -> (TenantId, UserId, SecretHash, OffsetDateTime, String) {
+    let (tenant, user) = pg_tenant(store, slug).await;
+    let (session, created) =
+        live_session_at(store, &tenant, &user, &format!("approver-{slug}")).await;
+    pending(store, &tenant, code, requested).await;
+    let granted = match pg_decide(
+        store,
+        pool,
+        &tenant,
+        &user,
+        code,
+        &session,
+        DeviceDecision::Approve,
+    )
+    .await
+    {
+        DeviceDecisionOutcome::Approved { granted_scope } => granted_scope,
+        other => panic!("expected the approval to succeed, got {other:?}"),
+    };
+    (tenant, user, session, created, granted)
+}
+
+/// One poll for `code` as `client`, presenting `expected` as its proof and `successor` as the refresh row to store.
+async fn pg_poll(
+    store: &DynStore,
+    tenant: &TenantId,
+    code: &str,
+    client: &'static str,
+    expected: Option<DeviceIssue>,
+    successor: Option<RefreshTokenRow>,
+) -> Result<DevicePoll, StoreError> {
+    store
+        .poll_device_grant(
+            tenant,
+            &device_code_hash(&device_of(code)),
+            client_check(client),
+            expected,
+            successor,
+        )
+        .await
+}
+
+/// One peek for `code` as `client`.
+async fn pg_peek(
+    store: &DynStore,
+    tenant: &TenantId,
+    code: &str,
+    client: &'static str,
+) -> Result<Option<DeviceIssue>, StoreError> {
+    store
+        .peek_approved_device_grant(
+            tenant,
+            &device_code_hash(&device_of(code)),
+            client_check(client),
+        )
+        .await
+}
+
+/// The proof a peek gives for an approved `code`, as the device client. Panics when there is none.
+async fn pg_proof(store: &DynStore, tenant: &TenantId, code: &str) -> DeviceIssue {
+    pg_peek(store, tenant, code, APP)
+        .await
+        .expect("a peek is an outcome")
+        .expect("an approved grant has a proof")
+}
+
+/// The stored polling interval and next poll time of the grant for `code`.
+async fn pg_schedule(pool: &sqlx::postgres::PgPool, code: &str) -> (i32, OffsetDateTime) {
+    sqlx::query_as(
+        "SELECT interval_secs, next_poll_at FROM device_grants WHERE user_code_hash = $1",
+    )
+    .bind(user_hash(code).as_str())
+    .fetch_one(pool)
+    .await
+    .expect("the grant row")
+}
+
+/// Moves the next poll time of `code`, as a fixture. No sleep is used.
+async fn pg_set_next_poll(pool: &sqlx::postgres::PgPool, code: &str, at: OffsetDateTime) {
+    sqlx::query("UPDATE device_grants SET next_poll_at = $1 WHERE user_code_hash = $2")
+        .bind(at)
+        .bind(user_hash(code).as_str())
+        .execute(pool)
+        .await
+        .expect("set the poll time");
+}
+
+async fn pg_count(pool: &sqlx::postgres::PgPool, sql: &'static str) -> i64 {
+    sqlx::query_scalar(sql)
+        .fetch_one(pool)
+        .await
+        .expect("a count")
+}
+
+async fn pg_audit_count(pool: &sqlx::postgres::PgPool, action: &'static str) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM audit_events WHERE action = $1")
+        .bind(action)
+        .fetch_one(pool)
+        .await
+        .expect("the audit count")
+}
+
+/// Writes a refresh row directly, to make a successor's hash collide. A fixture, not a store path.
+async fn pg_insert_refresh(pool: &sqlx::postgres::PgPool, token: &RefreshTokenRow) {
+    sqlx::query(
+        "INSERT INTO refresh_tokens (token_hash, tenant_id, client_id, user_id, family_id, scope, \
+         auth_time, expires_at, revoked_at, session_public_id) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+    )
+    .bind(token.token_hash.as_str())
+    .bind(token.tenant_id.0)
+    .bind(&token.client_id)
+    .bind(token.user_id.0)
+    .bind(&token.family_id)
+    .bind(&token.scope)
+    .bind(token.auth_time)
+    .bind(token.expires_at)
+    .bind(token.revoked_at)
+    .bind(None::<uuid::Uuid>)
+    .execute(pool)
+    .await
+    .expect("insert the refresh row");
+}
+
+/// Pending polls: a too-fast poll slows down by one step and stores the schedule; an on-time poll is pending.
+/// Neither changes the state.
+async fn pg_pending_polls_slow_down_then_pend(store: DynStore, pool: sqlx::postgres::PgPool) {
+    let (tenant, _user) = fixture(&store).await;
+    pending(&store, &tenant, "ABCD2345", REQUESTED).await;
+    assert_eq!(
+        pg_poll(&store, &tenant, "ABCD2345", APP, None, None)
+            .await
+            .expect("a poll is an outcome"),
+        DevicePoll::SlowDown { interval_secs: 15 },
+        "the first poll is inside the 10 s gap"
+    );
+    assert_eq!(
+        pg_schedule(&pool, "ABCD2345").await.0,
+        15,
+        "the slowed interval is stored"
+    );
+    pg_set_next_poll(&pool, "ABCD2345", now() - Duration::seconds(1)).await;
+    assert_eq!(
+        pg_poll(&store, &tenant, "ABCD2345", APP, None, None)
+            .await
+            .expect("a poll is an outcome"),
+        DevicePoll::Pending { interval_secs: 15 },
+        "an on-time poll is pending at the current interval"
+    );
+    let (interval, next) = pg_schedule(&pool, "ABCD2345").await;
+    assert_eq!(interval, 15);
+    assert!(
+        next > now(),
+        "the next poll time comes from the clock under the lock"
+    );
+    assert_eq!(pg_state_of(&pool, "ABCD2345").await, "pending");
+}
+
+/// Each too-fast poll adds one step, cumulatively, and the interval stops at the maximum.
+async fn pg_slow_down_is_cumulative_and_capped_at_120(
+    store: DynStore,
+    pool: sqlx::postgres::PgPool,
+) {
+    let (tenant, _user) = fixture(&store).await;
+    pending(&store, &tenant, "ABCD2345", REQUESTED).await;
+    for step in 1..=24_u32 {
+        let expected =
+            (DEVICE_INTERVAL_SECS + DEVICE_INTERVAL_STEP_SECS * step).min(DEVICE_MAX_INTERVAL_SECS);
+        assert_eq!(
+            pg_poll(&store, &tenant, "ABCD2345", APP, None, None)
+                .await
+                .expect("a poll is an outcome"),
+            DevicePoll::SlowDown {
+                interval_secs: expected
+            },
+            "too-fast poll {step}"
+        );
+    }
+    assert_eq!(pg_schedule(&pool, "ABCD2345").await.0, 120);
+}
+
+/// A denial answers `AccessDenied` on every poll until expiry, and then `ExpiredToken`.
+async fn pg_denied_poll_is_access_denied_until_expiry(
+    store: DynStore,
+    pool: sqlx::postgres::PgPool,
+) {
+    let (tenant, user) = fixture(&store).await;
+    let session = live_session(&store, &tenant, &user, "denier").await;
+    pending(&store, &tenant, "ABCD2345", REQUESTED).await;
+    assert_eq!(
+        pg_decide(
+            &store,
+            &pool,
+            &tenant,
+            &user,
+            "ABCD2345",
+            &session,
+            DeviceDecision::Deny
+        )
+        .await,
+        DeviceDecisionOutcome::Denied
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            pg_poll(&store, &tenant, "ABCD2345", APP, None, None)
+                .await
+                .expect("a poll is an outcome"),
+            DevicePoll::AccessDenied
+        );
+    }
+    pg_expire(&pool, "ABCD2345", Duration::seconds(-1)).await;
+    assert_eq!(
+        pg_poll(&store, &tenant, "ABCD2345", APP, None, None)
+            .await
+            .expect("a poll is an outcome"),
+        DevicePoll::ExpiredToken,
+        "expiry is judged before the denial"
+    );
+}
+
+/// Another client's poll is `InvalidGrant` and writes nothing, pending or approved.
+async fn pg_another_clients_poll_is_invalid_grant_and_changes_nothing(
+    store: DynStore,
+    pool: sqlx::postgres::PgPool,
+) {
+    let (tenant, _user) = fixture(&store).await;
+    pending(&store, &tenant, "ABCD2345", REQUESTED).await;
+    let before = pg_snapshot(&pool).await;
+    assert_eq!(
+        pg_poll(&store, &tenant, "ABCD2345", OTHER, None, None)
+            .await
+            .expect("a poll is an outcome"),
+        DevicePoll::InvalidGrant
+    );
+    assert_eq!(
+        pg_snapshot(&pool).await,
+        before,
+        "a pending foreign poll writes nothing"
+    );
+    let (tenant, _user, _session, _created, _granted) =
+        pg_approved(&store, &pool, "foreign", "BCDE2346", REQUESTED).await;
+    let proof = pg_proof(&store, &tenant, "BCDE2346").await;
+    let before = pg_snapshot(&pool).await;
+    assert_eq!(
+        pg_poll(&store, &tenant, "BCDE2346", OTHER, Some(proof), None)
+            .await
+            .expect("a poll is an outcome"),
+        DevicePoll::InvalidGrant
+    );
+    assert_eq!(
+        pg_snapshot(&pool).await,
+        before,
+        "a foreign poll of an approval writes nothing"
+    );
+    assert_eq!(pg_state_of(&pool, "BCDE2346").await, "approved");
+}
+
+/// No proof: an approved grant answers `Retry`, whatever its scope, and nothing is written.
+async fn pg_approved_poll_without_proof_retries_and_writes_nothing(
+    store: DynStore,
+    pool: sqlx::postgres::PgPool,
+) {
+    for (slug, code, requested) in [
+        ("offline", "ABCD2345", REQUESTED),
+        ("plain", "BCDE2346", "openid"),
+    ] {
+        let (tenant, _user, _session, _created, _granted) =
+            pg_approved(&store, &pool, slug, code, requested).await;
+        let before = pg_snapshot(&pool).await;
+        assert_eq!(
+            pg_poll(&store, &tenant, code, APP, None, None)
+                .await
+                .expect("a poll is an outcome"),
+            DevicePoll::Retry,
+            "{requested}: no proof, nothing spent"
+        );
+        assert_eq!(
+            pg_snapshot(&pool).await,
+            before,
+            "{requested}: a retry writes nothing"
+        );
+        assert_eq!(pg_state_of(&pool, code).await, "approved");
+    }
+}
+
+/// With the peeked proof and the successor, the grant issues once: consumed, one linked refresh row, one
+/// `token.issued`. A replay with another successor is `InvalidGrant`, and the first family is not revoked.
+async fn pg_proof_issues_once_with_successor_audit_and_no_replay(
+    store: DynStore,
+    pool: sqlx::postgres::PgPool,
+) {
+    let (tenant, user, _session, created, granted) =
+        pg_approved(&store, &pool, "issue", "ABCD2345", REQUESTED).await;
+    let proof = pg_proof(&store, &tenant, "ABCD2345").await;
+    let token = successor(&tenant, &user, &granted, created, "issue");
+    let outcome = pg_poll(
+        &store,
+        &tenant,
+        "ABCD2345",
+        APP,
+        Some(proof.clone()),
+        Some(token),
+    )
+    .await
+    .expect("a poll is an outcome");
+    let DevicePoll::Issued(issue) = outcome else {
+        panic!("expected Issued, got {outcome:?}");
+    };
+    assert_eq!(issue, proof, "the issue is exactly the peeked proof");
+    assert_eq!(pg_state_of(&pool, "ABCD2345").await, "consumed");
+    assert_eq!(
+        pg_count(&pool, "SELECT count(*) FROM refresh_tokens").await,
+        1
+    );
+    assert_eq!(pg_audit_count(&pool, "token.issued").await, 1);
+    let link: Option<uuid::Uuid> =
+        sqlx::query_scalar("SELECT session_public_id FROM refresh_tokens")
+            .fetch_one(&pool)
+            .await
+            .expect("the successor row");
+    assert_eq!(
+        link,
+        Some(issue.session_public_id),
+        "linked to the approving session"
+    );
+    let replay = successor(&tenant, &user, &granted, created, "replay");
+    assert_eq!(
+        pg_poll(&store, &tenant, "ABCD2345", APP, Some(proof), Some(replay))
+            .await
+            .expect("a poll is an outcome"),
+        DevicePoll::InvalidGrant,
+        "a replay is refused"
+    );
+    assert_eq!(
+        pg_count(&pool, "SELECT count(*) FROM refresh_tokens").await,
+        1,
+        "no second row"
+    );
+    assert_eq!(
+        pg_audit_count(&pool, "token.issued").await,
+        1,
+        "no second issue"
+    );
+    let live: bool = sqlx::query_scalar(
+        "SELECT revoked_at IS NULL FROM refresh_tokens WHERE family_id = 'family-issue'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("the first family");
+    assert!(live, "a replay revokes nothing");
+}
+
+/// A proof that differs from the approval snapshot in any field is `DEVICE_PROOF_MISMATCH`, and spends nothing.
+async fn pg_wrong_proof_is_refused_and_spends_nothing(
+    store: DynStore,
+    pool: sqlx::postgres::PgPool,
+) {
+    let (tenant, user, _session, created, granted) =
+        pg_approved(&store, &pool, "wrong", "ABCD2345", REQUESTED).await;
+    let proof = pg_proof(&store, &tenant, "ABCD2345").await;
+    let before = pg_snapshot(&pool).await;
+    let wrong = [
+        DeviceIssue {
+            generation: proof.generation + 1,
+            ..proof.clone()
+        },
+        DeviceIssue {
+            scope: "openid".to_owned(),
+            ..proof.clone()
+        },
+        DeviceIssue {
+            session_public_id: uuid::Uuid::new_v4(),
+            ..proof.clone()
+        },
+    ];
+    for presented in wrong {
+        let token = successor(&tenant, &user, &granted, created, "wrong");
+        let err = pg_poll(
+            &store,
+            &tenant,
+            "ABCD2345",
+            APP,
+            Some(presented),
+            Some(token),
+        )
+        .await
+        .expect_err("a mismatched proof is refused");
+        assert_conflict(&err, DEVICE_PROOF_MISMATCH);
+    }
+    assert_eq!(
+        pg_snapshot(&pool).await,
+        before,
+        "a refused proof writes nothing"
+    );
+    assert_eq!(pg_state_of(&pool, "ABCD2345").await, "approved");
+}
+
+/// A grant with `offline_access` needs its successor: a proof without one is a contract error, and a successor whose
+/// hash is already stored rolls the whole issue back, leaving the grant approved with no audit row.
+async fn pg_successor_mismatch_and_failed_insert_roll_back(
+    store: DynStore,
+    pool: sqlx::postgres::PgPool,
+) {
+    let (tenant, user, _session, created, granted) =
+        pg_approved(&store, &pool, "succ", "ABCD2345", REQUESTED).await;
+    let proof = pg_proof(&store, &tenant, "ABCD2345").await;
+    let before = pg_snapshot(&pool).await;
+    let err = pg_poll(&store, &tenant, "ABCD2345", APP, Some(proof.clone()), None)
+        .await
+        .expect_err("a missing successor is refused");
+    assert_conflict(&err, DEVICE_SUCCESSOR_MISMATCH);
+    assert_eq!(
+        pg_snapshot(&pool).await,
+        before,
+        "a contract error writes nothing"
+    );
+    let stored = successor(&tenant, &user, &granted, created, "dup");
+    pg_insert_refresh(&pool, &stored).await;
+    let colliding = successor(&tenant, &user, &granted, created, "dup");
+    let err = pg_poll(
+        &store,
+        &tenant,
+        "ABCD2345",
+        APP,
+        Some(proof),
+        Some(colliding),
+    )
+    .await
+    .expect_err("a duplicate successor cannot be stored");
+    assert!(matches!(err, StoreError::Db(_)), "got {err:?}");
+    assert_eq!(
+        pg_state_of(&pool, "ABCD2345").await,
+        "approved",
+        "the issue rolled back"
+    );
+    assert_eq!(pg_audit_count(&pool, "token.issued").await, 0);
+    assert_eq!(
+        pg_count(&pool, "SELECT count(*) FROM refresh_tokens").await,
+        1,
+        "only the stored row"
+    );
+}
+
+/// A peek is `Some` only for a live approval and only for the device client. It writes nothing.
+async fn pg_peek_is_some_only_for_a_live_approval_and_never_writes(
+    store: DynStore,
+    pool: sqlx::postgres::PgPool,
+) {
+    let (tenant, user) = fixture(&store).await;
+    let session = live_session(&store, &tenant, &user, "peeker").await;
+    pending(&store, &tenant, "ABCD2345", REQUESTED).await;
+    let before = pg_snapshot(&pool).await;
+    assert_eq!(
+        pg_peek(&store, &tenant, "ABCD2345", APP)
+            .await
+            .expect("a peek is an outcome"),
+        None,
+        "pending is not approved"
+    );
+    assert_eq!(pg_snapshot(&pool).await, before);
+    assert!(matches!(
+        pg_decide(
+            &store,
+            &pool,
+            &tenant,
+            &user,
+            "ABCD2345",
+            &session,
+            DeviceDecision::Approve
+        )
+        .await,
+        DeviceDecisionOutcome::Approved { .. }
+    ));
+    let before = pg_snapshot(&pool).await;
+    let issue = pg_peek(&store, &tenant, "ABCD2345", APP)
+        .await
+        .expect("a peek is an outcome")
+        .expect("an approved grant is visible to its client");
+    assert_eq!(issue.scope, REQUESTED);
+    assert_eq!(
+        pg_peek(&store, &tenant, "ABCD2345", OTHER)
+            .await
+            .expect("a peek is an outcome"),
+        None,
+        "another client sees nothing"
+    );
+    assert_eq!(pg_snapshot(&pool).await, before, "peeks write nothing");
+    assert_eq!(pg_state_of(&pool, "ABCD2345").await, "approved");
+}
+
+/// Peek, then the approval is invalidated through its own path, then a poll with the peeked proof. Each invalidation
+/// refuses with its named outcome and writes nothing.
+async fn pg_invalidated_after_peek_refuses_at_poll_and_spends_nothing(
+    store: DynStore,
+    pool: sqlx::postgres::PgPool,
+) {
+    let cases = [
+        (Invalidation::SessionRevoked, DevicePoll::AccessDenied),
+        (Invalidation::SessionExpired, DevicePoll::AccessDenied),
+        (Invalidation::UserDisabled, DevicePoll::AccessDenied),
+        (Invalidation::GenerationBumped, DevicePoll::AccessDenied),
+        (Invalidation::CredentialChanged, DevicePoll::ClientRefused),
+        (Invalidation::ScopeNarrowed, DevicePoll::InvalidScope),
+    ];
+    for (index, (how, expected)) in cases.into_iter().enumerate() {
+        let code = format!("ABCD23{index:02}");
+        let (tenant, user, session, created, granted) =
+            pg_approved(&store, &pool, &format!("inval-{index}"), &code, REQUESTED).await;
+        let proof = pg_proof(&store, &tenant, &code).await;
+        pg_invalidate(&store, &pool, &tenant, &user, &session, how).await;
+        let before = pg_snapshot(&pool).await;
+        let token = successor(&tenant, &user, &granted, created, &format!("inval-{index}"));
+        assert_eq!(
+            pg_poll(&store, &tenant, &code, APP, Some(proof), Some(token))
+                .await
+                .expect("a poll is an outcome"),
+            expected,
+            "{how:?}"
+        );
+        assert_eq!(
+            pg_snapshot(&pool).await,
+            before,
+            "{how:?}: the refusal writes nothing"
+        );
+        assert_eq!(pg_state_of(&pool, &code).await, "approved", "{how:?}");
+    }
+}
+
+/// The invalidations of the approval, each through the path an operator or the user would use.
+async fn pg_invalidate(
+    store: &DynStore,
+    pool: &sqlx::postgres::PgPool,
+    tenant: &TenantId,
+    user: &UserId,
+    session: &SecretHash,
+    how: Invalidation,
+) {
+    match how {
+        Invalidation::SessionRevoked => {
+            sqlx::query("UPDATE sessions SET revoked_at = $1 WHERE id_hash = $2")
+                .bind(now())
+                .bind(session.as_str())
+                .execute(pool)
+                .await
+                .expect("revoke the session");
+        }
+        Invalidation::SessionExpired => {
+            sqlx::query("UPDATE sessions SET expires_at = $1 WHERE id_hash = $2")
+                .bind(now() - Duration::seconds(1))
+                .bind(session.as_str())
+                .execute(pool)
+                .await
+                .expect("expire the session");
+        }
+        Invalidation::UserDisabled => {
+            sqlx::query("UPDATE users SET enabled = false WHERE tenant_id = $1 AND id = $2")
+                .bind(tenant.0)
+                .bind(user.0)
+                .execute(pool)
+                .await
+                .expect("disable the user");
+        }
+        Invalidation::GenerationBumped => {
+            sqlx::query(
+                "UPDATE users SET access_generation = access_generation + 1 WHERE tenant_id = $1 AND id = $2",
+            )
+            .bind(tenant.0)
+            .bind(user.0)
+            .execute(pool)
+            .await
+            .expect("bump the generation");
+        }
+        Invalidation::CredentialChanged => {
+            let mut row = app_row(
+                APP,
+                "Device App",
+                &json!(["authorization_code", "refresh_token", DEVICE_CODE_GRANT]),
+            );
+            row.client_type = "confidential".to_owned();
+            row.secret_hash = Some(
+                SecretHash::of("hatid:test-client-secret:rotated")
+                    .as_str()
+                    .to_owned(),
+            );
+            store
+                .upsert_client(tenant, row)
+                .await
+                .expect("rotate the client credential");
+        }
+        Invalidation::ScopeNarrowed => {
+            rescope(
+                store,
+                tenant,
+                &json!(["authorization_code", "refresh_token", DEVICE_CODE_GRANT]),
+                &json!(["offline_access"]),
+            )
+            .await;
+        }
+    }
+}
+
+/// Four polls race on one approved code, each with the proof and its own successor. Exactly one issues.
+async fn pg_concurrent_polls_with_proof_issue_once(store: DynStore, pool: sqlx::postgres::PgPool) {
+    let (tenant, user, _session, created, granted) =
+        pg_approved(&store, &pool, "race", "ABCD2345", REQUESTED).await;
+    let device = device_code_hash(&device_of("ABCD2345"));
+    let proof = pg_proof(&store, &tenant, "ABCD2345").await;
+    let mut tasks = tokio::task::JoinSet::new();
+    for index in 0..4 {
+        let store = store.clone();
+        let tenant = tenant.clone();
+        let device = device.clone();
+        let proof = proof.clone();
+        let token = successor(&tenant, &user, &granted, created, &format!("race-{index}"));
+        tasks.spawn(async move {
+            store
+                .poll_device_grant(
+                    &tenant,
+                    &device,
+                    client_check(APP),
+                    Some(proof),
+                    Some(token),
+                )
+                .await
+        });
+    }
+    let mut outcomes = Vec::new();
+    while let Some(joined) = tasks.join_next().await {
+        outcomes.push(
+            joined
+                .expect("the poll task ran")
+                .expect("a poll is an outcome"),
+        );
+    }
+    let issued = outcomes
+        .iter()
+        .filter(|outcome| matches!(outcome, DevicePoll::Issued(_)))
+        .count();
+    let refused = outcomes
+        .iter()
+        .filter(|outcome| **outcome == DevicePoll::InvalidGrant)
+        .count();
+    assert_eq!((issued, refused), (1, 3), "one winner, the rest refused");
+    assert_eq!(
+        pg_count(&pool, "SELECT count(*) FROM refresh_tokens").await,
+        1
+    );
+    assert_eq!(pg_audit_count(&pool, "token.issued").await, 1);
+}
+
+/// The approved poll reads the owner before it locks, so it waits behind a held user row and then issues. It must not
+/// deadlock with the holder, and it must not issue while the row is held.
+async fn pg_poll_waits_for_a_held_user_lock_then_issues(
+    store: DynStore,
+    pool: sqlx::postgres::PgPool,
+) {
+    let (tenant, user, _session, created, granted) =
+        pg_approved(&store, &pool, "hold", "ABCD2345", REQUESTED).await;
+    let proof = pg_proof(&store, &tenant, "ABCD2345").await;
+    let mut holder = pool.begin().await.expect("a holding transaction");
+    sqlx::query("SELECT 1 FROM users WHERE tenant_id = $1 AND id = $2 FOR UPDATE")
+        .bind(tenant.0)
+        .bind(user.0)
+        .fetch_one(&mut *holder)
+        .await
+        .expect("hold the user row");
+    let token = successor(&tenant, &user, &granted, created, "hold");
+    let poller = store.clone();
+    let poll_tenant = tenant.clone();
+    let device = device_code_hash(&device_of("ABCD2345"));
+    let waiting = tokio::spawn(async move {
+        poller
+            .poll_device_grant(
+                &poll_tenant,
+                &device,
+                client_check(APP),
+                Some(proof),
+                Some(token),
+            )
+            .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(
+        pg_count(&pool, "SELECT count(*) FROM refresh_tokens").await,
+        0,
+        "nothing is issued while the user row is held"
+    );
+    holder.commit().await.expect("release the user row");
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(10), waiting)
+        .await
+        .expect("the poll must not deadlock behind the held user row")
+        .expect("the poll task ran")
+        .expect("a poll is an outcome");
+    assert!(matches!(outcome, DevicePoll::Issued(_)), "got {outcome:?}");
+    assert_eq!(pg_audit_count(&pool, "token.issued").await, 1);
+}

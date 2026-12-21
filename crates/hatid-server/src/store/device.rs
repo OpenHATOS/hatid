@@ -1,6 +1,5 @@
-//! Device authorization grant store contract (issue #22, RFC 8628). CP1 red: types, constants and
-//! stubs only. Every method on both backends returns [`device_stub`], so a case that uses the store
-//! fails with that reason until the implementation lands. Nothing here is a pass.
+//! Device authorization grant store contract (issue #22, RFC 8628): types, constants and the pure helpers both
+//! backends share (user-code normalisation and hashing, approval check, successor binding, client check).
 
 use std::fmt::{self, Write as _};
 
@@ -12,8 +11,8 @@ use uuid::Uuid;
 
 type HmacSha256 = Hmac<Sha256>;
 
-use super::{ClientCheck, SecretHash, StoreError};
-use hatid::UserId;
+use super::{ClientCheck, RefreshTokenRow, SecretHash};
+use hatid::{TenantId, UserId};
 
 /// The grant type string a device client sends at `/token`.
 pub const DEVICE_CODE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
@@ -37,13 +36,6 @@ pub const DEVICE_SUCCESSOR_MISMATCH: &str =
 /// (the proof came from a different grant or an earlier state): nothing is written, and the grant stays approved.
 pub const DEVICE_PROOF_MISMATCH: &str =
     "the presented proof does not match the approved device grant";
-/// Conflict text every CP1 stub returns.
-pub const DEVICE_STUB: &str = "device grant store is not implemented (CP1 red stub)";
-
-/// The conflict a CP1 stub returns.
-pub(super) fn device_stub() -> StoreError {
-    StoreError::Conflict(DEVICE_STUB.to_owned())
-}
 
 /// SHA-256 of the device code under the device-code domain. The raw code is never stored.
 #[must_use]
@@ -234,4 +226,44 @@ pub enum DevicePoll {
     Retry,
     /// Issued. The row is consumed and the successor refresh row (if any) is stored in the same transaction.
     Issued(DeviceIssue),
+}
+
+/// Outcome of the live check on an approval, read under the write lock.
+pub(super) enum Approval {
+    /// Session, user and generation still match the approval, and the client still admits the exact scope.
+    Live,
+    /// The session, user or generation no longer matches (`AccessDenied`).
+    Refused,
+    /// The client scopes or admin membership no longer produce exactly the approved scope (`InvalidScope`).
+    ScopeChanged,
+}
+
+/// The client check a device grant is made with. The grant checked is always [`DEVICE_CODE_GRANT`], whatever the
+/// caller passed as its grant.
+pub(super) fn device_check(client: ClientCheck<'_>) -> ClientCheck<'_> {
+    ClientCheck {
+        client_id: client.client_id,
+        grant: DEVICE_CODE_GRANT,
+        secret_hash: client.secret_hash,
+    }
+}
+
+/// Whether a successor continues the approved device grant: same tenant, client, user, scope and start time, not
+/// revoked, and unexpired at `at`.
+pub(super) fn successor_binds(
+    token: &RefreshTokenRow,
+    tenant: &TenantId,
+    client_id: &str,
+    owner: &str,
+    granted: &str,
+    auth_time: OffsetDateTime,
+    at: OffsetDateTime,
+) -> bool {
+    token.tenant_id == *tenant
+        && token.client_id == client_id
+        && token.user_id.0.to_string() == owner
+        && token.scope == granted
+        && token.auth_time == auth_time
+        && token.revoked_at.is_none()
+        && token.expires_at > at
 }

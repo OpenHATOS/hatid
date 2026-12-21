@@ -6,10 +6,10 @@ use std::str::FromStr;
 use async_trait::async_trait;
 
 use super::device::{
-    DEVICE_CODE_GRANT, DEVICE_CODE_TTL, DEVICE_INTERVAL_SECS, DEVICE_INTERVAL_STEP_SECS,
+    Approval, DEVICE_CODE_GRANT, DEVICE_CODE_TTL, DEVICE_INTERVAL_SECS, DEVICE_INTERVAL_STEP_SECS,
     DEVICE_MAX_INTERVAL_SECS, DEVICE_PROOF_MISMATCH, DEVICE_RETENTION, DEVICE_SUCCESSOR_MISMATCH,
     DeviceDecision, DeviceDecisionOutcome, DeviceGrantView, DeviceIssue, DevicePoll,
-    NewDeviceGrant, USER_CODE_COLLISION, canonical_scope,
+    NewDeviceGrant, USER_CODE_COLLISION, canonical_scope, device_check, successor_binds,
 };
 use hatid::{ADMINS_GROUP, GroupId, TenantId, UserId};
 use sqlx::sqlite::{
@@ -1063,26 +1063,6 @@ struct Presented {
     successor: Option<RefreshTokenRow>,
 }
 
-/// Outcome of the live check on an approval, read under the write lock.
-enum Approval {
-    /// Session, user and generation still match the approval, and the client still admits the exact scope.
-    Live,
-    /// The session, user or generation no longer matches (`AccessDenied`).
-    Refused,
-    /// The client scopes or admin membership no longer produce exactly the approved scope (`InvalidScope`).
-    ScopeChanged,
-}
-
-/// The client check a device grant is made with. The grant checked is always [`DEVICE_CODE_GRANT`], whatever the
-/// caller passed as its grant.
-fn device_check(client: ClientCheck<'_>) -> ClientCheck<'_> {
-    ClientCheck {
-        client_id: client.client_id,
-        grant: DEVICE_CODE_GRANT,
-        secret_hash: client.secret_hash,
-    }
-}
-
 /// The device-grant row for a tenant and device-code hash, with its approval columns.
 async fn grant_row_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
@@ -1181,26 +1161,6 @@ async fn approval_is_live_tx(
         && col_opt_ts(&session, "revoked_at")?.is_none()
         && col_ts(&session, "expires_at")? > at
         && col_ts(&session, "created_at")? == auth_time)
-}
-
-/// Whether a successor continues the approved device grant: same tenant, client, user, scope and start time, not
-/// revoked, and unexpired at `at`.
-fn successor_binds(
-    token: &RefreshTokenRow,
-    tenant: &TenantId,
-    client_id: &str,
-    owner: &str,
-    granted: &str,
-    auth_time: OffsetDateTime,
-    at: OffsetDateTime,
-) -> bool {
-    token.tenant_id == *tenant
-        && token.client_id == client_id
-        && token.user_id.0.to_string() == owner
-        && token.scope == granted
-        && token.auth_time == auth_time
-        && token.revoked_at.is_none()
-        && token.expires_at > at
 }
 
 /// Handles a replay inside the caller's write transaction. If the token `token_hash` was rotated
