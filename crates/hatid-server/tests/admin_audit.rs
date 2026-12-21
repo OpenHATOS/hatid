@@ -215,7 +215,7 @@ async fn id_of(server: &TestServer, name: &str) -> UserId {
         .expect("list users")
         .into_iter()
         .find(|user| user.username == name)
-        .unwrap_or_else(|| panic!("user {name} exists"))
+        .expect("the requested user exists")
         .id
 }
 
