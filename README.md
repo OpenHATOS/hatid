@@ -625,6 +625,10 @@ Exit codes: 0 when the page is read; 1 for an API refusal, such as a bad cursor 
 - **Backups and archives hold the same events.** A backup keeps the events the database held when it was taken. Keep backups and any archive under the same access control as the database, because they contain every audit event.
 - **This is not a tamper-evident log.** Events are not hashed, chained or signed, so a change made by someone with database administrator rights would not be detected by hatid. Protect the database and its backups accordingly.
 
+## Service-to-service access
+
+The intended [#23 integration](https://github.com/OpenHATOS/hatid/issues/23) adds confidential machine-only callers with one immutable API target and explicit allowed scopes. It does not change human sign-in defaults. See [V1 API audiences](docs/api-audiences.md) for registration forms, scope grammar, token validation, revocation, upgrade constraints and secure operation. This describes the final integration contract, not a claim that an older or partially integrated server supports it. Live introspection and external SDK checks remain under [#24](https://github.com/OpenHATOS/hatid/issues/24) and [#31](https://github.com/OpenHATOS/hatid/issues/31).
+
 ## Rate limits
 
 hatid limits the browser passkey routes and the token endpoints so that repeated guesses are refused. The counters live in the database, so every replica of the same database shares them.
@@ -706,7 +710,7 @@ The key count is bounded in part only:
 ### Cleanup and residual risks
 
 - Each protected request first deletes at most 100 expired rate-limit windows. It never deletes a live window. Retention is not a strict TTL: a window becomes eligible for deletion when its window end has passed, and it stays until a later successful cleanup deletes it. If the delete fails, a fixed message is logged, and the request is still checked and counted as normal. Enforcement does not depend on cleanup, so a stale row uses space but never changes a decision.
-- Revocation tombstones are a separate table with their own bounded purge, which runs after each successful revocation. The 100-window bound above does not apply to them, and this release does not change their cleanup.
+- Revocation tombstones have a separate bounded purge after successful revocation. The intended service integration bounds cleanup independently for each of three revocation tables. The 100-window rate-limit bound does not apply to them.
 - Each account has one budget. An attacker who presents credentials for a known account can use up its budget for the window and block that account's passkey attempts for up to 15 minutes. The address limit slows one source but does not stop a distributed attack.
 - Shards are shared across the flows that use them, and different values can share one. A refusal from a shard can therefore refuse an unrelated unknown request for the same window.
 - Rate-limit refusals write no audit event in this release. A sign-in that the limiter admits and that then fails is recorded as `user.signin.failure` with a fixed reason and no request data; a successful passkey sign-in is recorded as `user.signin`.
