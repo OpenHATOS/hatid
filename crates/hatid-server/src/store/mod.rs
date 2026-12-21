@@ -1463,14 +1463,28 @@ pub trait Store: Send + Sync {
         generation: i64,
         decision: DeviceDecision,
     ) -> Result<DeviceDecisionOutcome, StoreError>;
+    /// Read-only peek at an approved grant, so the caller can build the tokens and the successor before it
+    /// spends the grant (reviewer P1, §15–16). `Some` only when the client, read under its lock, still admits
+    /// the device grant and credential, and the approval is still live: the same checks the poll makes. Every
+    /// other case is `None`, and nothing is written.
+    async fn peek_approved_device_grant(
+        &self,
+        tenant: &TenantId,
+        device_code_hash: &SecretHash,
+        client: ClientCheck<'_>,
+    ) -> Result<Option<DeviceIssue>, StoreError>;
     /// One poll at `device_code_hash` by `client`. Consumes an approved grant and stores `successor` (when
     /// the granted scope has `offline_access`) in the same transaction, with a `token.issued` audit row.
-    /// Uses the store's own clock after each lock wait. See [`DevicePoll`].
+    /// `expected` is the proof from [`Store::peek_approved_device_grant`]. With `None`, an approved grant
+    /// answers [`DevicePoll::Retry`] and writes nothing, whatever its scope (reviewer §17). With `Some`, it
+    /// must equal the approval snapshot exactly, or the poll refuses with `Conflict(DEVICE_PROOF_MISMATCH)` and
+    /// writes nothing. Uses the store's own clock after each lock wait. See [`DevicePoll`].
     async fn poll_device_grant(
         &self,
         tenant: &TenantId,
         device_code_hash: &SecretHash,
         client: ClientCheck<'_>,
+        expected: Option<DeviceIssue>,
         successor: Option<RefreshTokenRow>,
     ) -> Result<DevicePoll, StoreError>;
     /// Deletes device grants that expired more than [`DEVICE_RETENTION`] ago, at most `limit` per call.

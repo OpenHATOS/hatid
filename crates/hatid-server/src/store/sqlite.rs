@@ -7,9 +7,9 @@ use async_trait::async_trait;
 
 use super::device::{
     DEVICE_CODE_GRANT, DEVICE_CODE_TTL, DEVICE_INTERVAL_SECS, DEVICE_INTERVAL_STEP_SECS,
-    DEVICE_MAX_INTERVAL_SECS, DEVICE_SUCCESSOR_MISMATCH, DeviceDecision, DeviceDecisionOutcome,
-    DeviceGrantView, DeviceIssue, DevicePoll, NewDeviceGrant, USER_CODE_COLLISION, canonical_scope,
-    device_stub,
+    DEVICE_MAX_INTERVAL_SECS, DEVICE_PROOF_MISMATCH, DEVICE_SUCCESSOR_MISMATCH, DeviceDecision,
+    DeviceDecisionOutcome, DeviceGrantView, DeviceIssue, DevicePoll, NewDeviceGrant,
+    USER_CODE_COLLISION, canonical_scope, device_stub,
 };
 use hatid::{ADMINS_GROUP, GroupId, TenantId, UserId};
 use sqlx::sqlite::{
@@ -983,47 +983,36 @@ async fn issue_approved_tx(
     device_code_hash: &SecretHash,
     row: &SqliteRow,
     registered: &ClientRow,
-    successor: Option<RefreshTokenRow>,
+    presented: Presented,
     at: OffsetDateTime,
 ) -> Result<DevicePoll, StoreError> {
     let tenant_text = tenant.0.to_string();
+    match approval_tx(&mut tx, &tenant_text, row, registered, at).await? {
+        Approval::Live => {}
+        Approval::Refused => return Ok(DevicePoll::AccessDenied),
+        Approval::ScopeChanged => return Ok(DevicePoll::InvalidScope),
+    }
+    // Without a proof nothing is spent, whatever the scope (reviewer §17). The caller peeks, builds its tokens and
+    // successor, and polls again with the proof.
+    let Some(expected) = presented.expected else {
+        return Ok(DevicePoll::Retry);
+    };
+    // The proof must equal the approval snapshot in every field. A mismatch is a caller contract error: nothing
+    // is written, and the grant stays approved.
+    let snapshot = snapshot_of_row(row)?;
+    if expected != snapshot {
+        return Err(StoreError::Conflict(DEVICE_PROOF_MISMATCH.to_owned()));
+    }
+    let successor = presented.successor;
     let owner: String = row.try_get("approved_user_id")?;
     let session_public: String = row.try_get("approved_session_public_id")?;
-    let auth_time = col_ts(row, "approved_auth_time")?;
-    let generation: i64 = row.try_get("approved_generation")?;
-    let granted: String = row.try_get("granted_scope")?;
-    let requested: String = row.try_get("requested_scope")?;
-    if !approval_is_live_tx(
-        &mut tx,
-        &tenant_text,
-        &session_public,
-        &owner,
-        generation,
-        auth_time,
-        at,
-    )
-    .await?
-    {
-        return Ok(DevicePoll::AccessDenied);
-    }
-    // The token scope is the approval snapshot, never recomputed into a different one (policy A3). If the client's
-    // scopes or the user's admin membership no longer produce exactly that scope, nothing issues.
-    let admin =
-        requests_admin(&requested) && is_admin_member_tx(&mut tx, &tenant_text, &owner).await?;
-    let allowed = json_list(&registered.scopes_json).unwrap_or_default();
-    if granted_scopes(&allowed, &requested, admin).join(" ") != granted {
-        return Ok(DevicePoll::InvalidScope);
-    }
+    let auth_time = snapshot.auth_time;
+    let granted = snapshot.scope.clone();
     // A successor is required exactly when the granted scope has offline_access, and it must be bound to this grant.
     // These are caller contract errors, not RFC answers, so they write nothing.
     let offline = granted
         .split_whitespace()
         .any(|scope| scope == "offline_access");
-    // An offline grant polled before its successor is ready is not consumed: the answer is the retry outcome, and
-    // the grant stays approved (reviewer P1, §15).
-    if offline && successor.is_none() {
-        return Ok(DevicePoll::Retry);
-    }
     let bound = match &successor {
         Some(token) => {
             offline
@@ -1057,22 +1046,108 @@ async fn issue_approved_tx(
     if let Some(token) = &successor {
         insert_refresh_tx(&mut tx, token, Some(session_public.as_str())).await?;
     }
-    let user = UserId(decode_uuid(&owner)?);
     audit_tx(
         &mut tx,
         &tenant_text,
-        &issued_audit_event(&user, &registered.id),
+        &issued_audit_event(&snapshot.user_id, &registered.id),
         &encode_ts(at),
     )
     .await?;
     tx.commit().await?;
-    Ok(DevicePoll::Issued(DeviceIssue {
-        user_id: user,
-        session_public_id: decode_uuid(&session_public)?,
-        auth_time,
-        scope: granted,
+    Ok(DevicePoll::Issued(snapshot))
+}
+
+/// What a poll presents to its one issue: the proof from a peek, and the successor built from it.
+struct Presented {
+    expected: Option<DeviceIssue>,
+    successor: Option<RefreshTokenRow>,
+}
+
+/// Outcome of the live check on an approval, read under the write lock.
+enum Approval {
+    /// Session, user and generation still match the approval, and the client still admits the exact scope.
+    Live,
+    /// The session, user or generation no longer matches (`AccessDenied`).
+    Refused,
+    /// The client scopes or admin membership no longer produce exactly the approved scope (`InvalidScope`).
+    ScopeChanged,
+}
+
+/// The client check a device grant is made with. The grant checked is always [`DEVICE_CODE_GRANT`], whatever the
+/// caller passed as its grant.
+fn device_check(client: ClientCheck<'_>) -> ClientCheck<'_> {
+    ClientCheck {
+        client_id: client.client_id,
+        grant: DEVICE_CODE_GRANT,
+        secret_hash: client.secret_hash,
+    }
+}
+
+/// The device-grant row for a tenant and device-code hash, with its approval columns.
+async fn grant_row_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tenant: &str,
+    device_code_hash: &SecretHash,
+) -> Result<Option<SqliteRow>, sqlx::Error> {
+    sqlx::query(
+        "SELECT client_id, state, interval_secs, next_poll_at, expires_at, requested_scope, granted_scope, \
+         approved_user_id, approved_session_public_id, approved_auth_time, approved_generation \
+         FROM device_grants WHERE tenant_id = ?1 AND device_code_hash = ?2",
+    )
+    .bind(tenant)
+    .bind(device_code_hash.as_str())
+    .fetch_optional(&mut **tx)
+    .await
+}
+
+/// The approval snapshot stored on an approved row: exactly what a peek hands out and a poll must present back.
+fn snapshot_of_row(row: &SqliteRow) -> Result<DeviceIssue, StoreError> {
+    let user: String = row.try_get("approved_user_id")?;
+    let session: String = row.try_get("approved_session_public_id")?;
+    Ok(DeviceIssue {
+        user_id: UserId(decode_uuid(&user)?),
+        session_public_id: decode_uuid(&session)?,
+        auth_time: col_ts(row, "approved_auth_time")?,
+        scope: row.try_get("granted_scope")?,
+        generation: row.try_get("approved_generation")?,
+    })
+}
+
+/// The live check on an approved row, shared by peek and poll so the two cannot drift. The session must be live for
+/// the approving user at the approved generation and start time, and the recomputed scope must equal the snapshot
+/// exactly (policy A3). Nothing is written.
+async fn approval_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tenant: &str,
+    row: &SqliteRow,
+    registered: &ClientRow,
+    at: OffsetDateTime,
+) -> Result<Approval, StoreError> {
+    let owner: String = row.try_get("approved_user_id")?;
+    let session_public: String = row.try_get("approved_session_public_id")?;
+    let auth_time = col_ts(row, "approved_auth_time")?;
+    let generation: i64 = row.try_get("approved_generation")?;
+    let granted: String = row.try_get("granted_scope")?;
+    let requested: String = row.try_get("requested_scope")?;
+    if !approval_is_live_tx(
+        tx,
+        tenant,
+        &session_public,
+        &owner,
         generation,
-    }))
+        auth_time,
+        at,
+    )
+    .await?
+    {
+        return Ok(Approval::Refused);
+    }
+    let admin = requests_admin(&requested) && is_admin_member_tx(tx, tenant, &owner).await?;
+    let allowed = json_list(&registered.scopes_json).unwrap_or_default();
+    if granted_scopes(&allowed, &requested, admin).join(" ") != granted {
+        return Ok(Approval::ScopeChanged);
+    }
+    Ok(Approval::Live)
 }
 
 /// Whether the approving session is still live for the approving user, at the generation the approval recorded and
@@ -4759,11 +4834,44 @@ impl Store for SqliteStore {
         })
     }
 
+    async fn peek_approved_device_grant(
+        &self,
+        tenant: &TenantId,
+        device_code_hash: &SecretHash,
+        client: ClientCheck<'_>,
+    ) -> Result<Option<DeviceIssue>, StoreError> {
+        let tenant_text = tenant.0.to_string();
+        // Read-only, under the same write lock a poll takes, so the peek sees what a poll at this moment would see.
+        // The transaction is dropped without a commit, so nothing is written.
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let at = now();
+        let Some(row) = grant_row_tx(&mut tx, &tenant_text, device_code_hash).await? else {
+            return Ok(None);
+        };
+        let client_id: String = row.try_get("client_id")?;
+        let state: String = row.try_get("state")?;
+        if client_id != client.client_id || state != "approved" || col_ts(&row, "expires_at")? <= at
+        {
+            return Ok(None);
+        }
+        let Some(registered) = client_in_tx(&mut tx, &tenant_text, &client_id).await? else {
+            return Ok(None);
+        };
+        if !admits_client(&registered, device_check(client)) {
+            return Ok(None);
+        }
+        match approval_tx(&mut tx, &tenant_text, &row, &registered, at).await? {
+            Approval::Live => Ok(Some(snapshot_of_row(&row)?)),
+            Approval::Refused | Approval::ScopeChanged => Ok(None),
+        }
+    }
+
     async fn poll_device_grant(
         &self,
         tenant: &TenantId,
         device_code_hash: &SecretHash,
         client: ClientCheck<'_>,
+        expected: Option<DeviceIssue>,
         successor: Option<RefreshTokenRow>,
     ) -> Result<DevicePoll, StoreError> {
         let tenant_text = tenant.0.to_string();
@@ -4772,16 +4880,7 @@ impl Store for SqliteStore {
         // separate user lock is needed here.
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let at = now();
-        let Some(row) = sqlx::query(
-            "SELECT client_id, state, interval_secs, next_poll_at, expires_at, requested_scope, granted_scope, \
-             approved_user_id, approved_session_public_id, approved_auth_time, approved_generation \
-             FROM device_grants WHERE tenant_id = ?1 AND device_code_hash = ?2",
-        )
-        .bind(&tenant_text)
-        .bind(device_code_hash.as_str())
-        .fetch_optional(&mut *tx)
-        .await?
-        else {
+        let Some(row) = grant_row_tx(&mut tx, &tenant_text, device_code_hash).await? else {
             return Ok(DevicePoll::InvalidGrant);
         };
         let client_id: String = row.try_get("client_id")?;
@@ -4791,15 +4890,10 @@ impl Store for SqliteStore {
             return Ok(DevicePoll::InvalidGrant);
         }
         // The client is read under its row lock. The grant checked is the device grant, whatever the caller passed.
-        let check = ClientCheck {
-            client_id: client.client_id,
-            grant: DEVICE_CODE_GRANT,
-            secret_hash: client.secret_hash,
-        };
         let Some(registered) = client_in_tx(&mut tx, &tenant_text, &client_id).await? else {
             return Ok(DevicePoll::ClientRefused);
         };
-        if !admits_client(&registered, check) {
+        if !admits_client(&registered, device_check(client)) {
             return Ok(DevicePoll::ClientRefused);
         }
         if col_ts(&row, "expires_at")? <= at {
@@ -4809,13 +4903,17 @@ impl Store for SqliteStore {
             "denied" => Ok(DevicePoll::AccessDenied),
             "pending" => pending_poll_tx(tx, &tenant_text, device_code_hash, &row, at).await,
             "approved" => {
+                let presented = Presented {
+                    expected,
+                    successor,
+                };
                 issue_approved_tx(
                     tx,
                     tenant,
                     device_code_hash,
                     &row,
                     &registered,
-                    successor,
+                    presented,
                     at,
                 )
                 .await

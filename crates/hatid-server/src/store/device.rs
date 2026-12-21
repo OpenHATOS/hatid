@@ -33,6 +33,10 @@ pub const USER_CODE_COLLISION: &str = "the user code is already in use; draw ano
 /// scope. A caller contract error, not an RFC answer: nothing is written.
 pub const DEVICE_SUCCESSOR_MISMATCH: &str =
     "the successor does not match the approved device grant";
+/// Conflict text when a poll presents a proof that does not equal the approval snapshot. A caller contract error
+/// (the proof came from a different grant or an earlier state): nothing is written, and the grant stays approved.
+pub const DEVICE_PROOF_MISMATCH: &str =
+    "the presented proof does not match the approved device grant";
 /// Conflict text every CP1 stub returns.
 pub const DEVICE_STUB: &str = "device grant store is not implemented (CP1 red stub)";
 
@@ -224,8 +228,9 @@ pub enum DevicePoll {
     InvalidScope,
     /// The client's credential or grant changed under the lock. Nothing issued.
     ClientRefused,
-    /// The grant is approved, but the successor its scope needs is not ready. Nothing is written and the grant stays
-    /// approved, so a later poll with the successor can issue (reviewer P1, §15).
+    /// The grant is approved, but the poll presented no proof from a peek, whatever its scope (reviewer §17). Nothing
+    /// is written and the grant stays approved, so the caller can peek, build its tokens and successor, and poll again
+    /// with the proof.
     Retry,
     /// Issued. The row is consumed and the successor refresh row (if any) is stored in the same transaction.
     Issued(DeviceIssue),

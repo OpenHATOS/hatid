@@ -3,7 +3,8 @@
 use async_trait::async_trait;
 
 use super::device::{
-    DeviceDecision, DeviceDecisionOutcome, DeviceGrantView, DevicePoll, NewDeviceGrant, device_stub,
+    DeviceDecision, DeviceDecisionOutcome, DeviceGrantView, DeviceIssue, DevicePoll,
+    NewDeviceGrant, device_stub,
 };
 use hatid::{ADMINS_GROUP, GroupId, TenantId, UserId};
 use sqlx::ConnectOptions;
@@ -4431,11 +4432,21 @@ impl Store for PgStore {
         Err(device_stub())
     }
 
+    async fn peek_approved_device_grant(
+        &self,
+        _tenant: &TenantId,
+        _device_code_hash: &SecretHash,
+        _client: ClientCheck<'_>,
+    ) -> Result<Option<DeviceIssue>, StoreError> {
+        Err(device_stub())
+    }
+
     async fn poll_device_grant(
         &self,
         _tenant: &TenantId,
         _device_code_hash: &SecretHash,
         _client: ClientCheck<'_>,
+        _expected: Option<DeviceIssue>,
         _successor: Option<RefreshTokenRow>,
     ) -> Result<DevicePoll, StoreError> {
         Err(device_stub())

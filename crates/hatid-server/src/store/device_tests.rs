@@ -15,7 +15,10 @@ use sqlx::postgres::PgConnectOptions;
 use time::{Duration, OffsetDateTime};
 
 use super::sqlite::encode_ts;
-use super::{DeviceDecision, DeviceDecisionOutcome, DevicePoll, SessionRow, now};
+use super::{
+    DEVICE_PROOF_MISMATCH, DeviceDecision, DeviceDecisionOutcome, DeviceIssue, DevicePoll,
+    SessionRow, now,
+};
 
 use super::contract_tests::{
     create_postgres_schema, new_tenant, new_user_in, sqlite_table_snapshot,
@@ -1002,7 +1005,7 @@ async fn live_session_at(
     (hash, created)
 }
 
-/// One poll for the device code of `code`, as `client`, with an optional successor.
+/// One poll for the device code of `code`, as `client`, with no proof and an optional successor.
 async fn poll(
     store: &DynStore,
     tenant: &TenantId,
@@ -1010,14 +1013,51 @@ async fn poll(
     client: &'static str,
     successor: Option<RefreshTokenRow>,
 ) -> Result<DevicePoll, StoreError> {
+    poll_with(store, tenant, code, client, None, successor).await
+}
+
+/// One poll for the device code of `code`, as `client`, presenting `expected` as its proof.
+async fn poll_with(
+    store: &DynStore,
+    tenant: &TenantId,
+    code: &str,
+    client: &'static str,
+    expected: Option<DeviceIssue>,
+    successor: Option<RefreshTokenRow>,
+) -> Result<DevicePoll, StoreError> {
     store
         .poll_device_grant(
             tenant,
             &device_code_hash(&device_of(code)),
             client_check(client),
+            expected,
             successor,
         )
         .await
+}
+
+/// One peek at the device code of `code`, as `client`.
+async fn peek(
+    store: &DynStore,
+    tenant: &TenantId,
+    code: &str,
+    client: &'static str,
+) -> Result<Option<DeviceIssue>, StoreError> {
+    store
+        .peek_approved_device_grant(
+            tenant,
+            &device_code_hash(&device_of(code)),
+            client_check(client),
+        )
+        .await
+}
+
+/// The proof a peek gives for an approved `code`, as the device client. Panics when there is none.
+async fn proof_of(store: &DynStore, tenant: &TenantId, code: &str) -> DeviceIssue {
+    peek(store, tenant, code, APP)
+        .await
+        .expect("a peek is an outcome")
+        .expect("an approved grant has a proof")
 }
 
 /// The stored polling interval and next poll time of the grant for `code`.
@@ -1094,9 +1134,19 @@ async fn approved_grant(
     url: &str,
     code: &str,
 ) -> (TenantId, UserId, SecretHash, OffsetDateTime, String) {
+    approved_grant_for(store, url, code, REQUESTED).await
+}
+
+/// As [`approved_grant`], for the given requested scope. The poll cases run with and without `offline_access`.
+async fn approved_grant_for(
+    store: &DynStore,
+    url: &str,
+    code: &str,
+    requested: &str,
+) -> (TenantId, UserId, SecretHash, OffsetDateTime, String) {
     let (tenant, user) = fixture(store).await;
     let (session, created) = live_session_at(store, &tenant, &user, "approver").await;
-    pending(store, &tenant, code, REQUESTED).await;
+    pending(store, &tenant, code, requested).await;
     let granted = match decide(
         store,
         url,
@@ -1288,7 +1338,8 @@ async fn sqlite_approved_poll_issues_once_with_the_successor_and_audit() {
     let (tenant, user, session, created, granted) = approved_grant(&store, &url, code).await;
     let successor = successor(&tenant, &user, &granted, created, "issue");
     let token_hash = successor.token_hash.clone();
-    let outcome = poll(&store, &tenant, code, APP, Some(successor))
+    let proof = proof_of(&store, &tenant, code).await;
+    let outcome = poll_with(&store, &tenant, code, APP, Some(proof), Some(successor))
         .await
         .expect("a poll is an outcome");
     let DevicePoll::Issued(issue) = outcome else {
@@ -1331,7 +1382,8 @@ async fn sqlite_failed_successor_insert_rolls_back_and_leaves_the_grant_approved
         .await
         .expect("an unrelated token already holds this hash");
     let before = whole_database(&url).await;
-    let refused = poll(&store, &tenant, code, APP, Some(successor))
+    let proof = proof_of(&store, &tenant, code).await;
+    let refused = poll_with(&store, &tenant, code, APP, Some(proof), Some(successor))
         .await
         .expect_err("a duplicate successor is refused");
     assert!(
@@ -1353,10 +1405,11 @@ async fn sqlite_second_poll_after_issue_is_invalid_grant_and_mints_nothing() {
     let (store, url, _dir) = file_store().await;
     let code = "ABCD2345";
     let (tenant, user, _session, created, granted) = approved_grant(&store, &url, code).await;
+    let proof = proof_of(&store, &tenant, code).await;
     let first = successor(&tenant, &user, &granted, created, "first");
     let first_hash = first.token_hash.clone();
     assert!(matches!(
-        poll(&store, &tenant, code, APP, Some(first))
+        poll_with(&store, &tenant, code, APP, Some(proof.clone()), Some(first))
             .await
             .expect("a poll is an outcome"),
         DevicePoll::Issued(_)
@@ -1364,7 +1417,7 @@ async fn sqlite_second_poll_after_issue_is_invalid_grant_and_mints_nothing() {
     let after = whole_database(&url).await;
     let second = successor(&tenant, &user, &granted, created, "second");
     assert_eq!(
-        poll(&store, &tenant, code, APP, Some(second))
+        poll_with(&store, &tenant, code, APP, Some(proof), Some(second))
             .await
             .expect("a poll is an outcome"),
         DevicePoll::InvalidGrant
@@ -1391,15 +1444,23 @@ async fn sqlite_concurrent_polls_on_one_approved_code_issue_once() {
     let code = "ABCD2345";
     let (tenant, user, _session, created, granted) = approved_grant(&store, &url, code).await;
     let device = device_code_hash(&device_of(code));
+    let proof = proof_of(&store, &tenant, code).await;
     let mut tasks = tokio::task::JoinSet::new();
     for index in 0..4 {
         let store = store.clone();
         let tenant = tenant.clone();
         let device = device.clone();
+        let proof = proof.clone();
         let successor = successor(&tenant, &user, &granted, created, &format!("race-{index}"));
         tasks.spawn(async move {
             store
-                .poll_device_grant(&tenant, &device, client_check(APP), Some(successor))
+                .poll_device_grant(
+                    &tenant,
+                    &device,
+                    client_check(APP),
+                    Some(proof),
+                    Some(successor),
+                )
                 .await
         });
     }
@@ -1442,6 +1503,322 @@ async fn sqlite_approved_offline_poll_without_successor_retries_and_writes_nothi
     );
     assert_eq!(whole_database(&url).await, before, "a retry writes nothing");
     assert_eq!(state_of(&url, code).await, "approved");
+}
+
+/// The two scopes the proof cases run under: with `offline_access` (a successor is needed) and without.
+const SCOPES: [&str; 2] = [REQUESTED, "openid"];
+
+/// A peek is `Some` only for a live approval, as the device client. Every other case is `None`, and no peek writes.
+#[tokio::test]
+async fn sqlite_peek_is_some_only_for_a_live_approval_and_never_writes() {
+    let (store, url, _dir) = file_store().await;
+    let (tenant, user) = fixture(&store).await;
+    let other_tenant = new_tenant(&store, "elsewhere").await.id;
+    let session = live_session(&store, &tenant, &user, "peeker").await;
+    pending(&store, &tenant, "ABCD2345", REQUESTED).await;
+    pending(&store, &tenant, "BCDE2346", REQUESTED).await;
+    assert_eq!(
+        decide(
+            &store,
+            &url,
+            &tenant,
+            &user,
+            "BCDE2346",
+            &session,
+            DeviceDecision::Deny
+        )
+        .await,
+        DeviceDecisionOutcome::Denied
+    );
+    assert_eq!(
+        decide(
+            &store,
+            &url,
+            &tenant,
+            &user,
+            "ABCD2345",
+            &session,
+            DeviceDecision::Approve
+        )
+        .await,
+        DeviceDecisionOutcome::Approved {
+            granted_scope: REQUESTED.to_owned()
+        }
+    );
+    let before = whole_database(&url).await;
+    let peeked = |tenant: &TenantId, code: &str, client: &'static str| {
+        let store = store.clone();
+        let tenant = tenant.clone();
+        let code = code.to_owned();
+        async move {
+            peek(&store, &tenant, &code, client)
+                .await
+                .expect("a peek is an outcome")
+        }
+    };
+    assert_eq!(peeked(&tenant, "BCDE2346", APP).await, None, "denied");
+    assert_eq!(peeked(&tenant, "ZZZZ2222", APP).await, None, "unknown");
+    assert_eq!(
+        peeked(&tenant, "ABCD2345", OTHER).await,
+        None,
+        "another client's code"
+    );
+    assert_eq!(
+        peeked(&other_tenant, "ABCD2345", APP).await,
+        None,
+        "another tenant"
+    );
+    let live = peeked(&tenant, "ABCD2345", APP)
+        .await
+        .expect("the live approval has a proof");
+    assert_eq!(live.user_id, user);
+    assert_eq!(live.scope, REQUESTED);
+    assert_eq!(whole_database(&url).await, before, "a peek writes nothing");
+}
+
+/// Reviewer §15–§17 race: a peek before approval is `None`. A blind poll (no proof) answers `Retry` and writes
+/// nothing, for either scope. A later peek gives the proof, and the proof issues. No spend happens in between.
+#[tokio::test]
+async fn sqlite_peek_before_approval_then_blind_poll_retries_then_issues_with_proof() {
+    for requested in SCOPES {
+        let (store, url, _dir) = file_store().await;
+        let code = "ABCD2345";
+        let offline = requested.contains("offline_access");
+        let (tenant, user) = fixture(&store).await;
+        let session = live_session(&store, &tenant, &user, "racer").await;
+        pending(&store, &tenant, code, requested).await;
+        assert_eq!(
+            peek(&store, &tenant, code, APP)
+                .await
+                .expect("a peek is an outcome"),
+            None,
+            "{requested}: a pending grant has no proof"
+        );
+        assert_eq!(
+            decide(
+                &store,
+                &url,
+                &tenant,
+                &user,
+                code,
+                &session,
+                DeviceDecision::Approve
+            )
+            .await,
+            DeviceDecisionOutcome::Approved {
+                granted_scope: requested.to_owned()
+            },
+            "{requested}: the approval lands after the peek"
+        );
+        let before = whole_database(&url).await;
+        assert_eq!(
+            poll(&store, &tenant, code, APP, None)
+                .await
+                .expect("a poll is an outcome"),
+            DevicePoll::Retry,
+            "{requested}: an approved grant polled without a proof is retried"
+        );
+        assert_eq!(
+            whole_database(&url).await,
+            before,
+            "{requested}: the blind poll writes nothing"
+        );
+        assert_eq!(state_of(&url, code).await, "approved");
+        let proof = proof_of(&store, &tenant, code).await;
+        let token =
+            offline.then(|| successor(&tenant, &user, &proof.scope, proof.auth_time, "race"));
+        let outcome = poll_with(&store, &tenant, code, APP, Some(proof.clone()), token)
+            .await
+            .expect("a poll is an outcome");
+        assert_eq!(
+            outcome,
+            DevicePoll::Issued(proof),
+            "{requested}: the proof issues"
+        );
+        assert_eq!(state_of(&url, code).await, "consumed");
+        assert_eq!(refresh_count(&url).await, i64::from(offline));
+        assert_eq!(audit_count(&url, "token.issued").await, 1);
+    }
+}
+
+/// What happens to an approval between the peek and the poll. Each one must refuse at the poll with no spend.
+#[derive(Clone, Copy, Debug)]
+enum Invalidation {
+    SessionRevoked,
+    SessionExpired,
+    UserDisabled,
+    GenerationBumped,
+    CredentialChanged,
+    ScopeNarrowed,
+}
+
+async fn invalidate(
+    store: &DynStore,
+    url: &str,
+    tenant: &TenantId,
+    user: &UserId,
+    session: &SecretHash,
+    how: Invalidation,
+) {
+    let session_hash = session.as_str().to_owned();
+    match how {
+        Invalidation::SessionRevoked => {
+            raw(
+                url,
+                "UPDATE sessions SET revoked_at = ?1 WHERE id_hash = ?2",
+                vec![encode_ts(now()), session_hash],
+            )
+            .await;
+        }
+        Invalidation::SessionExpired => {
+            raw(
+                url,
+                "UPDATE sessions SET expires_at = ?1 WHERE id_hash = ?2",
+                vec![encode_ts(now() - Duration::seconds(1)), session_hash],
+            )
+            .await;
+        }
+        Invalidation::UserDisabled => {
+            raw(
+                url,
+                "UPDATE users SET enabled = 0 WHERE id = ?1",
+                vec![user.0.to_string()],
+            )
+            .await;
+        }
+        Invalidation::GenerationBumped => {
+            raw(
+                url,
+                "UPDATE users SET access_generation = access_generation + 1 WHERE id = ?1",
+                vec![user.0.to_string()],
+            )
+            .await;
+        }
+        Invalidation::CredentialChanged => {
+            // The device client becomes confidential, with a secret the poll does not present.
+            let mut row = app_row(
+                APP,
+                "Device App",
+                &json!(["authorization_code", "refresh_token", DEVICE_CODE_GRANT]),
+            );
+            row.client_type = "confidential".to_owned();
+            row.secret_hash = Some(
+                SecretHash::of("hatid:test-client-secret:rotated")
+                    .as_str()
+                    .to_owned(),
+            );
+            store
+                .upsert_client(tenant, row)
+                .await
+                .expect("rotate the client credential");
+        }
+        Invalidation::ScopeNarrowed => {
+            rescope(
+                store,
+                tenant,
+                &json!(["authorization_code", "refresh_token", DEVICE_CODE_GRANT]),
+                &json!(["offline_access"]),
+            )
+            .await;
+        }
+    }
+}
+
+/// S21–S24 and S26: peek, then the approval is invalidated, then the poll with the peeked proof. The poll refuses
+/// with the named outcome, and writes nothing: no token, no audit row, and the grant stays approved.
+#[tokio::test]
+async fn sqlite_invalidated_after_peek_refuses_at_poll_and_spends_nothing() {
+    let cases = [
+        (Invalidation::SessionRevoked, DevicePoll::AccessDenied),
+        (Invalidation::SessionExpired, DevicePoll::AccessDenied),
+        (Invalidation::UserDisabled, DevicePoll::AccessDenied),
+        (Invalidation::GenerationBumped, DevicePoll::AccessDenied),
+        (Invalidation::CredentialChanged, DevicePoll::ClientRefused),
+        (Invalidation::ScopeNarrowed, DevicePoll::InvalidScope),
+    ];
+    for requested in SCOPES {
+        for (how, expected) in &cases {
+            let (store, url, _dir) = file_store().await;
+            let code = "ABCD2345";
+            let offline = requested.contains("offline_access");
+            let (tenant, user, session, _created, _granted) =
+                approved_grant_for(&store, &url, code, requested).await;
+            let proof = proof_of(&store, &tenant, code).await;
+            invalidate(&store, &url, &tenant, &user, &session, *how).await;
+            let before = whole_database(&url).await;
+            let token =
+                offline.then(|| successor(&tenant, &user, &proof.scope, proof.auth_time, "late"));
+            let outcome = poll_with(&store, &tenant, code, APP, Some(proof), token)
+                .await
+                .expect("a poll is an outcome");
+            assert_eq!(outcome, *expected, "{how:?} with scope {requested}");
+            assert_eq!(
+                whole_database(&url).await,
+                before,
+                "{how:?} with scope {requested}: nothing is written"
+            );
+            assert_eq!(refresh_count(&url).await, 0, "{how:?}: no token row");
+            assert_eq!(
+                audit_count(&url, "token.issued").await,
+                0,
+                "{how:?}: no audit"
+            );
+            assert_eq!(state_of(&url, code).await, "approved", "{how:?}: not spent");
+        }
+    }
+}
+
+/// A proof that does not equal the approval snapshot, in any field, is refused with the named conflict and writes
+/// nothing. The true proof still issues afterwards, so the refusals spent nothing.
+#[tokio::test]
+async fn sqlite_wrong_proof_is_refused_and_spends_nothing() {
+    for requested in SCOPES {
+        let (store, url, _dir) = file_store().await;
+        let code = "ABCD2345";
+        let offline = requested.contains("offline_access");
+        let (tenant, user, _session, _created, _granted) =
+            approved_grant_for(&store, &url, code, requested).await;
+        let good = proof_of(&store, &tenant, code).await;
+        let mut wrong_user = good.clone();
+        wrong_user.user_id = UserId(uuid::Uuid::new_v4());
+        let mut wrong_session = good.clone();
+        wrong_session.session_public_id = uuid::Uuid::new_v4();
+        let mut wrong_time = good.clone();
+        wrong_time.auth_time = good.auth_time + Duration::seconds(1);
+        let mut wrong_scope = good.clone();
+        wrong_scope.scope = format!("{} extra", good.scope);
+        let mut wrong_generation = good.clone();
+        wrong_generation.generation += 1;
+        let before = whole_database(&url).await;
+        for wrong in [
+            wrong_user,
+            wrong_session,
+            wrong_time,
+            wrong_scope,
+            wrong_generation,
+        ] {
+            let err = poll_with(&store, &tenant, code, APP, Some(wrong), None)
+                .await
+                .expect_err("a proof that is not the snapshot is refused");
+            assert_conflict(&err, DEVICE_PROOF_MISMATCH);
+            assert_eq!(
+                whole_database(&url).await,
+                before,
+                "{requested}: a refused proof writes nothing"
+            );
+        }
+        assert_eq!(state_of(&url, code).await, "approved");
+        let token = offline.then(|| successor(&tenant, &user, &good.scope, good.auth_time, "true"));
+        assert!(
+            matches!(
+                poll_with(&store, &tenant, code, APP, Some(good), token)
+                    .await
+                    .expect("a poll is an outcome"),
+                DevicePoll::Issued(_)
+            ),
+            "{requested}: the true proof still issues"
+        );
+    }
 }
 
 async fn sqlite_store() -> DynStore {
