@@ -1,0 +1,32 @@
+{% extends "base.html" %}
+{% block title %}Allow device access{% endblock %}
+{% block content %}
+  <h1>Allow {{ client_name }} to sign in?</h1>
+  <p>Signed in as {{ username }}.</p>
+  <p>Allow this only if you are signing in to a device yourself.</p>
+  <dl>
+    <dt>App</dt>
+    <dd>{{ client_name }}</dd>
+    <dt>Identifier</dt>
+    <dd>{{ client_id }}</dd>
+  </dl>
+  <p>Permissions:</p>
+  <ul>
+    {% for scope in permissions %}
+    <li>{{ scope }}</li>
+    {% endfor %}
+  </ul>
+  {% if omitted_admin %}
+  <p class="notice" role="note">Administrator access (hatid:admin) is not included, because this account is not an administrator. The app receives only the permissions listed above.</p>
+  {% endif %}
+  {% if !can_allow %}
+  <p class="notice" role="note">This app can no longer be given the permissions it asked for, so the only choice is Deny.</p>
+  {% endif %}
+  <form method="post" action="/device/decision">
+    <input type="hidden" name="confirmation" value="{{ confirmation }}">
+    {% if can_allow %}
+    <button type="submit" name="decision" value="approve">Allow</button>
+    {% endif %}
+    <button type="submit" name="decision" value="deny">Deny</button>
+  </form>
+{% endblock %}

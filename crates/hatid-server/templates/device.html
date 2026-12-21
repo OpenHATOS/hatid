@@ -1,0 +1,12 @@
+{% extends "base.html" %}
+{% block title %}Connect a device{% endblock %}
+{% block content %}
+  <h1>Connect a device</h1>
+  <p>Signed in as {{ username }}.</p>
+  <p>Enter the code shown on the device you are signing in.</p>
+  <form id="device-form" method="post" action="/device" autocomplete="off">
+    <label for="user-code">Code</label>
+    <input id="user-code" type="text" name="user_code" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="24" required>
+    <button type="submit">Continue</button>
+  </form>
+{% endblock %}
