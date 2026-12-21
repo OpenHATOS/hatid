@@ -29,7 +29,7 @@ fn past() -> OffsetDateTime {
     now() - Duration::hours(1)
 }
 
-fn future() -> OffsetDateTime {
+pub(super) fn future() -> OffsetDateTime {
     now() + Duration::hours(1)
 }
 
@@ -578,18 +578,55 @@ async fn ceremony_take_removes_it(store: DynStore) {
         .expect("put ceremony");
 
     let first = store
-        .take_ceremony(&tenant.id, id)
+        .take_ceremony(&tenant.id, id, "register")
         .await
         .expect("first take")
         .expect("first take returns the ceremony");
     assert_eq!(first.id, id);
     assert!(
         store
-            .take_ceremony(&tenant.id, id)
+            .take_ceremony(&tenant.id, id, "register")
             .await
             .expect("second take")
             .is_none(),
         "a taken ceremony must be gone"
+    );
+}
+
+async fn ceremony_take_of_another_kind_removes_nothing(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let live = ceremony_expiring(&tenant.id, future());
+    let expired = ceremony_expiring(&tenant.id, past());
+    store
+        .put_ceremony(live.clone())
+        .await
+        .expect("put live ceremony");
+    store
+        .put_ceremony(expired.clone())
+        .await
+        .expect("put expired ceremony");
+
+    assert!(
+        store
+            .take_ceremony(&tenant.id, live.id, "register")
+            .await
+            .expect("wrong-kind take")
+            .is_none(),
+        "a take of another kind returns nothing"
+    );
+    let taken = store
+        .take_ceremony(&tenant.id, live.id, "authenticate")
+        .await
+        .expect("take live")
+        .expect("the wrong-kind take left the live ceremony in place");
+    assert_eq!(taken.id, live.id);
+    assert!(
+        store
+            .take_ceremony(&tenant.id, expired.id, "authenticate")
+            .await
+            .expect("take expired")
+            .is_none(),
+        "an expired ceremony of the expected kind is still not returned"
     );
 }
 
@@ -2807,7 +2844,7 @@ async fn expired_ceremonies_are_reaped_and_live_ones_kept(store: DynStore) {
     assert_eq!(removed, 1, "only the expired ceremony is removed");
     assert!(
         store
-            .take_ceremony(&tenant.id, live.id)
+            .take_ceremony(&tenant.id, live.id, "authenticate")
             .await
             .expect("take live")
             .is_some(),
@@ -3777,7 +3814,9 @@ async fn postgres_enrollment_expiry_is_rechecked_after_waiting_for_the_token_loc
 /// SQLite it may be the pool's connection acquire, which can ping before any `BEGIN` is sent, so it
 /// does not prove the transaction reached the held write lock. The tests that use it therefore claim
 /// only what their final outcome shows: a link that expired before the work completed is refused.
-async fn first_poll_is_pending<F: std::future::Future>(future: &mut std::pin::Pin<Box<F>>) -> bool {
+pub(super) async fn first_poll_is_pending<F: std::future::Future>(
+    future: &mut std::pin::Pin<Box<F>>,
+) -> bool {
     std::future::poll_fn(|cx| {
         std::task::Poll::Ready(std::future::Future::poll(future.as_mut(), cx).is_pending())
     })
@@ -4123,14 +4162,14 @@ async fn sqlite_cancelled_enrollment_write_leaves_no_open_transaction() {
 // Spending it replaces every credential the user has, ends every session, and revokes the user's tokens.
 // Account passkey changes need a recent sign-in, and the last passkey can never be removed.
 
-fn reset_link(raw: &str, expires_at: OffsetDateTime) -> NewEnrollment {
+pub(super) fn reset_link(raw: &str, expires_at: OffsetDateTime) -> NewEnrollment {
     NewEnrollment {
         token_hash: SecretHash::of(raw),
         expires_at,
     }
 }
 
-fn reset_issue_audit(actor: &UserId, user: &UserId) -> AuditEvent {
+pub(super) fn reset_issue_audit(actor: &UserId, user: &UserId) -> AuditEvent {
     AuditEvent {
         actor: Some(actor.clone()),
         action: "user.reset.issue".to_owned(),
@@ -4138,7 +4177,7 @@ fn reset_issue_audit(actor: &UserId, user: &UserId) -> AuditEvent {
     }
 }
 
-fn reset_completion(user: &UserId, credential_id: &str) -> ResetCompletion {
+pub(super) fn reset_completion(user: &UserId, credential_id: &str) -> ResetCompletion {
     ResetCompletion {
         passkey: passkey_for(user, credential_id),
         audit: AuditEvent {
@@ -11553,6 +11592,7 @@ macro_rules! contract_cases {
             session_not_revoked_ignores_expiry_and_is_false_for_missing_foreign_or_revoked,
             delete_user_with_linked_grants_removes_them_and_keeps_the_audit,
             ceremony_take_removes_it,
+            ceremony_take_of_another_kind_removes_nothing,
             user_update_changes_details_and_audits_changed_fields_only,
             user_update_refuses_verifying_without_an_address,
             user_update_username_is_unique_and_writes_nothing_on_clash,
@@ -12506,7 +12546,7 @@ async fn postgres_first_key_insert_ignores_a_repeatable_read_default() {
 
 /// Polls until at least `count` of the racing connections in `app` wait on a lock, so the test can
 /// release the rival only once every racer is queued behind it.
-async fn wait_for_lock_waiters(observer: &mut PgConnection, app: &str, count: i64) {
+pub(super) async fn wait_for_lock_waiters(observer: &mut PgConnection, app: &str, count: i64) {
     for _ in 0..5_000 {
         let waiting: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM pg_stat_activity \
@@ -15255,7 +15295,7 @@ async fn delete_user_removes_links_and_ceremonies_and_keeps_the_audit_actor(stor
     );
     assert!(
         store
-            .take_ceremony(&tenant, bound)
+            .take_ceremony(&tenant, bound, "authenticate")
             .await
             .expect("take ceremony")
             .is_none(),
@@ -15263,7 +15303,7 @@ async fn delete_user_removes_links_and_ceremonies_and_keeps_the_audit_actor(stor
     );
     assert!(
         store
-            .take_ceremony(&tenant, unbound)
+            .take_ceremony(&tenant, unbound, "authenticate")
             .await
             .expect("take ceremony")
             .is_some(),
@@ -16607,7 +16647,7 @@ async fn pg_lock_fixture(app: &str) -> Option<(DynStore, PgConnectOptions)> {
 }
 
 /// [`pg_lock_fixture`] with extra session defaults, such as a stricter isolation level for the session.
-async fn pg_lock_fixture_with(
+pub(super) async fn pg_lock_fixture_with(
     app: &str,
     session_defaults: &[(&str, &str)],
 ) -> Option<(DynStore, PgConnectOptions)> {
@@ -16630,7 +16670,7 @@ async fn pg_lock_fixture_with(
 }
 
 /// Locks one client row in a rival transaction: exclusively when `exclusive`, otherwise shared.
-async fn rival_locks_client(
+pub(super) async fn rival_locks_client(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     tenant: &TenantId,
     client_id: &str,
@@ -19561,7 +19601,7 @@ async fn postgres_0008_old_writer_session_insert_is_refused_grants_still_store()
 }
 
 /// Holds one user's row lock in a rival transaction. Session, grant and reset writes take that lock first.
-async fn rival_locks_user(
+pub(super) async fn rival_locks_user(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     tenant: &TenantId,
     user: &UserId,
@@ -20341,7 +20381,7 @@ async fn assert_credentials_dead(
     );
     assert!(
         store
-            .take_ceremony(tenant, ceremony)
+            .take_ceremony(tenant, ceremony, "authenticate")
             .await
             .expect("take ceremony")
             .is_none(),

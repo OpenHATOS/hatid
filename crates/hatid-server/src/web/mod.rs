@@ -344,11 +344,13 @@ pub(crate) async fn take_ceremony<T: DeserializeOwned>(
     kind: &str,
     id: Uuid,
 ) -> Result<T, ApiError> {
-    match state.store.take_ceremony(&state.tenant.id, id).await? {
-        Some(row) if row.kind == kind => {
-            serde_json::from_str(&row.state_json).map_err(ApiError::internal)
-        }
-        _ => Err(ApiError::new(StatusCode::GONE, CEREMONY_EXPIRED)),
+    match state
+        .store
+        .take_ceremony(&state.tenant.id, id, kind)
+        .await?
+    {
+        Some(row) => serde_json::from_str(&row.state_json).map_err(ApiError::internal),
+        None => Err(ApiError::new(StatusCode::GONE, CEREMONY_EXPIRED)),
     }
 }
 

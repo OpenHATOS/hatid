@@ -26,8 +26,6 @@
 //! A `POST` is accepted from any origin, because a relying party's `POST` comes from its own site. The confirmation
 //! `POST` requires this server's own origin.
 
-use std::net::{Ipv4Addr, Ipv6Addr};
-
 use askama::Template;
 use axum::body::{Body, to_bytes};
 use axum::extract::{Path, RawQuery, State};
@@ -37,6 +35,7 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 use uuid::Uuid;
 
+use super::redirect::canonical_origin;
 use super::{found, no_store};
 use crate::AppState;
 use crate::session::{SessionUser, clear_cookie, current_user};
@@ -430,7 +429,7 @@ async fn final_location(
         // The URI must still be registered and must have an admissible shape. A legacy stored URI that fails the
         // shape check gets the local page, the same as one that was removed.
         Some(client)
-            if is_registered(&client, &target.uri)? && callback_origin(&target.uri).is_some() =>
+            if is_registered(&client, &target.uri)? && canonical_origin(&target.uri).is_some() =>
         {
             Ok(Some(with_state(&target.uri, target.state.as_deref())?))
         }
@@ -493,14 +492,14 @@ async fn take_pending(state: &AppState, id: &str) -> Result<Option<Pending>, Res
     };
     let row = state
         .store
-        .take_ceremony(&state.tenant.id, id)
+        .take_ceremony(&state.tenant.id, id, CEREMONY_KIND)
         .await
         .map_err(crate::web::internal_error)?;
     match row {
-        Some(row) if row.kind == CEREMONY_KIND => serde_json::from_str(&row.state_json)
+        Some(row) => serde_json::from_str(&row.state_json)
             .map(Some)
             .map_err(|_| internal()),
-        _ => Ok(None),
+        None => Ok(None),
     }
 }
 
@@ -647,21 +646,7 @@ async fn callback_policy(state: &AppState, pending: &Pending) -> Option<HeaderVa
     if !is_registered(&client, uri).unwrap_or(false) {
         return None;
     }
-    csp::with_callback_origin(&callback_origin(uri)?)
-}
-
-/// The exact origin of a post-logout URI, for the confirmation page's `form-action`. `None` unless the URI has a
-/// shape the registration allows: `https`, or `http` on the numeric loopback addresses.
-fn callback_origin(uri: &str) -> Option<url::Origin> {
-    let url = Url::parse(uri).ok()?;
-    let allowed = match (url.scheme(), url.host()) {
-        ("https", Some(_)) => true,
-        ("http", Some(url::Host::Ipv4(address))) => address == Ipv4Addr::LOCALHOST,
-        ("http", Some(url::Host::Ipv6(address))) => address == Ipv6Addr::LOCALHOST,
-        _ => false,
-    };
-    let origin = url.origin();
-    (allowed && origin.is_tuple()).then_some(origin)
+    csp::with_callback_origin(&canonical_origin(uri)?)
 }
 
 /// The confirmation page, with the same-origin referrer policy and the policy the caller chose.
@@ -685,8 +670,9 @@ mod tests {
     use time::format_description::well_known::Rfc3339;
     use uuid::Uuid;
 
-    use super::{Target, callback_origin, end_now, listed_session, revocation_ended};
+    use super::{Target, end_now, listed_session, revocation_ended};
     use crate::AppState;
+    use crate::oidc::redirect::canonical_origin;
     use crate::session::SessionUser;
     use crate::store::{
         ClientRow, NewUser, RefreshTokenRow, SecretHash, SessionEnd, SessionRevocation, SessionRow,
@@ -956,15 +942,17 @@ mod tests {
     }
 
     fn serialized(uri: &str) -> Option<String> {
-        callback_origin(uri).map(|origin| origin.ascii_serialization())
+        canonical_origin(uri).map(|origin| origin.ascii_serialization())
     }
 
     #[test]
     fn callback_origin_is_the_exact_origin_only_for_allowed_uris() {
         assert_eq!(
-            serialized("https://app.example/callback?x=1#f").as_deref(),
+            serialized("https://app.example/callback?x=1").as_deref(),
             Some("https://app.example")
         );
+        // A fragment is never part of a registered callback, so it is refused.
+        assert_eq!(serialized("https://app.example/callback?x=1#f"), None);
         assert_eq!(
             serialized("https://127.0.0.1:8443/cb").as_deref(),
             Some("https://127.0.0.1:8443")

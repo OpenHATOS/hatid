@@ -10,14 +10,18 @@
 use axum::extract::{RawQuery, State};
 use axum::http::{HeaderMap, StatusCode, Uri, header};
 use axum::response::Response;
-use hatid::{ADMIN_SCOPE, ADMINS_GROUP};
+use hatid::ADMINS_GROUP;
 use time::OffsetDateTime;
 use url::Url;
+use uuid::Uuid;
 
 use super::{AUTH_CODE_TTL, found, is_s256_challenge, redirect};
 use crate::AppState;
 use crate::session::{SessionUser, current_user, random_value};
-use crate::store::{AuthCodeRow, ClientRow, SecretHash, StoreError, now};
+use crate::store::{
+    AuthCodeRow, ClientRow, NewConsentRequest, SecretHash, StoreError, granted_scopes, now,
+    requests_admin,
+};
 use crate::web::{ApiError, internal_error, message_page};
 
 /// The parameters that may appear at most once. Once the client and redirect URI are trusted, a
@@ -99,20 +103,21 @@ pub async fn authorize(
         &return_to,
     )
     .await
+    .into_response()
 }
 
 /// Completes the authorization request that a passkey sign-in was started for, as the user who has
 /// just signed in. `return_to` is the sign-in's checked local path. The result is the redirect the
-/// browser should follow: the client's callback with a code, or the client's error.
+/// browser should follow: the client's callback with a code or an error, or the server's own consent page.
 ///
 /// `Ok(None)` means the path is not an authorization request, or the request fails a deterministic
-/// check before any sign-in is needed (an unknown client, an unregistered redirect URI). The caller
+/// check before any session is judged (an unknown client, an unregistered redirect URI). The caller
 /// then sends the browser to `return_to`. That is loop-free, because the same request fails the same
 /// way on a GET, before it reaches the session check.
 ///
-/// `Err` means the server could not complete the request, such as a transient client lookup or store
-/// failure. The browser is not sent to `return_to` then: that would send it to `/authorize` again,
-/// which checks `max_age` anew and can ask for another sign-in.
+/// `Err` means the server could not complete the request: a local failure after the sign-in, or a transient
+/// lookup or store failure. The browser is not sent to `return_to` then: that would send it to `/authorize`
+/// again, which checks `max_age` and `prompt=login` anew and can ask for another sign-in.
 pub(crate) async fn continue_after_signin(
     state: &AppState,
     return_to: &str,
@@ -122,55 +127,109 @@ pub(crate) async fn continue_after_signin(
     if path != "/authorize" {
         return Ok(None);
     }
-    let response = respond(state, query, Who::JustSignedIn(user), return_to).await;
-    match response.status() {
-        StatusCode::FOUND => response
-            .headers()
-            .get(header::LOCATION)
-            .and_then(|value| value.to_str().ok())
-            .map(|location| Some(location.to_owned()))
-            .ok_or_else(|| ApiError::internal("an authorization redirect has no Location")),
-        StatusCode::BAD_REQUEST => Ok(None),
-        status => Err(ApiError::internal(format!(
-            "the authorization request failed with status {status} after sign-in"
-        ))),
+    continuation_of(respond(state, query, Who::JustSignedIn(user), return_to).await)
+}
+
+/// How an authorization request was answered. Only an answer given before the session was judged may send the
+/// browser back to `/authorize` from a sign-in: it depends on the request alone, so the GET shows the same page.
+enum Answer {
+    /// Decided by the request alone, before any session is judged: an untrusted request, a malformed parameter, or a
+    /// consent request that a non-canonical callback cannot receive.
+    Before(Response),
+    /// Decided after the session was judged. A continuation never resends the browser to `/authorize` for it, because
+    /// the freshness rules there could ask for a sign-in again.
+    After(Response),
+}
+
+impl Answer {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Before(response) | Self::After(response) => response,
+        }
     }
 }
 
-/// Checks the request and answers it for `who`. `return_to` is where a sign-in sends the browser
-/// afterwards.
-#[expect(
-    clippy::too_many_lines,
-    reason = "one sequential request flow; the code row now carries its session link"
-)]
-async fn respond(state: &AppState, raw: &str, who: Who<'_>, return_to: &str) -> Response {
+/// The sign-in continuation's reading of an answer. A redirect is followed. A `Before` `400` is the same page the
+/// browser would get on `/authorize`, so the browser goes back there. Any other local answer is a failure of the
+/// sign-in: the browser is never sent back to `/authorize`, which would sign it in again for `max_age=0` or
+/// `prompt=login`.
+fn continuation_of(answer: Answer) -> Result<Option<String>, ApiError> {
+    match answer {
+        Answer::Before(response) if response.status() == StatusCode::BAD_REQUEST => Ok(None),
+        Answer::Before(response) | Answer::After(response) => {
+            if response.status() != StatusCode::FOUND {
+                return Err(ApiError::internal(
+                    "the authorization request was not answered with a redirect after sign-in",
+                ));
+            }
+            response
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|value| value.to_str().ok())
+                .map(|location| Some(location.to_owned()))
+                .ok_or_else(|| ApiError::internal("an authorization redirect has no Location"))
+        }
+    }
+}
+
+/// A request whose client and redirect URI are trusted and whose parameters are checked.
+#[derive(Clone, Copy)]
+struct Checked<'a> {
+    params: &'a Params,
+    client: &'a ClientRow,
+    redirect_uri: &'a str,
+    state: Option<&'a str>,
+    requirements: SigninRequirements,
+}
+
+/// Checks the request and answers it for `who`. `return_to` is where a sign-in sends the browser afterwards.
+async fn respond(state: &AppState, raw: &str, who: Who<'_>, return_to: &str) -> Answer {
     let params = Params::parse(raw);
 
     // Stage one: the routing parameters. An error here is a page, because it cannot be redirected.
     let (Some(client_id), Some(redirect_uri)) =
         (params.once("client_id"), params.once("redirect_uri"))
     else {
-        return untrusted_request(
+        return Answer::Before(untrusted_request(
             "The request must name exactly one client and exactly one redirect URI.",
-        );
+        ));
     };
     let client = match state.store.get_client(&state.tenant.id, client_id).await {
         Ok(Some(client)) => client,
-        Ok(None) => return untrusted_request("The client is not known to this server."),
-        Err(err) => return internal_error(err),
+        Ok(None) => {
+            return Answer::Before(untrusted_request("The client is not known to this server."));
+        }
+        Err(err) => return Answer::Before(internal_error(err)),
     };
     let registered: Vec<String> = match serde_json::from_str(&client.redirect_uris_json) {
         Ok(uris) => uris,
-        Err(err) => return internal_error(err),
+        Err(err) => return Answer::Before(internal_error(err)),
     };
     if !redirect::matches(&registered, redirect_uri) {
-        return untrusted_request("The redirect URI is not registered for this client.");
+        return Answer::Before(untrusted_request(
+            "The redirect URI is not registered for this client.",
+        ));
+    }
+    // A consent request is answered at its redirect URI, and the consent page's policy admits only that URI's canonical
+    // origin. A consent request whose callback has none gets a local page, before any error redirect or sign-in. A
+    // skip request keeps its existing behaviour.
+    if (!client.skip_consent || prompt_values(&params).contains(&"consent"))
+        && redirect::canonical_origin(redirect_uri).is_none()
+    {
+        return Answer::Before(untrusted_request(
+            "The redirect URI cannot receive a consent request for this client.",
+        ));
     }
 
     // Stage two: the client and redirect URI are trusted, so every error is a redirect.
     let state_param = params.first("state");
     let fail = |error: &str, description: &str| {
-        error_redirect(redirect_uri, state_param, error, description)
+        Answer::Before(error_redirect(
+            redirect_uri,
+            state_param,
+            error,
+            description,
+        ))
     };
     if let Some(name) = params.repeated() {
         return fail(
@@ -186,16 +245,44 @@ async fn respond(state: &AppState, raw: &str, who: Who<'_>, return_to: &str) -> 
         Err((error, description)) => return fail(error, description),
     };
 
-    // Signing in comes after the request is checked, so a bad request never leads to a sign-in. A
-    // cookie session that does not satisfy `max_age` counts as no session. `prompt=none` never shows
-    // a sign-in page, so it answers `login_required` instead.
+    let checked = Checked {
+        params: &params,
+        client: &client,
+        redirect_uri,
+        state: state_param,
+        requirements,
+    };
+    Answer::After(judge(state, checked, who, return_to).await)
+}
+
+/// The session judgment and the answer for a trusted, checked request. Signing in comes after the request is checked,
+/// so a bad request never leads to a sign-in.
+async fn judge(state: &AppState, checked: Checked<'_>, who: Who<'_>, return_to: &str) -> Response {
+    let Checked {
+        params,
+        client,
+        redirect_uri,
+        state: state_param,
+        requirements,
+    } = checked;
     let from_cookie = matches!(who, Who::Cookie(_));
+    let fresh_login = matches!(who, Who::JustSignedIn(_));
+
+    // A cookie session that does not satisfy `max_age`, or `prompt=login`, counts as no session. `prompt=none` never
+    // shows a sign-in page, so it answers `login_required` instead.
     let user = match who {
         Who::JustSignedIn(user) => user,
         Who::Cookie(headers) => match current_user(headers, state).await {
-            Ok(Some(user)) if within_max_age(user.auth_time, requirements.max_age, now()) => user,
+            Ok(Some(user))
+                if !requirements.force_login
+                    && within_max_age(user.auth_time, requirements.max_age, now()) =>
+            {
+                user
+            }
             Ok(_) if requirements.no_interaction => {
-                return fail(
+                return error_redirect(
+                    redirect_uri,
+                    state_param,
                     "login_required",
                     "the user must sign in, and prompt=none does not show a sign-in page",
                 );
@@ -204,21 +291,21 @@ async fn respond(state: &AppState, raw: &str, who: Who<'_>, return_to: &str) -> 
             Err(err) => return server_failure(redirect_uri, state_param, &err),
         },
     };
-    let granted = match granted_scope(state, &client, &user, params.first("scope")).await {
+    let granted = match granted_scope(state, client, &user, params.first("scope")).await {
         Ok(granted) => granted,
         Err(detail) => return server_failure(redirect_uri, state_param, &detail),
     };
     if granted.is_empty() {
-        return fail(
+        return error_redirect(
+            redirect_uri,
+            state_param,
             "invalid_scope",
             "none of the requested scopes is allowed for this client",
         );
     }
-    if !client.skip_consent {
-        return fail(
-            "consent_required",
-            "this client needs the user's consent, which this server does not ask for yet",
-        );
+    // Consent is asked of a client that requires it, and of any client when the request forces it with prompt=consent.
+    if !client.skip_consent || requirements.force_consent {
+        return consent_request(state, checked, &user, from_cookie, fresh_login, return_to).await;
     }
 
     let code = random_value();
@@ -256,6 +343,75 @@ async fn respond(state: &AppState, raw: &str, who: Who<'_>, return_to: &str) -> 
     issued_outcome(stored, &outcome)
 }
 
+/// The consent path. The request is stored as a pending request for the session, and the browser is sent to the clean
+/// consent path of that request. Nothing from the request travels with it, and no code is issued here.
+async fn consent_request(
+    state: &AppState,
+    checked: Checked<'_>,
+    user: &SessionUser,
+    from_cookie: bool,
+    fresh_login: bool,
+    return_to: &str,
+) -> Response {
+    let Checked {
+        params,
+        client,
+        redirect_uri,
+        state: state_param,
+        requirements,
+    } = checked;
+    // `prompt=none` never creates a pending request and never shows a page.
+    if requirements.no_interaction {
+        return error_redirect(
+            redirect_uri,
+            state_param,
+            "consent_required",
+            "this client needs the user's consent, and prompt=none does not show a consent page",
+        );
+    }
+    let request = NewConsentRequest {
+        client_id: client.id.clone(),
+        redirect_uri: redirect_uri.to_owned(),
+        requested_scope: params.first("scope").unwrap_or_default().to_owned(),
+        state: state_param.map(str::to_owned),
+        nonce: params.first("nonce").map(str::to_owned),
+        code_challenge: params.first("code_challenge").map(str::to_owned),
+        forced: requirements.force_consent,
+        max_age: requirements.max_age,
+        fresh_login,
+    };
+    let stored = state
+        .store
+        .create_consent_request(&state.tenant.id, &user.user_id, &user.session_hash, request)
+        .await;
+    consent_answer(&stored, from_cookie, return_to)
+}
+
+/// The answer to a consent creation. A pure mapping, so each outcome is tested without a store.
+///
+/// - A pending request: a clean `302` to its consent path, which carries only the opaque ID.
+/// - No live session, from a cookie: a sign-in again. The store checked the client and redirect under its locks.
+/// - No live session, from a fresh sign-in: a local page. The redirect URI may be superseded, and a sign-in redirect
+///   would send the browser to `/authorize` again. Neither is safe to follow, and neither is a loop.
+/// - A registration or grant that changed: a local page.
+/// - Any other store failure: a local `500` with a fixed diagnostic. The database detail is not logged or shown, and no
+///   callback receives a redirect, because the failure may have happened before the client was revalidated.
+fn consent_answer(
+    stored: &Result<Option<Uuid>, StoreError>,
+    from_cookie: bool,
+    return_to: &str,
+) -> Response {
+    match stored {
+        Ok(Some(id)) => found(&format!("/consent/{id}")),
+        Ok(None) if from_cookie => signin_redirect(return_to),
+        Ok(None) => untrusted_request(SESSION_ENDED),
+        Err(StoreError::Conflict(_) | StoreError::NotFound) => {
+            untrusted_request(REGISTRATION_CHANGED)
+        }
+        Err(_) => internal_error(CONSENT_NOT_STORED),
+    }
+}
+
 /// Where an issue attempt's answer goes: the code, the redirect and its `state`, and what a lost session
 /// should do.
 struct Issued<'a> {
@@ -267,6 +423,10 @@ struct Issued<'a> {
     no_interaction: bool,
 }
 
+/// The local page for a sign-in whose session ended before its consent request could be stored.
+const SESSION_ENDED: &str = "The sign-in ended before the request could be completed. Start the sign-in again from the application.";
+/// The fixed diagnostic for a consent request that could not be stored. The database detail is not shown or logged.
+const CONSENT_NOT_STORED: &str = "the consent request could not be stored";
 /// The local page for a client whose registration changed while the request was processed.
 const REGISTRATION_CHANGED: &str = "The application's registration changed while this request was processed. Start the sign-in again from the application.";
 
@@ -342,13 +502,27 @@ fn check_request(params: &Params, client: &ClientRow) -> Result<(), (&'static st
 struct SigninRequirements {
     /// The most seconds since authentication. `None` when `max_age` is absent.
     max_age: Option<u64>,
-    /// `prompt=none`: no sign-in page may be shown.
+    /// `prompt=none`: no sign-in page and no consent page may be shown.
     no_interaction: bool,
+    /// `prompt=login`: a cookie session does not satisfy the request. Only a sign-in that completes it does.
+    force_login: bool,
+    /// `prompt=consent`: consent is asked even of a client that skips it.
+    force_consent: bool,
+}
+
+/// The space-separated values of `prompt`, in order. A value this server does not implement is kept here and has no
+/// effect.
+fn prompt_values(params: &Params) -> Vec<&str> {
+    params
+        .first("prompt")
+        .unwrap_or_default()
+        .split_whitespace()
+        .collect()
 }
 
 /// Reads `max_age` and `prompt`. `max_age` is a decimal, non-negative integer, and a value too large
-/// for 64 bits is clamped to the largest. `prompt=none` cannot be combined with other values. Other
-/// `prompt` values are not implemented, so they are ignored.
+/// for 64 bits is clamped to the largest. `prompt=none` cannot be combined with other values. The values
+/// `login` and `consent` are honoured; any other value is ignored.
 fn signin_requirements(
     params: &Params,
 ) -> Result<SigninRequirements, (&'static str, &'static str)> {
@@ -361,11 +535,7 @@ fn signin_requirements(
             return Err(("invalid_request", "max_age must be a non-negative integer"));
         }
     };
-    let values: Vec<&str> = params
-        .first("prompt")
-        .unwrap_or_default()
-        .split_whitespace()
-        .collect();
+    let values = prompt_values(params);
     let no_interaction = values.contains(&"none");
     if no_interaction && values.len() > 1 {
         return Err((
@@ -376,6 +546,8 @@ fn signin_requirements(
     Ok(SigninRequirements {
         max_age,
         no_interaction,
+        force_login: values.contains(&"login"),
+        force_consent: values.contains(&"consent"),
     })
 }
 
@@ -391,10 +563,10 @@ fn within_max_age(auth_time: OffsetDateTime, max_age: Option<u64>, at: OffsetDat
     }
 }
 
-/// The scopes the request may have, in the order requested and without repeats. A scope is kept if
-/// the client may use it, and `hatid:admin` only for a member of `hatid-admins`. The membership comes
-/// from the database, not from any token claim. A storage or parsing failure is returned as its
-/// detail, for the log.
+/// The scopes the request may have, in the order requested and without repeats. The rule is the store's
+/// `granted_scopes`, which the consent path also uses, so both answer the same grant. `hatid:admin` is kept only for a
+/// member of `hatid-admins`, read from the database and not from any token claim. A storage or parsing failure is
+/// returned as its detail, for the log.
 async fn granted_scope(
     state: &AppState,
     client: &ClientRow,
@@ -403,8 +575,8 @@ async fn granted_scope(
 ) -> Result<Vec<String>, String> {
     let allowed: Vec<String> =
         serde_json::from_str(&client.scopes_json).map_err(|err| err.to_string())?;
-    let requested: Vec<&str> = requested.unwrap_or_default().split_whitespace().collect();
-    let is_admin = if requested.contains(&ADMIN_SCOPE) {
+    let requested = requested.unwrap_or_default();
+    let is_admin = if requests_admin(requested) {
         state
             .store
             .is_member(&state.tenant.id, ADMINS_GROUP, &user.user_id)
@@ -413,16 +585,7 @@ async fn granted_scope(
     } else {
         false
     };
-
-    let mut granted: Vec<String> = Vec::new();
-    for scope in requested {
-        let permitted =
-            allowed.iter().any(|item| item == scope) && (scope != ADMIN_SCOPE || is_admin);
-        if permitted && !granted.iter().any(|item| item == scope) {
-            granted.push(scope.to_owned());
-        }
-    }
-    Ok(granted)
+    Ok(granted_scopes(&allowed, requested, is_admin))
 }
 
 /// Sends the browser to sign in, with the original request, query included, to come back to.
@@ -442,7 +605,7 @@ fn untrusted_request(message: &str) -> Response {
 }
 
 /// The redirect with the authorization code, and `state` when the request had one.
-fn code_redirect(redirect_uri: &str, code: &str, state: Option<&str>) -> Response {
+pub(crate) fn code_redirect(redirect_uri: &str, code: &str, state: Option<&str>) -> Response {
     let Ok(mut target) = Url::parse(redirect_uri) else {
         return untrusted_request("The redirect URI is not a URL.");
     };
@@ -457,7 +620,7 @@ fn code_redirect(redirect_uri: &str, code: &str, state: Option<&str>) -> Respons
 }
 
 /// The redirect with an OAuth error, and `state` when the request had one.
-fn error_redirect(
+pub(crate) fn error_redirect(
     redirect_uri: &str,
     state: Option<&str>,
     error: &str,
@@ -574,6 +737,84 @@ mod tests {
             assert_eq!(response.status(), StatusCode::BAD_REQUEST);
             assert!(location(&response).is_none());
         }
+    }
+
+    fn status_and_location(response: &Response) -> (StatusCode, Option<String>) {
+        (response.status(), location(response))
+    }
+
+    #[test]
+    fn a_consent_creation_answers_only_with_a_pending_path_or_a_local_page() {
+        let id = Uuid::nil();
+        let pending = consent_answer(&Ok(Some(id)), false, "/authorize?x=1");
+        assert_eq!(
+            status_and_location(&pending),
+            (StatusCode::FOUND, Some(format!("/consent/{id}")))
+        );
+
+        // A cookie session that ended is signed in again. A fresh sign-in has no such fallback.
+        let cookie = consent_answer(&Ok(None), true, "/authorize?x=1");
+        assert!(
+            location(&cookie).is_some_and(|target| target.starts_with("/signin")),
+            "a lost cookie session signs in again"
+        );
+        let fresh = consent_answer(&Ok(None), false, "/authorize?x=1");
+        assert_eq!(
+            status_and_location(&fresh),
+            (StatusCode::BAD_REQUEST, None),
+            "a lost fresh sign-in is local, with no redirect"
+        );
+
+        for stored in [
+            Err(StoreError::Conflict(
+                crate::store::CLIENT_CHANGED.to_owned(),
+            )),
+            Err(StoreError::NotFound),
+        ] {
+            assert_eq!(
+                status_and_location(&consent_answer(&stored, false, "/authorize")),
+                (StatusCode::BAD_REQUEST, None)
+            );
+        }
+        // Any other store failure is a fixed local 500, never a callback redirect.
+        assert_eq!(
+            status_and_location(&consent_answer(
+                &Err(StoreError::Db(sqlx::Error::RowNotFound)),
+                false,
+                "/authorize"
+            )),
+            (StatusCode::INTERNAL_SERVER_ERROR, None)
+        );
+    }
+
+    #[test]
+    fn the_continuation_never_resends_a_local_consent_failure_to_authorize() {
+        let id = Uuid::nil();
+        // A pending request continues to its consent path.
+        let pending = consent_answer(&Ok(Some(id)), false, "/authorize");
+        assert_eq!(
+            continuation_of(Answer::After(pending)).expect("a redirect"),
+            Some(format!("/consent/{id}"))
+        );
+        // Every local failure after the sign-in is an error, not `Ok(None)`, which would send the browser to
+        // `/authorize` where `max_age=0` or `prompt=login` asks for a sign-in again.
+        for stored in [
+            Ok(None),
+            Err(StoreError::Conflict(
+                crate::store::CLIENT_CHANGED.to_owned(),
+            )),
+            Err(StoreError::NotFound),
+            Err(StoreError::Db(sqlx::Error::RowNotFound)),
+        ] {
+            let answer = Answer::After(consent_answer(&stored, false, "/authorize"));
+            assert!(
+                continuation_of(answer).is_err(),
+                "a local failure is an error"
+            );
+        }
+        // A request refused before the session was judged keeps the existing loop-free return.
+        let untrusted = Answer::Before(untrusted_request("unknown"));
+        assert!(matches!(continuation_of(untrusted), Ok(None)));
     }
 
     #[test]

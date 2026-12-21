@@ -25,11 +25,14 @@ use super::{
     unique_violation,
 };
 use super::{
-    CLIENT_CHANGED, CLIENT_TAKEN, PUBLIC_CLIENT_HAS_NO_SECRET, USER_DISABLED, admits_client,
-    admits_code_issue, admits_credential, client_allows_redirect, client_allows_scope, jti_hash,
-    refuse_built_in, refuse_inconsistent,
+    CLIENT_CHANGED, CLIENT_TAKEN, CONSENT_CHANGED, CONSENT_KIND, CONSENT_REAP_BATCH,
+    CONSENT_REQUEST_TTL, CodeAdmission, ConsentSnapshot, PUBLIC_CLIENT_HAS_NO_SECRET,
+    USER_DISABLED, admits_client, admits_code_issue, admits_credential, client_allows_grant,
+    client_allows_redirect, client_allows_scope, consent_client_admits,
+    consent_redirect_admissible, fresh_for_max_age, granted_scopes, json_list, jti_hash,
+    refuse_built_in, refuse_inconsistent, requests_admin,
 };
-use crate::oidc::ACCESS_TOKEN_TTL;
+use crate::oidc::{ACCESS_TOKEN_TTL, AUTH_CODE_TTL};
 
 /// Fixed-width UTC timestamp with nanoseconds, so text order matches time order.
 const TIMESTAMP_FORMAT: &[time::format_description::FormatItem<'static>] =
@@ -1196,6 +1199,24 @@ async fn session_public_id_tx(
     at: OffsetDateTime,
     max_age: Option<time::Duration>,
 ) -> Result<Option<Uuid>, StoreError> {
+    Ok(
+        session_identity_tx(conn, tenant, id_hash, user, at, max_age)
+            .await?
+            .map(|(public_id, _)| public_id),
+    )
+}
+
+/// The public ID and `created_at` (the session's `auth_time`) of the session `id_hash` when it is live for
+/// `user` at `at`. It applies exactly the predicates of [`session_public_id_tx`], in the same single query.
+/// Called under the user's write lock.
+async fn session_identity_tx(
+    conn: &mut SqliteConnection,
+    tenant: &str,
+    id_hash: &SecretHash,
+    user: &str,
+    at: OffsetDateTime,
+    max_age: Option<time::Duration>,
+) -> Result<Option<(Uuid, OffsetDateTime)>, StoreError> {
     let row = sqlx::query(
         "SELECT s.public_id, s.user_id, s.created_at, s.expires_at, s.revoked_at, u.enabled \
          FROM sessions s JOIN users u ON u.tenant_id = s.tenant_id AND u.id = s.user_id \
@@ -1219,7 +1240,77 @@ async fn session_public_id_tx(
     if !live {
         return Ok(None);
     }
-    Ok(Some(col_uuid(&row, "public_id")?))
+    Ok(Some((col_uuid(&row, "public_id")?, begun)))
+}
+
+/// Whether `user` is a member of `hatid-admins` in the tenant, read inside the caller's write transaction. It
+/// is the same membership rule as [`Store::is_member`], and it reads through `conn`, never the pool.
+async fn is_admin_member_tx(
+    conn: &mut SqliteConnection,
+    tenant: &str,
+    user: &str,
+) -> Result<bool, StoreError> {
+    let member: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM group_members gm JOIN groups g ON g.id = gm.group_id \
+         WHERE g.tenant_id = ?1 AND g.name = ?2 AND gm.principal_id = ?3)",
+    )
+    .bind(tenant)
+    .bind(ADMINS_GROUP)
+    .bind(user)
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(member)
+}
+
+/// The scope a consent request is granted under the caller's lock: the requested scope the client allows, with
+/// `hatid:admin` only for a current `hatid-admins` member. Empty when nothing is granted. A registration whose
+/// scope list cannot be parsed allows nothing, so the grant is empty: creation and approval then refuse it as a
+/// local `CONSENT_CHANGED` conflict, never as a stale or widened grant.
+async fn consent_granted_tx(
+    conn: &mut SqliteConnection,
+    tenant: &str,
+    user: &str,
+    client: &ClientRow,
+    requested: &str,
+) -> Result<Vec<String>, StoreError> {
+    let admin = requests_admin(requested) && is_admin_member_tx(conn, tenant, user).await?;
+    let allowed = json_list(&client.scopes_json).unwrap_or_default();
+    Ok(granted_scopes(&allowed, requested, admin))
+}
+
+/// The pending consent ceremony `id` of the tenant, read inside the caller's write transaction. Only a row of
+/// the consent kind is returned, so no other ceremony can be decided as a consent.
+async fn consent_ceremony_tx(
+    conn: &mut SqliteConnection,
+    tenant: &str,
+    id: Uuid,
+) -> Result<Option<CeremonyRow>, StoreError> {
+    let row = sqlx::query(
+        "SELECT id, tenant_id, kind, state_json, user_id, expires_at FROM webauthn_ceremonies \
+         WHERE tenant_id = ?1 AND id = ?2 AND kind = ?3",
+    )
+    .bind(tenant)
+    .bind(id.to_string())
+    .bind(CONSENT_KIND)
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(row.as_ref().map(ceremony_from_row).transpose()?)
+}
+
+/// Deletes the pending consent request `id` inside the caller's write transaction. Called only on a decision that
+/// is going to commit, so a refused decision leaves the request pending.
+async fn consume_consent_tx(
+    conn: &mut SqliteConnection,
+    tenant: &str,
+    id: Uuid,
+) -> Result<(), StoreError> {
+    sqlx::query("DELETE FROM webauthn_ceremonies WHERE tenant_id = ?1 AND id = ?2 AND kind = ?3")
+        .bind(tenant)
+        .bind(id.to_string())
+        .bind(CONSENT_KIND)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
 }
 
 /// Inserts a session inside the caller's write transaction under a fresh random public ID, and returns that
@@ -2232,7 +2323,7 @@ impl Store for SqliteStore {
         let Some(client) = client_in_tx(&mut tx, &tenant, &code.client_id).await? else {
             return Err(StoreError::Conflict(CLIENT_CHANGED.to_owned()));
         };
-        if !admits_code_issue(&client, &code) {
+        if !admits_code_issue(&client, &code, CodeAdmission::SkipConsent) {
             return Err(StoreError::Conflict(CLIENT_CHANGED.to_owned()));
         }
         // The code is linked to the session it was validated against, inside this transaction.
@@ -2244,6 +2335,282 @@ impl Store for SqliteStore {
         insert_auth_code_tx(&mut tx, &code, Some(session_public_id)).await?;
         tx.commit().await?;
         Ok(true)
+    }
+
+    async fn create_consent_request(
+        &self,
+        tenant: &TenantId,
+        user: &UserId,
+        session: &SecretHash,
+        request: super::NewConsentRequest,
+    ) -> Result<Option<Uuid>, StoreError> {
+        let tenant_text = tenant.0.to_string();
+        let user_text = user.0.to_string();
+        // BEGIN IMMEDIATE takes the write lock before the clock is read, so every check below judges the moment
+        // it runs. Nothing is written unless every check passes; a refusal drops the transaction and rolls back.
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let at = now();
+        // The client is read before the session is judged, so a lost session can answer `Ok(None)` only for a client
+        // that still admits this request. A changed client, redirect or consent setting is refused either way.
+        let client = client_in_tx(&mut tx, &tenant_text, &request.client_id).await?;
+        let session =
+            session_identity_tx(&mut tx, &tenant_text, session, &user_text, at, None).await?;
+        let Some((session_public_id, auth_time)) = session else {
+            if client
+                .as_ref()
+                .is_some_and(|client| consent_client_admits(client, &request))
+            {
+                return Ok(None);
+            }
+            return Err(StoreError::Conflict(CLIENT_CHANGED.to_owned()));
+        };
+        // `max_age = 0` is granted only by a fresh interactive sign-in. A positive limit is judged now, under the
+        // lock, so a wait for the lock cannot create a request for a session already over its limit.
+        if request.max_age == Some(0) && !request.fresh_login {
+            return Err(StoreError::Conflict(CONSENT_CHANGED.to_owned()));
+        }
+        if !fresh_for_max_age(auth_time, request.max_age, at) {
+            return Err(StoreError::Conflict(CONSENT_CHANGED.to_owned()));
+        }
+        let Some(client) = client.filter(|client| consent_client_admits(client, &request)) else {
+            return Err(StoreError::Conflict(CLIENT_CHANGED.to_owned()));
+        };
+        let granted = consent_granted_tx(
+            &mut tx,
+            &tenant_text,
+            &user_text,
+            &client,
+            &request.requested_scope,
+        )
+        .await?;
+        if granted.is_empty() {
+            return Err(StoreError::Conflict(CONSENT_CHANGED.to_owned()));
+        }
+        let snapshot = ConsentSnapshot {
+            client_id: request.client_id,
+            redirect_uri: request.redirect_uri,
+            requested_scope: request.requested_scope,
+            granted_scope: granted.join(" "),
+            state: request.state,
+            nonce: request.nonce,
+            code_challenge: request.code_challenge,
+            auth_time_nanos: auth_time.unix_timestamp_nanos(),
+            session_public_id,
+            expected_skip_consent: client.skip_consent,
+            max_age: request.max_age,
+            fresh_login: request.fresh_login,
+        };
+        let state_json =
+            serde_json::to_string(&snapshot).map_err(|err| StoreError::Db(decode_err(err)))?;
+        // Bounded reaping of expired ceremonies of this tenant, in the same transaction. A failed reap is an error
+        // that rolls the creation back: the request is not stored, and nothing is left half-done. This is intended:
+        // the caller retries, and an unreaped backlog never blocks a later creation.
+        sqlx::query(
+            "DELETE FROM webauthn_ceremonies WHERE rowid IN (\
+             SELECT rowid FROM webauthn_ceremonies WHERE tenant_id = ?1 AND expires_at <= ?2 LIMIT ?3)",
+        )
+        .bind(&tenant_text)
+        .bind(encode_ts(at))
+        .bind(i64::from(CONSENT_REAP_BATCH))
+        .execute(&mut *tx)
+        .await?;
+        let id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO webauthn_ceremonies (id, tenant_id, kind, state_json, user_id, expires_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )
+        .bind(id.to_string())
+        .bind(&tenant_text)
+        .bind(CONSENT_KIND)
+        .bind(state_json)
+        .bind(&user_text)
+        .bind(encode_ts(at + CONSENT_REQUEST_TTL))
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(Some(id))
+    }
+
+    async fn decide_consent(
+        &self,
+        tenant: &TenantId,
+        pending: Uuid,
+        session: &SecretHash,
+        decision: super::ConsentDecision,
+    ) -> Result<super::ConsentOutcome, StoreError> {
+        let tenant_text = tenant.0.to_string();
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let at = now();
+        // The pending row is read under the write lock. Missing, expired or of another kind is unavailable.
+        let ceremony = consent_ceremony_tx(&mut tx, &tenant_text, pending)
+            .await?
+            .filter(|ceremony| ceremony.expires_at > at)
+            .ok_or(StoreError::NotFound)?;
+        let user = ceremony.user_id.ok_or(StoreError::NotFound)?;
+        let user_text = user.0.to_string();
+        let snapshot: ConsentSnapshot =
+            serde_json::from_str(&ceremony.state_json).map_err(|_| StoreError::NotFound)?;
+        // The session must be live for the request's user, and must be the one the request was made in: the same
+        // public ID and the same `auth_time`. Another session, a revoked, expired or disabled one is unavailable.
+        let (public_id, auth_time) =
+            session_identity_tx(&mut tx, &tenant_text, session, &user_text, at, None)
+                .await?
+                .ok_or(StoreError::NotFound)?;
+        if public_id != snapshot.session_public_id
+            || auth_time.unix_timestamp_nanos() != snapshot.auth_time_nanos
+        {
+            return Err(StoreError::NotFound);
+        }
+        let redirect = super::ConsentRedirect {
+            redirect_uri: snapshot.redirect_uri.clone(),
+            state: snapshot.state.clone(),
+        };
+        let consent_changed = || StoreError::Conflict(CONSENT_CHANGED.to_owned());
+        let client = client_in_tx(&mut tx, &tenant_text, &snapshot.client_id)
+            .await?
+            .ok_or_else(consent_changed)?;
+        // A callback with no canonical origin answers nothing, neither approval nor denial, and nothing else is judged
+        // here: the request stays pending and no code or redirect is made.
+        if !consent_redirect_admissible(&client, &snapshot.redirect_uri) {
+            return Err(consent_changed());
+        }
+        match decision {
+            super::ConsentDecision::Deny => {
+                // A denial issues nothing and elevates nothing, so it is allowed after the request's `max_age` has
+                // passed. It needs the live session bound at creation (checked above, with the same public ID and
+                // `auth_time`) and the client's current registration of the exact redirect URI. It does not require
+                // the grant, scope or consent flag to be unchanged, and it does not judge freshness.
+                consume_consent_tx(&mut tx, &tenant_text, pending).await?;
+                tx.commit().await?;
+                Ok(super::ConsentOutcome::Denied(redirect))
+            }
+            super::ConsentDecision::Approve { code_hash } => {
+                // Freshness is judged at the decision, under the lock. `max_age = 0` rests on the fresh sign-in
+                // the request recorded, because a cookie can never meet it again.
+                let fresh = match snapshot.max_age {
+                    Some(0) => snapshot.fresh_login,
+                    limit => fresh_for_max_age(auth_time, limit, at),
+                };
+                if !fresh {
+                    return Err(consent_changed());
+                }
+                // The granted scope is recomputed from the request and the current registration and membership.
+                let granted = consent_granted_tx(
+                    &mut tx,
+                    &tenant_text,
+                    &user_text,
+                    &client,
+                    &snapshot.requested_scope,
+                )
+                .await?;
+                // An empty grant is a refusal in its own right: a malformed or emptied registration grants nothing.
+                // The check is a defense; creation never stores an empty grant.
+                if granted.is_empty() || granted.join(" ") != snapshot.granted_scope {
+                    return Err(consent_changed());
+                }
+                let code = AuthCodeRow {
+                    code_hash,
+                    tenant_id: tenant.clone(),
+                    client_id: snapshot.client_id.clone(),
+                    user_id: user,
+                    redirect_uri: snapshot.redirect_uri.clone(),
+                    scope: snapshot.granted_scope.clone(),
+                    nonce: snapshot.nonce.clone(),
+                    code_challenge: snapshot.code_challenge.clone(),
+                    auth_time,
+                    // The lifetime starts at the clock read under the lock, the same length as a code from the
+                    // skip path: the shared constant, so the two cannot drift.
+                    expires_at: at + AUTH_CODE_TTL,
+                    used_at: None,
+                    session_public_id: Some(public_id),
+                };
+                if !admits_code_issue(
+                    &client,
+                    &code,
+                    CodeAdmission::ApprovedConsent {
+                        expected_skip_consent: snapshot.expected_skip_consent,
+                    },
+                ) {
+                    return Err(consent_changed());
+                }
+                // Consume the request and store the code in this transaction. A failed insert rolls back and keeps
+                // the request pending.
+                consume_consent_tx(&mut tx, &tenant_text, pending).await?;
+                insert_auth_code_tx(&mut tx, &code, Some(public_id)).await?;
+                tx.commit().await?;
+                Ok(super::ConsentOutcome::Approved(redirect))
+            }
+        }
+    }
+
+    async fn view_consent(
+        &self,
+        tenant: &TenantId,
+        pending: Uuid,
+        session: &SecretHash,
+    ) -> Result<super::ConsentView, StoreError> {
+        let tenant_text = tenant.0.to_string();
+        // A read-only transaction: no write lock is taken, and nothing is written, consumed or reaped. The
+        // decision, under its own lock, stays the authority on approval and denial.
+        let mut tx = self.pool.begin().await?;
+        let at = now();
+        // The pending row must be live and of the consent kind. Missing, expired or another kind is unavailable.
+        let ceremony = consent_ceremony_tx(&mut tx, &tenant_text, pending)
+            .await?
+            .filter(|ceremony| ceremony.expires_at > at)
+            .ok_or(StoreError::NotFound)?;
+        let user = ceremony.user_id.ok_or(StoreError::NotFound)?;
+        let user_text = user.0.to_string();
+        let snapshot: ConsentSnapshot =
+            serde_json::from_str(&ceremony.state_json).map_err(|_| StoreError::NotFound)?;
+        // The session must be live for the request's user, and must be the one the request was made in. A revoked
+        // or reset session (its tombstone) is not live, so it is unavailable here as it is for a decision.
+        let (public_id, auth_time) =
+            session_identity_tx(&mut tx, &tenant_text, session, &user_text, at, None)
+                .await?
+                .ok_or(StoreError::NotFound)?;
+        if public_id != snapshot.session_public_id
+            || auth_time.unix_timestamp_nanos() != snapshot.auth_time_nanos
+        {
+            return Err(StoreError::NotFound);
+        }
+        // A registration, grant, scope, consent flag, membership or freshness that no longer matches is refused
+        // locally, so a stale page is not rendered. Approval judges the same things again under its locks.
+        let consent_changed = || StoreError::Conflict(CONSENT_CHANGED.to_owned());
+        let client = client_in_tx(&mut tx, &tenant_text, &snapshot.client_id)
+            .await?
+            .ok_or_else(consent_changed)?;
+        if !consent_redirect_admissible(&client, &snapshot.redirect_uri)
+            || !client_allows_grant(&client, "authorization_code")
+            || client.skip_consent != snapshot.expected_skip_consent
+        {
+            return Err(consent_changed());
+        }
+        let granted = consent_granted_tx(
+            &mut tx,
+            &tenant_text,
+            &user_text,
+            &client,
+            &snapshot.requested_scope,
+        )
+        .await?;
+        if granted.is_empty() || granted.join(" ") != snapshot.granted_scope {
+            return Err(consent_changed());
+        }
+        let fresh = match snapshot.max_age {
+            Some(0) => snapshot.fresh_login,
+            limit => fresh_for_max_age(auth_time, limit, at),
+        };
+        if !fresh {
+            return Err(consent_changed());
+        }
+        tx.commit().await?;
+        Ok(super::ConsentView {
+            client_id: snapshot.client_id,
+            client_name: client.name,
+            redirect_uri: snapshot.redirect_uri,
+            granted_scope: snapshot.granted_scope,
+        })
     }
 
     async fn update_user_audited(
@@ -3182,14 +3549,17 @@ impl Store for SqliteStore {
         &self,
         tenant: &TenantId,
         id: Uuid,
+        kind: &str,
     ) -> Result<Option<CeremonyRow>, StoreError> {
-        // Delete first: an expired ceremony is removed too, and only a live one is returned.
+        // Delete first: an expired ceremony of this kind is removed too, and only a live one is returned.
+        // A row of another kind matches nothing, so it stays in place.
         let row = sqlx::query(
-            "DELETE FROM webauthn_ceremonies WHERE tenant_id = ?1 AND id = ?2 \
+            "DELETE FROM webauthn_ceremonies WHERE tenant_id = ?1 AND id = ?2 AND kind = ?3 \
              RETURNING id, tenant_id, kind, state_json, user_id, expires_at",
         )
         .bind(tenant.0.to_string())
         .bind(id.to_string())
+        .bind(kind)
         .fetch_optional(&self.pool)
         .await?;
         let ceremony = row.as_ref().map(ceremony_from_row).transpose()?;
@@ -5046,7 +5416,7 @@ mod lifecycle_fixture_tests {
         );
         assert!(
             store
-                .take_ceremony(&tenant, ceremony)
+                .take_ceremony(&tenant, ceremony, "authenticate")
                 .await
                 .expect("take ceremony")
                 .is_none(),

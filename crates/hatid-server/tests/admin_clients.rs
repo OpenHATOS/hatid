@@ -250,7 +250,7 @@ fn sign_access_token(server: &TestServer, subject: &str, scope: &str) -> String 
 }
 
 /// Registers a public client through the API. The body names an HTTPS redirect, the standard scopes and
-/// `skip_consent`, which the normal sign-in needs until interactive consent lands.
+/// `skip_consent`, which the normal first-party sign-in needs, because a client that does not skip consent asks the user.
 fn public_body(name: &str) -> Value {
     json!({
         "name": name,
@@ -1212,7 +1212,7 @@ async fn api_deleted_client_refuses_its_codes_and_tokens(backend: Backend) {
 }
 
 /// A client registered without `skip_consent` gets the first-party default, which skips the consent screen, so
-/// the normal sign-in completes. An explicit `false` is kept, and that client is refused at `/authorize`.
+/// the normal sign-in completes. An explicit `false` is kept, and that client shows the consent page at `/authorize`.
 async fn api_omitted_skip_consent_defaults_to_skipping_and_false_is_kept(backend: Backend) {
     let Some(server) = start_or_skip(backend).await else {
         return;

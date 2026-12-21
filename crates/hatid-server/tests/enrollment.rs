@@ -724,7 +724,7 @@ async fn the_raw_token_is_in_no_ceremony_or_audit_row(backend: Backend) {
     let stored = server
         .app_state
         .store
-        .take_ceremony(&tenant, ceremony_id)
+        .take_ceremony(&tenant, ceremony_id, "enroll")
         .await
         .expect("read the ceremony")
         .expect("the started ceremony is stored");

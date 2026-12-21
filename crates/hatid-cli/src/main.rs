@@ -228,8 +228,7 @@ enum AppCommand {
         /// scopes, which never include `hatid:admin` unless it is named.
         #[arg(long = "scope", value_name = "SCOPE")]
         scopes: Vec<String>,
-        /// Require the consent screen. Consent is not implemented yet (#19), so until then `/authorize`
-        /// refuses the application with `consent_required`.
+        /// Require the consent screen. Each authorization asks the user on a consent page, and nothing is remembered.
         #[arg(long)]
         require_consent: bool,
         /// An exact URI the browser may return to after logout. Repeat the flag for each one. Omitted means none.
@@ -278,7 +277,7 @@ enum AppCommand {
         /// Skip the consent screen.
         #[arg(long, conflicts_with = "require_consent")]
         skip_consent: bool,
-        /// Require the consent screen. Until #19 lands, `/authorize` refuses the application.
+        /// Require the consent screen. Each authorization asks the user on a consent page, and nothing is remembered.
         #[arg(long)]
         require_consent: bool,
         /// An exact URI the browser may return to after logout. Repeat the flag to replace the whole list. Cannot

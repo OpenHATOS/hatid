@@ -16,13 +16,15 @@ mod audit_page_tests;
 #[cfg(test)]
 mod audit_tests;
 #[cfg(test)]
+mod consent_tests;
+#[cfg(test)]
 mod contract_tests;
 
 use std::fmt::{self, Write as _};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use hatid::{GroupId, TenantId, UserId};
+use hatid::{ADMIN_SCOPE, GroupId, TenantId, UserId};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq as _;
 use thiserror::Error;
@@ -1074,11 +1076,13 @@ pub trait Store: Send + Sync {
         at: OffsetDateTime,
         limit: u32,
     ) -> Result<u64, StoreError>;
-    /// Deletes the ceremony and returns it. Returns `None` if it is missing or expired.
+    /// Deletes the ceremony of `kind` and returns it. Returns `None` if it is missing, expired, or of
+    /// another kind; a row of another kind is left in place.
     async fn take_ceremony(
         &self,
         tenant: &TenantId,
         id: Uuid,
+        kind: &str,
     ) -> Result<Option<CeremonyRow>, StoreError>;
 
     /// Charges one attempt to a bucket. Under the bucket's lock the store reads `clock`, and then either
@@ -1239,6 +1243,47 @@ pub trait Store: Send + Sync {
         code: AuthCodeRow,
         session: &SecretHash,
     ) -> Result<bool, StoreError>;
+    /// Stores a pending consent request for `user`'s live session `session` and returns its ID. Under the user's
+    /// lock and then the client's shared lock, the store checks the session, the client's registration, the
+    /// admin scope and the freshness, and reads the session's public ID and `auth_time` itself. Returns
+    /// `Ok(None)` with nothing written when the session is not live for the user. Refuses with
+    /// [`StoreError::Conflict`]: [`CLIENT_CHANGED`] when the client does not need consent for this request, and
+    /// [`CONSENT_CHANGED`] when the request cannot be granted or is stale. No code and no audit event are written.
+    async fn create_consent_request(
+        &self,
+        tenant: &TenantId,
+        user: &UserId,
+        session: &SecretHash,
+        request: NewConsentRequest,
+    ) -> Result<Option<Uuid>, StoreError>;
+    /// Decides the pending consent request `pending`. The request must be live, and its user's session must be
+    /// the one it was created in. Approval revalidates the client, the granted scope and the admin membership
+    /// under the locks, then consumes the request and stores the code in the same transaction. Denial
+    /// revalidates the client's existence and the redirect URI, then consumes the request. Denial is allowed
+    /// after the request's `max_age` has passed: it issues no code and elevates nothing, and it needs only the
+    /// live bound session and the current registration of the exact redirect URI. A refusal is
+    /// [`StoreError::Conflict`] with [`CONSENT_CHANGED`] and rolls back, so the request stays pending. An
+    /// unavailable request (missing, expired, another session or a disabled user) is [`StoreError::NotFound`]
+    /// and writes nothing. A consumed request never yields a second decision.
+    async fn decide_consent(
+        &self,
+        tenant: &TenantId,
+        pending: Uuid,
+        session: &SecretHash,
+        decision: ConsentDecision,
+    ) -> Result<ConsentOutcome, StoreError>;
+    /// Reads the pending consent request `pending` for display, for the live session `session` only. Read-only:
+    /// nothing is written, consumed or reaped. [`StoreError::NotFound`] when the request is unavailable (missing,
+    /// expired, of another kind or tenant, its user missing or disabled, or its session not live or not the one it
+    /// was made in, including after a revoke or reset). [`StoreError::Conflict`] with [`CONSENT_CHANGED`] when the
+    /// current registration, granted scope or freshness no longer matches, so a stale page is not shown. A view is
+    /// advisory: approval and denial still decide under their own locks.
+    async fn view_consent(
+        &self,
+        tenant: &TenantId,
+        pending: Uuid,
+        session: &SecretHash,
+    ) -> Result<ConsentView, StoreError>;
     /// Marks the code used and returns it. Returns `None` if it is missing, used or expired.
     async fn consume_auth_code(
         &self,
@@ -1414,6 +1459,194 @@ pub const INCONSISTENT_CLIENT: &str =
 /// Conflict message for a code issue whose client registration no longer allows it, or whose client is
 /// gone. Nothing is stored and no event is written.
 pub const CLIENT_CHANGED: &str = "the client's registration changed; start the request again";
+/// Conflict message for a consent decision whose pending request no longer matches the current authorization:
+/// the registration, the granted scope, the admin membership or the freshness. Nothing is written, and the
+/// pending request stays until it expires.
+pub const CONSENT_CHANGED: &str =
+    "the consent request no longer matches the current authorization; start the request again";
+/// The ceremony kind of a pending consent request. Passkey finish refuses any other kind.
+pub const CONSENT_KIND: &str = "consent";
+/// How long a pending consent request lives: the same as a WebAuthn ceremony.
+pub const CONSENT_REQUEST_TTL: time::Duration = time::Duration::minutes(5);
+/// The most expired ceremonies one consent creation reaps, so creation stays bounded.
+const CONSENT_REAP_BATCH: u32 = 100;
+
+/// A new pending consent request, from validated server code. The store reads the client, the session, the
+/// membership and the clock itself. Nothing here is proof of the user's consent.
+#[derive(Clone, PartialEq, Eq)]
+pub struct NewConsentRequest {
+    /// The client that asks for the code.
+    pub client_id: String,
+    /// The redirect URI, already matched against the client's registration.
+    pub redirect_uri: String,
+    /// The requested scope, as validated.
+    pub requested_scope: String,
+    /// The request's `state`, when it had one. Never printed.
+    pub state: Option<String>,
+    /// The request's `nonce`, when it had one. Never printed.
+    pub nonce: Option<String>,
+    /// The PKCE challenge, when it had one. Never printed.
+    pub code_challenge: Option<String>,
+    /// Whether consent is forced (`prompt=consent`) even for a client that skips it.
+    pub forced: bool,
+    /// The request's `max_age`, in seconds.
+    pub max_age: Option<u64>,
+    /// Whether the request completed an interactive sign-in for its own continuation.
+    pub fresh_login: bool,
+}
+
+// Manual `Debug`: only the presence of request data is printed. The client ID, redirect URI (which may carry a
+// query), requested scope (untrusted input), state, nonce and PKCE challenge are never printed.
+impl fmt::Debug for NewConsentRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NewConsentRequest")
+            .field("client_id", &redacted_option(Some(self.client_id.as_str())))
+            .field(
+                "redirect_uri",
+                &redacted_option(Some(self.redirect_uri.as_str())),
+            )
+            .field(
+                "requested_scope",
+                &redacted_option(Some(self.requested_scope.as_str())),
+            )
+            .field("state", &redacted_option(self.state.as_deref()))
+            .field("nonce", &redacted_option(self.nonce.as_deref()))
+            .field(
+                "code_challenge",
+                &redacted_option(self.code_challenge.as_deref()),
+            )
+            .field("forced", &self.forced)
+            .field("max_age", &self.max_age)
+            .field("fresh_login", &self.fresh_login)
+            .finish()
+    }
+}
+
+/// The stored form of a pending consent request, kept as the ceremony's `state_json`. The store writes it
+/// once, at creation, and reads it back only under the locks of a decision. It holds no cookie, no session
+/// hash and no display name: the session is bound by its public ID.
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct ConsentSnapshot {
+    /// The client the request was made by.
+    pub client_id: String,
+    /// The validated redirect URI.
+    pub redirect_uri: String,
+    /// The requested scope, as validated.
+    pub requested_scope: String,
+    /// The scope the consent is for: `requested_scope` filtered by the client and the membership at creation.
+    pub granted_scope: String,
+    /// The request's `state`.
+    pub state: Option<String>,
+    /// The request's `nonce`.
+    pub nonce: Option<String>,
+    /// The PKCE challenge.
+    pub code_challenge: Option<String>,
+    /// The session's authentication time, as nanoseconds since the Unix epoch.
+    pub auth_time_nanos: i128,
+    /// The public ID of the session the request was created in.
+    pub session_public_id: Uuid,
+    /// The client's `skip_consent` at creation. Approval requires the same value now.
+    pub expected_skip_consent: bool,
+    /// The request's `max_age`, in seconds.
+    pub max_age: Option<u64>,
+    /// Whether the request completed an interactive sign-in for its own continuation.
+    pub fresh_login: bool,
+}
+
+/// The decision on a pending consent request.
+pub enum ConsentDecision {
+    /// Approve. `code_hash` is the hash of a code the caller generated; the value never reaches the store.
+    /// The code's expiry is not an input: the store sets it from the clock read under the lock, so a long wait
+    /// for the lock cannot store a code that is already expired.
+    Approve {
+        /// SHA-256 of the authorization code.
+        code_hash: SecretHash,
+    },
+    /// Deny. Nothing is issued.
+    Deny,
+}
+
+/// The redirect a decided consent request answers at: the exact redirect URI the request was validated against,
+/// and the request's `state`. Never printed with its `state`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ConsentRedirect {
+    /// The validated redirect URI, still registered for the client.
+    pub redirect_uri: String,
+    /// The request's `state`, when it had one.
+    pub state: Option<String>,
+}
+
+// Manual `Debug`: the redirect URI and the state are never printed, only their presence.
+impl fmt::Debug for ConsentRedirect {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConsentRedirect")
+            .field(
+                "redirect_uri",
+                &redacted_option(Some(self.redirect_uri.as_str())),
+            )
+            .field("state", &redacted_option(self.state.as_deref()))
+            .finish()
+    }
+}
+
+/// The outcome of a decision that the store completed.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum ConsentOutcome {
+    /// The code was stored for the request. The caller returns the code and the redirect.
+    Approved(ConsentRedirect),
+    /// Nothing was issued. The caller returns `access_denied` to the redirect.
+    Denied(ConsentRedirect),
+}
+
+/// What a read-only view of a pending consent request shows. Built only from the server-side snapshot after the
+/// current registration, grant and session are checked. It holds no state, nonce, PKCE value, session hash or
+/// cookie. Never printed with its values: only presence is shown.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ConsentView {
+    /// The client's identifier.
+    pub client_id: String,
+    /// The client's display name, as registered. Untrusted text: a caller must escape it.
+    pub client_name: String,
+    /// The validated redirect URI, still registered for the client.
+    pub redirect_uri: String,
+    /// The granted scopes, space-separated, in request order.
+    pub granted_scope: String,
+}
+
+// Manual `Debug`: the identifier, name, redirect URI and scope are never printed.
+impl fmt::Debug for ConsentView {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConsentView")
+            .field("client_id", &redacted_option(Some(self.client_id.as_str())))
+            .field(
+                "client_name",
+                &redacted_option(Some(self.client_name.as_str())),
+            )
+            .field(
+                "redirect_uri",
+                &redacted_option(Some(self.redirect_uri.as_str())),
+            )
+            .field(
+                "granted_scope",
+                &redacted_option(Some(self.granted_scope.as_str())),
+            )
+            .finish()
+    }
+}
+
+/// How a code issue was admitted. The skip path and the approved-consent path are separate, so a caller can
+/// never present one as the other.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CodeAdmission {
+    /// The client skips consent. Admitted only while `skip_consent` is true.
+    SkipConsent,
+    /// The user approved a pending request, which the store verified under the locks. Admitted only while
+    /// `skip_consent` still equals the value recorded when the request was created.
+    ApprovedConsent {
+        /// The client's `skip_consent` when the request was created.
+        expected_skip_consent: bool,
+    },
+}
 /// Conflict message for a write that would give a disabled user a live row. Nothing is stored.
 pub const USER_DISABLED: &str = "the user is disabled";
 
@@ -1567,15 +1800,75 @@ pub(super) fn client_allows_redirect(client: &ClientRow, redirect_uri: &str) -> 
         .is_some_and(|registered| redirect::matches(&registered, redirect_uri))
 }
 
-/// Whether the client row still admits an authorization code issue: the client still allows the
-/// authorization code grant and consent is still skipped, and the code's redirect URI and scope are
-/// still allowed. A client that changed after the request was checked therefore issues no code.
-pub(super) fn admits_code_issue(client: &ClientRow, code: &AuthCodeRow) -> bool {
+/// Whether a consent request may answer at `redirect_uri`: the client still registers it under the authorization
+/// endpoint's matching rule, and the URI has a canonical callback origin. This is for consent only. The skip path
+/// keeps `client_allows_redirect`, so no skip or token behavior changes.
+pub(super) fn consent_redirect_admissible(client: &ClientRow, redirect_uri: &str) -> bool {
+    client_allows_redirect(client, redirect_uri)
+        && redirect::canonical_origin(redirect_uri).is_some()
+}
+
+/// Whether a consent request may be created for `client`: the client allows the authorization code grant and admits
+/// the request's redirect URI canonically, and it consents to the request. A client that skips consent is served by
+/// the skip path, so only a forced request may ask for its consent. Both stores run this under the client's lock.
+pub(super) fn consent_client_admits(client: &ClientRow, request: &NewConsentRequest) -> bool {
+    client_allows_grant(client, "authorization_code")
+        && consent_redirect_admissible(client, &request.redirect_uri)
+        && (!client.skip_consent || request.forced)
+}
+
+/// Whether the client row still admits an authorization code issue under `admission`: the client is the
+/// code's client, still allows the authorization code grant, the code's redirect URI and every scope in the
+/// code, and the consent condition of `admission` still holds.
+fn admits_code_issue(client: &ClientRow, code: &AuthCodeRow, admission: CodeAdmission) -> bool {
+    let consent_admitted = match admission {
+        CodeAdmission::SkipConsent => client.skip_consent,
+        CodeAdmission::ApprovedConsent {
+            expected_skip_consent,
+        } => client.skip_consent == expected_skip_consent,
+    };
     client.id == code.client_id
         && client_allows_grant(client, "authorization_code")
-        && client.skip_consent
+        && consent_admitted
         && client_allows_redirect(client, &code.redirect_uri)
         && client_allows_scope(client, &code.scope)
+}
+
+/// The scopes a request is granted: the requested scopes the client allows, in request order and without
+/// repeats. `hatid:admin` is kept only when `admin` is true. The same rule as the authorization endpoint's
+/// `granted_scope`.
+pub(crate) fn granted_scopes(allowed: &[String], requested: &str, admin: bool) -> Vec<String> {
+    let mut granted: Vec<String> = Vec::new();
+    for scope in requested.split_whitespace() {
+        let permitted = allowed.iter().any(|item| item == scope) && (scope != ADMIN_SCOPE || admin);
+        if permitted && !granted.iter().any(|item| item == scope) {
+            granted.push(scope.to_owned());
+        }
+    }
+    granted
+}
+
+/// Whether a requested scope names `hatid:admin`, so that the admin membership must be read.
+pub(crate) fn requests_admin(requested: &str) -> bool {
+    requested
+        .split_whitespace()
+        .any(|scope| scope == ADMIN_SCOPE)
+}
+
+/// Whether a session that authenticated at `auth_time` satisfies a positive `max_age` at `at`: a comparison
+/// of exact microseconds, with no grace. `None` and `Some(0)` are not judged here. `max_age = 0` requires a
+/// fresh interactive sign-in, which the request records when it is created.
+pub(super) fn fresh_for_max_age(
+    auth_time: OffsetDateTime,
+    max_age: Option<u64>,
+    at: OffsetDateTime,
+) -> bool {
+    match max_age {
+        Some(limit) if limit > 0 => {
+            (at - auth_time).whole_microseconds() <= i128::from(limit) * 1_000_000
+        }
+        _ => true,
+    }
 }
 
 /// Whether the stored secret hash of `client` is the one the request presented. The client's type must

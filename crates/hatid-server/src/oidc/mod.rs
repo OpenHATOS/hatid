@@ -4,6 +4,7 @@
 //! Authorization codes and refresh tokens are random values stored only as their SHA-256.
 
 pub mod authorize;
+pub mod consent;
 pub mod discovery;
 pub mod logout;
 pub mod redirect;
@@ -28,7 +29,7 @@ use crate::AppState;
 use crate::store::{AccessIdentity, StoreError, UserRow, now};
 
 /// How long an authorization code can be redeemed.
-const AUTH_CODE_TTL: Duration = Duration::seconds(60);
+pub(crate) const AUTH_CODE_TTL: Duration = Duration::seconds(60);
 /// Lifetime of an access token and of an ID token.
 pub(crate) const ACCESS_TOKEN_TTL: Duration = Duration::minutes(10);
 const ID_TOKEN_TTL: Duration = Duration::minutes(10);
@@ -82,6 +83,13 @@ pub fn router(state: &AppState) -> Router<AppState> {
             get(logout::confirm_page)
                 .post(logout::confirm_submit)
                 .fallback(logout::method_not_allowed),
+        )
+        .route(
+            "/consent/{id}",
+            get(consent::get_consent)
+                .post(consent::post_consent)
+                .fallback(consent::method_not_allowed)
+                .route_layer(middleware::from_fn(consent::no_store_layer)),
         )
 }
 

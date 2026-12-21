@@ -395,8 +395,8 @@ pub struct CreateClientRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scopes: Option<Vec<String>>,
     /// Whether the consent screen is skipped. Omitted means `true`: a first-party client skips consent
-    /// (design §5.4). An explicit `false` is kept, and interactive consent is not implemented yet (#19), so
-    /// such a client is refused at `/authorize` with `consent_required`.
+    /// (design §5.4). An explicit `false` is kept, and each authorization of such a client asks the user on a
+    /// consent page, which the user allows or denies. Nothing is remembered between authorizations.
     #[serde(default = "skip_consent_by_default")]
     pub skip_consent: bool,
     /// Exact URIs the client may send the browser back to after logout. Omitted means none. An explicit empty

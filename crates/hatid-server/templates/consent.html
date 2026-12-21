@@ -1,0 +1,22 @@
+{% extends "base.html" %}
+{% block title %}Allow access{% endblock %}
+{% block content %}
+  <h1>Allow {{ client_name }} to use your account?</h1>
+  <p>This app asked to sign you in. It gets only the permissions listed below.</p>
+  <dl>
+    <dt>App</dt>
+    <dd>{{ client_name }}</dd>
+    <dt>Identifier</dt>
+    <dd>{{ client_id }}</dd>
+  </dl>
+  <p>Permissions:</p>
+  <ul>
+    {% for scope in scopes %}
+    <li>{{ scope }}</li>
+    {% endfor %}
+  </ul>
+  <form method="post" action="{{ action }}">
+    <button type="submit" name="decision" value="approve">Allow</button>
+    <button type="submit" name="decision" value="deny">Deny</button>
+  </form>
+{% endblock %}
