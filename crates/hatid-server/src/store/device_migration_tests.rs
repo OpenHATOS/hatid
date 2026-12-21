@@ -82,7 +82,8 @@ const CLIENT_COLUMNS: usize = 10;
 const GRANTS: usize = 6;
 
 /// One database at a point in time: the clients table row by row, and every other table as text rows.
-#[derive(Debug, PartialEq, Eq)]
+// No `Debug`: a snapshot holds whole client rows and table contents, and must never be printed.
+#[derive(PartialEq, Eq)]
 struct Snapshot {
     clients: Vec<Vec<String>>,
     tables: BTreeMap<String, Vec<String>>,
@@ -99,8 +100,8 @@ fn widened(rows: &[Vec<String>]) -> Vec<Vec<String>> {
         .map(|row| {
             let mut row = row.clone();
             if is_exact_builtin(&row) {
-                assert_eq!(
-                    row[GRANTS], OLD_GRANTS,
+                assert!(
+                    row[GRANTS] == OLD_GRANTS,
                     "the built-in still has the old grants before 0013"
                 );
                 row[GRANTS] = WIDENED_GRANTS.to_owned();
@@ -117,7 +118,7 @@ fn without_exact_builtin(rows: &[Vec<String>]) -> Vec<&Vec<String>> {
 fn grant_of(rows: &[Vec<String>], tenant: &str, id: &str) -> String {
     rows.iter()
         .find(|row| row[0] == tenant && row[1] == id)
-        .unwrap_or_else(|| panic!("the client {id} in {tenant} is stored"))[GRANTS]
+        .unwrap_or_else(|| panic!("a built-in client row is stored"))[GRANTS]
         .clone()
 }
 
@@ -150,8 +151,8 @@ fn assert_other_tables_preserved(before: &Snapshot, after: &Snapshot) {
     before_tables.remove("clients");
     after_tables.remove("clients");
     expect_new_device_grants(&mut after_tables);
-    assert_eq!(
-        after_tables, before_tables,
+    assert!(
+        after_tables == before_tables,
         "every other populated table is unchanged"
     );
 }
@@ -224,9 +225,8 @@ async fn sqlite_before_and_after() -> (Snapshot, Snapshot) {
 #[tokio::test]
 async fn m01_sqlite_exact_old_builtin_is_widened_and_nothing_else_changes() {
     let (before, after) = sqlite_before_and_after().await;
-    assert_eq!(
-        after.clients,
-        widened(&before.clients),
+    assert!(
+        after.clients == widened(&before.clients),
         "only the exact old built-in changes, and only its grants"
     );
     assert_other_tables_preserved(&before, &after);
@@ -241,29 +241,25 @@ async fn m02_sqlite_external_modified_confidential_and_empty_clients_keep_their_
 
 /// The M02 expectations, shared by both backends.
 fn assert_m02(before: &Snapshot, after: &Snapshot) {
-    assert_eq!(
-        grant_of(&after.clients, TENANT_EXACT, "other-app"),
-        OLD_GRANTS,
+    assert!(
+        grant_of(&after.clients, TENANT_EXACT, "other-app") == OLD_GRANTS,
         "an external public client keeps its grants"
     );
-    assert_eq!(
-        grant_of(&after.clients, TENANT_REORDERED, "hatid-cli"),
-        r#"["refresh_token","authorization_code"]"#,
+    assert!(
+        grant_of(&after.clients, TENANT_REORDERED, "hatid-cli")
+            == r#"["refresh_token","authorization_code"]"#,
         "an operator-reordered built-in keeps its grants"
     );
-    assert_eq!(
-        grant_of(&after.clients, TENANT_CONFIDENTIAL, "hatid-cli"),
-        OLD_GRANTS,
+    assert!(
+        grant_of(&after.clients, TENANT_CONFIDENTIAL, "hatid-cli") == OLD_GRANTS,
         "a confidential built-in keeps its grants"
     );
-    assert_eq!(
-        grant_of(&after.clients, TENANT_EMPTY, "hatid-cli"),
-        "[]",
+    assert!(
+        grant_of(&after.clients, TENANT_EMPTY, "hatid-cli") == "[]",
         "a built-in with empty grants keeps them"
     );
-    assert_eq!(
-        without_exact_builtin(&after.clients),
-        without_exact_builtin(&before.clients),
+    assert!(
+        without_exact_builtin(&after.clients) == without_exact_builtin(&before.clients),
         "every other client row is byte-identical"
     );
     assert_other_tables_preserved(before, after);
@@ -348,9 +344,8 @@ async fn m01_postgres_exact_old_builtin_is_widened_and_nothing_else_changes() {
     let Some((before, after)) = pg_before_and_after().await else {
         return;
     };
-    assert_eq!(
-        after.clients,
-        widened(&before.clients),
+    assert!(
+        after.clients == widened(&before.clients),
         "only the exact old built-in changes, and only its grants"
     );
     assert_other_tables_preserved(&before, &after);
