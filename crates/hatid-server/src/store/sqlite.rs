@@ -6,8 +6,9 @@ use std::str::FromStr;
 use async_trait::async_trait;
 
 use super::device::{
-    DEVICE_CODE_TTL, DEVICE_INTERVAL_SECS, DeviceDecision, DeviceDecisionOutcome, DeviceGrantView,
-    DevicePoll, NewDeviceGrant, USER_CODE_COLLISION, canonical_scope, device_stub,
+    DEVICE_CODE_GRANT, DEVICE_CODE_TTL, DEVICE_INTERVAL_SECS, DeviceDecision,
+    DeviceDecisionOutcome, DeviceGrantView, DevicePoll, NewDeviceGrant, USER_CODE_COLLISION,
+    canonical_scope, device_stub,
 };
 use hatid::{ADMINS_GROUP, GroupId, TenantId, UserId};
 use sqlx::sqlite::{
@@ -4444,13 +4445,123 @@ impl Store for SqliteStore {
 
     async fn decide_device_grant(
         &self,
-        _tenant: &TenantId,
-        _user_code_hash: &SecretHash,
-        _user: &UserId,
-        _session: &SecretHash,
-        _decision: DeviceDecision,
+        tenant: &TenantId,
+        user_code_hash: &SecretHash,
+        session: &SecretHash,
+        generation: i64,
+        decision: DeviceDecision,
     ) -> Result<DeviceDecisionOutcome, StoreError> {
-        Err(device_stub())
+        let tenant_text = tenant.0.to_string();
+        // The write lock comes first, and every check reads under it. A refusal returns before any write. The
+        // transaction then rolls back when it is dropped, so a refusal changes no row and writes no audit row.
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let at = now();
+        let Some(row) = sqlx::query(
+            "SELECT device_code_hash, client_id, state, requested_scope, expires_at FROM device_grants \
+             WHERE tenant_id = ?1 AND user_code_hash = ?2",
+        )
+        .bind(&tenant_text)
+        .bind(user_code_hash.as_str())
+        .fetch_optional(&mut *tx)
+        .await?
+        else {
+            return Ok(DeviceDecisionOutcome::Unknown);
+        };
+        let device_hash: String = row.try_get("device_code_hash")?;
+        let client_id: String = row.try_get("client_id")?;
+        let state: String = row.try_get("state")?;
+        let requested: String = row.try_get("requested_scope")?;
+        // Expiry is judged first, on the clock read under the lock, whatever the state (policy C3).
+        if col_ts(&row, "expires_at")? <= at {
+            return Ok(DeviceDecisionOutcome::Expired);
+        }
+        // The actor is the session. Its owner is read from the session here, never supplied by the caller, and the
+        // session must be live for that owner: unrevoked, unexpired, enabled. Its public ID and auth_time come from
+        // the same check.
+        let owner: Option<String> = sqlx::query_scalar(
+            "SELECT user_id FROM sessions WHERE tenant_id = ?1 AND id_hash = ?2",
+        )
+        .bind(&tenant_text)
+        .bind(session.as_str())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(owner) = owner else {
+            return Ok(DeviceDecisionOutcome::SessionChanged);
+        };
+        let Some((public_id, auth_time)) =
+            session_identity_tx(&mut tx, &tenant_text, session, &owner, at, None).await?
+        else {
+            return Ok(DeviceDecisionOutcome::SessionChanged);
+        };
+        if state != "pending" {
+            return Ok(DeviceDecisionOutcome::NotPending);
+        }
+        if decision == DeviceDecision::Deny {
+            // A denial needs no client grant and records no approver. It issues nothing.
+            let denied = sqlx::query(
+                "UPDATE device_grants SET state = 'denied', decided_at = ?1 \
+                 WHERE tenant_id = ?2 AND device_code_hash = ?3 AND state = 'pending'",
+            )
+            .bind(encode_ts(at))
+            .bind(&tenant_text)
+            .bind(&device_hash)
+            .execute(&mut *tx)
+            .await?;
+            if denied.rows_affected() != 1 {
+                return Err(StoreError::NotFound);
+            }
+            tx.commit().await?;
+            return Ok(DeviceDecisionOutcome::Denied);
+        }
+        // Approval is for the generation the confirmation page showed. The owner's current generation is read here.
+        let current_generation: i64 = sqlx::query_scalar(
+            "SELECT access_generation FROM users WHERE tenant_id = ?1 AND id = ?2",
+        )
+        .bind(&tenant_text)
+        .bind(&owner)
+        .fetch_one(&mut *tx)
+        .await?;
+        if current_generation != generation {
+            return Ok(DeviceDecisionOutcome::SessionChanged);
+        }
+        let Some(client) = client_in_tx(&mut tx, &tenant_text, &client_id)
+            .await?
+            .filter(|client| client_allows_grant(client, DEVICE_CODE_GRANT))
+        else {
+            return Ok(DeviceDecisionOutcome::ClientChanged);
+        };
+        // The scope that would be approved is recomputed under the consent rule: the client's current scopes, and
+        // hatid:admin only for a current administrator. It must equal the displayed request exactly (reviewer R2).
+        // Anything narrower or wider is refused, so a stale page never authorizes a different scope.
+        let admin =
+            requests_admin(&requested) && is_admin_member_tx(&mut tx, &tenant_text, &owner).await?;
+        let allowed = json_list(&client.scopes_json).unwrap_or_default();
+        let granted = granted_scopes(&allowed, &requested, admin).join(" ");
+        if granted.is_empty() || granted != requested {
+            return Ok(DeviceDecisionOutcome::ScopeChanged);
+        }
+        let approved = sqlx::query(
+            "UPDATE device_grants SET state = 'approved', decided_at = ?1, approved_user_id = ?2, \
+             approved_session_public_id = ?3, approved_auth_time = ?4, approved_generation = ?5, granted_scope = ?6 \
+             WHERE tenant_id = ?7 AND device_code_hash = ?8 AND state = 'pending'",
+        )
+        .bind(encode_ts(at))
+        .bind(&owner)
+        .bind(public_id.to_string())
+        .bind(encode_ts(auth_time))
+        .bind(current_generation)
+        .bind(&granted)
+        .bind(&tenant_text)
+        .bind(&device_hash)
+        .execute(&mut *tx)
+        .await?;
+        if approved.rows_affected() != 1 {
+            return Err(StoreError::NotFound);
+        }
+        tx.commit().await?;
+        Ok(DeviceDecisionOutcome::Approved {
+            granted_scope: granted,
+        })
     }
 
     async fn poll_device_grant(

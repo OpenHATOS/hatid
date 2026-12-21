@@ -4424,8 +4424,8 @@ impl Store for PgStore {
         &self,
         _tenant: &TenantId,
         _user_code_hash: &SecretHash,
-        _user: &UserId,
         _session: &SecretHash,
+        _generation: i64,
         _decision: DeviceDecision,
     ) -> Result<DeviceDecisionOutcome, StoreError> {
         Err(device_stub())

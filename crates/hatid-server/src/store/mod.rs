@@ -1450,15 +1450,17 @@ pub trait Store: Send + Sync {
         tenant: &TenantId,
         user_code_hash: &SecretHash,
     ) -> Result<Option<DeviceGrantView>, StoreError>;
-    /// Approves or denies a pending grant for the signed-in session `session` of `user`. Lock order: user,
-    /// then client (approve only), then the device row. Every refusal leaves the row unchanged and writes
-    /// no audit row. Approval writes no audit row (policy A4).
+    /// Approves or denies a pending grant. The actor is the live session whose ID hash is `session`: its
+    /// user is read from that session under the write lock, never supplied by the caller (R2 amendment). An
+    /// approval also needs the user's access generation to equal `generation`, the one the confirmation page
+    /// showed. Every refusal leaves the row unchanged and writes no audit row, and approval writes none either
+    /// (policy A4, C5).
     async fn decide_device_grant(
         &self,
         tenant: &TenantId,
         user_code_hash: &SecretHash,
-        user: &UserId,
         session: &SecretHash,
+        generation: i64,
         decision: DeviceDecision,
     ) -> Result<DeviceDecisionOutcome, StoreError>;
     /// One poll at `device_code_hash` by `client`. Consumes an approved grant and stores `successor` (when
