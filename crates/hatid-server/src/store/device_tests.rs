@@ -1821,6 +1821,135 @@ async fn sqlite_wrong_proof_is_refused_and_spends_nothing() {
     }
 }
 
+/// Whether a grant row for `code` is still stored.
+async fn present(url: &str, code: &str) -> bool {
+    let mut conn = inspect(url).await;
+    let count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM device_grants WHERE user_code_hash = ?1")
+            .bind(user_hash(code).as_str())
+            .fetch_one(&mut conn)
+            .await
+            .expect("count the grant row");
+    count == 1
+}
+
+/// Sets one grant's expiry relative to the test clock. A raw fixture, not a wait.
+async fn expire(url: &str, code: &str, offset: Duration) {
+    raw(
+        url,
+        "UPDATE device_grants SET expires_at = ?1 WHERE user_code_hash = ?2",
+        vec![
+            encode_ts(now() + offset),
+            user_hash(code).as_str().to_owned(),
+        ],
+    )
+    .await;
+}
+
+/// S28: purge deletes only rows whose expiry is at least one hour past, oldest first, at most `limit` per call.
+/// A zero limit deletes nothing. The store reads its own clock on each call, so the cut-off is never supplied.
+/// The expiries are raw fixtures relative to the test's clock, not waits.
+#[tokio::test]
+async fn sqlite_purge_is_bounded_oldest_first_and_keeps_the_retention_window() {
+    let (store, url, _dir) = file_store().await;
+    let (tenant, user) = fixture(&store).await;
+    for code in [
+        "ABCD2345", "ABCD2346", "ABCD2347", "ABCD2348", "ABCD2349", "ABCD2350",
+    ] {
+        pending(&store, &tenant, code, REQUESTED).await;
+    }
+    // A denied grant is finished, so it is eligible by expiry like any other row.
+    let session = live_session(&store, &tenant, &user, "live").await;
+    let denied = decide(
+        &store,
+        &url,
+        &tenant,
+        &user,
+        "ABCD2350",
+        &session,
+        DeviceDecision::Deny,
+    )
+    .await;
+    assert_eq!(
+        denied,
+        DeviceDecisionOutcome::Denied,
+        "the fixture is denied"
+    );
+    for (code, offset) in [
+        ("ABCD2345", Duration::hours(-3)),
+        ("ABCD2346", Duration::hours(-2)),
+        ("ABCD2347", Duration::minutes(-59)),
+        ("ABCD2348", Duration::hours(1)),
+        ("ABCD2349", Duration::minutes(-61)),
+        ("ABCD2350", Duration::minutes(-150)),
+    ] {
+        expire(&url, code, offset).await;
+    }
+    let before = whole_database(&url).await;
+    assert_eq!(
+        store
+            .purge_device_grants(0)
+            .await
+            .expect("a zero-limit purge"),
+        0,
+        "a zero limit deletes nothing"
+    );
+    assert_eq!(
+        whole_database(&url).await,
+        before,
+        "a zero limit writes nothing"
+    );
+
+    assert_eq!(
+        store.purge_device_grants(1).await.expect("a one-row purge"),
+        1,
+        "the limit caps the delete"
+    );
+    assert!(
+        !present(&url, "ABCD2345").await,
+        "the oldest eligible row goes first"
+    );
+    assert!(
+        present(&url, "ABCD2346").await,
+        "the second eligible row waits for the next call"
+    );
+
+    assert_eq!(
+        store.purge_device_grants(100).await.expect("a full purge"),
+        3,
+        "the remaining eligible rows go, denied and pending alike"
+    );
+    assert!(
+        !present(&url, "ABCD2350").await,
+        "a denied row two and a half hours past expiry is purged"
+    );
+    assert!(
+        !present(&url, "ABCD2346").await,
+        "two hours past expiry is purged"
+    );
+    assert!(
+        !present(&url, "ABCD2349").await,
+        "61 minutes past expiry is purged"
+    );
+    assert!(
+        present(&url, "ABCD2347").await,
+        "59 minutes past expiry is inside retention"
+    );
+    assert!(
+        present(&url, "ABCD2348").await,
+        "a live grant is never purged"
+    );
+
+    assert_eq!(
+        store
+            .purge_device_grants(100)
+            .await
+            .expect("a repeat purge"),
+        0,
+        "a repeat purge finds nothing new"
+    );
+}
+
 async fn sqlite_store() -> DynStore {
     Arc::new(
         super::sqlite::SqliteStore::in_memory()

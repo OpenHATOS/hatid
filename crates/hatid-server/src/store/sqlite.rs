@@ -7,9 +7,9 @@ use async_trait::async_trait;
 
 use super::device::{
     DEVICE_CODE_GRANT, DEVICE_CODE_TTL, DEVICE_INTERVAL_SECS, DEVICE_INTERVAL_STEP_SECS,
-    DEVICE_MAX_INTERVAL_SECS, DEVICE_PROOF_MISMATCH, DEVICE_SUCCESSOR_MISMATCH, DeviceDecision,
-    DeviceDecisionOutcome, DeviceGrantView, DeviceIssue, DevicePoll, NewDeviceGrant,
-    USER_CODE_COLLISION, canonical_scope, device_stub,
+    DEVICE_MAX_INTERVAL_SECS, DEVICE_PROOF_MISMATCH, DEVICE_RETENTION, DEVICE_SUCCESSOR_MISMATCH,
+    DeviceDecision, DeviceDecisionOutcome, DeviceGrantView, DeviceIssue, DevicePoll,
+    NewDeviceGrant, USER_CODE_COLLISION, canonical_scope,
 };
 use hatid::{ADMINS_GROUP, GroupId, TenantId, UserId};
 use sqlx::sqlite::{
@@ -4922,8 +4922,28 @@ impl Store for SqliteStore {
         }
     }
 
-    async fn purge_device_grants(&self, _limit: u32) -> Result<u64, StoreError> {
-        Err(device_stub())
+    async fn purge_device_grants(&self, limit: u32) -> Result<u64, StoreError> {
+        // A zero limit deletes nothing, so it takes no write lock. The cut-off is read from the store clock
+        // after the immediate lock is held, never supplied by the caller. A row is eligible once its expiry is
+        // at least DEVICE_RETENTION past. The expiry index serves the oldest-first walk, and the statement
+        // deletes at most `limit` rows.
+        if limit == 0 {
+            return Ok(0);
+        }
+        let mut conn = self.pool.acquire().await?;
+        let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
+        let cutoff = encode_ts(now() - DEVICE_RETENTION);
+        let deleted = sqlx::query(
+            "DELETE FROM device_grants WHERE rowid IN (SELECT rowid FROM device_grants \
+             WHERE expires_at <= ?1 ORDER BY expires_at LIMIT ?2)",
+        )
+        .bind(&cutoff)
+        .bind(i64::from(limit))
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        tx.commit().await?;
+        Ok(deleted)
     }
 
     async fn purge_revocation_tombstones(

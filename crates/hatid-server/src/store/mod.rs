@@ -22,6 +22,8 @@ mod consent_tests;
 #[cfg(test)]
 mod contract_tests;
 #[cfg(test)]
+mod device_migration_tests;
+#[cfg(test)]
 mod device_tests;
 
 use std::fmt::{self, Write as _};
@@ -1487,7 +1489,7 @@ pub trait Store: Send + Sync {
         expected: Option<DeviceIssue>,
         successor: Option<RefreshTokenRow>,
     ) -> Result<DevicePoll, StoreError>;
-    /// Deletes device grants that expired more than [`DEVICE_RETENTION`] ago, at most `limit` per call.
+    /// Deletes device grants whose expiry is at least [`DEVICE_RETENTION`] past (inclusive), oldest first, at most `limit` per call. A zero limit deletes nothing.
     async fn purge_device_grants(&self, limit: u32) -> Result<u64, StoreError>;
 
     /// Stores a signing key with no audit event. Only test fixtures call it. Production code must not:
