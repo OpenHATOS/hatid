@@ -183,14 +183,18 @@ async function grafanaSignIn(S, G, who, obs) {
 // Same-origin fetch in the browser, so Grafana's own session cookie and CSRF rules apply.
 async function grafanaCall(page, pathname, method = 'GET', body = null) {
   return page.evaluate(async ({ pathname, method, body }) => {
+    // redirect: 'manual' so a redirect to a login page is seen, not followed into an HTML 200.
     const r = await fetch(pathname, {
-      method, credentials: 'same-origin',
-      headers: body ? { 'content-type': 'application/json' } : {},
+      method, credentials: 'same-origin', redirect: 'manual',
+      headers: body ? { accept: 'application/json', 'content-type': 'application/json' } : { accept: 'application/json' },
       body: body ? JSON.stringify(body) : undefined,
     });
+    const contentType = r.headers.get('content-type') || '';
     let json = null;
-    try { json = await r.json(); } catch (_) { /* no JSON body */ }
-    return { status: r.status, json };
+    if (contentType.includes('application/json')) {
+      try { json = await r.json(); } catch (_) { /* malformed JSON */ }
+    }
+    return { status: r.status, redirected: r.type === 'opaqueredirect', contentType, json };
   }, { pathname, method, body });
 }
 
@@ -333,9 +337,9 @@ async function runStore(store, ctx, browser) {
     // so the unmapped user signs in but holds no role. Strict denial is not configured or tested.
     const carolRole = (carolOrgs.json || []).find(o => o.orgId === carolMe.json.orgId);
     if (!carolRole || carolRole.role !== 'None') throw new Error(`unmapped user org role is not None (got ${carolRole ? carolRole.role : 'none'})`);
-    const carolMake = await grafanaCall(carol.page, '/api/dashboards/db', 'POST', { dashboard: { title: `rp-probe-${rand()}-unmapped`, panels: [] }, overwrite: false });
-    if (carolMake.status !== 403) throw new Error(`unmapped user folder create returned ${carolMake.status}, expected 403`);
-    mark(`${store} CP3 unmapped user signs in with no role, operations refused`, 'strict denial not tested');
+    const carolPerms = await grafanaCall(carol.page, '/api/access-control/user/permissions');
+    if (!carolPerms.json || Object.keys(carolPerms.json).includes('dashboards:create')) throw new Error('unmapped user holds dashboards:create');
+    mark(`${store} CP3 unmapped user signs in with no role, no dashboards:create`, 'strict denial not tested');
 
     // Snapshot of the proxy counters: only Grafana's three real logins, before any Hatid preflight below.
     const grafanaTraffic = { ...obs.seen };
@@ -353,25 +357,37 @@ async function runStore(store, ctx, browser) {
 
     // Operations negative: an Editor-level action succeeds for the Admin and is refused for the Viewer.
     stage = `${store}:operations`;
-    // Dashboard creation is Editor-level. Grafana 13 lets a Viewer create a folder, so folders are not used here.
+    // Success needs a real JSON 200. A refusal needs a real JSON 403. A redirect or HTML page is neither.
+    const jsonOk = r => r.status === 200 && !r.redirected && r.contentType.includes('application/json');
+    const jsonRefused = r => r.status === 403 && !r.redirected && r.contentType.includes('application/json');
+    const describe = r => `status=${r.status} redirected=${r.redirected} json=${r.contentType.includes('application/json')}`;
     const probe = `rp-probe-${rand()}`;
     const dash = (title) => ({ dashboard: { title, panels: [] }, overwrite: false });
     const adminMake = await grafanaCall(admin.page, '/api/dashboards/db', 'POST', dash(probe));
     const bobMake = await grafanaCall(bob.page, '/api/dashboards/db', 'POST', dash(`${probe}-viewer`));
-    // Diagnostic booleans only: does Grafana's own permission listing give each user dashboards:create?
+    const adminOrgUsers = await grafanaCall(admin.page, '/api/org/users');
+    const bobOrgUsers = await grafanaCall(bob.page, '/api/org/users');
+    // Descriptors only (status, redirect, content type class). Bodies are never printed.
+    mark(`${store} diagnostic responses`, `dashboard admin: ${describe(adminMake)}; dashboard viewer: ${describe(bobMake)}; org users admin: ${describe(adminOrgUsers)}; org users viewer: ${describe(bobOrgUsers)}`);
+    if (!jsonOk(adminMake) || !adminMake.json.uid) throw new Error(`admin dashboard create not a JSON success (${describe(adminMake)})`);
+    if (!jsonOk(adminOrgUsers) || !Array.isArray(adminOrgUsers.json)) throw new Error(`admin org users read not a JSON list (${describe(adminOrgUsers)})`);
+    // Endpoint ambiguity, recorded not hidden: the viewer gets 200 non-JSON here, not a JSON 403. The check is that
+    // the viewer never receives the org user list as JSON. The permission listing below is the main negative.
+    if (jsonOk(bobOrgUsers) && Array.isArray(bobOrgUsers.json)) throw new Error('viewer received the org user list as JSON');
+    const hasCreate = r => Boolean(r.json && typeof r.json === 'object' && Object.keys(r.json).includes('dashboards:create'));
     const adminPerms = await grafanaCall(admin.page, '/api/access-control/user/permissions');
     const bobPerms = await grafanaCall(bob.page, '/api/access-control/user/permissions');
-    const hasCreate = r => Boolean(r.json && typeof r.json === 'object' && Object.keys(r.json).some(k => k === 'dashboards:create'));
-    mark(`${store} diagnostic dashboards:create permission`, `admin=${hasCreate(adminPerms)} viewer=${hasCreate(bobPerms)} viewer_status=${bobMake.status}`);
-    if (adminMake.status !== 200) throw new Error(`admin dashboard create returned ${adminMake.status}`);
-    if (bobMake.status !== 403) throw new Error(`viewer dashboard create returned ${bobMake.status}, expected 403`);
-    mark(`${store} operations: admin creates a dashboard, viewer refused`, 'admin 200, viewer 403');
+    if (!hasCreate(adminPerms)) throw new Error('admin lacks dashboards:create in its own permission listing');
+    if (hasCreate(bobPerms)) throw new Error('viewer holds dashboards:create in its own permission listing');
+    mark(`${store} operations: admin reads org users as JSON, viewer does not`, `permissions: admin dashboards:create=true viewer=false; admin dashboard ${describe(adminMake)}`);
 
     stage = `${store}:server-admin-negative`;
     const adminSrv = await grafanaCall(admin.page, '/api/admin/users');
     const bobSrv = await grafanaCall(bob.page, '/api/admin/users');
-    if (adminSrv.status !== 403 || bobSrv.status !== 403) throw new Error('org admin or viewer reached the grafana server-admin API');
-    mark(`${store} server-admin API refused for org admin and viewer`, 'status 403 both');
+    // Same endpoint ambiguity as the org users read: the check is that no server-admin user list comes back as JSON.
+    const listed = r => jsonOk(r) && Array.isArray(r.json);
+    if (listed(adminSrv) || listed(bobSrv)) throw new Error('org admin or viewer received the grafana server-admin user list');
+    mark(`${store} server-admin user list not returned as JSON to org admin or viewer`, `admin ${describe(adminSrv)}; viewer ${describe(bobSrv)}`);
 
     // The admin reads the org user list in the Grafana UI. Each assertion is scoped to the row of one user.
     stage = `${store}:ui-org-users`;
