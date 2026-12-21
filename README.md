@@ -232,7 +232,7 @@ The admin API does not read the claim. On each call it checks that the access to
 
 ### Scope of this release
 
-Service accounts are not part of these commands. A client that requires consent shows its users a consent page on each authorization; see Consent under Registering applications. Tokens verified offline cannot be revoked before they expire; see Lifetimes of tokens.
+A client that requires consent shows its users a consent page on each authorization; see Consent under Registering applications. Tokens verified offline cannot be revoked before they expire; see Lifetimes of tokens.
 
 ## Registering applications
 
@@ -240,6 +240,8 @@ An administrator registers the OAuth applications that sign in through hatid wit
 
 ```sh
 hatid app add <name> [--type confidential|public] --redirect <URI> [--redirect <URI>]... [--grant <GRANT>]... [--scope <SCOPE>]... [--require-consent] [--post-logout-redirect <URI>]...
+hatid app add <name> --resource-only
+hatid app add <name> --target <ID> --scope <SCOPE>
 hatid app list
 hatid app show <client ID>
 hatid app update <client ID> [--name <NAME>] [--redirect <URI>]... [--grant <GRANT>]... [--scope <SCOPE>]... [--skip-consent | --require-consent] ([--post-logout-redirect <URI>]... | [--clear-post-logout-redirects])
@@ -255,6 +257,8 @@ For example, to register a confidential application, which is the default type:
 hatid app add "Expense tool" --redirect https://expenses.example.test/callback
 ```
 
+For a resource or machine caller, use `hatid app add <name> --resource-only` or `hatid app add <name> --target <ID> --scope <SCOPE>`. Repeat `--scope` for a caller. Neither form accepts `--grant`.
+
 The command prints the client ID and the client secret. The secret is shown once. hatid stores only a hash of it, so copy it at once.
 
 ### Choosing the type
@@ -266,7 +270,7 @@ The type is fixed. To change it, delete the application and register it again.
 
 ### Redirect URIs
 
-Each `--redirect` is one exact URI, and a repeated flag adds another. At least one is required. A requested redirect must match a registered one as a string.
+Each `--redirect` is one exact URI, and a repeated flag adds another. At least one is required for a human application. Resource and machine registrations use an empty redirect array. A requested redirect must match a registered one as a string.
 
 - The URI must be in canonical form: a lower-case scheme and host, no default port, no `.` or `..` segments, and an explicit path. Write the root as `https://app.example.test/`. The server stores the text you give and redirects to it unchanged.
 - `https` is accepted with any host.
@@ -282,12 +286,12 @@ When `update` names `--post-logout-redirect`, the list replaces the whole list, 
 
 ### Grants and scopes
 
-See [V1 API audiences](docs/api-audiences.md) for the planned machine-to-API contract. See [human scopes and claims](docs/claims.md) for disclosure and refresh behavior.
+See [V1 API audiences](docs/api-audiences.md) for the machine-to-API contract. See [human scopes and claims](docs/claims.md) for disclosure and refresh behavior.
 
 **Upgrade:** Relying parties that need `preferred_username` must register and request `profile` and obtain a new authorization. Newly issued ID tokens no longer include it for `openid` alone. See the [migration details](docs/claims.md#upgrade-and-relying-parties).
 
-- `--grant` takes `authorization_code`, `refresh_token`, or the device grant `urn:ietf:params:oauth:grant-type:device_code`. Omitted, the application gets the first two. The device grant is never a default: name it to allow it, and see [Signing in without a browser](#signing-in-without-a-browser). Client credentials is planned (#23), and until it lands the server refuses it.
-- `--scope` takes one scope name. Omitted, the application gets the standard scopes `openid`, `profile`, `email`, `groups` and `offline_access`.
+- `--grant` takes `authorization_code`, `refresh_token`, or the device grant `urn:ietf:params:oauth:grant-type:device_code`. For human applications, omission selects the first two. The device grant is never a default: name it to allow it, and see [Signing in without a browser](#signing-in-without-a-browser). Machine callers use the implied `client_credentials` grant.
+- `--scope` takes one scope name. For human applications, omission selects the standard scopes `openid`, `profile`, `email`, `groups` and `offline_access`.
 - `hatid:admin` is never granted by default. Name it with `--scope hatid:admin` to allow it. Even then, a user receives the scope only when that user is an administrator.
 - An empty, duplicate or unknown value is refused with 422. The refusal lists every problem at once.
 
@@ -295,7 +299,7 @@ When `update` names a list flag, the list replaces the whole list. For example, 
 
 ### Consent
 
-`skip_consent` is `true` by default, because a registered application is first-party (design §5.4), and such an application skips the consent page. `--require-consent` stores `false`. An application that requires consent shows the signed-in user a consent page on each authorization. The page names the application and lists the permissions it would get. The user chooses:
+For human applications, `skip_consent` is `true` by default, because a registered application is first-party (design §5.4), and such an application skips the consent page. `--require-consent` stores `false`. An application that requires consent shows the signed-in user a consent page on each authorization. The page names the application and lists the permissions it would get. The user chooses:
 
 - **Allow** issues the code and sends the browser to the application's redirect URI with the `state` the application sent.
 - **Deny** sends the browser to the same redirect URI with `error=access_denied` and the same `state`. No code is issued.
@@ -499,7 +503,7 @@ The command asks for `openid`, `profile`, `email`, `groups`, `offline_access` an
 - **Session.** The approval is tied to the browser session that approved it, and to that account's access generation at approval. If the session ends, the account is disabled, or its generation changes before the command polls, the poll is refused with `access_denied`, and no token is issued.
 - **Membership and registration.** The approval records the scopes the page showed. If, at poll time, the client's registered scopes and the account's administrator membership no longer produce exactly those scopes, the poll is refused with `invalid_scope`, and no token is issued. This covers an administrator who left `hatid-admins` after approving, and a non-administrator who joined it after approving. Start the sign-in again.
 - **Later.** A token from a device sign-in is linked to the approving browser session, so `hatid session revoke` on that session, or `revoke-all`, ends it as it ends other tokens of that session.
-- **Audit.** Approving and denying write no audit event in this release. A token issued to a poll is recorded as `token.issued`, as any other token is.
+- **Audit.** Approving and denying write no audit event in this release. A token issued to a poll is recorded as `token.issued`, for human token issuance.
 
 ### Applications and the device grant
 
@@ -567,8 +571,9 @@ Each recorded mutation in the table below writes its audit event in the same dat
 | `user.session.revoke`, `user.sessions.revoke_all` | a browser session or all of a user's sessions are ended | the administrator, or the user | `{"user_id", "session_id"}` for one session; `{"user_id"}` for all of them |
 | `group.create`, `group.rename`, `group.delete`, `group.member.add`, `group.member.remove` | groups or their members change | the administrator | group ID, name, and user ID |
 | `client.create`, `client.update`, `client.secret.rotate`, `client.delete` | an application changes | the administrator | `client.create`: `{"client_id", "name", "client_type"}`; `client.update`: `{"client_id", "fields"}`, where `fields` names the changed fields; the others: `{"client_id"}`. No secret is recorded |
-| `token.issued` | a token is issued | the user | `client_id` |
-| `token.reuse_detected`, `token.family_revoked`, `token.access_revoked` | a refresh token is reused, or a token family or access is revoked | the user | `client_id`, and the revocation's safe fields |
+| `token.issued` | a human token is issued | the user | `client_id` |
+| `token.reuse_detected`, `token.family_revoked`, `token.access_revoked` | a human refresh token is reused, or a human token family or access is revoked | the user | `client_id`, and the revocation's safe fields |
+| `token.service_issued`, `token.access_revoked` | a machine token is issued or revoked | none | `client_id`, `target_client_id` |
 | `user.signin` | a passkey sign-in succeeds | the signed-in user | `{"method": "passkey"}`, written with the new session |
 | `user.signin.failure` | an admitted sign-in attempt is refused | the owner of the presented passkey, or none if it matches no passkey | `{"reason": ...}` (see below) |
 
@@ -627,7 +632,7 @@ Exit codes: 0 when the page is read; 1 for an API refusal, such as a bad cursor 
 
 ## Service-to-service access
 
-The intended [#23 integration](https://github.com/OpenHATOS/hatid/issues/23) adds confidential machine-only callers with one immutable API target and explicit allowed scopes. It does not change human sign-in defaults. See [V1 API audiences](docs/api-audiences.md) for registration forms, scope grammar, token validation, revocation, upgrade constraints and secure operation. This describes the final integration contract, not a claim that an older or partially integrated server supports it. Live introspection and external SDK checks remain under [#24](https://github.com/OpenHATOS/hatid/issues/24) and [#31](https://github.com/OpenHATOS/hatid/issues/31).
+Confidential machine-only callers have one immutable API target and explicit allowed scopes. Human sign-in defaults are unchanged. See [V1 API audiences](docs/api-audiences.md) for registration, validation, revocation and upgrades. Live introspection and external SDK checks remain under [#24](https://github.com/OpenHATOS/hatid/issues/24) and [#31](https://github.com/OpenHATOS/hatid/issues/31).
 
 ## Rate limits
 
@@ -710,7 +715,7 @@ The key count is bounded in part only:
 ### Cleanup and residual risks
 
 - Each protected request first deletes at most 100 expired rate-limit windows. It never deletes a live window. Retention is not a strict TTL: a window becomes eligible for deletion when its window end has passed, and it stays until a later successful cleanup deletes it. If the delete fails, a fixed message is logged, and the request is still checked and counted as normal. Enforcement does not depend on cleanup, so a stale row uses space but never changes a decision.
-- Revocation tombstones have a separate bounded purge after successful revocation. The intended service integration bounds cleanup independently for each of three revocation tables. The 100-window rate-limit bound does not apply to them.
+- Revocation tombstones have a separate bounded purge after successful revocation. The service implementation bounds cleanup independently for each of three revocation tables. The 100-window rate-limit bound does not apply to them.
 - Each account has one budget. An attacker who presents credentials for a known account can use up its budget for the window and block that account's passkey attempts for up to 15 minutes. The address limit slows one source but does not stop a distributed attack.
 - Shards are shared across the flows that use them, and different values can share one. A refusal from a shard can therefore refuse an unrelated unknown request for the same window.
 - Rate-limit refusals write no audit event in this release. A sign-in that the limiter admits and that then fails is recorded as `user.signin.failure` with a fixed reason and no request data; a successful passkey sign-in is recorded as `user.signin`.
