@@ -5660,7 +5660,8 @@ impl Store for PgStore {
         token: InspectedToken<'_>,
     ) -> Result<Introspection, StoreError> {
         // One REPEATABLE READ, READ ONLY snapshot on this connection. Its plain reads take no row locks, so
-        // they never wait for a writer, and every read sees the same committed state.
+        // an ordinary pending UPDATE of a row they read does not block them, and every read sees the same
+        // committed state.
         let mut tx = self.pool.begin().await?;
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
             .execute(&mut *tx)

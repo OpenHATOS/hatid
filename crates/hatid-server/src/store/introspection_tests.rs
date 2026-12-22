@@ -20,7 +20,7 @@ use super::contract_tests::{
     create_postgres_schema, future, new_tenant, new_user_in, pg_lock_fixture_with,
 };
 use super::introspection::{Judged, human_user_current, settle};
-use super::sqlite::SqliteStore;
+use super::sqlite::{SqliteStore, StatementProbe};
 use super::{
     AccessIdentity, AdminAuthority, AuditEvent, ClientCheck, ClientCredentialCheck, ClientPatch,
     ClientRow, DynStore, InspectedToken, Introspection, PasskeyRow, RefreshTokenRow, SecretHash,
@@ -1629,13 +1629,14 @@ async fn postgres_introspection_reports_a_store_fault() {
     );
 }
 
-/// Holds a rival's uncommitted secret rotation on SQLite (a file database and a second connection). The
-/// inspection returns the state committed before the rival's write, within five seconds, and after the commit
-/// the old credential is refused.
+/// Holds a rival's reserved, uncommitted secret rotation on SQLite (a file database and a second connection).
+/// A reserved lock admits readers, so the inspection returns the state committed before the rival's write,
+/// within five seconds, and after the commit the old credential is refused. This does not cover a rival's
+/// exclusive lock, which `sqlite_introspection_reports_busy_during_an_exclusive_lock` checks.
 #[tokio::test]
-async fn sqlite_introspection_does_not_wait_for_a_writer() {
+async fn sqlite_introspection_reads_past_an_uncommitted_reserved_write() {
     let dir = tempfile::tempdir().expect("temp dir");
-    let url = format!("sqlite://{}/hatid.db?mode=rwc", dir.path().display());
+    let url = file_url(dir.path());
     let store: DynStore = Arc::new(
         SqliteStore::open(&url)
             .await
@@ -1687,6 +1688,111 @@ async fn sqlite_introspection_does_not_wait_for_a_writer() {
         inspect_human(&store, &tenant, &app, &alice, &access, 0, None).await,
         Verdict::ClientRefused,
         "after the commit the old credential is refused"
+    );
+}
+
+/// A `sqlite:` URL for `hatid.db` in `dir`. Backslashes become forward slashes, so the URL parses on every platform.
+fn file_url(dir: &std::path::Path) -> String {
+    format!(
+        "sqlite://{}/hatid.db?mode=rwc",
+        dir.to_string_lossy().replace('\\', "/")
+    )
+}
+
+/// Whether a store error from the database is SQLite's busy result, primary code 5 with any extended code.
+fn is_sqlite_busy(error: &sqlx::Error) -> bool {
+    match error {
+        sqlx::Error::Database(database) => database
+            .code()
+            .and_then(|code| code.parse::<i32>().ok())
+            .is_some_and(|code| code & 0xff == 5),
+        _ => false,
+    }
+}
+
+/// Holds a rival's `BEGIN EXCLUSIVE` on a rollback-journal file database. The reader's only connection has
+/// a zero busy timeout, so its shared lock fails at once with `SQLITE_BUSY`. That failure is a store error
+/// and never an inactive answer. After the rival releases its lock, the same token is active again.
+#[tokio::test]
+async fn sqlite_introspection_reports_busy_during_an_exclusive_lock() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let url = file_url(dir.path());
+    let concrete = Arc::new(
+        SqliteStore::open_probed(&url, Arc::new(StatementProbe::default()))
+            .await
+            .expect("open file-backed SQLite through a one-connection pool"),
+    );
+    let store: DynStore = concrete.clone();
+
+    let mut rival = SqliteConnection::connect(&url)
+        .await
+        .expect("rival connection");
+    let mode: String = sqlx::query_scalar("PRAGMA journal_mode = DELETE")
+        .fetch_one(&mut rival)
+        .await
+        .expect("select the rollback journal");
+    assert!(
+        mode == "delete",
+        "the file uses the rollback journal, so a rival's exclusive lock blocks readers"
+    );
+
+    let tenant = new_tenant(&store, "busy").await.id;
+    let alice = new_user_in(&store, &tenant, "alice").await.id;
+    let app = human(&store, &tenant, "busy-app").await;
+    let access = access_for(&app.id, "jti-busy", None);
+    assert!(
+        inspect_human(&store, &tenant, &app, &alice, &access, 0, None).await == Verdict::Active,
+        "the access token is active before the rival takes its lock"
+    );
+
+    // The pool has one connection, the reader's only one. A zero busy timeout makes a blocked read fail at
+    // once, so the test waits for nothing.
+    let mut reader = concrete
+        .pool_for_tests()
+        .acquire()
+        .await
+        .expect("the reader's connection");
+    sqlx::query("PRAGMA busy_timeout = 0")
+        .execute(&mut *reader)
+        .await
+        .expect("set the reader's busy timeout");
+    drop(reader);
+
+    let lock = rival
+        .begin_with("BEGIN EXCLUSIVE")
+        .await
+        .expect("rival takes the exclusive lock");
+
+    let during = tokio::time::timeout(
+        StdDuration::from_secs(5),
+        store.introspect_token(
+            &tenant,
+            app.cred(),
+            InspectedToken::Human {
+                user: &alice,
+                access: &access,
+                access_generation: 0,
+                session: None,
+            },
+        ),
+    )
+    .await
+    .expect("the inspection returns within five seconds");
+    assert!(
+        matches!(&during, Err(StoreError::Db(error)) if is_sqlite_busy(error)),
+        "a rival's exclusive lock makes the read fail with SQLITE_BUSY as a store error"
+    );
+
+    lock.commit().await.expect("rival releases its lock");
+    let after = tokio::time::timeout(
+        StdDuration::from_secs(5),
+        inspect_human(&store, &tenant, &app, &alice, &access, 0, None),
+    )
+    .await
+    .expect("the inspection returns within five seconds");
+    assert!(
+        after == Verdict::Active,
+        "after the rival releases its lock the access token is active again"
     );
 }
 

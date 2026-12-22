@@ -21,12 +21,13 @@ const CONTAINER_DATA_DIR: &str = "/var/lib/hatid";
 pub const DEFAULT_RATE_LIMIT_IP: u32 = 100;
 /// Default attempts per window for the `account` scope, keyed by user ID.
 pub const DEFAULT_RATE_LIMIT_ACCOUNT: u32 = 20;
-/// Default attempts per window for the `token-ip` scope: every token, revoke, device and introspection request from one
-/// client address, successful or not. Sized so a shared NAT or proxy with many legitimate clients
-/// is not throttled as one.
+/// Default attempts per window for the `token-ip` scope, covering every token, revoke, device and
+/// introspection request from one client address, successful or not. Sized so a shared NAT or proxy with many
+/// legitimate clients is not throttled as one.
 pub const DEFAULT_RATE_LIMIT_TOKEN_IP: u32 = 300;
-/// Default attempts per window for the `client` scope: every token, revoke and introspection request for one
-/// OAuth client ID, across all addresses. Bounds a distributed attack on a single client.
+/// Default attempts per window for the `client` scope, covering every token, revoke, device and
+/// introspection request for one OAuth client ID, across all addresses. Bounds a distributed attack on a single
+/// client.
 pub const DEFAULT_RATE_LIMIT_CLIENT: u32 = 120;
 /// The largest limit an operator may set. Anything larger is refused at load.
 pub const MAX_RATE_LIMIT: u32 = 10_000;
@@ -128,7 +129,7 @@ pub struct RateLimits {
     pub account: u32,
     /// Token, revoke, device and introspection requests per client address, successful or not.
     pub token_ip: u32,
-    /// Token, revoke and introspection requests per OAuth client ID, successful or not.
+    /// Token, revoke, device and introspection requests per OAuth client ID, successful or not.
     pub client: u32,
 }
 
