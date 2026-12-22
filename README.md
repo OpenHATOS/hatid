@@ -39,7 +39,7 @@ Notes for a real deployment:
 - The default stack serves plain HTTP on loopback only. It is for local use. To reach it from other machines, put a TLS-terminating reverse proxy in front of it and set `HATID_ISSUER` to the public `https://` address. Do not publish the plain HTTP port broadly.
 - `HATID_ISSUER` is the URL users type, and it must match what the browser sees. Set it to your public `https://` address. Passkeys need HTTPS everywhere except `localhost`.
 - The issuer must be an origin with no path, such as `https://id.example.org`. The server serves every endpoint at the root, so it refuses to start with an issuer like `https://example.org/auth`. A reverse proxy must serve hatid at the root of its own host.
-- The issuer is fixed by the first start. The first start stores the issuer in the database, for its default tenant. Every later start must use the same `HATID_ISSUER`. A start with a different issuer is refused, and the message shows the stored issuer. Set `HATID_ISSUER` before the first start. Releases from before the issuer change command can run migrations before that check, and the operator guide covers what to do with a refused restore. If a start is refused, set `HATID_ISSUER` back to the stored value and restart. To move an instance to a new address, stop every hatid process and run `hatid-server change-issuer --from <current> --to <new>`, as the [operator guide](deploy/compose/README.md#moving-to-a-new-address) describes. That command ships with issue #27, so a release without it cannot change the stored issuer. The first passkey still locks the issuer, which decides whether a setup link is an automatic first-setup link or a recovery link.
+- The issuer is fixed by the first start. The first start stores the issuer in the database, for its default tenant. Every later start must use the same `HATID_ISSUER`. A start with a different issuer is refused, and the message shows the stored issuer. Set `HATID_ISSUER` before the first start. Releases from before the issuer change command can run migrations before that check, and the operator guide covers what to do with a refused restore. If a start is refused, set `HATID_ISSUER` back to the stored value and restart. To move an instance to a new address, stop every hatid process and run `hatid-server change-issuer --from <current> --to <new>`, as the [operator guide](deploy/compose/README.md#moving-to-a-new-address) describes. That command ships with issue #27, so a release without it cannot change the stored issuer. A backup taken before a move must not be started with its old issuer; see [Rollback](deploy/compose/README.md#rollback). The first passkey still locks the issuer, which decides whether a setup link is an automatic first-setup link or a recovery link.
 - To use another host port, set `HATID_PORT` and `HATID_ISSUER` together, for example `HATID_PORT=18080 HATID_ISSUER=http://localhost:18080`.
 - `down` keeps the volumes. The `hatid-data` volume holds the master key that seals your data; back it up. `down -v` deletes it.
 
@@ -193,8 +193,9 @@ A pair is removed when its user is deleted. Disabling a user keeps the pair and 
 |---|---|---|
 | Password, or the authenticator app | A passkey | Sign in with the passkey, then replace the pair on the account page. |
 | The passkey | A pair | Sign in with the password and code, then add a passkey on the account page. |
-| Every factor, or a pair that may be known to someone else | Nothing | An administrator runs `hatid user reset`, and the user sets up a new factor from the link. |
-| Every factor of the last usable administrator | Nothing | An operator on the server host runs `hatid-server setup-link` to create a new administrator with a passkey, then enrolls the old account with `hatid user enroll`, because a reset needs an account that still has a factor. |
+| A stored factor that cannot be used, or a pair that may be known to someone else | Nothing | An administrator runs `hatid user reset`, and the user sets up a new factor from the link. |
+| No factor stored | Nothing | An administrator runs `hatid user enroll`, and the user registers a passkey from the link. |
+| Every usable factor of the last usable administrator | Nothing | An operator on the server host runs `hatid-server setup-link` to create a temporary administrator with a passkey. That administrator runs `hatid user reset` for each original account that still stores a factor, and `hatid user enroll` only for an account with none. Each original account then checks with `hatid whoami`, and an original administrator deletes the temporary one. The [operator guide](deploy/compose/README.md#moving-to-a-new-address) gives the full order. |
 
 A `user.signin.failure` event with the reason `code_budget_spent` means the password was right, and someone else may know it. Reset the user, because the reset replaces the pair.
 
@@ -204,7 +205,7 @@ Replace every replica before anyone sets up a pair. An older replica treats a us
 
 Replicas that share the database share the wrong-code counts and the codes already used. Keep their clocks synchronized, for example with NTP. A replica whose clock is a whole step (30 seconds) away from another can refuse, at the edge of its window, a code that the other accepts, until the next code.
 
-A backup holds each pair with its key sealed by the master key. A pair opens only with the master key from the same backup. A restore can bring back a pair that was replaced or removed after the backup, and the snapshot cannot tell which pairs were retired. Disable the affected users until a controlled reset, as the operator guide describes. See [Passwords in a restored backup](deploy/compose/README.md#passwords-in-a-restored-backup) and [Users to reset](deploy/compose/README.md#users-to-reset).
+A backup holds each pair with its key sealed by the master key. A pair opens only with the master key from the same backup. A restore can bring back a pair that was replaced or removed after the backup, and the snapshot cannot tell which pairs were retired. Disable the affected users until a controlled reset, as the operator guide describes. See [Passwords in a restored backup](deploy/compose/README.md#passwords-in-a-restored-backup) and [Users to reset](deploy/compose/README.md#users-to-reset). A backup taken before an issuer move is not started with its old issuer, because its tokens would verify again. See [Rollback](deploy/compose/README.md#rollback).
 
 ### Stored data and secrets
 
@@ -548,7 +549,7 @@ docker compose -f deploy/compose/docker-compose.yml exec hatid /usr/local/bin/ha
 
 Open the printed link in a browser. It creates a new administrator account, with the username you choose and a new passkey. The existing administrator account is not changed.
 
-To replace the sign-in factors of an existing administrator instead, sign in as another administrator with `hatid login --server https://id.example.test` and run `hatid user reset <username>`. The reset replaces that account's passkeys and any password and authenticator pair, and keeps the account, its administrator membership and its data.
+To replace the sign-in factors of an existing administrator instead, sign in as another administrator with `hatid login --server https://id.example.test` and run `hatid user reset <username>`. The reset replaces that account's passkeys and any password and authenticator pair, and keeps the account, its administrator membership and its data. An account with no factor stored cannot be reset, so it gets `hatid user enroll` instead.
 
 Run `hatid-server setup-link` only where you control the server's data. Anyone who can run it can create an administrator.
 
@@ -790,6 +791,8 @@ Each recorded mutation in the table below writes its audit event in the same dat
 | `key.create` | a signing key is stored at start for an algorithm that has no key without an end time, including the first start | none (`-` in the table) | `{"kid", "alg"}` only, never key material |
 | `key.rotate` | a signing key is rotated, by hand or on schedule | the administrator for a manual rotation, none for a scheduled one | `{"kid", "alg", "previous_kid", "trigger"}`, where `trigger` is `manual` or `scheduled` |
 | `key.retire` | the private bytes of a key that stopped signing are erased | the administrator for a manual rotation, none for a scheduled erasure | `{"kid", "alg"}` |
+| `issuer.change` | `hatid-server change-issuer` changes the stored issuer, one event per change | none (`-`), because the command is local | the `from` and `to` issuers and the counts of what changed, never a credential |
+| `user.passkeys.retired` | a change of host deletes a user's passkeys, one event per user | none (`-`) | the user's ID |
 | `user.create`, `user.update`, `user.enable`, `user.disable`, `user.delete` | an administrator changes a user | the administrator | `user.create`: `{"user_id", "username"}`; `user.update`: `{"user_id", "fields"}`, where `fields` names the changed fields and never holds their values; the others: `{"user_id"}`. A deletion keeps the user's principal row, so earlier events still name the user |
 | `user.enrollment.reissue`, `user.enrollment.complete` | an enrollment link is issued, or a sign-in factor is set up through it | the administrator, or the user | `{"user_id"}`, and a completed pair adds `"method": "password_totp"` |
 | `user.reset.issue`, `user.reset.complete` | a recovery link is issued, or a reset completes | the administrator, or the user | `{"user_id"}`, and a completed pair adds `"method": "password_totp"` |

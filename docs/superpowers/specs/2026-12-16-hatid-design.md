@@ -236,16 +236,28 @@ Server-only logic (storage, crypto key management, flows, templates) stays in
 
   The command never reads or creates the master key or a signing key. A tenant
   with an epoch stamps each signed token with the noncritical private header
-  `hatid_issuer_epoch`. After signature verification, the header must match the
-  tenant's epoch exactly, so tokens from an earlier issuer period are refused,
-  even after a return to that issuer. A tenant with a null epoch adds no header.
-  Offline verifiers keep accepting old-issuer tokens until they expire.
+  `hatid_issuer_epoch`, whose value is the canonical UUID string. After signature
+  verification, the header must equal the tenant's epoch exactly. A tenant with a
+  null epoch, which is a legacy tenant that has not changed, accepts only tokens
+  that carry no such header. For a tenant with an epoch, a header that is absent,
+  null or malformed is refused. Tokens from an earlier issuer period are therefore
+  refused even after a return to that issuer, and clock skew does not decide the
+  result. Offline verifiers keep accepting old-issuer tokens until they expire.
 - **Recovery after a move.** A temporary administrator, created by
-  `hatid-server setup-link` on the new issuer, enrolls each user with no factor
-  left, including an original administrator in that state. Users with a password and
-  authenticator pair sign in with it and add a passkey. The original accounts
-  keep their user IDs and subjects. The temporary administrator is deleted once
-  the original administrators can sign in.
+  `hatid-server setup-link` on the new issuer, deals with each original account by
+  what it still stores. An account with a stored factor it cannot use is reset
+  with `hatid user reset`. An account with no stored factor is enrolled with
+  `hatid user enroll`. An account that holds a usable pair signs in with it and
+  adds a passkey. The original accounts keep their user IDs and subjects. An
+  original administrator deletes the temporary administrator once the original
+  administrators can sign in.
+- **Restoring a copy from before a move.** Such a copy holds the epoch it had when
+  it was taken, so restoring it can revive tokens from before the move. It is never
+  started directly with its old issuer. The operator guide's
+  [Rollback](../../../deploy/compose/README.md#rollback) gives the procedure: change back
+  from the new issuer when that is possible, or otherwise change the copy to a
+  temporary same-host origin and back, in isolation, so that each change advances
+  the epoch.
 - This removes the chicken-and-egg problem: the CLI can only sign in once an
   admin exists, and the setup link is how the first admin comes to exist.
 
