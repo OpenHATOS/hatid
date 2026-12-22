@@ -136,7 +136,7 @@ pub async fn finish(
         .passwords
         .verify(Secret::new(request.password), stored)
         .await
-        .map_err(hash_error)?;
+        .map_err(|err| hash_error(&err))?;
     let Some(user) = user else {
         return Err(refuse(&state, None, Reason::UnknownAccount).await);
     };

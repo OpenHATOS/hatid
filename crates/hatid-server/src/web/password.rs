@@ -12,6 +12,10 @@ pub mod account;
 pub mod link;
 pub mod signin;
 
+use axum::Router;
+use axum::middleware;
+use axum::routing::post;
+
 use axum::body::Body;
 use axum::http::StatusCode;
 use base64::Engine as _;
@@ -67,6 +71,16 @@ struct SetupState {
     sealed_key: String,
 }
 
+/// Who a setup is for: its kind, the binding it was started under, the user, the username the password
+/// must differ from, and the ceremony that carries it.
+pub(crate) struct SetupFor<'a> {
+    pub kind: &'static str,
+    pub binding: &'a SecretHash,
+    pub user: &'a UserId,
+    pub username: &'a str,
+    pub ceremony_id: Uuid,
+}
+
 /// What a setup start returns: the ceremony ID, and the key in the form an app takes by hand.
 pub(crate) struct SetupStart {
     pub ceremony_id: Uuid,
@@ -114,7 +128,7 @@ pub(crate) fn store_fail(_: StoreError) -> ApiError {
 }
 
 /// Maps a hashing failure. A full set of slots is a retryable 503; anything else is a fixed 500.
-pub(crate) fn hash_error(err: PasswordError) -> ApiError {
+pub(crate) fn hash_error(err: &PasswordError) -> ApiError {
     match err {
         PasswordError::Busy => ApiError::busy(),
         PasswordError::Corrupt | PasswordError::Failed => {
@@ -171,14 +185,17 @@ pub(crate) async fn begin_setup(
 /// The ceremony is not spent here: the store deletes it when the pair is committed.
 pub(crate) async fn prove_setup(
     state: &AppState,
-    kind: &'static str,
-    binding: &SecretHash,
-    user: &UserId,
-    username: &str,
-    ceremony_id: Uuid,
+    setup: &SetupFor<'_>,
     password: String,
     code: &str,
 ) -> Result<Proof, ApiError> {
+    let SetupFor {
+        kind,
+        binding,
+        user,
+        username,
+        ceremony_id,
+    } = *setup;
     let secret = Secret::new(password);
     check_new_password(&secret, username)
         .map_err(|rule| ApiError::new(StatusCode::BAD_REQUEST, rule_message(rule)))?;
@@ -220,7 +237,11 @@ pub(crate) async fn prove_setup(
         CodeCheck::Spent => return Err(ApiError::new(StatusCode::GONE, CEREMONY_EXPIRED)),
     };
 
-    let password_hash = state.passwords.hash(secret).await.map_err(hash_error)?;
+    let password_hash = state
+        .passwords
+        .hash(secret)
+        .await
+        .map_err(|err| hash_error(&err))?;
     Ok(Proof {
         id: ceremony_id,
         password_hash,
@@ -270,5 +291,86 @@ pub(crate) async fn check_code(
             Ok(CodeCheck::Match(step))
         }
         None => Ok(CodeCheck::Wrong),
+    }
+}
+
+/// The password routes, each behind the browser IP gate. The sign-in, link and account handlers check
+/// their own origin before any account is charged.
+pub(crate) fn routes(state: &AppState) -> Router<AppState> {
+    let gate = || middleware::from_fn_with_state(state.clone(), crate::rate_limit::ip_gate);
+    Router::new()
+        .route("/signin/password", post(signin::finish).route_layer(gate()))
+        .route(
+            "/enroll/password/start",
+            post(link::enroll_start).route_layer(gate()),
+        )
+        .route(
+            "/enroll/password/finish",
+            post(link::enroll_finish).route_layer(gate()),
+        )
+        .route(
+            "/reset/password/start",
+            post(link::reset_start).route_layer(gate()),
+        )
+        .route(
+            "/reset/password/finish",
+            post(link::reset_finish).route_layer(gate()),
+        )
+        .route(
+            "/account/password/start",
+            post(account::start).route_layer(gate()),
+        )
+        .route(
+            "/account/password/finish",
+            post(account::finish).route_layer(gate()),
+        )
+        .route(
+            "/account/password/remove",
+            post(account::remove).route_layer(gate()),
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{hash_error, six_digits, store_fail};
+    use crate::crypto::password::PasswordError;
+    use crate::store::StoreError;
+    use axum::http::{StatusCode, header};
+    use axum::response::IntoResponse;
+
+    #[test]
+    fn codes_are_six_digits_once_spaces_are_removed() {
+        assert_eq!(six_digits("123 456").as_deref(), Some("123456"));
+        assert!(six_digits("12345").is_none(), "too short");
+        assert!(six_digits("1234567").is_none(), "too long");
+        assert!(six_digits("12345a").is_none(), "not digits");
+        assert!(six_digits("12\t3456").is_none(), "tabs are not spaces");
+    }
+
+    #[test]
+    fn a_busy_hash_slot_is_a_retryable_503_with_no_store() {
+        let response = hash_error(&PasswordError::Busy).into_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()[header::RETRY_AFTER], "2");
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    }
+
+    #[tokio::test]
+    async fn a_store_failure_answers_a_fixed_500_that_echoes_nothing() {
+        let response =
+            store_fail(StoreError::Conflict("marker-detail-xyz".to_owned())).into_response();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .expect("a small body");
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(
+            !text.contains("marker-detail-xyz"),
+            "the store text stays out"
+        );
+        assert!(
+            text.contains("could not finish"),
+            "the fixed message is sent"
+        );
     }
 }

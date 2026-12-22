@@ -12,8 +12,8 @@ use serde_json::json;
 use uuid::Uuid;
 
 use super::{
-    ACCOUNT_KIND, CROSS_ORIGIN, SetupStart, begin_setup, new_pair, prove_setup, read_json,
-    store_fail,
+    ACCOUNT_KIND, CROSS_ORIGIN, SetupFor, SetupStart, begin_setup, new_pair, prove_setup,
+    read_json, store_fail,
 };
 use crate::AppState;
 use crate::session::{RECENT_SIGN_IN, SessionUser, is_recent};
@@ -87,17 +87,14 @@ pub async fn finish(
     let user = recent_user(user)?;
     crate::rate_limit::charge_account(&state, &user.user_id).await?;
 
-    let proof = prove_setup(
-        &state,
-        ACCOUNT_KIND,
-        &user.session_hash,
-        &user.user_id,
-        &user.username,
-        request.ceremony_id,
-        request.password,
-        &request.code,
-    )
-    .await?;
+    let setup = SetupFor {
+        kind: ACCOUNT_KIND,
+        binding: &user.session_hash,
+        user: &user.user_id,
+        username: &user.username,
+        ceremony_id: request.ceremony_id,
+    };
+    let proof = prove_setup(&state, &setup, request.password, &request.code).await?;
     let replaced = state
         .store
         .password_credential(&state.tenant.id, &user.user_id)

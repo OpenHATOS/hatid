@@ -153,39 +153,7 @@ pub fn router(state: AppState) -> Router {
                     device::gate_posts,
                 )),
         )
-        .route(
-            "/signin/password",
-            post(password::signin::finish).route_layer(gate()),
-        )
-        .route(
-            "/enroll/password/start",
-            post(password::link::enroll_start).route_layer(gate()),
-        )
-        .route(
-            "/enroll/password/finish",
-            post(password::link::enroll_finish).route_layer(gate()),
-        )
-        .route(
-            "/reset/password/start",
-            post(password::link::reset_start).route_layer(gate()),
-        )
-        .route(
-            "/reset/password/finish",
-            post(password::link::reset_finish).route_layer(gate()),
-        )
         .route("/account", get(account::page))
-        .route(
-            "/account/password/start",
-            post(password::account::start).route_layer(gate()),
-        )
-        .route(
-            "/account/password/finish",
-            post(password::account::finish).route_layer(gate()),
-        )
-        .route(
-            "/account/password/remove",
-            post(password::account::remove).route_layer(gate()),
-        )
         .route(
             "/account/passkeys/start",
             post(account::add_start).route_layer(gate()),
@@ -208,6 +176,7 @@ pub fn router(state: AppState) -> Router {
             get(account::sign_out_page).post(account::sign_out),
         )
         .route("/assets/{name}", get(assets::serve))
+        .merge(password::routes(&state))
         .merge(crate::oidc::router(&state))
         .merge(crate::admin_api::router())
         .fallback(not_found)

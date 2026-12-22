@@ -13,8 +13,8 @@ use serde_json::json;
 use uuid::Uuid;
 
 use super::{
-    CROSS_ORIGIN, ENROLL_KIND, RESET_KIND, SetupStart, begin_setup, new_pair, prove_setup,
-    read_json, store_fail,
+    CROSS_ORIGIN, ENROLL_KIND, RESET_KIND, SetupFor, SetupStart, begin_setup, new_pair,
+    prove_setup, read_json, store_fail,
 };
 use crate::AppState;
 use crate::crypto::totp::{TOTP_DIGITS, TOTP_PERIOD_SECS};
@@ -265,17 +265,14 @@ async fn finish(
     let user = owner.ok_or_else(|| ApiError::new(StatusCode::GONE, link.gone()))?;
     let user_id: UserId = user.id.clone();
 
-    let proof = prove_setup(
-        &state,
-        link.kind(),
-        &token_hash,
-        &user_id,
-        &user.username,
-        request.ceremony_id,
-        request.password,
-        &request.code,
-    )
-    .await?;
+    let setup = SetupFor {
+        kind: link.kind(),
+        binding: &token_hash,
+        user: &user_id,
+        username: &user.username,
+        ceremony_id: request.ceremony_id,
+    };
+    let proof = prove_setup(&state, &setup, request.password, &request.code).await?;
     let pair = new_pair(proof, &user_id, link.kind());
     if !link
         .commit(&state, &token_hash, pair)
