@@ -219,7 +219,7 @@ pub async fn page(
             sessions,
             recent: is_recent(user.auth_time, now()),
             passkey_is_last: passkey_count == 1 && !has_password,
-            notice: notice_text(query.notice.as_deref()),
+            notice: account_notice(query.notice.as_deref(), has_password),
         },
     ))
 }
@@ -615,6 +615,18 @@ fn see_account(notice: &str) -> Response {
     Redirect::to(&format!("{ACCOUNT_PATH}?notice={notice}")).into_response()
 }
 
+/// The message for a notice on the account page. `last` answers both a passkey removal and a pair removal, and
+/// the account's state says which one it was: a pair-only account has a pair and no other factor, so the pair is
+/// the one the account keeps. Any other account with `last` is refusing its last passkey.
+fn account_notice(code: Option<&str>, has_password: bool) -> &'static str {
+    match code {
+        Some("last") if has_password => {
+            "You cannot remove the password and authenticator app while it is your only sign-in method. Add a passkey first, then remove it."
+        }
+        _ => notice_text(code),
+    }
+}
+
 /// The message for a notice code. An unknown code shows nothing, so the query cannot inject text.
 fn notice_text(code: Option<&str>) -> &'static str {
     match code {
@@ -627,7 +639,8 @@ fn notice_text(code: Option<&str>) -> &'static str {
             "Password and authenticator app saved. Wait for the next code in your app before you sign in with them."
         }
         Some("password-removed") => "Password and authenticator app removed.",
-        Some("missing") => "That passkey is no longer on this account.",
+        // Both removals answer `missing` when the factor they named is no longer on the account, so the text names none.
+        Some("missing") => "That sign-in method is no longer on this account.",
         Some("session-ended") => "Session ended.",
         Some("session-already-ended") => "That session had already ended.",
         Some("session-missing") => "That session is no longer on this account.",

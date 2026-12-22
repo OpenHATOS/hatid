@@ -3,7 +3,7 @@
 {% block content %}
   <h1>Recover the account {{ username }}</h1>
   <p>An administrator issued this recovery link for <strong>{{ username }}</strong>{% if !display_name.is_empty() %} ({{ display_name }}){% endif %}. Register a new passkey, or set up a new password and authenticator app, to replace the lost sign-in method.</p>
-  <p class="warning" role="alert">Finishing replaces every passkey and any password and authenticator app on this account. Every browser that is signed in to this account is signed out, and the old passkeys and password stop working.</p>
+  <p class="warning" role="alert">Finishing replaces every passkey, and any password and authenticator app, on this account. Every browser that is signed in to this account is signed out, and the old passkeys, the old password and the old authenticator key stop working.</p>
   <p class="issuer">Issuer: <strong>{{ issuer }}</strong></p>
   {% if warn_localhost %}
   <p class="warning" role="alert">This issuer is <code>localhost</code>, but this page was opened from another host. A passkey bound to <code>localhost</code> cannot be used from here. Open this link on the server itself, at <code>localhost</code>.</p>
@@ -22,12 +22,12 @@
     <summary>Set up a new password and an authenticator app instead</summary>
     <div data-password-body hidden>
       <p>Use this if you cannot register a passkey. The account then signs in with a password and a six-digit code from an authenticator app. The password must be at least 12 characters.</p>
-      <form id="reset-password-form" data-password-flow="setup" data-start="/reset/password/start" data-finish="/reset/password/finish">
+      <form id="reset-password-form" method="post" action="/reset/password/finish" data-password-flow="setup" data-start="/reset/password/start" data-finish="/reset/password/finish">
         <input type="hidden" name="token" value="{{ token }}">
         <p><button type="button" data-password-begin>Get a setup key</button></p>
         <div data-password-key hidden>
           <p>In your authenticator app, choose to enter a setup key, and type this key. Use time-based codes with SHA-1, 6 digits, every 30 seconds.</p>
-          <p><code class="setup-key" data-password-key-text></code></p>
+          <p><code class="setup-key" tabindex="-1" data-password-key-text></code></p>
         </div>
         <div data-password-fields hidden>
           <label>New password <input type="password" name="password" autocomplete="new-password" minlength="12" required></label>

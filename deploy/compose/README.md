@@ -355,7 +355,7 @@ This version adds migration `0015`, an RS256 key for each deployment, and key ro
 
 - **Migration.** `0016` adds the table that holds each password and authenticator pair, and a view that lists every passkey and every pair. It adds no rows, so existing passkeys are unchanged.
 - **Mixed versions.** Replace every replica before anyone sets up a pair. An older replica treats a user whose only factor is a pair as having none. It would issue an enrollment link to that user, and its reset would leave the pair in place.
-- **Clocks.** Authenticator codes are accepted for one 30-second step either side of the server's time. A server or phone clock more than 30 seconds out refuses codes, so the 5-minute bound above is not enough for pairs. Keep every clock synchronized, for example with NTP.
+- **Clocks.** Authenticator codes are accepted for the current 30-second step and one step either side of the server's time. A phone clock up to 30 seconds from the server's is always accepted. From 30 to 60 seconds, some codes are refused, depending on the moment, and at 60 seconds or more every code is refused. The 5-minute bound above is not enough for pairs. Keep every clock synchronized, for example with NTP.
 - **Checks.** After the start, verify a real passkey sign-in through the public URL. If any user has a pair, also verify a password sign-in with a code from an authenticator app.
 
 ### Rolling back to an image without the readiness probe

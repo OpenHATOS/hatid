@@ -16,7 +16,7 @@
     <summary>Sign in with a password and an authenticator app</summary>
     <div data-password-body hidden>
       <p>Use this if you cannot use a passkey. Enter your username, your password, and the six-digit code your authenticator app shows now.</p>
-      <form id="password-signin-form" data-password-flow="signin" data-finish="/signin/password">
+      <form id="password-signin-form" method="post" action="/signin/password" data-password-flow="signin" data-finish="/signin/password">
         <input type="hidden" name="return_to" value="{{ return_to }}">
         <label>Username <input type="text" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" required></label>
         <label>Password <input type="password" name="password" autocomplete="current-password" required></label>
