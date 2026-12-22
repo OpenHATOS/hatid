@@ -97,9 +97,23 @@ pub(super) struct SqliteStore {
     /// The serving lease, shared, held for the life of the store. The lock is released when the store is
     /// dropped. `None` for an in-memory database and for stores that were not opened for serving.
     _lease: Option<FileLease>,
+    /// How this store was opened. Only a store opened for serving may arm the issuer fence.
+    fence: FenceState,
     /// Connections taken by the test seam `hold_every_connection_for_tests`, released on drop.
     #[cfg(feature = "test-support")]
     held: std::sync::Mutex<Vec<sqlx::pool::PoolConnection<sqlx::Sqlite>>>,
+}
+
+/// What a SQLite store was opened as. The three states differ in what protects them from an issuer change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FenceState {
+    /// Opened by `connect` (migrations and tests). It holds no lease, so it has no fence and refuses to arm.
+    Unfenced,
+    /// Opened for serving on a file. It holds the shared lease beside the file, which keeps an issuer change out.
+    SharedLease,
+    /// Opened for serving on an in-memory database. It has no file and so no lease, but it serves its own
+    /// pair and may arm.
+    ServingMemory,
 }
 
 /// The prefix sqlx gives the name of an in-memory database. Such a database is private to its connection,
@@ -112,6 +126,7 @@ impl SqliteStore {
             pool,
             rate_limit_writes: tokio::sync::Mutex::new(()),
             _lease: None,
+            fence: FenceState::Unfenced,
             #[cfg(feature = "test-support")]
             held: std::sync::Mutex::new(Vec::new()),
         }
@@ -156,8 +171,14 @@ impl SqliteStore {
             refuse_other_issuer(&pool, issuer).await?;
         }
         let store = Self::migrated(pool).await?;
+        let fence = if lease.is_some() {
+            FenceState::SharedLease
+        } else {
+            FenceState::ServingMemory
+        };
         Ok(Self {
             _lease: lease,
+            fence,
             ..store
         })
     }
@@ -3226,6 +3247,11 @@ async fn granted_for_approval(
 #[async_trait]
 impl Store for SqliteStore {
     async fn arm_issuer_fence(&self, issuer: &str, epoch: Option<Uuid>) -> Result<(), StoreError> {
+        // Only a store opened for serving has a fence. An unfenced store refuses before it reads, as the
+        // PostgreSQL store does, so it can never look armed.
+        if self.fence == FenceState::Unfenced {
+            return Err(StoreError::Lease("this store takes no serving fence"));
+        }
         let (stored, stored_epoch) = sqlx::query_as::<_, (String, Option<String>)>(
             "SELECT issuer, issuer_epoch FROM tenants WHERE slug = 'default'",
         )

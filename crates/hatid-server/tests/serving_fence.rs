@@ -250,6 +250,86 @@ async fn arming_refuses_the_same_issuer_with_another_epoch() {
     }
 }
 
+/// A store from `connect` has no serving lease and no fence, so it must refuse to arm on either backend.
+/// SQLite used to compare the stored pair and return `Ok`, which let an unleased store look armed.
+#[tokio::test]
+async fn an_unfenced_store_refuses_to_arm_on_either_backend() {
+    for backend in [Backend::Sqlite, Backend::Postgres] {
+        let dir = tempfile::tempdir().expect("a temporary data directory");
+        let Some(db) = database(backend, dir.path()).await else {
+            continue;
+        };
+        let store = connect(&db.url).await.expect("a migrated database");
+        let tenant = store
+            .create_tenant("default", ISSUER)
+            .await
+            .expect("the tenant");
+        let armed = store.arm_issuer_fence(ISSUER, tenant.issuer_epoch).await;
+        assert!(
+            matches!(armed, Err(StoreError::Lease(_))),
+            "{backend:?}: a store opened without the serving lease must refuse to arm, got {armed:?}"
+        );
+    }
+}
+
+/// `connect_shared` takes the shared lease and serves. PostgreSQL fences its connections to the stored pair
+/// as it connects, so its store is armed already. SQLite relies on the held lease, so its store arms
+/// explicitly on the stored pair, and refuses any other pair.
+#[tokio::test]
+async fn connect_shared_fences_as_each_backend_does() {
+    for backend in [Backend::Sqlite, Backend::Postgres] {
+        let dir = tempfile::tempdir().expect("a temporary data directory");
+        let Some(db) = database(backend, dir.path()).await else {
+            continue;
+        };
+        let (store, tenant) = seeded(&db.url).await;
+        drop(store);
+        let shared = connect_shared(&db.url).await.expect("the shared start");
+        shared
+            .ping()
+            .await
+            .expect("the shared store answers on its connections");
+        match backend {
+            Backend::Postgres => {
+                let again = shared.arm_issuer_fence(ISSUER, tenant.issuer_epoch).await;
+                assert!(
+                    matches!(again, Err(StoreError::Lease(_))),
+                    "{backend:?}: connect_shared armed the stored pair already, got {again:?}"
+                );
+            }
+            Backend::Sqlite => {
+                shared
+                    .arm_issuer_fence(ISSUER, tenant.issuer_epoch)
+                    .await
+                    .expect("the shared store arms on the stored pair");
+                match shared.arm_issuer_fence(MOVED, None).await {
+                    Err(err) => assert!(
+                        is_issuer_mismatch(&err, ISSUER),
+                        "{backend:?}: the stored issuer is named: {err}"
+                    ),
+                    Ok(()) => panic!("{backend:?}: a pair that is not stored must be refused"),
+                }
+            }
+        }
+    }
+}
+
+/// An in-memory serving store has no file and so no lease, but it still arms on its own pair.
+#[tokio::test]
+async fn an_in_memory_serving_store_still_arms() {
+    let store = connect_serving("sqlite::memory:", ISSUER)
+        .await
+        .expect("an in-memory serving start");
+    let tenant = store
+        .create_tenant("default", ISSUER)
+        .await
+        .expect("the tenant");
+    store
+        .arm_issuer_fence(ISSUER, tenant.issuer_epoch)
+        .await
+        .expect("an in-memory serving store arms");
+}
+
 #[tokio::test]
 async fn postgres_a_stale_process_refuses_after_the_epoch_moves_away_and_back() {
     let dir = tempfile::tempdir().expect("a temporary data directory");
