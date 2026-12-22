@@ -598,7 +598,7 @@ docker compose -p "$NEW" -f deploy/compose/docker-compose.postgres.yml ps -a
 ```
 
 The restored project must become healthy (`hatid-server healthcheck` passes in its container), and
-`/jwks` must match the value recorded before the backup, unless a rotation happened between the two readings. See [keys in a restored backup](#keys-in-a-restored-backup). A fresh passkey sign-in with an existing credential must work. It must print no new setup
+`/jwks` must show the keys recorded before the backup, as [keys in a restored backup](#keys-in-a-restored-backup) describes. A fresh passkey sign-in with an existing credential must work. It must print no new setup
 link. Only after those checks, decide what to do with the old project. Remove it with `down` and by
 name, after you confirm you no longer need its volumes.
 
@@ -614,7 +614,13 @@ from the archives into a fresh project with a new name, using the stored issuer.
 
 A backup holds the signing keys as they were when it was taken. Restoring it brings back keys that a later rotation ended, and it drops keys that were created after the backup. Tokens signed with a key created after the backup fail verification in the restored project, and relying parties that cached the key set may accept them until their cache expires. Keys erased after the backup are present again, with their sealed private bytes. Those bytes open only with the master key from the same backup, so restore both together, as the steps above say.
 
-Compare `/jwks` with a value recorded earlier only when no rotation happened between the two readings. A rotation adds, ends and erases keys, so a rotation in between changes the set.
+Compare `/jwks` with a value recorded earlier by each key's `kid` and public key values, not by the raw response. The set changes without a rotation, so these differences are expected and do not by themselves mean the restore failed:
+
+- A key leaves `/jwks` 15 minutes after its `retired_at`. Time alone removes it.
+- Starting the restored server runs the scheduler at once. An overdue key rotates at start, which adds a pending key. The old key keeps signing until the pending key's activation.
+- A manual rotation adds a key, ends the one it replaces at once, and erases its private bytes. A scheduled rotation ends the old key at the pending key's activation, and erases it later.
+
+Treat a difference as a restore problem only when a key that the backup published, and that is still within its publication window, is missing or has different key values.
 
 ## Upgrade and recovery checklist
 
