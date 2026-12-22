@@ -392,6 +392,50 @@ async fn ended_private_bytes_are_erased_when_the_end_is_five_minutes_past(backen
     }
 }
 
+/// A failed key read is a server error on both key routes, marked `no-store`, and it changes no key. The read
+/// happens inside the administrator check, so the request stops before anything is listed or rotated.
+async fn key_reads_that_fail_are_server_errors_and_never_cached(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (admin, _passkey) = register_admin_with_passkey(&server, "alice").await;
+    let auth = admin_bearer(&server, &admin).await;
+    let before = stored_keys(&server).await;
+    let kid = before[0].kid.clone();
+
+    server.inject_signing_key_read_fault().await;
+    let mut replies = Vec::new();
+    for (method, path) in [
+        (Method::GET, "/api/v1/keys".to_owned()),
+        (Method::POST, format!("/api/v1/keys/{kid}/rotate")),
+    ] {
+        let reply = api(&server, method, &path, &auth).await;
+        let status = reply.status();
+        let cache_control = reply
+            .headers()
+            .get(CACHE_CONTROL)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        let body: Value = reply.json().await.unwrap_or(Value::Null);
+        replies.push((status, cache_control, body));
+    }
+    server.clear_signing_key_read_fault().await;
+
+    for (status, cache_control, body) in &replies {
+        assert_eq!(*status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(cache_control.as_deref(), Some("no-store"));
+        assert_eq!(body["error"], "server_error");
+    }
+    assert!(
+        stored_keys(&server).await == before,
+        "a failed read changes no key"
+    );
+    assert!(
+        events(&server, "key.rotate").await.is_empty(),
+        "a failed read is not audited as a rotation"
+    );
+}
+
 macro_rules! on_both_backends {
     ($($case:ident),+ $(,)?) => {
         mod sqlite {
@@ -420,4 +464,5 @@ on_both_backends!(
     due_rotation_stores_one_successor_per_algorithm_and_is_idempotent,
     pending_successor_is_listed_as_pending_until_it_starts,
     ended_private_bytes_are_erased_when_the_end_is_five_minutes_past,
+    key_reads_that_fail_are_server_errors_and_never_cached,
 );
