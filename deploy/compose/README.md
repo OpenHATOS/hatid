@@ -340,7 +340,8 @@ version has migrated. A failed upgrade is rolled back this way instead:
    the old backup and the other from the new.
 3. Put back the exact Compose files, override files and proxy configuration recorded in step 4, and
    start the old image digest recorded there against that restored data.
-4. Check the old version the way it was built to be checked, then restore traffic. See the next
+4. Keep public traffic blocked while you check the old version through the private route in step 6.
+   Restore traffic only after the checks pass. See the next
    section for images that predate the readiness probe.
 
 Never point an old binary at an upgraded database, and never restore a database without the master
@@ -393,14 +394,14 @@ This version adds migration `0015`, an RS256 key for each deployment, and key ro
 - **Older versions.** An older binary cannot start on the migrated database. To go back, use the rollback steps above.
 - **Mixed versions.** Replace every replica before anyone selects RS256 for an application or rotates a key. An older replica keeps the key set it loaded when it started. It does not publish the RS256 key, it does not see rotations, and it issues ES256 ID tokens even for an application set to RS256. After a rotation it can keep signing with a key that has been erased from the database. On the new replicas, that key leaves `/jwks` 15 minutes after it stops signing, so tokens signed with it fail verification at relying parties once it has left. An old replica keeps that key in its own `/jwks` until it is replaced.
 - **Clocks.** Replicas that share the database need clocks within 5 minutes of each other.
-- **Checks.** After the start, `/jwks` lists an RS256 key next to the ES256 key. Verify a real passkey sign-in through the public URL.
+- **Checks.** After the start, `/jwks` lists an RS256 key next to the ES256 key. If passkeys are in use, verify a real passkey sign-in through the private route in step 6 of [Upgrades](#upgrades).
 
 ### Upgrading to password and authenticator pairs
 
 - **Migration.** `0016` adds the table that holds each password and authenticator pair, and a view that lists every passkey and every pair. It adds no rows, so existing passkeys are unchanged.
 - **Mixed versions.** Replace every replica before anyone sets up a pair. An older replica treats a user whose only factor is a pair as having none. It would issue an enrollment link to that user, and its reset would leave the pair in place.
 - **Clocks.** Authenticator codes are accepted for the current 30-second step and one step either side of the server's time. A phone clock up to 30 seconds from the server's is always accepted. From 30 to 60 seconds, some codes are refused, depending on the moment, and at 60 seconds or more every code is refused. The 5-minute bound above is not enough for pairs. Keep every clock synchronized, for example with NTP.
-- **Checks.** Each sign-in method in use must sign in for real through the public URL before traffic is restored. A method is in use only when an enabled account, cleared for public sign-in, holds it. A deployment may have no passkeys. Then the passkey check does not apply. Check a passkey sign-in only if such a user has a passkey, and check a password sign-in with a code from an authenticator app only if such a user has a pair. A method held only by disabled accounts is not checked, and do not enable an account to make the check possible. For each signed-in user, the new session must appear under that user's ID in `hatid session list`. Also check `/jwks` against the recorded keys, and check that no setup link was printed.
+- **Checks.** Each sign-in method in use must sign in for real through the private route in step 6 of [Upgrades](#upgrades) before traffic is restored. A method is in use only when an enabled account, cleared for public sign-in, holds it. A deployment may have no passkeys. Then the passkey check does not apply. Check a passkey sign-in only if such a user has a passkey, and check a password sign-in with a code from an authenticator app only if such a user has a pair. A method held only by disabled accounts is not checked, and do not enable an account to make the check possible. For each signed-in user, the new session must appear under that user's ID in `hatid session list`. Also check `/jwks` against the recorded keys, and check that no setup link was printed.
 
 ### Rolling back to an image without the readiness probe
 
@@ -424,7 +425,7 @@ umask 077 && docker compose -f deploy/compose/docker-compose.yml -f deploy/compo
 
 Use the recorded Compose files from step 4 when they match the old version. The override is still
 needed if the current files are used. Do not treat `/readyz` as the check for such an image, because
-the old version may not serve it. Verify a real passkey sign-in through the public URL, and check that `/jwks`
+the old version may not serve it. Verify a real passkey sign-in through the private route in step 6 of [Upgrades](#upgrades), and check that `/jwks`
 answers for your configured issuer, before you send users to the old version.
 Point any health-gated load balancer back at the instance only after that sign-in succeeds.
 
@@ -587,7 +588,7 @@ user ID and subject, and no option forces it.
    - Each relying party and each CLI profile is updated and restarted.
 
    Then restore the public listener to the new address. Check `/jwks` and one fresh sign-in per method
-   through the public URL, as [Upgrades](#upgrades) describes.
+   through the public URL to confirm the restored listener works.
 
 ### Same host, another host, and two copies
 
