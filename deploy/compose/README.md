@@ -591,7 +591,7 @@ user ID and subject, and no option forces it.
 
 ### Rollback
 
-A backup taken before a move holds the issuer and the issuer epoch from before the move. Its signing keys are unchanged, so tokens signed before the move still verify. Started with its old issuer, the copy would accept those tokens again, including access tokens, machine tokens, ID tokens, logout hints, sessions, grants, pending links and old factors. Do not start such a copy directly.
+A backup taken before a move holds the issuer and the issuer epoch from before the move. Tokens signed with keys that the backup holds still verify, as [Keys in a restored backup](#keys-in-a-restored-backup) describes. Started with its old issuer, the copy would accept those tokens again, including access tokens, machine tokens, ID tokens, logout hints, sessions, grants, pending links and old factors. Do not start such a copy directly.
 
 A backup taken after a move holds the new issuer and its epoch. Restoring it is an ordinary restore, and it keeps refusing tokens from before the move.
 
@@ -615,18 +615,46 @@ If the host differs between the two issuers, the change deletes every passkey ag
 
 Use this only when the change back cannot be used, for example after a committed or uncertain move that left the new host unusable. The copy needs an image of this release or later, the master key from the same backup, and a new isolated project as [Restore](#restore) describes.
 
-Nothing may accept requests from the network while the copy is in this state. The Compose files publish the hatid port on `127.0.0.1` only, and the PostgreSQL service publishes no port. Set `STACK` to the SQLite or PostgreSQL Compose file and `NEW` to the isolated project name. Run the commands below with `run --rm`, or with `up -d postgres` on the PostgreSQL stack, until step 6. Do not add a port mapping, and do not open a listener at the temporary address.
+Nothing may accept requests from the network while the copy is in this state. The Compose files publish the hatid port on `127.0.0.1` only, and the PostgreSQL service publishes no port. Use the `NEW` of the restored project from [Restore](#restore), and do not choose another name. Set `STACK` to the SQLite or PostgreSQL Compose file. Set `PGIMG` to the pinned image of [Preparing a backup](#preparing-a-backup), and set `EVIDENCE_DIR` to a new directory outside the volumes and distinct from the source backup, made with mode `0700` as that section describes. Run the commands below with `run --rm`, or with `up -d postgres` on the PostgreSQL stack, until step 6. Do not add a port mapping, and do not open a listener at the temporary address.
 
-1. **Read the stored issuer.** Confirm the origin that the copy stores. This section calls it `<RESTORED_ORIGIN>`. If it is an `http://` origin, follow [If the old issuer is http](#if-the-old-issuer-is-http).
-2. **Choose a temporary origin.** `<TEMP_ORIGIN>` is an `https://` origin with the same host and another valid port, such as `https://id.example.org:8443` for `https://id.example.org`. Nothing listens at that address at any point in this procedure.
-3. **Record the existing audit events.** Save the IDs of the `issuer.change` events the copy already holds, before any change. They come from earlier moves, and step 5 ignores them. On the PostgreSQL stack, start the database service and run the query through it.
+The steps below read the copy through the two helpers in this block. Both are read-only. On the SQLite stack, the pinned image reads the stopped volume with no network. Only `hatid.db` and any `hatid.db-wal` leave the volume, into a private temporary directory that the shell removes on exit. The master key is not copied. The host needs `sqlite3`.
+
+```sh
+sqlite_ro() {
+  (
+    inspect_dir="$(mktemp -d)" || exit 1
+    trap 'rm -rf "$inspect_dir"' EXIT
+    docker run --rm --network none --user 0:0 -v "${NEW}_hatid-data":/data:ro --entrypoint sh "$PGIMG" \
+      -c 'cd /data && if [ -e hatid.db-journal ]; then echo "hatid.db-journal is present; stop and check the copy" >&2; exit 1; fi && f=hatid.db && if [ -e hatid.db-wal ]; then f="$f hatid.db-wal"; fi && exec tar -cf - $f' \
+      > "$inspect_dir/copy.tar" || exit 1
+    tar -xf "$inspect_dir/copy.tar" -C "$inspect_dir" && rm -f "$inspect_dir/copy.tar" || exit 1
+    sqlite3 -readonly "$inspect_dir/hatid.db" "$1"
+  )
+}
+ro_query() {
+  case "$STACK" in
+    *postgres*) docker compose -p "$NEW" -f "$STACK" exec -T postgres psql -U hatid -d hatid -At -c "$1" ;;
+    *) sqlite_ro "$1" ;;
+  esac
+}
+```
+
+1. **Read the stored issuer.** Confirm the origin that the copy stores. This section calls it `<RESTORED_ORIGIN>`. On the PostgreSQL stack, start the database service first with `docker compose -p "$NEW" -f "$STACK" up -d postgres`. Then run the following.
 
    ```sh
-   docker compose -p "$NEW" -f "$STACK" up -d postgres
-   docker compose -p "$NEW" -f "$STACK" exec -T postgres psql -U hatid -d hatid -At -c "SELECT id FROM audit_events WHERE action = 'issuer.change' ORDER BY id" > "$BACKUP_DIR/issuer-change-before.txt"
+   ro_query "SELECT issuer FROM tenants WHERE slug = 'default'"
    ```
 
-   On the SQLite stack, run the same query with a read-only SQLite client against `/var/lib/hatid/hatid.db` in the restored volume, and write the output to the same file. The `ORDER BY` only keeps the file stable. Matching uses IDs only.
+   If it is an `http://` origin, follow [If the old issuer is http](#if-the-old-issuer-is-http).
+2. **Choose a temporary origin.** `<TEMP_ORIGIN>` is an `https://` origin with the same host and another valid port, such as `https://id.example.org:8443` for `https://id.example.org`. Nothing listens at that address at any point in this procedure.
+3. **Record the existing audit events.** Save the IDs of the `issuer.change` events the copy already holds, before any change. They come from earlier moves, and step 5 ignores them. The `ORDER BY` only keeps the file stable, and matching uses IDs only. The PostgreSQL service must be running, as step 1 says.
+
+   ```sh
+   (
+     ro_query "SELECT id FROM audit_events WHERE action = 'issuer.change' ORDER BY id" > "$EVIDENCE_DIR/issuer-change-before.txt" || exit 1
+   ) || { echo "the before query failed; stop" >&2; false; }
+   ```
+
 4. **Change twice, in isolation.** Run each command separately, with `$STACK` set to the Compose file of the stack. Run them in this order. Both must exit 0 and report a change.
 
    ```sh
@@ -635,11 +663,21 @@ Nothing may accept requests from the network while the copy is in this state. Th
    ```
 
    On the PostgreSQL stack, `run` also starts the database service, and the secret file that matches `pgdata` must stay in place. Each change advances the epoch, so the copy's epoch from before the move is gone after the second change. A port change keeps the passkeys, because the host is the same.
-5. **Compare only the new audit events.** Query the IDs again with the query of step 3, and list the IDs that are not in the saved file. For example, sort both lists and use `comm -13`. Exactly two new IDs must appear, one for each change of step 4. Read each new event, and check that its `from` and `to` match its command. Then read the stored issuer. It must be `<RESTORED_ORIGIN>`.
+5. **Compare only the new audit events.** Sort the IDs of the saved file and of a new query in the same locale, and list the IDs that are not in the saved file. Exactly two new IDs must appear, one for each change of step 4. Then read the details of the `issuer.change` events, and check that the `from` and `to` of each new event match its command. Then read the stored issuer. It must be `<RESTORED_ORIGIN>`.
 
-   ```sql
-   SELECT issuer FROM tenants;
+   ```sh
+   (
+     ro_query "SELECT id FROM audit_events WHERE action = 'issuer.change' ORDER BY id" > "$EVIDENCE_DIR/issuer-change-after.txt" || exit 1
+     LC_ALL=C sort "$EVIDENCE_DIR/issuer-change-before.txt" > "$EVIDENCE_DIR/issuer-change-before.sorted" || exit 1
+     LC_ALL=C sort "$EVIDENCE_DIR/issuer-change-after.txt" > "$EVIDENCE_DIR/issuer-change-after.sorted" || exit 1
+     LC_ALL=C comm -13 "$EVIDENCE_DIR/issuer-change-before.sorted" "$EVIDENCE_DIR/issuer-change-after.sorted" > "$EVIDENCE_DIR/issuer-change-new.txt" || exit 1
+     wc -l < "$EVIDENCE_DIR/issuer-change-new.txt" || exit 1
+     ro_query "SELECT id, detail_json FROM audit_events WHERE action = 'issuer.change' ORDER BY id" || exit 1
+     ro_query "SELECT issuer FROM tenants WHERE slug = 'default'" || exit 1
+   ) || { echo "the comparison failed; stop" >&2; false; }
    ```
+
+   After the two changes of step 4, the `wc` line must print `2`. After the single HTTPS move of [If the old issuer is http](#if-the-old-issuer-is-http), it must print `1`. In the detail output, the rows whose IDs are listed in `issuer-change-new.txt` are the new events.
 
 6. **Check the private route.** Before starting hatid, inspect the Compose configuration including any overrides. Only the hatid service may publish a port, with host address `127.0.0.1`. Keep the public listener down. Start the project as [Starting the restored project](#starting-the-restored-project) describes. Then run `docker compose -p "$NEW" -f "$STACK" port hatid 8080`. Stop the project if the binding is missing or differs from the expected loopback address and port.
 7. **Reconcile accounts and secrets.** Apply [Users to reset](#users-to-reset) to the restored data before testing sign-in, including the passkeys that the move had deleted. Reconcile applications against an independent record.
@@ -904,7 +942,7 @@ No command or field reports which accounts hold a pair. `hatid user show` prints
 - **Source-disabled accounts.** An account that the source disabled stays disabled. That covers an account disabled at backup time, and an account with a `user.disable` event after the backup. This procedure never enables it. An account that this restore disables may be enabled again, but only for its controlled reset.
 - **Independent record.** Keep a record of every audit event from the backup stop time in `stopped-at.txt` onward. It must be kept outside the backup set and the restored project, and it must cover the whole interval, with every action and no filter. Keep it current as the events happen, by exporting with `hatid --json audit --from <stop time>` and paging with `--cursor` until no next cursor is returned, and store each export off the host at once. Do not depend on the source still being available. A gap in time, an export that failed, or a record that was filtered makes the record incomplete.
 - **Complete record.** Read every event after the backup. Disable each account named by `user.password.set` or `user.password.remove`. Disable each account named by `user.reset.complete` with any method, because a passkey reset also retires a pair. Disable each account named by `user.enrollment.complete` with method `password_totp`. Each of these stays disabled until its controlled reset. A `user.delete` after the backup means the account is deleted again with `hatid user delete`.
-- **Passkeys deleted by a move.** A `user.passkeys.retired` event after the backup means a move deleted that account's passkeys, but the snapshot still holds them. Disable each account it names, and keep it disabled until its controlled reset. The incomplete-record rule below covers this case too.
+- **Passkeys deleted by a move.** A `user.passkeys.retired` event after the backup means a move deleted that account's passkeys, but the snapshot still holds them. Disable each account it names as the actor, and keep it disabled until its controlled reset. The incomplete-record rule below covers this case too.
 - **Incomplete or absent record.** No field reports pair holders, so treat every account that existed at backup time as a possible pair holder. Disable every account that the source did not already disable, and keep it disabled until its controlled reset.
 - **Entitlement.** If you cannot establish whether an account is entitled to access, keep it disabled.
 - **Administrators first.** Before you disable a restored administrator, confirm independently that another administrator is still authorized and controls a current passkey that has not been retired. A restored passkey may also have been retired, and a pair is not enough until its account has been reset. If no such administrator would remain, first run `docker compose -p "$NEW" -f "$STACK" exec hatid /usr/local/bin/hatid-server setup-link` on the host, with the public listener down. Open the printed link through the private route, and register a passkey for the new administrator. The recovery link works after the issuer is locked. The link is secret, so keep it out of logs and chat. Only then disable the last usable restored administrator, or continue with the resets.
