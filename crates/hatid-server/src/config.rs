@@ -433,7 +433,7 @@ fn parse_error(text: &str, err: &toml::de::Error) -> ConfigError {
 
 /// Parses the issuer, strips its trailing `/`, and enforces the scheme, credential, query,
 /// fragment and plain-`http` host rules. Errors carry a fixed reason, never any input.
-fn parse_issuer(raw: &str) -> Result<Url, ConfigError> {
+pub(crate) fn parse_issuer(raw: &str) -> Result<Url, ConfigError> {
     let Ok(url) = Url::parse(raw.trim_end_matches('/')) else {
         return Err(ConfigError::InvalidIssuer("issuer is not a valid URL"));
     };

@@ -18,6 +18,7 @@ pub mod config;
 pub mod crypto;
 pub mod data_dir;
 pub mod enrollment;
+pub mod issuer;
 pub mod key_rotation;
 pub mod oidc;
 pub mod probe;
