@@ -138,7 +138,8 @@ pub(crate) async fn whoami(
         .await
         .map_err(Failure::internal)?
         .ok_or_else(Failure::unauthorized)?;
-    let user = users::api_user(&state, row).await?;
+    let awaiting = users::awaiting_passkey(&state).await?;
+    let user = users::api_user(&state, row, &awaiting).await?;
     Ok(Json(WhoAmI {
         user,
         issuer: state.config.issuer_str().to_owned(),
