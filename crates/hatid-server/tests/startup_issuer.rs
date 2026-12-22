@@ -363,7 +363,7 @@ fn concurrent_first_starts_fix_one_issuer(backend: Backend) {
             rt.block_on(rows(backend, db_url)),
             Rows {
                 tenants: 1,
-                signing_keys: 1,
+                signing_keys: 2,
                 setup_tokens: 1,
             },
             "round {round}: only the winner's first-start rows exist"

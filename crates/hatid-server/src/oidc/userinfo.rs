@@ -26,7 +26,14 @@ pub async fn userinfo(State(state): State<AppState>, headers: HeaderMap) -> Resp
         return unauthorized(None);
     };
     let issuer = state.config.issuer_str();
-    let Ok(claims) = state.keyring.verify::<AccessClaims>(token, issuer, None) else {
+    // The keys are read before the token is judged: a failed read is a server error, not an invalid token.
+    let claims = {
+        let Ok(keys) = state.keyring.current().await else {
+            return crate::web::internal_error("signing keys unavailable");
+        };
+        keys.verify::<AccessClaims>(token, issuer, None)
+    };
+    let Ok(claims) = claims else {
         return unauthorized(Some("invalid_token"));
     };
     let Ok(subject) = Uuid::parse_str(&claims.sub) else {

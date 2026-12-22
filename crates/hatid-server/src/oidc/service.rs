@@ -6,6 +6,7 @@ use uuid::Uuid;
 use super::{ACCESS_TOKEN_TTL, token::Failure};
 use crate::{
     AppState,
+    crypto::signing::Keyring,
     store::{ClientCredentialCheck, ClientRow, ServiceIssuance, now},
 };
 
@@ -26,11 +27,12 @@ pub(super) struct MachineClaims {
 /// has no expected audience: the token's target is judged by the store. The subject must be the issuing client,
 /// the audience another client, and the JTI and scope nonempty. The times must be valid Unix timestamps in order.
 /// `None` for anything else, so the token is judged as a refresh token and is not active.
-pub(super) fn verified_claims(state: &AppState, token: &str) -> Option<MachineClaims> {
-    let claims: MachineClaims = state
-        .keyring
-        .verify(token, state.config.issuer_str(), None)
-        .ok()?;
+pub(super) fn verified_claims(
+    state: &AppState,
+    keys: &Keyring,
+    token: &str,
+) -> Option<MachineClaims> {
+    let claims: MachineClaims = keys.verify(token, state.config.issuer_str(), None).ok()?;
     if claims.sub != format!("client:{}", claims.client_id)
         || blank(&claims.client_id)
         || blank(&claims.aud)
@@ -91,10 +93,14 @@ pub(super) async fn issue(
             client_id: client.id.clone(),
             jti: Uuid::new_v4().to_string(),
         };
+        // One snapshot, read for this signature only. A failed read is a server error, like a failed signature.
+        let keys = state
+            .keyring
+            .current()
+            .await
+            .map_err(|_| Failure::server("signing keys unavailable"))?;
         Some(
-            state
-                .keyring
-                .sign(&claims)
+            keys.sign(&claims)
                 .map_err(|_| Failure::server("service signing failed"))?,
         )
     } else {
@@ -160,12 +166,12 @@ fn token_response(
 
 pub(super) fn owned_token(
     state: &AppState,
+    keys: &Keyring,
     client: &ClientRow,
     token: &str,
 ) -> Option<(String, time::OffsetDateTime)> {
     let target = client.target_client_id.as_deref()?;
-    let claims: MachineClaims = state
-        .keyring
+    let claims: MachineClaims = keys
         .verify(token, state.config.issuer_str(), Some(target))
         .ok()?;
     if claims.aud != target

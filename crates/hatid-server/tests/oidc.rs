@@ -241,7 +241,11 @@ async fn discovery_matches_issuer(backend: Backend) {
         Some(format!("{issuer}/device_authorization").as_str()),
         "the device endpoint is the issuer plus /device_authorization"
     );
-    assert_eq!(doc.id_token_signing_alg_values_supported, ["ES256"]);
+    assert_eq!(
+        doc.id_token_signing_alg_values_supported,
+        ["ES256", "RS256"],
+        "discovery advertises both ID token algorithms"
+    );
     assert_eq!(
         doc.token_endpoint_auth_methods_supported,
         ["none", "client_secret_basic", "client_secret_post"]
@@ -2810,6 +2814,9 @@ async fn an_access_token_naming_no_live_session_is_refused(backend: Backend) {
     let token = server
         .app_state
         .keyring
+        .current()
+        .await
+        .expect("read the signing keys")
         .sign(&forged)
         .expect("the test signs with the server key");
     let refused = userinfo(&server, Some(&format!("Bearer {token}"))).await;
@@ -3049,6 +3056,9 @@ async fn a_legacy_access_token_is_revoked_by_its_jti_only(backend: Backend) {
     let legacy_token = server
         .app_state
         .keyring
+        .current()
+        .await
+        .expect("read the signing keys")
         .sign(&legacy)
         .expect("sign a legacy token");
     let bearer = bearer_of(&legacy_token);
@@ -3159,6 +3169,9 @@ async fn a_malformed_grant_claim_is_refused_at_userinfo(backend: Backend) {
     let malformed = server
         .app_state
         .keyring
+        .current()
+        .await
+        .expect("read the signing keys")
         .sign(&claims)
         .expect("sign the test token");
     assert_access_refused(
@@ -3170,6 +3183,9 @@ async fn a_malformed_grant_claim_is_refused_at_userinfo(backend: Backend) {
     let unknown = server
         .app_state
         .keyring
+        .current()
+        .await
+        .expect("read the signing keys")
         .sign(&claims)
         .expect("sign the test token");
     let accepted = userinfo(&server, Some(&bearer_of(&unknown))).await;
@@ -3893,6 +3909,9 @@ async fn revoke_answers_uniformly_for_unknown_forged_and_ended_tokens(backend: B
     let expired = server
         .app_state
         .keyring
+        .current()
+        .await
+        .expect("read the signing keys")
         .sign(&claims)
         .expect("sign the expired token");
     let expired_answer = revoke(
@@ -4108,6 +4127,9 @@ async fn revoke_request_purges_an_expired_tombstone(backend: Backend) {
     let short_lived = server
         .app_state
         .keyring
+        .current()
+        .await
+        .expect("read the signing keys")
         .sign(&claims)
         .expect("sign a five-second token");
 
@@ -4315,6 +4337,9 @@ async fn a_malformed_grant_revokes_nothing_else(backend: Backend) {
     let malformed = server
         .app_state
         .keyring
+        .current()
+        .await
+        .expect("read the signing keys")
         .sign(&claims)
         .expect("sign the malformed-grant token");
 

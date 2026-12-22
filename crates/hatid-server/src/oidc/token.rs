@@ -35,6 +35,7 @@ use super::{
 };
 use crate::AppState;
 use crate::client_ip::client_ip_of;
+use crate::crypto::key_material::SigningAlg;
 use crate::rate_limit::{
     Refusal, THROTTLED_MESSAGE, charge_known_client, charge_token_ip, charge_unknown_client,
     purge_expired,
@@ -676,9 +677,20 @@ pub(super) async fn build_tokens(
         // generation that is no longer current, so it fails at the server, as it should.
         access_generation: user.access_generation,
     };
-    let access_token = state.keyring.sign(&access).map_err(Failure::server)?;
+    // One snapshot signs both tokens, read after the claims' clock is set and used with no await in between. A
+    // failed read is a server error, so no token is issued without a key.
+    let keys = state
+        .keyring
+        .current()
+        .await
+        .map_err(|_| Failure::server("signing keys unavailable"))?;
+    let access_token = keys.sign(&access).map_err(Failure::server)?;
 
     let id_token = if has_scope(scope, "openid") {
+        // The algorithm is the client's registration, and it is read from the stored client, never the request.
+        let alg = SigningAlg::parse(&client.id_token_signed_response_alg).ok_or_else(|| {
+            Failure::server("client ID token algorithm is not one the server signs with")
+        })?;
         let mut claims = user_claims(scope, user, &groups);
         claims.insert("iss".to_owned(), json!(issuer));
         claims.insert("sub".to_owned(), json!(subject));
@@ -695,7 +707,7 @@ pub(super) async fn build_tokens(
         if let Some(session) = session {
             claims.insert("sid".to_owned(), json!(session.to_string()));
         }
-        Some(state.keyring.sign(&claims).map_err(Failure::server)?)
+        Some(keys.sign_id_token(alg, &claims).map_err(Failure::server)?)
     } else {
         None
     };

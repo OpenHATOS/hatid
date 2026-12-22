@@ -32,6 +32,7 @@ use uuid::Uuid;
 use super::token::{Failure, authenticate_client, basic_credentials};
 use super::{AccessClaims, access_identity, no_store};
 use crate::AppState;
+use crate::crypto::signing::Keyring;
 use crate::store::{AccessIdentity, ClientCredentialCheck, ClientRow, Revocation, SecretHash, now};
 
 /// The largest body the endpoint reads. A revocation form carries one token and the client's credentials,
@@ -93,7 +94,21 @@ async fn revoke_request(state: &AppState, headers: &HeaderMap, body: Body) -> Re
         secret_hash: client.secret_hash.as_deref(),
     };
 
-    let stored = if let Some((jti, expires)) = super::service::owned_token(state, &client, token) {
+    // The keys are read before the token is judged. A failed read is a server error, never a revocation of the
+    // token as a refresh token, so the snapshot is read first and dropped before the store call.
+    let keys = state
+        .keyring
+        .current()
+        .await
+        .map_err(|_| Failure::server("signing keys unavailable"))?;
+    let owned = super::service::owned_token(state, &keys, &client, token);
+    let human = if owned.is_none() {
+        access_token_of(state, &keys, &client, token)
+    } else {
+        None
+    };
+    drop(keys);
+    let stored = if let Some((jti, expires)) = owned {
         state
             .store
             .revoke_service_token(
@@ -105,7 +120,7 @@ async fn revoke_request(state: &AppState, headers: &HeaderMap, body: Body) -> Re
             )
             .await
     } else {
-        match access_token_of(state, &client, token) {
+        match human {
             Some((user, identity)) => {
                 state
                     .store
@@ -141,11 +156,11 @@ async fn revoke_request(state: &AppState, headers: &HeaderMap, body: Body) -> Re
 /// expired token, or a token whose claims are malformed. Such a token is then judged as a refresh token.
 fn access_token_of(
     state: &AppState,
+    keys: &Keyring,
     client: &ClientRow,
     token: &str,
 ) -> Option<(UserId, AccessIdentity)> {
-    let claims: AccessClaims = state
-        .keyring
+    let claims: AccessClaims = keys
         .verify(token, state.config.issuer_str(), Some(&client.id))
         .ok()?;
     let identity = access_identity(&claims)?;

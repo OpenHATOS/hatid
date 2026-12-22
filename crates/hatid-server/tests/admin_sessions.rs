@@ -168,7 +168,7 @@ fn sid_of(token: &str) -> String {
 
 /// An access token for `subject` that this server's key signs, expiring `lifetime_secs` from now. A
 /// negative lifetime is a token that has already expired.
-fn sign_access_token_expiring(
+async fn sign_access_token_expiring(
     server: &TestServer,
     subject: &str,
     scope: &str,
@@ -192,6 +192,9 @@ fn sign_access_token_expiring(
     server
         .app_state
         .keyring
+        .current()
+        .await
+        .expect("read the signing keys")
         .sign(&claims)
         .expect("sign the test token")
 }
@@ -830,7 +833,7 @@ async fn session_routes_refuse_non_administrators_and_stale_credentials(backend:
     let session = sid_of(&access_of(&bob_tokens));
     let expired = format!(
         "Bearer {}",
-        sign_access_token_expiring(&server, &tenant.alice.to_string(), ADMIN_REQUEST, -10)
+        sign_access_token_expiring(&server, &tenant.alice.to_string(), ADMIN_REQUEST, -10).await
     );
 
     let as_user = list_sessions(&server, &bob_auth, &tenant.bob).await;

@@ -34,12 +34,19 @@ impl FromRequestParts<AppState> for AdminPrincipal {
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Failure> {
         let token = bearer_token(&parts.headers).ok_or_else(Failure::unauthorized)?;
+        // The keys are read first, so a failed read is a server error and never an unauthorized answer. The
+        // snapshot is dropped before the database awaits below.
         // The claims type requires `client_id`, `scope` and `jti`, so an ID token does not verify as
         // one and is refused here.
-        let claims = state
-            .keyring
-            .verify::<AccessClaims>(token, state.config.issuer_str(), None)
-            .map_err(|_| Failure::unauthorized())?;
+        let claims = {
+            let keys = state
+                .keyring
+                .current()
+                .await
+                .map_err(|_| Failure::internal("signing keys unavailable"))?;
+            keys.verify::<AccessClaims>(token, state.config.issuer_str(), None)
+                .map_err(|_| Failure::unauthorized())?
+        };
         let subject = Uuid::parse_str(&claims.sub).map_err(|_| Failure::unauthorized())?;
         let user_id = UserId(subject);
 

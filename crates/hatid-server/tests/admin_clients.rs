@@ -226,7 +226,7 @@ async fn bearer_for(server: &TestServer, session: &reqwest::Client, scope: &str)
 
 /// An access token that this server's key signs with `subject` and `scope`. It stands in for a token whose
 /// claims do not match the store.
-fn sign_access_token(server: &TestServer, subject: &str, scope: &str) -> String {
+async fn sign_access_token(server: &TestServer, subject: &str, scope: &str) -> String {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("the clock is after 1970")
@@ -244,6 +244,9 @@ fn sign_access_token(server: &TestServer, subject: &str, scope: &str) -> String 
     let token = server
         .app_state
         .keyring
+        .current()
+        .await
+        .expect("read the signing keys")
         .sign(&claims)
         .expect("sign the test token");
     format!("Bearer {token}")
@@ -369,11 +372,11 @@ async fn client_routes_refuse_missing_or_non_admin_credentials(backend: Backend)
     .await;
     assert_eq!(carol.status, StatusCode::CREATED);
     let carol_id = carol.body["user"]["id"].as_str().expect("carol's ID");
-    let not_member = sign_access_token(&server, carol_id, ADMIN_SCOPE);
+    let not_member = sign_access_token(&server, carol_id, ADMIN_SCOPE).await;
     let refused = create(&server, &not_member, public_body("app")).await;
     assert_eq!(refused.status, StatusCode::FORBIDDEN);
 
-    let ghost = sign_access_token(&server, &Uuid::new_v4().to_string(), ADMIN_SCOPE);
+    let ghost = sign_access_token(&server, &Uuid::new_v4().to_string(), ADMIN_SCOPE).await;
     let unknown = create(&server, &ghost, public_body("app")).await;
     assert_eq!(unknown.status, StatusCode::UNAUTHORIZED);
 

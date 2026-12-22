@@ -177,19 +177,25 @@ fn payload(token: &str) -> Value {
 }
 
 /// The claims of a token, checked against the server's own keyring: signature, issuer and expiry.
-fn verified_claims(env: &Env, token: &str) -> Value {
+async fn verified_claims(env: &Env, token: &str) -> Value {
     env.server
         .app_state
         .keyring
+        .current()
+        .await
+        .expect("read the signing keys")
         .verify::<Value>(token, &env.issuer, None)
         .expect("the server's own token verifies")
 }
 
 /// Signs `claims` with the server's key, for tokens the server would not issue itself.
-fn sign(env: &Env, claims: &Value) -> String {
+async fn sign(env: &Env, claims: &Value) -> String {
     env.server
         .app_state
         .keyring
+        .current()
+        .await
+        .expect("read the signing keys")
         .sign(claims)
         .expect("sign a synthetic token")
 }
@@ -670,7 +676,8 @@ async fn lifecycle_cases(env: &Env, fixture: &Value, covered: &mut BTreeSet<Stri
             "exp": now - 300,
             "jti": Uuid::new_v4().to_string(),
         }),
-    );
+    )
+    .await;
     check_case(
         fixture,
         "expired",
@@ -863,7 +870,7 @@ async fn active_answers_have_exact_fields(backend: Backend) {
         sorted_keys(&answer.body) == ACCESS_KEYS,
         "a machine access answer has exactly the access fields"
     );
-    let claims = verified_claims(&env, &machine);
+    let claims = verified_claims(&env, &machine).await;
     assert!(
         answer.body["iss"] == claims["iss"]
             && answer.body["sub"] == claims["sub"]
@@ -887,7 +894,7 @@ async fn active_answers_have_exact_fields(backend: Backend) {
         sorted_keys(&access.body) == ACCESS_KEYS,
         "a human access answer has exactly the access fields"
     );
-    let claims = verified_claims(&env, &human.access);
+    let claims = verified_claims(&env, &human.access).await;
     assert!(
         access.body["aud"] == claims["aud"]
             && access.body["client_id"] == claims["client_id"]
@@ -938,9 +945,9 @@ async fn assert_variants_inactive(
 ) {
     let baseline = inspect_as(env, caller, base_token).await;
     assert_active_envelope(&baseline, "the unchanged token, before the variants");
-    let base_claims = verified_claims(env, base_token);
+    let base_claims = verified_claims(env, base_token).await;
     for (label, changes) in variants {
-        let token = sign(env, &with_claims(&base_claims, changes));
+        let token = sign(env, &with_claims(&base_claims, changes)).await;
         let reply = inspect_as(env, caller, &token).await;
         assert_inactive(&reply, label);
     }
@@ -960,7 +967,8 @@ async fn assert_foreign_tokens_inactive(env: &Env, fixed: &Fixed, now: i64) {
             "exp": now + 600,
             "jti": Uuid::new_v4().to_string(),
         }),
-    );
+    )
+    .await;
     let expired = sign(
         env,
         &json!({
@@ -973,7 +981,8 @@ async fn assert_foreign_tokens_inactive(env: &Env, fixed: &Fixed, now: i64) {
             "exp": now - 300,
             "jti": Uuid::new_v4().to_string(),
         }),
-    );
+    )
+    .await;
     let cases = [
         (
             "unknown",
