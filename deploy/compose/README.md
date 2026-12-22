@@ -160,7 +160,7 @@ address before the first start.
   There is no issuer migration: changing a stored issuer is pending (issue #27). Choose the public
   address before the first setup link is used. The examples in this guide use a host with no path.
   That is how this guide deploys hatid, not a general statement about issuer paths.
-- **Passkeys** need HTTPS everywhere except `localhost`, so the public address must be `https`.
+- **Passkeys and password sign-in** need HTTPS everywhere except `localhost`, so the public address must be `https`.
 - **Trusted proxy.** hatid ignores `X-Forwarded-For` unless the TCP peer is a trusted proxy.
   `HATID_TRUSTED_PROXIES` is blank by default, which trusts no proxy. Leave it blank until you have
   verified the exact peer address that hatid sees from your proxy, and then set only that address or
@@ -351,6 +351,13 @@ This version adds migration `0015`, an RS256 key for each deployment, and key ro
 - **Clocks.** Replicas that share the database need clocks within 5 minutes of each other.
 - **Checks.** After the start, `/jwks` lists an RS256 key next to the ES256 key. Verify a real passkey sign-in through the public URL.
 
+### Upgrading to password and authenticator pairs
+
+- **Migration.** `0016` adds the table that holds each password and authenticator pair, and a view that lists every passkey and every pair. It adds no rows, so existing passkeys are unchanged.
+- **Mixed versions.** Replace every replica before anyone sets up a pair. An older replica treats a user whose only factor is a pair as having none. It would issue an enrollment link to that user, and its reset would leave the pair in place.
+- **Clocks.** Authenticator codes are accepted for one 30-second step either side of the server's time. A server or phone clock more than 30 seconds out refuses codes, so the 5-minute bound above is not enough for pairs. Keep every clock synchronized, for example with NTP.
+- **Checks.** After the start, verify a real passkey sign-in through the public URL. If any user has a pair, also verify a password sign-in with a code from an authenticator app.
+
 ### Rolling back to an image without the readiness probe
 
 The current Compose files run `hatid-server healthcheck` as the container health check. An image
@@ -467,7 +474,7 @@ docker compose -f deploy/compose/docker-compose.yml start
 
 ### Confidentiality
 
-The `hatid-data` archive holds the master key, and the `pgdata` archive holds the database password
+Any archive that holds the database also holds users' password hashes and their sealed authenticator keys, so treat it as secret as well. The `hatid-data` archive holds the master key, and the `pgdata` archive holds the database password
 hash and the data. Treat both as secret. Keep `$BACKUP_DIR` at mode `0700`, and the archives at mode
 `0600`. Encrypt them or keep them offline, and never copy them into a shared location. Never print
 them. Do not archive the `pgsocket` volume: it holds a socket and no data.
@@ -622,9 +629,14 @@ Compare `/jwks` with a value recorded earlier, by each key's `kid` and public ke
 
 Treat a difference as a restore problem when a key that the backup published, and that is still within its publication window, is missing or has different key values. Also stop when `/jwks` shows an extra key that the audit log and `hatid key list` do not explain. Before you send traffic to the restored project, account for every change between the backup and the restored project, using the `key.create`, `key.rotate` and `key.retire` events and the `hatid key list` output. Restore traffic only when every change is accounted for.
 
+### Passwords in a restored backup
+
+A backup holds each password and authenticator pair with its key sealed under the master key. A pair opens only with the master key from the same backup, so restore both together, as the steps above say. A restore also brings back the passwords and pairs that were replaced or removed after the backup, so the older pair and its code work again. Reset those users before you allow sign-in. A pair set up after the backup is absent from the restored project, and its user needs a reset or an enrollment link.
+
 ## Upgrade and recovery checklist
 
 - The public `https` issuer is set, and it is the same in every restore.
+- Every replica runs the same version before any pair is set up. In a restored project with pairs, one password sign-in has been checked, and the users whose pairs were replaced or removed after the backup have been reset.
 - The image is pinned by digest. The image user is 65532.
 - The source stack is stopped before the restored project starts on the same port.
 - Both archives exist, mode `0600`, in a `0700` directory, and their key and database come from the

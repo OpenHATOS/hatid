@@ -30,7 +30,7 @@ const ENROLL_KIND: &str = "enroll-password";
 const RESET_KIND: &str = "reset-password";
 const ACCOUNT_KIND: &str = "account-password";
 
-/// 1_800_000_000 seconds since the epoch, on a 30-second step boundary.
+/// `1_800_000_000` seconds since the epoch, on a 30-second step boundary.
 const STEP: i64 = 60_000_000;
 /// The step recorded for an earlier, already-spent setup.
 const EARLIER_STEP: i64 = STEP - 10;
@@ -833,6 +833,28 @@ async fn the_last_factor_cannot_be_removed(store: DynStore) {
     );
 }
 
+/// One refused password set: the change reports `expected`, and the store writes nothing.
+async fn refused_set_password(
+    store: &DynStore,
+    tenant: &TenantId,
+    recent: &RecentSession<'_>,
+    ceremony: Uuid,
+    user: &UserId,
+    expected: AccountChange,
+    reason: &str,
+) {
+    let change = store
+        .set_password_recent(
+            tenant,
+            recent,
+            pair(ceremony, user, ACCOUNT_KIND, EARLIER_STEP),
+            account_password_audit(user),
+        )
+        .await
+        .expect("set password");
+    assert_eq!(change, expected, "{reason}");
+}
+
 /// Setting a pair needs a recent session and a live ceremony of the right kind, for the same user.
 async fn set_password_needs_a_recent_session_and_its_ceremony(store: DynStore) {
     let tenant = new_tenant(&store, "default").await;
@@ -859,20 +881,16 @@ async fn set_password_needs_a_recent_session_and_its_ceremony(store: DynStore) {
         user: &alice.id,
         max_age: Duration::minutes(5),
     };
-    let change = store
-        .set_password_recent(
-            &tenant.id,
-            &old,
-            pair(own, &alice.id, ACCOUNT_KIND, EARLIER_STEP),
-            account_password_audit(&alice.id),
-        )
-        .await
-        .expect("set password");
-    assert_eq!(
-        change,
+    refused_set_password(
+        &store,
+        &tenant.id,
+        &old,
+        own,
+        &alice.id,
         AccountChange::ReauthRequired,
-        "an old session is not recent"
-    );
+        "an old session is not recent",
+    )
+    .await;
 
     // A revoked session is one that was never stored, from this caller's point of view.
     let revoked_hash = SecretHash::of(&new_id());
@@ -881,20 +899,16 @@ async fn set_password_needs_a_recent_session_and_its_ceremony(store: DynStore) {
         user: &alice.id,
         max_age: Duration::minutes(5),
     };
-    let change = store
-        .set_password_recent(
-            &tenant.id,
-            &revoked,
-            pair(own, &alice.id, ACCOUNT_KIND, EARLIER_STEP),
-            account_password_audit(&alice.id),
-        )
-        .await
-        .expect("set password");
-    assert_eq!(
-        change,
+    refused_set_password(
+        &store,
+        &tenant.id,
+        &revoked,
+        own,
+        &alice.id,
         AccountChange::ReauthRequired,
-        "a revoked session is refused"
-    );
+        "a revoked session is refused",
+    )
+    .await;
 
     // Alice's live, recent session, but Bob's ceremony.
     let hash = recent_session_hash(&store, &tenant.id, &alice.id, Duration::minutes(5)).await;
@@ -904,20 +918,16 @@ async fn set_password_needs_a_recent_session_and_its_ceremony(store: DynStore) {
         user: &alice.id,
         max_age: Duration::minutes(5),
     };
-    let change = store
-        .set_password_recent(
-            &tenant.id,
-            &recent,
-            pair(bobs, &alice.id, ACCOUNT_KIND, EARLIER_STEP),
-            account_password_audit(&alice.id),
-        )
-        .await
-        .expect("set password");
-    assert_eq!(
-        change,
+    refused_set_password(
+        &store,
+        &tenant.id,
+        &recent,
+        bobs,
+        &alice.id,
         AccountChange::CeremonyGone,
-        "another user's ceremony is refused"
-    );
+        "another user's ceremony is refused",
+    )
+    .await;
 
     // An expired ceremony of the right user.
     let expired = put_ceremony(
@@ -928,20 +938,16 @@ async fn set_password_needs_a_recent_session_and_its_ceremony(store: DynStore) {
         now() - Duration::hours(1),
     )
     .await;
-    let change = store
-        .set_password_recent(
-            &tenant.id,
-            &recent,
-            pair(expired, &alice.id, ACCOUNT_KIND, EARLIER_STEP),
-            account_password_audit(&alice.id),
-        )
-        .await
-        .expect("set password");
-    assert_eq!(
-        change,
+    refused_set_password(
+        &store,
+        &tenant.id,
+        &recent,
+        expired,
+        &alice.id,
         AccountChange::CeremonyGone,
-        "an expired ceremony is refused"
-    );
+        "an expired ceremony is refused",
+    )
+    .await;
 
     let stored = store
         .password_credential(&tenant.id, &alice.id)
@@ -1325,6 +1331,96 @@ async fn a_mixed_factor_set_is_replaced_by_one_reset(store: DynStore) {
     }
 }
 
+/// A refund on a live window stops at zero. Refunds past zero store nothing, so the next charge counts one.
+async fn a_refund_never_goes_below_zero(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let at = OffsetDateTime::from_unix_timestamp(1_800_000_000).expect("fixed time");
+    let clock = fixed_clock(at);
+    let window = Duration::minutes(15);
+    let bucket = RateBucket::new("password", &format!("u-{}", Uuid::new_v4().simple()))
+        .expect("bucket key is public and valid");
+
+    let charged = store
+        .charge_rate_limit(&tenant.id, &bucket, window, 20, &clock)
+        .await
+        .expect("charge");
+    assert_eq!(charged.count, 1, "the first charge counts one");
+    for _ in 0..2 {
+        store
+            .refund_rate_limit(&tenant.id, &bucket, charged.window_end, &clock)
+            .await
+            .expect("refund a live window");
+    }
+    let after = store
+        .charge_rate_limit(&tenant.id, &bucket, window, 20, &clock)
+        .await
+        .expect("charge");
+    assert_eq!(
+        after.count, 1,
+        "refunds stop at zero, so the next charge counts one"
+    );
+}
+
+/// Charges and refunds that run together on one live window end at the count they add up to.
+async fn charges_and_refunds_running_together_end_at_their_sum(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let at = OffsetDateTime::from_unix_timestamp(1_800_000_000).expect("fixed time");
+    let clock = fixed_clock(at);
+    let window = Duration::minutes(15);
+    let bucket = RateBucket::new("password", &format!("u-{}", Uuid::new_v4().simple()))
+        .expect("bucket key is public and valid");
+
+    let mut end = at;
+    for _ in 0..5 {
+        end = store
+            .charge_rate_limit(&tenant.id, &bucket, window, 20, &clock)
+            .await
+            .expect("charge")
+            .window_end;
+    }
+
+    // The count never drops below five while these run, so every refund lands on the live window
+    // whatever order the racers take. Five, plus four charges, minus three refunds, is six; the
+    // next charge reads seven.
+    let mut set = tokio::task::JoinSet::new();
+    for _ in 0..4 {
+        let store = store.clone();
+        let tenant = tenant.id.clone();
+        let bucket = bucket.clone();
+        let clock = clock.clone();
+        set.spawn(async move {
+            store
+                .charge_rate_limit(&tenant, &bucket, window, 20, &clock)
+                .await
+                .expect("concurrent charge");
+        });
+    }
+    for _ in 0..3 {
+        let store = store.clone();
+        let tenant = tenant.id.clone();
+        let bucket = bucket.clone();
+        let clock = clock.clone();
+        set.spawn(async move {
+            store
+                .refund_rate_limit(&tenant, &bucket, end, &clock)
+                .await
+                .expect("concurrent refund");
+        });
+    }
+    while let Some(joined) = set.join_next().await {
+        joined.expect("racer finished");
+    }
+
+    let next = store
+        .charge_rate_limit(&tenant.id, &bucket, window, 20, &clock)
+        .await
+        .expect("charge");
+    assert_eq!(
+        next.count, 7,
+        "five charges, four more, three refunds, then one"
+    );
+}
+
 macro_rules! password_cases {
     ($fresh:ident) => {
         password_cases!(@each $fresh;
@@ -1339,6 +1435,8 @@ macro_rules! password_cases {
             set_password_needs_a_recent_session_and_its_ceremony,
             tenants_do_not_share_pairs,
             a_refund_lowers_only_a_live_count,
+            a_refund_never_goes_below_zero,
+            charges_and_refunds_running_together_end_at_their_sum,
             a_pair_admin_counts_as_usable_for_disable,
             a_pair_admin_counts_as_usable_for_delete,
             a_pair_admin_counts_as_usable_for_membership_removal,
@@ -1373,7 +1471,7 @@ mod sqlite {
         let store: DynStore = concrete.clone();
         sqlx::query(
             "CREATE TRIGGER fail_password_audit BEFORE INSERT ON audit_events \
-             WHEN NEW.action = 'user.enroll.complete' \
+             WHEN NEW.action = 'user.enrollment.complete' \
              BEGIN SELECT RAISE(ABORT, 'injected audit failure'); END",
         )
         .execute(concrete.pool_for_tests())
@@ -1517,6 +1615,77 @@ mod postgres {
             count_events(&store, &tenant.id, "user.signin").await,
             0,
             "the rejected sign-in writes no event"
+        );
+    }
+
+    /// PostgreSQL: a step that a rival commits while a sign-in waits for the user lock is judged
+    /// against that commit. The waiting sign-in replays the step and writes nothing.
+    #[tokio::test]
+    async fn a_step_committed_during_the_lock_wait_is_replayed() {
+        let app = format!("hatid-password-stale-{}", Uuid::new_v4().simple());
+        let Some((store, options)) = pg_lock_fixture_with(&app, &[]).await else {
+            return;
+        };
+        let tenant = new_tenant(&store, "default").await;
+        let alice = new_user_in(&store, &tenant.id, "alice").await;
+        let pair_id = enroll_pair(&store, &tenant.id, &alice.id, EARLIER_STEP).await;
+        let clock = step_clock();
+
+        let mut rival = PgConnection::connect_with(&options)
+            .await
+            .expect("rival connection");
+        let mut observer = PgConnection::connect_with(&options)
+            .await
+            .expect("observer connection");
+        let mut tx = rival.begin().await.expect("rival transaction");
+        super::super::contract_tests::rival_locks_user(&mut tx, &tenant.id, &alice.id).await;
+        sqlx::query(
+            "UPDATE password_credentials SET last_totp_step = $1 \
+             WHERE tenant_id = $2 AND user_id = $3 AND id = $4",
+        )
+        .bind(STEP)
+        .bind(tenant.id.0)
+        .bind(alice.id.0)
+        .bind(pair_id)
+        .execute(&mut *tx)
+        .await
+        .expect("rival accepts the step");
+
+        let waiting_store = store.clone();
+        let waiting_tenant = tenant.id.clone();
+        let waiting_user = alice.id.clone();
+        let waiting_clock = clock.clone();
+        let sign_in = tokio::spawn(async move {
+            waiting_store
+                .create_session_with_password(
+                    session_row(
+                        &waiting_tenant,
+                        &waiting_user,
+                        &new_id(),
+                        Duration::hours(1),
+                    ),
+                    &VerifiedPassword {
+                        id: pair_id,
+                        step: STEP,
+                    },
+                    signin_audit(&waiting_user),
+                    &waiting_clock,
+                )
+                .await
+                .expect("sign-in is decided")
+        });
+        wait_for_lock_waiters(&mut observer, &app, 1).await;
+        tx.commit().await.expect("rival commits");
+
+        let outcome = sign_in.await.expect("sign-in task finished");
+        assert!(
+            matches!(outcome, PasswordSession::Replayed),
+            "a step the rival committed during the lock wait is replayed"
+        );
+        assert_eq!(
+            count_events(&store, &tenant.id, "user.signin").await,
+            0,
+            "the replayed sign-in writes no event"
         );
     }
 }
