@@ -21,8 +21,8 @@ use super::{
 };
 use crate::AppState;
 use crate::store::{
-    AuditEvent, CREDENTIAL_REGISTERED, EnrollmentCompletion, PasskeyRow, SecretHash, StoreError,
-    now,
+    AuditEvent, CREDENTIAL_REGISTERED, EnrollmentCompletion, NewCredential, PasskeyRow, SecretHash,
+    StoreError, now,
 };
 use hatid::UserId;
 
@@ -234,7 +234,7 @@ pub async fn finish(
     let user_id = UserId(pending.user_id);
     let passkey_json = serde_json::to_string(&passkey).map_err(ApiError::internal)?;
     let completion = EnrollmentCompletion {
-        passkey: PasskeyRow {
+        credential: NewCredential::Passkey(PasskeyRow {
             id: Uuid::new_v4(),
             user_id: user_id.clone(),
             credential_id,
@@ -242,7 +242,7 @@ pub async fn finish(
             name: ENROLLED_PASSKEY_NAME.to_owned(),
             created_at: now(),
             last_used_at: None,
-        },
+        }),
         audit: AuditEvent {
             actor: Some(user_id.clone()),
             action: "user.enrollment.complete".to_owned(),
