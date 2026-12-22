@@ -135,6 +135,11 @@ pub(super) fn service_audit_detail(client_id: &str, target_client_id: &str) -> s
     serde_json::json!({ "client_id": client_id, "target_client_id": target_client_id })
 }
 
+/// Whether `alg` is an ID token algorithm a client may name, spelled exactly. Access tokens are always ES256.
+pub(super) fn id_token_alg_supported(alg: &str) -> bool {
+    matches!(alg, "ES256" | "RS256")
+}
+
 /// Checks forbidden patch field presence against the row locked for the update, before the patch is
 /// destructured or applied. A caller may only change its name or scopes; a resource may only rename.
 /// Setting a forbidden field to the value it already has is still refused. A malformed raw caller
@@ -147,7 +152,8 @@ pub(super) fn service_update_patch_guard(
         let forbidden = patch.redirect_uris_json.is_some()
             || patch.grant_types_json.is_some()
             || patch.skip_consent.is_some()
-            || patch.post_logout_redirect_uris_json.is_some();
+            || patch.post_logout_redirect_uris_json.is_some()
+            || patch.id_token_signed_response_alg.is_some();
         let current_ok = machine_caller_shape(current)
             && current
                 .target_client_id
@@ -161,7 +167,8 @@ pub(super) fn service_update_patch_guard(
             || patch.grant_types_json.is_some()
             || patch.scopes_json.is_some()
             || patch.skip_consent.is_some()
-            || patch.post_logout_redirect_uris_json.is_some();
+            || patch.post_logout_redirect_uris_json.is_some()
+            || patch.id_token_signed_response_alg.is_some();
         if forbidden {
             return Err(StoreError::Conflict(super::SERVICE_IMMUTABLE.to_owned()));
         }
@@ -178,9 +185,15 @@ pub(super) fn service_update_guard(
     current: &ClientRow,
     updated: &ClientRow,
 ) -> Result<(), StoreError> {
+    if !id_token_alg_supported(&updated.id_token_signed_response_alg) {
+        return Err(StoreError::Conflict(
+            super::ID_TOKEN_ALG_UNSUPPORTED.to_owned(),
+        ));
+    }
     if current.target_client_id.is_some() {
         let keeps_shape = machine_caller_shape(updated)
             && updated.target_client_id == current.target_client_id
+            && updated.id_token_signed_response_alg == "ES256"
             && updated
                 .target_client_id
                 .as_deref()
@@ -197,7 +210,8 @@ pub(super) fn service_update_guard(
             || updated.grant_types_json != current.grant_types_json
             || updated.scopes_json != current.scopes_json
             || updated.skip_consent != current.skip_consent
-            || updated.post_logout_redirect_uris_json != current.post_logout_redirect_uris_json;
+            || updated.post_logout_redirect_uris_json != current.post_logout_redirect_uris_json
+            || updated.id_token_signed_response_alg != current.id_token_signed_response_alg;
         if reshaped || !updated.is_resource_only() {
             Err(StoreError::Conflict(super::SERVICE_IMMUTABLE.to_owned()))
         } else {
@@ -227,6 +241,17 @@ pub(super) fn service_update_guard(
 /// that names a target must have the machine caller shape and a canonical, different target identifier;
 /// the backend then reads that target under its lock and checks [`service_target_eligible`].
 pub(super) fn service_create_caller_guard(client: &ClientRow) -> Result<Option<&str>, StoreError> {
+    if !id_token_alg_supported(&client.id_token_signed_response_alg) {
+        return Err(StoreError::Conflict(
+            super::ID_TOKEN_ALG_UNSUPPORTED.to_owned(),
+        ));
+    }
+    // A machine caller or a resource never signs ID tokens, so it may only store the inert ES256 default.
+    if (client.target_client_id.is_some() || client.is_resource_only())
+        && client.id_token_signed_response_alg != "ES256"
+    {
+        return Err(StoreError::Conflict(super::SERVICE_ID_TOKEN_ALG.to_owned()));
+    }
     let Some(target_id) = client.target_client_id.as_deref() else {
         let claims_machine_grant = json_list(&client.grant_types_json)
             .is_some_and(|grants| grants.iter().any(|grant| grant == "client_credentials"));

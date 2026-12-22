@@ -306,6 +306,9 @@ mod audit_tests;
 mod device_tests;
 
 #[cfg(test)]
+mod key_tests;
+
+#[cfg(test)]
 mod proxy_tests;
 
 #[cfg(test)]

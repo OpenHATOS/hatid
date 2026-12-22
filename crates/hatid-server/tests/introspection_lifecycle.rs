@@ -560,6 +560,7 @@ async fn register_device_client(server: &TestServer) -> App {
         .upsert_client(
             &tenant,
             ClientRow {
+                id_token_signed_response_alg: "ES256".to_owned(),
                 target_client_id: None,
                 id: DEVICE_CLIENT.to_owned(),
                 name: "Lifecycle device".to_owned(),

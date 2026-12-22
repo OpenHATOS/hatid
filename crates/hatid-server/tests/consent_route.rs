@@ -60,6 +60,7 @@ fn consent_path(id: Uuid) -> String {
 /// The client `APP`, registered with `redirect` and consent required.
 fn app(name: &str, redirect: &str) -> ClientRow {
     ClientRow {
+        id_token_signed_response_alg: "ES256".to_owned(),
         target_client_id: None,
         id: APP.to_owned(),
         name: name.to_owned(),

@@ -34,7 +34,11 @@ mod device_tests;
 #[cfg(test)]
 mod introspection_tests;
 #[cfg(test)]
+mod key_migration_tests;
+#[cfg(test)]
 mod service_tests;
+#[cfg(test)]
+mod signing_key_tests;
 
 use std::fmt::{self, Write as _};
 use std::sync::Arc;
@@ -388,6 +392,8 @@ pub struct ClientRow {
     pub skip_consent: bool,
     /// JSON array of exact post-logout redirect URIs. Empty when none are registered.
     pub post_logout_redirect_uris_json: String,
+    /// JWS algorithm for ID tokens: `ES256` (the default) or `RS256`. Access tokens are always ES256.
+    pub id_token_signed_response_alg: String,
 }
 
 impl ClientRow {
@@ -456,6 +462,10 @@ impl fmt::Debug for ClientRow {
             .field(
                 "post_logout_redirect_uris_json",
                 &self.post_logout_redirect_uris_json,
+            )
+            .field(
+                "id_token_signed_response_alg",
+                &self.id_token_signed_response_alg,
             )
             .finish()
     }
@@ -707,17 +717,22 @@ pub struct SigningKeyRow {
     pub tenant_id: TenantId,
     /// JWS algorithm, such as `ES256`.
     pub alg: String,
-    /// Sealed private key bytes.
+    /// Sealed private key bytes. Empty once the key has stopped signing and its private bytes are erased.
     pub sealed_private_key: Vec<u8>,
     /// Public key as a JWK JSON object.
     pub public_jwk_json: String,
     /// When the key was created.
     pub created_at: OffsetDateTime,
+    /// When the key starts signing. A stored `NULL` reads as `created_at`.
+    pub activate_at: OffsetDateTime,
     /// When the key was retired. `None` while it is active.
     pub retired_at: Option<OffsetDateTime>,
+    /// The public JWK sealed with the master key, used for verification after the private bytes are erased.
+    /// `None` until the store fills it.
+    pub sealed_public_jwk: Option<Vec<u8>>,
 }
 
-// Manual `Debug` so sealed key bytes never reach logs.
+// Manual `Debug` so sealed key bytes, sealed public copies and their presence never reach logs.
 impl fmt::Debug for SigningKeyRow {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SigningKeyRow")
@@ -727,8 +742,290 @@ impl fmt::Debug for SigningKeyRow {
             .field("sealed_private_key", &"[redacted]")
             .field("public_jwk_json", &self.public_jwk_json)
             .field("created_at", &self.created_at)
+            .field("activate_at", &self.activate_at)
             .field("retired_at", &self.retired_at)
+            .field("sealed_public_jwk", &"[redacted]")
             .finish()
+    }
+}
+
+/// Who asks for a signing key rotation. A manual rotation takes effect at once and is judged under the named
+/// administrator's authority. A scheduled rotation has no actor and only follows a key that is already active.
+#[derive(Debug, Clone, Copy)]
+pub enum RotationMode<'a> {
+    /// A manual rotation by this administrator.
+    Now(&'a AdminAuthority),
+    /// A scheduled rotation, with no administrator.
+    Scheduled,
+}
+
+/// The outcome of a signing key rotation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyRotation {
+    /// The successor was stored. `key` is the successor as stored, and `replaced` is the named key as it now
+    /// ends.
+    Rotated {
+        /// The successor as stored, with its activation. Boxed so the enum stays small.
+        key: Box<SigningKeyRow>,
+        /// The named key as it now ends. Boxed so the enum stays small.
+        replaced: Box<SigningKeyRow>,
+    },
+    /// The named key was not one that may be closed now, so nothing changed.
+    NotCurrent,
+}
+
+/// Conflict message for a successor key that cannot start a rotation in this tenant.
+pub const KEY_SUCCESSOR_INVALID: &str = "the successor signing key does not fit this rotation";
+/// Conflict message for a key whose sealed public copy is missing. Its private bytes are never erased without
+/// that copy, so its tokens stay verifiable.
+pub const KEY_PUBLIC_COPY_MISSING: &str =
+    "a signing key has no sealed public copy, so its private bytes cannot be erased";
+/// Conflict message for storing an empty sealed public copy.
+pub const KEY_PUBLIC_COPY_EMPTY: &str = "the sealed public copy of a signing key is empty";
+/// Conflict message for a successor whose key ID is already used in the tenant.
+pub const KEY_ID_TAKEN: &str = "the successor signing key's ID is already in use";
+/// Conflict message for a client whose ID token algorithm is not exactly `ES256` or `RS256`.
+pub const ID_TOKEN_ALG_UNSUPPORTED: &str = "the ID token algorithm must be ES256 or RS256";
+
+/// Whether `alg` is a signing algorithm the store accepts for a key row.
+pub(super) fn is_signing_alg(alg: &str) -> bool {
+    matches!(alg, "ES256" | "RS256")
+}
+
+/// The key that signs for `alg` at `at`, judged from `rows` read in one snapshot.
+///
+/// The signer is the key of `alg` with the latest activation (ties broken by `kid`) whose window holds `at`:
+/// it has activated and has not ended. When that key's private bytes were erased by a manual rotation, the
+/// open successor committed, so the successor signs even on a lagging clock. A pending key never signs
+/// early. A key that ended no later than its activation never signs.
+pub(crate) fn signing_row<'a>(
+    rows: &'a [SigningKeyRow],
+    alg: &str,
+    at: OffsetDateTime,
+) -> Option<&'a SigningKeyRow> {
+    let of_alg = || rows.iter().filter(move |row| row.alg == alg);
+    let window = of_alg()
+        .filter(|row| row.activate_at <= at && row.retired_at.is_none_or(|end| end > at))
+        .max_by(|left, right| (left.activate_at, &left.kid).cmp(&(right.activate_at, &right.kid)));
+    let Some(window) = window else {
+        return first_start_signer(rows, alg, at);
+    };
+    if !window.sealed_private_key.is_empty() {
+        return Some(window);
+    }
+    of_alg().find(|row| row.retired_at.is_none())
+}
+
+/// Clock skew a replica may show against the one that activated a key, so a lagging replica still signs with
+/// its first key. Matches the 5-minute skew the key windows allow.
+const FIRST_START_SKEW: time::Duration = time::Duration::minutes(5);
+
+/// The first-start signer of `alg`, used when no key's window holds `at`. A lagging replica may sign with the
+/// key that activated first, or with the key that took over from it, but only while that first key is ahead of
+/// `at` by at most [`FIRST_START_SKEW`]. Two shapes qualify:
+///
+/// - A lone bootstrap key: unretired, created at its activation, and holding private bytes.
+/// - A handover: see [`handover_signer`].
+///
+/// A pending scheduled key beside a key that still holds its private bytes signs nothing.
+fn first_start_signer<'a>(
+    rows: &'a [SigningKeyRow],
+    alg: &str,
+    at: OffsetDateTime,
+) -> Option<&'a SigningKeyRow> {
+    let of_alg: Vec<&'a SigningKeyRow> = rows.iter().filter(|row| row.alg == alg).collect();
+    match of_alg.as_slice() {
+        [only] => {
+            let lag = only.activate_at - at;
+            let bootstrap = only.retired_at.is_none()
+                && only.activate_at == only.created_at
+                && !only.sealed_private_key.is_empty();
+            (bootstrap && lag > time::Duration::ZERO && lag <= FIRST_START_SKEW).then_some(*only)
+        }
+        _ => handover_signer(&of_alg, at),
+    }
+}
+
+/// The open key that a chain of manual rotations handed over to, for a replica whose clock lags the first key's
+/// activation by at most [`FIRST_START_SKEW`]. Every earlier key in the chain was erased by a manual rotation and
+/// ended exactly where the next one began, and the first key was a bootstrap key that activated at its creation.
+/// The last key is unretired, holds its private bytes, and starts within the skew after `at`.
+///
+/// A cancelled pending key ended no later than it started, so it never signed and is not part of the chain. A
+/// scheduled successor that has not yet activated is not the last key, because its predecessor still holds its
+/// private bytes, so it never signs early.
+fn handover_signer<'a>(
+    of_alg: &[&'a SigningKeyRow],
+    at: OffsetDateTime,
+) -> Option<&'a SigningKeyRow> {
+    let mut chain: Vec<&'a SigningKeyRow> = of_alg
+        .iter()
+        .copied()
+        .filter(|row| row.retired_at.is_none_or(|end| end > row.activate_at))
+        .collect();
+    chain
+        .sort_by(|left, right| (left.activate_at, &left.kid).cmp(&(right.activate_at, &right.kid)));
+    if chain.len() < 2 {
+        return None;
+    }
+    let first = chain[0];
+    let last = chain[chain.len() - 1];
+    let first_lag = first.activate_at - at;
+    let first_ready = first.activate_at == first.created_at
+        && first.sealed_private_key.is_empty()
+        && first_lag > time::Duration::ZERO
+        && first_lag <= FIRST_START_SKEW;
+    let linked = chain.windows(2).all(|pair| {
+        pair[0].sealed_private_key.is_empty() && pair[0].retired_at == Some(pair[1].activate_at)
+    });
+    let last_lag = last.activate_at - at;
+    let last_ready = last.retired_at.is_none()
+        && !last.sealed_private_key.is_empty()
+        && last_lag > time::Duration::ZERO
+        && last_lag <= FIRST_START_SKEW;
+    (first_ready && linked && last_ready).then_some(last)
+}
+
+/// `at` cut to whole microseconds. PostgreSQL stores microseconds and SQLite keeps nanoseconds, so a rotation
+/// writes and returns times cut this way, and both backends agree on them.
+pub(super) fn cut_micros(at: OffsetDateTime) -> OffsetDateTime {
+    at.replace_nanosecond(at.microsecond() * 1_000)
+        .expect("a whole microsecond is a valid nanosecond")
+}
+
+/// Refuses a key that has no sealed public copy. Its tokens could not be verified once its private bytes are gone.
+fn sealed_public_copy(row: &SigningKeyRow) -> Result<(), StoreError> {
+    if row
+        .sealed_public_jwk
+        .as_deref()
+        .is_some_and(|sealed| !sealed.is_empty())
+    {
+        Ok(())
+    } else {
+        Err(StoreError::Conflict(KEY_PUBLIC_COPY_MISSING.to_owned()))
+    }
+}
+
+/// Refuses a successor that cannot start a rotation in `tenant`, before any lock is taken. It must belong to
+/// the tenant, use a supported algorithm, be unretired, carry both private and public material, and carry a
+/// non-empty sealed public copy.
+pub(super) fn check_successor(
+    successor: &SigningKeyRow,
+    tenant: &TenantId,
+) -> Result<(), StoreError> {
+    let fits = successor.tenant_id == *tenant
+        && is_signing_alg(&successor.alg)
+        && successor.retired_at.is_none()
+        && !successor.kid.is_empty()
+        && !successor.sealed_private_key.is_empty()
+        && !successor.public_jwk_json.is_empty()
+        && sealed_public_copy(successor).is_ok();
+    if fits {
+        Ok(())
+    } else {
+        Err(StoreError::Conflict(KEY_SUCCESSOR_INVALID.to_owned()))
+    }
+}
+
+/// The changes one rotation makes, decided from the rows read under the key lock.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct RotationPlan {
+    /// When the successor starts signing, and when every closed key ends.
+    pub activate_at: OffsetDateTime,
+    /// Kids whose end is set to `activate_at`. These include the named key, and any pending key a manual
+    /// rotation cancels.
+    pub closed: Vec<String>,
+    /// `(kid, alg)` of each closed key whose private bytes a manual rotation erases.
+    pub erased: Vec<(String, String)>,
+    /// The successor as stored.
+    pub successor: SigningKeyRow,
+    /// The named key as it now ends.
+    pub replaced: SigningKeyRow,
+}
+
+/// Plans the rotation of the key `expected_kid` to `successor`, judged at `at`, which the caller cut to whole
+/// microseconds. `None` when the named key may not be closed: a manual rotation needs the key that signs at
+/// `at`, and a scheduled one needs an unretired key that is already active. A named key of another algorithm
+/// than the successor is a [`KEY_SUCCESSOR_INVALID`] conflict.
+pub(super) fn plan_rotation(
+    rows: &[SigningKeyRow],
+    expected_kid: &str,
+    successor: &SigningKeyRow,
+    scheduled: bool,
+    at: OffsetDateTime,
+) -> Result<Option<RotationPlan>, StoreError> {
+    let Some(expected) = rows.iter().find(|row| row.kid == expected_kid) else {
+        return Ok(None);
+    };
+    if successor.alg != expected.alg {
+        return Err(StoreError::Conflict(KEY_SUCCESSOR_INVALID.to_owned()));
+    }
+    let current = if scheduled {
+        expected.retired_at.is_none() && expected.activate_at <= at
+    } else {
+        signing_row(rows, &expected.alg, at).is_some_and(|row| row.kid == expected_kid)
+    };
+    if !current {
+        return Ok(None);
+    }
+    let activate_at = if scheduled {
+        // The window is measured from the clock read under the lock, not from when the request computed its start,
+        // because generation and the wait for the lock come between. A later requested start is kept.
+        cut_micros(successor.activate_at).max(at + crate::crypto::signing::KEY_PREPUBLISH)
+    } else {
+        at.max(cut_micros(expected.activate_at) + time::Duration::microseconds(1))
+    };
+    let mut closed = Vec::new();
+    let mut erased = Vec::new();
+    for row in rows.iter().filter(|row| row.alg == expected.alg) {
+        if row.retired_at.is_some_and(|end| end <= activate_at) {
+            continue;
+        }
+        closed.push(row.kid.clone());
+        if !scheduled && !row.sealed_private_key.is_empty() {
+            sealed_public_copy(row)?;
+            erased.push((row.kid.clone(), row.alg.clone()));
+        }
+    }
+    let mut ended = expected.clone();
+    ended.retired_at = Some(activate_at);
+    if erased.iter().any(|(kid, _)| *kid == expected.kid) {
+        ended.sealed_private_key = Vec::new();
+    }
+    Ok(Some(RotationPlan {
+        activate_at,
+        closed,
+        erased,
+        successor: SigningKeyRow {
+            created_at: cut_micros(successor.created_at),
+            activate_at,
+            retired_at: None,
+            ..successor.clone()
+        },
+        replaced: ended,
+    }))
+}
+
+/// The `(kid, alg)` of each key that ended at or before `ended_by` and still holds private bytes. Each needs its
+/// sealed public copy, so one key without it refuses the whole erasure.
+pub(super) fn plan_erasure(
+    rows: &[SigningKeyRow],
+    ended_by: OffsetDateTime,
+) -> Result<Vec<(String, String)>, StoreError> {
+    rows.iter()
+        .filter(|row| {
+            row.retired_at.is_some_and(|end| end <= ended_by) && !row.sealed_private_key.is_empty()
+        })
+        .map(|row| sealed_public_copy(row).map(|()| (row.kid.clone(), row.alg.clone())))
+        .collect()
+}
+
+/// The `key.retire` event for erasing the private bytes of `kid`. It names the key and its algorithm only.
+pub(super) fn key_retire_audit(actor: Option<UserId>, kid: &str, alg: &str) -> AuditEvent {
+    AuditEvent {
+        actor,
+        action: "key.retire".to_owned(),
+        detail: serde_json::json!({ "kid": kid, "alg": alg }),
     }
 }
 
@@ -1650,7 +1947,7 @@ pub trait Store: Send + Sync {
     /// Stores a signing key with no audit event. Only test fixtures call it. Production code must not:
     /// key rotation (issue #25) needs an audited form of this insert before it is wired to any route.
     async fn add_signing_key(&self, key: SigningKeyRow) -> Result<(), StoreError>;
-    /// Stores the key only if its tenant has no active key, and appends `audit` in the same transaction,
+    /// Stores the key only if its tenant has no active key of the same algorithm, and appends `audit` in the same transaction,
     /// only when the key is stored. The check and the insert are atomic, so two concurrent bootstraps
     /// cannot both insert, and a refused insert appends no event. If the audit cannot be stored, the
     /// key is not stored either. Returns `true` if the key was stored.
@@ -1659,6 +1956,53 @@ pub trait Store: Send + Sync {
         key: SigningKeyRow,
         audit: AuditEvent,
     ) -> Result<bool, StoreError>;
+    /// Lists the tenant's keys whose `retired_at` is null or after `usable_after`, ordered by `created_at, kid`.
+    /// `None` lists every row, including keys that ended long ago.
+    async fn signing_keys(
+        &self,
+        tenant: &TenantId,
+        usable_after: Option<OffsetDateTime>,
+    ) -> Result<Vec<SigningKeyRow>, StoreError>;
+    /// Reads the rows that [`Store::signing_keys`] reads with the same filter and order, but only after the
+    /// tenant's signing key lock is held, so no rotation of the tenant is uncommitted when they are read. A
+    /// rotation that commits after the lock is judged by the caller's clock, which it reads before this call.
+    /// The read commits before it returns.
+    async fn signing_keys_after_lock(
+        &self,
+        tenant: &TenantId,
+        usable_after: Option<OffsetDateTime>,
+    ) -> Result<Vec<SigningKeyRow>, StoreError>;
+    /// Rotates the signing key of the algorithm that `expected_kid` names, in one transaction. The
+    /// successor must fit the rotation (see [`check_successor`]). Both modes read the rows under the key lock
+    /// and judge the named key against the clock read there. A manual rotation ends the signer at once and
+    /// erases the private bytes of every key it closes, with one `key.retire` event for each erased key. A
+    /// scheduled rotation only ends an already active, unretired key, and erases nothing. Every outcome
+    /// writes the rotation and its erasures with `audit`, or nothing. Returns [`KeyRotation::NotCurrent`]
+    /// and writes nothing when the named key may not be closed.
+    async fn rotate_signing_key(
+        &self,
+        tenant: &TenantId,
+        expected_kid: &str,
+        successor: SigningKeyRow,
+        mode: RotationMode<'_>,
+        audit: AuditEvent,
+    ) -> Result<KeyRotation, StoreError>;
+    /// Stores the sealed public copy of the key `kid` if it has none. Returns whether this call stored it.
+    /// `NotFound` when the tenant has no such key, and `Conflict` for an empty copy.
+    async fn seal_signing_key_public(
+        &self,
+        tenant: &TenantId,
+        kid: &str,
+        sealed: &[u8],
+    ) -> Result<bool, StoreError>;
+    /// Erases the private bytes of every key of the tenant whose end is at or before `ended_by` and that still
+    /// holds them, with one `key.retire` event each and no actor. Returns the erased kids. A key with no sealed
+    /// public copy refuses the whole erasure, and nothing is erased.
+    async fn erase_ended_private_keys(
+        &self,
+        tenant: &TenantId,
+        ended_by: OffsetDateTime,
+    ) -> Result<Vec<String>, StoreError>;
     /// Lists the tenant's keys that have not been retired, ordered by creation time.
     async fn active_signing_keys(
         &self,
@@ -1698,6 +2042,10 @@ pub const SERVICE_CALLER_SHAPE: &str =
     "a service caller's registration does not match a machine caller";
 /// Conflict message for a patch that would change a service caller's or a resource's kind or shape.
 pub const SERVICE_IMMUTABLE: &str = "a service caller or resource registration cannot change kind";
+/// Conflict message for a machine caller or resource that asks for any ID token algorithm but the inert ES256
+/// default. Such a registration never signs an ID token, so no change to its algorithm is stored.
+pub const SERVICE_ID_TOKEN_ALG: &str =
+    "a service caller or resource registration keeps the default ID token algorithm";
 /// Conflict message for a code issue whose client registration no longer allows it, or whose client is
 /// gone. Nothing is stored and no event is written.
 pub const CLIENT_CHANGED: &str = "the client's registration changed; start the request again";
@@ -2186,6 +2534,8 @@ pub struct ClientPatch {
     pub skip_consent: Option<bool>,
     /// A new JSON array of post-logout redirect URIs. `None` keeps the stored list.
     pub post_logout_redirect_uris_json: Option<String>,
+    /// A new ID token algorithm. `None` keeps the stored one.
+    pub id_token_signed_response_alg: Option<String>,
 }
 
 /// What an authorization code redemption must match. A redemption that differs in any field spends
@@ -2845,6 +3195,7 @@ mod tests {
             );
         }
         let mut row = super::ClientRow {
+            id_token_signed_response_alg: "ES256".to_owned(),
             target_client_id: None,
             id: String::new(),
             name: String::new(),

@@ -2,12 +2,16 @@
 
 use axum::Json;
 use axum::extract::State;
-use hatid::oidc::Discovery;
-use serde_json::Value;
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use hatid::oidc::{Discovery, OAuthError};
 
-use super::SCOPES_SUPPORTED;
+use super::{SCOPES_SUPPORTED, no_store};
 use crate::AppState;
 use crate::store::DEVICE_CODE_GRANT;
+
+/// How long a relying party may keep a published key set. A successful answer carries it; a failure never does.
+const JWKS_MAX_AGE: &str = "public, max-age=300";
 
 /// The provider metadata. Every endpoint is built from the configured issuer, without a trailing
 /// slash, so a relying party can compare the `issuer` string exactly.
@@ -28,7 +32,7 @@ pub async fn configuration(State(state): State<AppState>) -> Json<Discovery> {
             "client_credentials".to_owned(),
         ],
         code_challenge_methods_supported: vec!["S256".to_owned()],
-        id_token_signing_alg_values_supported: vec!["ES256".to_owned()],
+        id_token_signing_alg_values_supported: vec!["ES256".to_owned(), "RS256".to_owned()],
         token_endpoint_auth_methods_supported: vec![
             "none".to_owned(),
             "client_secret_basic".to_owned(),
@@ -51,7 +55,26 @@ pub async fn configuration(State(state): State<AppState>) -> Json<Discovery> {
     })
 }
 
-/// The public signing keys. The private halves never leave the keyring.
-pub async fn jwks(State(state): State<AppState>) -> Json<Value> {
-    Json(state.keyring.jwks())
+/// The public signing keys. The private halves never leave the keyring. The set is read from the store on each
+/// request. A success is cacheable for five minutes; a failed read is a `no-store` server error with no keys.
+pub async fn jwks(State(state): State<AppState>) -> Response {
+    let Ok(keys) = state.keyring.current().await else {
+        tracing::error!("signing keys unavailable for the jwks");
+        return no_store(
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(OAuthError {
+                    error: "server_error".to_owned(),
+                    error_description: None,
+                }),
+            )
+                .into_response(),
+        );
+    };
+    let mut response = Json(keys.jwks()).into_response();
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(JWKS_MAX_AGE),
+    );
+    response
 }

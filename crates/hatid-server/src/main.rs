@@ -5,10 +5,11 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use hatid_server::bootstrap;
-use hatid_server::build_app;
+use hatid_server::build_app_with_state;
 use hatid_server::config::{Config, LogFormat, LogLevel};
 use hatid_server::crypto::master_key::MasterKey;
 use hatid_server::data_dir;
+use hatid_server::key_rotation;
 use hatid_server::probe;
 use hatid_server::store;
 use tokio::net::TcpListener;
@@ -153,7 +154,7 @@ async fn serve(
         env.get("HATID_MASTER_KEY").map(String::as_str),
     )?;
     let listen = config.listen;
-    let (app, boot) = build_app(config, master).await?;
+    let (app, boot, state) = build_app_with_state(config, master).await?;
     if let Some(link) = &boot.setup_link {
         // The credential goes only to the banner on stdout. The log records that it exists.
         tracing::warn!(
@@ -165,13 +166,17 @@ async fn serve(
 
     let listener = TcpListener::bind(listen).await?;
     tracing::info!(address = %listen, "serving HTTP");
+    // One scheduler per serving process. It runs at startup and then hourly, and stops with the server.
+    let rotation = key_rotation::spawn(state);
     // The TCP peer is recorded for every request, so rate limits can key by the real address.
-    axum::serve(
+    let served = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
     .with_graceful_shutdown(shutdown_signal())
-    .await?;
+    .await;
+    rotation.abort();
+    served?;
     tracing::info!("HTTP server stopped");
     Ok(())
 }

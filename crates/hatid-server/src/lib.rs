@@ -18,6 +18,7 @@ pub mod config;
 pub mod crypto;
 pub mod data_dir;
 pub mod enrollment;
+pub mod key_rotation;
 pub mod oidc;
 pub mod probe;
 pub mod rate_limit;
@@ -29,8 +30,9 @@ pub mod web;
 
 use bootstrap::{Bootstrap, BootstrapError};
 use config::Config;
+use crypto::key_material::SigningAlg;
 use crypto::master_key::MasterKey;
-use crypto::signing::{Keyring, SigningError};
+use crypto::signing::{KeyService, SigningError};
 use store::{DynStore, RateClock, StoreError, TenantRow};
 
 /// What every request handler shares.
@@ -40,8 +42,9 @@ pub struct AppState {
     pub store: DynStore,
     /// The default tenant that this server serves.
     pub tenant: TenantRow,
-    /// The tenant's unsealed signing keys.
-    pub keyring: Arc<Keyring>,
+    /// The tenant's signing keys. Each use reads the store, so a key added or rotated by another replica is seen
+    /// without a restart. Callers take one snapshot per request with [`KeyService::current`].
+    pub keyring: Arc<KeyService>,
     /// The passkey relying party: RP ID is the issuer host, origin is the issuer origin.
     pub webauthn: Arc<Webauthn>,
     /// The effective configuration.
@@ -117,8 +120,11 @@ pub async fn build_state_with_clock(
 ) -> Result<(AppState, Bootstrap), BuildError> {
     let webauthn = passkey_relying_party(&config)?;
     let store = store::connect(&config.database_url).await?;
+    // Shared by the key service and the user-code key, so the master key is never copied.
+    let master = Arc::new(master);
     let boot = bootstrap::run(&store, &master, &config).await?;
-    let keyring = Keyring::load(&store, &master, boot.tenant.id.clone()).await?;
+    let keyring = KeyService::new(store.clone(), Arc::clone(&master), boot.tenant.id.clone());
+    warm_signer(&keyring).await?;
     let state = AppState {
         store,
         tenant: boot.tenant.clone(),
@@ -129,6 +135,17 @@ pub async fn build_state_with_clock(
         user_code_key: Arc::new(crypto::user_code_key::UserCodeKey::derive(&master)),
     };
     Ok((state, boot))
+}
+
+/// Reads the usable stored keys once: `current` reads only rows not yet ended beyond the hint window, so a usable
+/// key that will not open with `master` stops startup. Bootstrap has already checked every stored row. This also
+/// checks that the ES256 signer every access token uses is present. The snapshot is dropped at once: requests read their own.
+async fn warm_signer(keys: &KeyService) -> Result<(), SigningError> {
+    let current = keys.current().await?;
+    if current.signing_kid(SigningAlg::Es256).is_none() {
+        return Err(SigningError::NoActiveKey);
+    }
+    Ok(())
 }
 
 /// Builds the HTTP router for the configured server, with bootstrap applied first. This is the

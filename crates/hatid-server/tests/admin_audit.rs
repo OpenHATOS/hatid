@@ -155,7 +155,7 @@ fn bearer_header(tokens: &Value) -> String {
 }
 
 /// An access token for `subject` that this server's key signs, expiring `lifetime_secs` from now.
-fn sign_access_token_expiring(
+async fn sign_access_token_expiring(
     server: &TestServer,
     subject: &str,
     scope: &str,
@@ -179,6 +179,9 @@ fn sign_access_token_expiring(
     server
         .app_state
         .keyring
+        .current()
+        .await
+        .expect("read the signing keys")
         .sign(&claims)
         .expect("sign the test token")
 }
@@ -305,7 +308,7 @@ async fn audit_refuses_every_non_admin_credential_generically(backend: Backend) 
 
     let expired = format!(
         "Bearer {}",
-        sign_access_token_expiring(&server, &alice.to_string(), ADMIN_REQUEST, -10)
+        sign_access_token_expiring(&server, &alice.to_string(), ADMIN_REQUEST, -10).await
     );
     assert_refused(
         &audit(&server, Some(&expired), "").await,

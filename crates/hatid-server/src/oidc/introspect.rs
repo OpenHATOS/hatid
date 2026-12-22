@@ -28,6 +28,7 @@ use super::service::{MachineClaims, blank, valid_bounds, verified_claims};
 use super::token::{Failure, authenticate_client, basic_credentials};
 use super::{AccessClaims, access_identity, no_store};
 use crate::AppState;
+use crate::crypto::signing::Keyring;
 use crate::store::{
     AccessIdentity, ClientCredentialCheck, ClientRow, InspectedToken, Introspection, RefreshFacts,
     SecretHash, StoreError,
@@ -140,7 +141,16 @@ async fn introspect_request(
         .as_deref()
         .filter(|value| !value.is_empty())
         .ok_or_else(|| Failure::invalid_request("token is required"))?;
-    let classified = classify(state, &client, token);
+    // The keys are read once, after the caller and the token are checked. A failed read is a server error, never an
+    // inactive answer, and the snapshot is dropped before the store call.
+    let classified = {
+        let keys = state
+            .keyring
+            .current()
+            .await
+            .map_err(|_| Failure::server("signing keys unavailable"))?;
+        classify(state, &keys, &client, token)
+    };
     let credential = ClientCredentialCheck {
         client_id: &client.id,
         secret_hash: client.secret_hash.as_deref(),
@@ -160,18 +170,22 @@ async fn introspect_request(
 
 /// Classifies the token for this caller. The caller's ID is the expected audience of a human access token, so a
 /// token for another client is not one of these. Anything not verified as an access token is a refresh token.
-fn classify(state: &AppState, client: &ClientRow, token: &str) -> Classified {
-    human_of(state, client, token)
-        .or_else(|| service_of(state, token))
+fn classify(state: &AppState, keys: &Keyring, client: &ClientRow, token: &str) -> Classified {
+    human_of(state, keys, client, token)
+        .or_else(|| service_of(state, keys, token))
         .unwrap_or_else(|| Classified::Refresh {
             hash: SecretHash::of(token),
         })
 }
 
 /// A human access token: a signed access token whose subject is a user and whose audience and client are this caller.
-fn human_of(state: &AppState, client: &ClientRow, token: &str) -> Option<Classified> {
-    let claims: AccessClaims = state
-        .keyring
+fn human_of(
+    state: &AppState,
+    keys: &Keyring,
+    client: &ClientRow,
+    token: &str,
+) -> Option<Classified> {
+    let claims: AccessClaims = keys
         .verify(token, state.config.issuer_str(), Some(&client.id))
         .ok()?;
     if claims.aud != client.id
@@ -198,8 +212,8 @@ fn human_of(state: &AppState, client: &ClientRow, token: &str) -> Option<Classif
 }
 
 /// A machine access token from this issuer, for any audience.
-fn service_of(state: &AppState, token: &str) -> Option<Classified> {
-    let claims = verified_claims(state, token)?;
+fn service_of(state: &AppState, keys: &Keyring, token: &str) -> Option<Classified> {
+    let claims = verified_claims(state, keys, token)?;
     let expires_at = OffsetDateTime::from_unix_timestamp(claims.exp).ok()?;
     Some(Classified::Service { claims, expires_at })
 }

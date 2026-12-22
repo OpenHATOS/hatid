@@ -31,6 +31,7 @@ const SCOPE: &str = "openid offline_access";
 /// The client `APP`, with consent skipped or required.
 fn app(skip_consent: bool) -> ClientRow {
     ClientRow {
+        id_token_signed_response_alg: "ES256".to_owned(),
         target_client_id: None,
         id: APP.to_owned(),
         name: "Consent App".to_owned(),
@@ -883,6 +884,7 @@ async fn other_tenant_and_user_see_no_request(backend: Backend) {
         .upsert_client(
             &other.id,
             ClientRow {
+                id_token_signed_response_alg: "ES256".to_owned(),
                 redirect_uris_json: json!(["https://other.example/cb"]).to_string(),
                 ..app(false)
             },
@@ -1121,6 +1123,7 @@ async fn registration_changes_refuse_approval_and_keep_the_request(backend: Back
         (
             "grant removed",
             |c| ClientRow {
+                id_token_signed_response_alg: "ES256".to_owned(),
                 grant_types_json: json!(["refresh_token"]).to_string(),
                 ..c
             },
@@ -1129,6 +1132,7 @@ async fn registration_changes_refuse_approval_and_keep_the_request(backend: Back
         (
             "scope removed",
             |c| ClientRow {
+                id_token_signed_response_alg: "ES256".to_owned(),
                 scopes_json: json!(["openid"]).to_string(),
                 ..c
             },
@@ -1137,6 +1141,7 @@ async fn registration_changes_refuse_approval_and_keep_the_request(backend: Back
         (
             "redirect removed",
             |c| ClientRow {
+                id_token_signed_response_alg: "ES256".to_owned(),
                 redirect_uris_json: json!([]).to_string(),
                 ..c
             },
@@ -1145,6 +1150,7 @@ async fn registration_changes_refuse_approval_and_keep_the_request(backend: Back
         (
             "redirect replaced",
             |c| ClientRow {
+                id_token_signed_response_alg: "ES256".to_owned(),
                 redirect_uris_json: json!(["https://other.example/cb"]).to_string(),
                 ..c
             },
@@ -2411,22 +2417,27 @@ async fn view_refuses_each_registration_or_grant_change_and_keeps_the_request(ba
     let (tenant, user) = fixture(&store, false).await;
     let changes: [(&str, Mutate); 5] = [
         ("grant removed", |c| ClientRow {
+            id_token_signed_response_alg: "ES256".to_owned(),
             grant_types_json: json!(["refresh_token"]).to_string(),
             ..c
         }),
         ("scope removed", |c| ClientRow {
+            id_token_signed_response_alg: "ES256".to_owned(),
             scopes_json: json!(["openid"]).to_string(),
             ..c
         }),
         ("redirect removed", |c| ClientRow {
+            id_token_signed_response_alg: "ES256".to_owned(),
             redirect_uris_json: json!([]).to_string(),
             ..c
         }),
         ("redirect replaced", |c| ClientRow {
+            id_token_signed_response_alg: "ES256".to_owned(),
             redirect_uris_json: json!(["https://other.example/cb"]).to_string(),
             ..c
         }),
         ("consent flag flipped to skip", |c| ClientRow {
+            id_token_signed_response_alg: "ES256".to_owned(),
             skip_consent: true,
             ..c
         }),

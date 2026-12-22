@@ -46,6 +46,7 @@ pub fn new_request(
     post_logout_redirect_uris: Vec<String>,
 ) -> CreateClientRequest {
     CreateClientRequest {
+        id_token_signed_response_alg: None,
         target_client_id: None,
         name,
         client_type,
@@ -102,6 +103,7 @@ pub fn update_request(
     post_logout_redirect_uris: Option<Vec<String>>,
 ) -> UpdateClientRequest {
     UpdateClientRequest {
+        id_token_signed_response_alg: None,
         name,
         client_type: None,
         redirect_uris: (!redirect_uris.is_empty()).then_some(redirect_uris),
@@ -110,6 +112,28 @@ pub fn update_request(
         skip_consent: consent_flag(skip_consent, require_consent),
         post_logout_redirect_uris,
     }
+}
+
+/// Sets the ID token algorithm of a new registration when `--id-token-alg` names one. Without the flag the
+/// field is omitted, so the server keeps ES256.
+#[must_use]
+pub fn registration_alg(
+    mut request: CreateClientRequest,
+    id_token_alg: Option<String>,
+) -> CreateClientRequest {
+    request.id_token_signed_response_alg = id_token_alg;
+    request
+}
+
+/// Sets the ID token algorithm of an update when `--id-token-alg` names one. Without the flag the stored
+/// algorithm is kept.
+#[must_use]
+pub fn update_alg(
+    mut request: UpdateClientRequest,
+    id_token_alg: Option<String>,
+) -> UpdateClientRequest {
+    request.id_token_signed_response_alg = id_token_alg;
+    request
 }
 
 /// The client ID an argument names. An empty argument is refused before any request.
@@ -225,6 +249,10 @@ pub fn render_client(client: &Client) -> String {
                 .map(|uri| format!("  {}", escape_control(uri))),
         );
     }
+    lines.push(format!(
+        "ID token algorithm: {}",
+        escape_control(&client.id_token_signed_response_alg)
+    ));
     lines.push(format!("Grant types: {}", joined(&client.grant_types)));
     lines.push(format!("Scopes: {}", joined(&client.scopes)));
     if let Some(target) = &client.target_client_id {
@@ -275,6 +303,7 @@ pub fn render_clients(clients: &[Client]) -> String {
         "client ID",
         "name",
         "type",
+        "ID token alg",
         "kind",
         "target",
         "redirect URIs",
@@ -297,6 +326,7 @@ pub fn render_clients(clients: &[Client]) -> String {
             id.as_str(),
             name.as_str(),
             escape_control(&client.client_type).as_str(),
+            escape_control(&client.id_token_signed_response_alg).as_str(),
             if client.target_client_id.is_some() {
                 "service"
             } else if is_resource(client) {
@@ -343,6 +373,7 @@ mod tests {
 
     fn client(name: &str, client_type: &str, skip_consent: bool) -> Client {
         Client {
+            id_token_signed_response_alg: "ES256".to_owned(),
             target_client_id: None,
             id: ClientId("8f3c2a1e-6b4d-4e2a-9c1f-0d5e7a9b2c3d".to_owned()),
             name: name.to_owned(),
@@ -606,6 +637,70 @@ mod tests {
         );
         assert!(text.contains("--skip-consent"), "{text}");
         assert!(!text.contains("#19"), "{text}");
+    }
+
+    #[test]
+    fn an_id_token_algorithm_is_sent_only_when_the_flag_names_one() {
+        let base = || {
+            new_request(
+                "Notes".to_owned(),
+                "public".to_owned(),
+                vec!["https://app.example.test/cb".to_owned()],
+                Vec::new(),
+                Vec::new(),
+                false,
+                Vec::new(),
+            )
+        };
+        let omitted = registration_alg(base(), None);
+        let wire = serde_json::to_value(&omitted).expect("serialize");
+        assert!(
+            wire.get("id_token_signed_response_alg").is_none(),
+            "no flag sends no algorithm, so the server keeps ES256"
+        );
+
+        let rs = registration_alg(base(), Some("RS256".to_owned()));
+        let wire = serde_json::to_value(&rs).expect("serialize");
+        assert_eq!(
+            wire["id_token_signed_response_alg"], "RS256",
+            "the flag sends exactly the algorithm it names"
+        );
+    }
+
+    #[test]
+    fn an_update_sends_only_the_id_token_algorithm_it_names() {
+        let only_alg = update_alg(
+            update_request(None, Vec::new(), Vec::new(), Vec::new(), false, false, None),
+            Some("RS256".to_owned()),
+        );
+        assert_eq!(
+            serde_json::to_value(&only_alg).expect("JSON"),
+            serde_json::json!({"id_token_signed_response_alg": "RS256"}),
+            "the body names the algorithm and nothing else"
+        );
+        let untouched = update_alg(
+            update_request(None, Vec::new(), Vec::new(), Vec::new(), false, false, None),
+            None,
+        );
+        assert_eq!(
+            serde_json::to_value(&untouched).expect("JSON"),
+            serde_json::json!({}),
+            "no flag leaves the stored algorithm alone"
+        );
+    }
+
+    #[test]
+    fn the_id_token_algorithm_is_printed_for_each_application() {
+        let mut rs = client("Vault", "confidential", true);
+        rs.id_token_signed_response_alg = "RS256".to_owned();
+        assert!(
+            render_client(&rs).contains("ID token algorithm: RS256"),
+            "show prints the algorithm"
+        );
+        let table = render_clients(&[rs, client("Notes", "public", true)]);
+        assert!(table.contains("ID token alg"), "the table has the column");
+        assert!(table.contains("RS256"), "{table}");
+        assert!(table.contains("ES256"), "{table}");
     }
 
     #[test]

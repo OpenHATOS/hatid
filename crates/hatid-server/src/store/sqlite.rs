@@ -53,6 +53,10 @@ use super::{
     consent_redirect_admissible, fresh_for_max_age, granted_scopes, json_list, jti_hash,
     refuse_built_in, refuse_inconsistent, requests_admin,
 };
+use super::{
+    KEY_ID_TAKEN, KEY_PUBLIC_COPY_EMPTY, KeyRotation, RotationMode, check_successor, cut_micros,
+    key_retire_audit, plan_erasure, plan_rotation,
+};
 use crate::oidc::{ACCESS_TOKEN_TTL, AUTH_CODE_TTL};
 
 /// Fixed-width UTC timestamp with nanoseconds, so text order matches time order.
@@ -299,7 +303,7 @@ impl SqliteStore {
         // A plain INSERT: a clash with an existing ID is refused, never written over.
         sqlx::query(
             "INSERT INTO clients (id, tenant_id, name, client_type, secret_hash, redirect_uris_json, \
-             grant_types_json, scopes_json, skip_consent, post_logout_redirect_uris_json, target_client_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+             grant_types_json, scopes_json, skip_consent, post_logout_redirect_uris_json, target_client_id, id_token_signed_response_alg) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         )
         .bind(client.id)
         .bind(&tenant_text)
@@ -312,6 +316,7 @@ impl SqliteStore {
         .bind(client.skip_consent)
         .bind(client.post_logout_redirect_uris_json)
         .bind(client.target_client_id)
+        .bind(client.id_token_signed_response_alg)
         .execute(&mut *tx)
         .await
         .map_err(|err| unique_violation(err, CLIENT_TAKEN))?;
@@ -364,12 +369,15 @@ impl SqliteStore {
         if let Some(post_logout_redirect_uris_json) = patch.post_logout_redirect_uris_json {
             updated.post_logout_redirect_uris_json = post_logout_redirect_uris_json;
         }
+        if let Some(id_token_signed_response_alg) = patch.id_token_signed_response_alg {
+            updated.id_token_signed_response_alg = id_token_signed_response_alg;
+        }
         // A service caller keeps its machine shape and a resource keeps its name under the lock: no
         // patch can change either registration's kind.
         service_update_guard(&current, &updated)?;
         sqlx::query(
             "UPDATE clients SET name = ?1, redirect_uris_json = ?2, grant_types_json = ?3, \
-             scopes_json = ?4, skip_consent = ?5, post_logout_redirect_uris_json = ?8 WHERE tenant_id = ?6 AND id = ?7",
+             scopes_json = ?4, skip_consent = ?5, post_logout_redirect_uris_json = ?8, id_token_signed_response_alg = ?9 WHERE tenant_id = ?6 AND id = ?7",
         )
         .bind(&updated.name)
         .bind(&updated.redirect_uris_json)
@@ -379,6 +387,7 @@ impl SqliteStore {
         .bind(&tenant_text)
         .bind(client_id)
         .bind(&updated.post_logout_redirect_uris_json)
+        .bind(&updated.id_token_signed_response_alg)
         .execute(&mut *tx)
         .await?;
         audit_tx(&mut tx, &tenant_text, &audit, &encode_ts(now())).await?;
@@ -638,6 +647,7 @@ fn client_from_row(row: &SqliteRow) -> Result<ClientRow, sqlx::Error> {
         skip_consent: row.try_get("skip_consent")?,
         post_logout_redirect_uris_json: row.try_get("post_logout_redirect_uris_json")?,
         target_client_id: row.try_get("target_client_id")?,
+        id_token_signed_response_alg: row.try_get("id_token_signed_response_alg")?,
     })
 }
 
@@ -712,15 +722,81 @@ fn refresh_token_from_row(row: &SqliteRow) -> Result<RefreshTokenRow, sqlx::Erro
 }
 
 fn signing_key_from_row(row: &SqliteRow) -> Result<SigningKeyRow, sqlx::Error> {
+    let created_at = col_ts(row, "created_at")?;
     Ok(SigningKeyRow {
         kid: row.try_get("kid")?,
         tenant_id: TenantId(col_uuid(row, "tenant_id")?),
         alg: row.try_get("alg")?,
         sealed_private_key: row.try_get("sealed_private_key")?,
         public_jwk_json: row.try_get("public_jwk_json")?,
-        created_at: col_ts(row, "created_at")?,
+        created_at,
+        activate_at: col_opt_ts(row, "activate_at")?.unwrap_or(created_at),
         retired_at: col_opt_ts(row, "retired_at")?,
+        sealed_public_jwk: row.try_get("sealed_public_jwk")?,
     })
+}
+
+/// Reads every key of the tenant in the order `signing_keys` uses, inside the caller's transaction, so a
+/// rotation judges the rows it then changes.
+async fn signing_keys_in_tx(
+    conn: &mut SqliteConnection,
+    tenant: &str,
+    usable_after: Option<String>,
+) -> Result<Vec<SigningKeyRow>, StoreError> {
+    let rows = sqlx::query(
+        "SELECT kid, tenant_id, alg, sealed_private_key, public_jwk_json, created_at, activate_at, retired_at, \
+         sealed_public_jwk FROM signing_keys WHERE tenant_id = ?1 \
+         AND (?2 IS NULL OR retired_at IS NULL OR retired_at > ?2) ORDER BY created_at, kid",
+    )
+    .bind(tenant)
+    .bind(usable_after)
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(rows
+        .iter()
+        .map(signing_key_from_row)
+        .collect::<Result<_, _>>()?)
+}
+
+/// Writes one key row inside the caller's transaction. A kid that is already used is refused.
+async fn insert_signing_key_tx(
+    conn: &mut SqliteConnection,
+    key: &SigningKeyRow,
+) -> Result<(), StoreError> {
+    sqlx::query(
+        "INSERT INTO signing_keys (kid, tenant_id, alg, sealed_private_key, public_jwk_json, \
+         created_at, retired_at, activate_at, sealed_public_jwk) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+    )
+    .bind(&key.kid)
+    .bind(key.tenant_id.0.to_string())
+    .bind(&key.alg)
+    .bind(&key.sealed_private_key)
+    .bind(&key.public_jwk_json)
+    .bind(encode_ts(key.created_at))
+    .bind(key.retired_at.map(encode_ts))
+    .bind(encode_ts(key.activate_at))
+    .bind(&key.sealed_public_jwk)
+    .execute(&mut *conn)
+    .await
+    .map_err(|err| unique_violation(err, KEY_ID_TAKEN))?;
+    Ok(())
+}
+
+/// Erases the private bytes of one key of the tenant, inside the caller's transaction.
+async fn erase_private_tx(
+    conn: &mut SqliteConnection,
+    tenant: &str,
+    kid: &str,
+) -> Result<(), StoreError> {
+    sqlx::query(
+        "UPDATE signing_keys SET sealed_private_key = ?1 WHERE tenant_id = ?2 AND kid = ?3",
+    )
+    .bind(Vec::<u8>::new())
+    .bind(tenant)
+    .bind(kid)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
 }
 
 /// Spends the setup token if it is unused and unexpired. Returns whether the token is an
@@ -1365,7 +1441,7 @@ async fn client_in_tx(
 ) -> Result<Option<ClientRow>, StoreError> {
     let row = sqlx::query(
         "SELECT id, name, client_type, secret_hash, redirect_uris_json, grant_types_json, \
-         scopes_json, skip_consent, post_logout_redirect_uris_json, target_client_id FROM clients WHERE tenant_id = ?1 AND id = ?2",
+         scopes_json, skip_consent, post_logout_redirect_uris_json, target_client_id, id_token_signed_response_alg FROM clients WHERE tenant_id = ?1 AND id = ?2",
     )
     .bind(tenant)
     .bind(client_id)
@@ -3995,13 +4071,13 @@ impl Store for SqliteStore {
     async fn upsert_client(&self, tenant: &TenantId, client: ClientRow) -> Result<(), StoreError> {
         sqlx::query(
             "INSERT INTO clients (id, tenant_id, name, client_type, secret_hash, redirect_uris_json, \
-             grant_types_json, scopes_json, skip_consent, post_logout_redirect_uris_json, target_client_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
+             grant_types_json, scopes_json, skip_consent, post_logout_redirect_uris_json, target_client_id, id_token_signed_response_alg) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) \
              ON CONFLICT (tenant_id, id) DO UPDATE SET name = excluded.name, \
              client_type = excluded.client_type, secret_hash = excluded.secret_hash, \
              redirect_uris_json = excluded.redirect_uris_json, \
              grant_types_json = excluded.grant_types_json, scopes_json = excluded.scopes_json, \
              skip_consent = excluded.skip_consent, \
-             post_logout_redirect_uris_json = excluded.post_logout_redirect_uris_json, target_client_id = excluded.target_client_id",
+             post_logout_redirect_uris_json = excluded.post_logout_redirect_uris_json, target_client_id = excluded.target_client_id, id_token_signed_response_alg = excluded.id_token_signed_response_alg",
         )
         .bind(client.id)
         .bind(tenant.0.to_string())
@@ -4014,6 +4090,7 @@ impl Store for SqliteStore {
         .bind(client.skip_consent)
         .bind(client.post_logout_redirect_uris_json)
         .bind(client.target_client_id)
+        .bind(client.id_token_signed_response_alg)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -4022,7 +4099,7 @@ impl Store for SqliteStore {
     async fn list_clients(&self, tenant: &TenantId) -> Result<Vec<ClientRow>, StoreError> {
         let rows = sqlx::query(
             "SELECT id, name, client_type, secret_hash, redirect_uris_json, grant_types_json, \
-             scopes_json, skip_consent, post_logout_redirect_uris_json, target_client_id FROM clients WHERE tenant_id = ?1 ORDER BY name, id",
+             scopes_json, skip_consent, post_logout_redirect_uris_json, target_client_id, id_token_signed_response_alg FROM clients WHERE tenant_id = ?1 ORDER BY name, id",
         )
         .bind(tenant.0.to_string())
         .fetch_all(&self.pool)
@@ -4171,7 +4248,7 @@ impl Store for SqliteStore {
     ) -> Result<Option<ClientRow>, StoreError> {
         let row = sqlx::query(
             "SELECT id, name, client_type, secret_hash, redirect_uris_json, grant_types_json, \
-             scopes_json, skip_consent, post_logout_redirect_uris_json, target_client_id FROM clients WHERE tenant_id = ?1 AND id = ?2",
+             scopes_json, skip_consent, post_logout_redirect_uris_json, target_client_id, id_token_signed_response_alg FROM clients WHERE tenant_id = ?1 AND id = ?2",
         )
         .bind(tenant.0.to_string())
         .bind(client_id)
@@ -5490,7 +5567,7 @@ impl Store for SqliteStore {
     async fn add_signing_key(&self, key: SigningKeyRow) -> Result<(), StoreError> {
         sqlx::query(
             "INSERT INTO signing_keys (kid, tenant_id, alg, sealed_private_key, public_jwk_json, \
-             created_at, retired_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+             created_at, retired_at, activate_at, sealed_public_jwk) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         )
         .bind(key.kid)
         .bind(key.tenant_id.0.to_string())
@@ -5499,6 +5576,8 @@ impl Store for SqliteStore {
         .bind(key.public_jwk_json)
         .bind(encode_ts(key.created_at))
         .bind(key.retired_at.map(encode_ts))
+        .bind(encode_ts(key.activate_at))
+        .bind(key.sealed_public_jwk.clone())
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -5516,9 +5595,9 @@ impl Store for SqliteStore {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let result = sqlx::query(
             "INSERT INTO signing_keys (kid, tenant_id, alg, sealed_private_key, public_jwk_json, \
-             created_at, retired_at) \
-             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7 \
-             WHERE NOT EXISTS (SELECT 1 FROM signing_keys WHERE tenant_id = ?2 AND retired_at IS NULL)",
+             created_at, retired_at, activate_at, sealed_public_jwk) \
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9 \
+             WHERE NOT EXISTS (SELECT 1 FROM signing_keys WHERE tenant_id = ?2 AND alg = ?3 AND retired_at IS NULL)",
         )
         .bind(key.kid)
         .bind(&tenant)
@@ -5527,6 +5606,8 @@ impl Store for SqliteStore {
         .bind(key.public_jwk_json)
         .bind(encode_ts(key.created_at))
         .bind(key.retired_at.map(encode_ts))
+        .bind(encode_ts(key.activate_at))
+        .bind(key.sealed_public_jwk.clone())
         .execute(&mut *tx)
         .await?;
         if result.rows_affected() != 1 {
@@ -5538,15 +5619,153 @@ impl Store for SqliteStore {
         Ok(true)
     }
 
+    async fn rotate_signing_key(
+        &self,
+        tenant: &TenantId,
+        expected_kid: &str,
+        successor: SigningKeyRow,
+        mode: RotationMode<'_>,
+        audit: AuditEvent,
+    ) -> Result<KeyRotation, StoreError> {
+        check_successor(&successor, tenant)?;
+        let tenant_text = tenant.0.to_string();
+        // BEGIN IMMEDIATE takes the write lock before the administrator is judged and before any row is read.
+        // Nothing else can write until it commits, so one check is enough. A refusal rolls back on drop.
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if let RotationMode::Now(admin) = mode {
+            require_administrator_tx(&mut tx, &tenant_text, admin, &audit).await?;
+        }
+        let rows = signing_keys_in_tx(&mut tx, &tenant_text, None).await?;
+        let at = cut_micros(now());
+        let scheduled = matches!(mode, RotationMode::Scheduled);
+        let Some(plan) = plan_rotation(&rows, expected_kid, &successor, scheduled, at)? else {
+            return Ok(KeyRotation::NotCurrent);
+        };
+        let ends_at = encode_ts(plan.activate_at);
+        for kid in &plan.closed {
+            sqlx::query(
+                "UPDATE signing_keys SET retired_at = ?1 WHERE tenant_id = ?2 AND kid = ?3",
+            )
+            .bind(&ends_at)
+            .bind(&tenant_text)
+            .bind(kid)
+            .execute(&mut *tx)
+            .await?;
+        }
+        for (kid, alg) in &plan.erased {
+            erase_private_tx(&mut tx, &tenant_text, kid).await?;
+            let event = key_retire_audit(audit.actor.clone(), kid, alg);
+            audit_tx(&mut tx, &tenant_text, &event, &encode_ts(at)).await?;
+        }
+        insert_signing_key_tx(&mut tx, &plan.successor).await?;
+        audit_tx(&mut tx, &tenant_text, &audit, &encode_ts(at)).await?;
+        tx.commit().await?;
+        Ok(KeyRotation::Rotated {
+            key: Box::new(plan.successor),
+            replaced: Box::new(plan.replaced),
+        })
+    }
+
+    async fn seal_signing_key_public(
+        &self,
+        tenant: &TenantId,
+        kid: &str,
+        sealed: &[u8],
+    ) -> Result<bool, StoreError> {
+        if sealed.is_empty() {
+            return Err(StoreError::Conflict(KEY_PUBLIC_COPY_EMPTY.to_owned()));
+        }
+        let tenant_text = tenant.0.to_string();
+        let stored = sqlx::query(
+            "UPDATE signing_keys SET sealed_public_jwk = ?1 WHERE tenant_id = ?2 AND kid = ?3 \
+             AND sealed_public_jwk IS NULL",
+        )
+        .bind(sealed)
+        .bind(&tenant_text)
+        .bind(kid)
+        .execute(&self.pool)
+        .await?
+        .rows_affected()
+            == 1;
+        if stored {
+            return Ok(true);
+        }
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM signing_keys WHERE tenant_id = ?1 AND kid = ?2)",
+        )
+        .bind(&tenant_text)
+        .bind(kid)
+        .fetch_one(&self.pool)
+        .await?;
+        if exists {
+            Ok(false)
+        } else {
+            Err(StoreError::NotFound)
+        }
+    }
+
+    async fn erase_ended_private_keys(
+        &self,
+        tenant: &TenantId,
+        ended_by: OffsetDateTime,
+    ) -> Result<Vec<String>, StoreError> {
+        let tenant_text = tenant.0.to_string();
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let rows = signing_keys_in_tx(&mut tx, &tenant_text, None).await?;
+        let erased = plan_erasure(&rows, cut_micros(ended_by))?;
+        let at = encode_ts(cut_micros(now()));
+        for (kid, alg) in &erased {
+            erase_private_tx(&mut tx, &tenant_text, kid).await?;
+            let event = key_retire_audit(None, kid, alg);
+            audit_tx(&mut tx, &tenant_text, &event, &at).await?;
+        }
+        tx.commit().await?;
+        Ok(erased.into_iter().map(|(kid, _)| kid).collect())
+    }
+
     async fn active_signing_keys(
         &self,
         tenant: &TenantId,
     ) -> Result<Vec<SigningKeyRow>, StoreError> {
         let rows = sqlx::query(
-            "SELECT kid, tenant_id, alg, sealed_private_key, public_jwk_json, created_at, retired_at \
-             FROM signing_keys WHERE tenant_id = ?1 AND retired_at IS NULL ORDER BY created_at, kid",
+            "SELECT kid, tenant_id, alg, sealed_private_key, public_jwk_json, created_at, activate_at, retired_at, \
+             sealed_public_jwk FROM signing_keys WHERE tenant_id = ?1 AND retired_at IS NULL ORDER BY created_at, kid",
         )
         .bind(tenant.0.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .iter()
+            .map(signing_key_from_row)
+            .collect::<Result<_, _>>()?)
+    }
+
+    async fn signing_keys_after_lock(
+        &self,
+        tenant: &TenantId,
+        usable_after: Option<OffsetDateTime>,
+    ) -> Result<Vec<SigningKeyRow>, StoreError> {
+        // BEGIN IMMEDIATE takes the write lock, which every rotation holds until it commits, so the read below sees
+        // each rotation that committed before this call and none that is still open.
+        let tenant_text = tenant.0.to_string();
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let rows = signing_keys_in_tx(&mut tx, &tenant_text, usable_after.map(encode_ts)).await?;
+        tx.commit().await?;
+        Ok(rows)
+    }
+
+    async fn signing_keys(
+        &self,
+        tenant: &TenantId,
+        usable_after: Option<OffsetDateTime>,
+    ) -> Result<Vec<SigningKeyRow>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT kid, tenant_id, alg, sealed_private_key, public_jwk_json, created_at, activate_at, retired_at, \
+             sealed_public_jwk FROM signing_keys WHERE tenant_id = ?1 \
+             AND (?2 IS NULL OR retired_at IS NULL OR retired_at > ?2) ORDER BY created_at, kid",
+        )
+        .bind(tenant.0.to_string())
+        .bind(usable_after.map(encode_ts))
         .fetch_all(&self.pool)
         .await?;
         Ok(rows
@@ -5991,6 +6210,7 @@ mod refresh_family_tests {
 
     fn client(id: &str) -> ClientRow {
         ClientRow {
+            id_token_signed_response_alg: "ES256".to_owned(),
             target_client_id: None,
             id: id.to_owned(),
             name: id.to_owned(),
@@ -6008,6 +6228,7 @@ mod refresh_family_tests {
     /// code is redeemed with, and no consent step.
     fn admitted_client(id: &str) -> ClientRow {
         ClientRow {
+            id_token_signed_response_alg: "ES256".to_owned(),
             redirect_uris_json: json!([REDIRECT]).to_string(),
             grant_types_json: json!(["authorization_code"]).to_string(),
             scopes_json: json!(["openid"]).to_string(),
@@ -6273,6 +6494,23 @@ mod refresh_family_tests {
         assert!(family.starts_with("legacy:"), "{family}");
     }
 
+    /// The built-in CLI registration as an upgraded database holds it.
+    fn cli_client_row() -> ClientRow {
+        ClientRow {
+            id_token_signed_response_alg: "ES256".to_owned(),
+            target_client_id: None,
+            id: "hatid-cli".to_owned(),
+            name: "hatid CLI".to_owned(),
+            client_type: "public".to_owned(),
+            secret_hash: None,
+            redirect_uris_json: "[\"http://127.0.0.1/callback\"]".to_owned(),
+            grant_types_json: "[\"authorization_code\",\"refresh_token\"]".to_owned(),
+            scopes_json: "[\"openid\",\"offline_access\"]".to_owned(),
+            post_logout_redirect_uris_json: "[]".to_owned(),
+            skip_consent: true,
+        }
+    }
+
     #[tokio::test]
     async fn legacy_refresh_rows_are_grouped_by_their_exact_tuple() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -6294,21 +6532,7 @@ mod refresh_family_tests {
         let store = SqliteStore::open(&url).await.expect("migrate to version 4");
         // Register the built-in client so the legacy refresh grant remains admissible.
         store
-            .upsert_client(
-                &TenantId(tenant_uuid),
-                ClientRow {
-                    target_client_id: None,
-                    id: "hatid-cli".to_owned(),
-                    name: "hatid CLI".to_owned(),
-                    client_type: "public".to_owned(),
-                    secret_hash: None,
-                    redirect_uris_json: "[\"http://127.0.0.1/callback\"]".to_owned(),
-                    grant_types_json: "[\"authorization_code\",\"refresh_token\"]".to_owned(),
-                    scopes_json: "[\"openid\",\"offline_access\"]".to_owned(),
-                    post_logout_redirect_uris_json: "[]".to_owned(),
-                    skip_consent: true,
-                },
-            )
+            .upsert_client(&TenantId(tenant_uuid), cli_client_row())
             .await
             .expect("register the CLI client");
         let family = |raw: &'static str| {
@@ -6460,6 +6684,7 @@ mod lifecycle_fixture_tests {
             .upsert_client(
                 &tenant,
                 ClientRow {
+                    id_token_signed_response_alg: "ES256".to_owned(),
                     target_client_id: None,
                     id: CLIENT.to_owned(),
                     name: "hatid CLI".to_owned(),

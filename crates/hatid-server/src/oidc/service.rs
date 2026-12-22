@@ -3,9 +3,13 @@ use hatid::oidc::TokenResponse;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::{ACCESS_TOKEN_TTL, token::Failure};
+use super::{
+    ACCESS_TOKEN_TTL,
+    token::{Failure, remaining_lifetime},
+};
 use crate::{
     AppState,
+    crypto::signing::Keyring,
     store::{ClientCredentialCheck, ClientRow, ServiceIssuance, now},
 };
 
@@ -26,11 +30,12 @@ pub(super) struct MachineClaims {
 /// has no expected audience: the token's target is judged by the store. The subject must be the issuing client,
 /// the audience another client, and the JTI and scope nonempty. The times must be valid Unix timestamps in order.
 /// `None` for anything else, so the token is judged as a refresh token and is not active.
-pub(super) fn verified_claims(state: &AppState, token: &str) -> Option<MachineClaims> {
-    let claims: MachineClaims = state
-        .keyring
-        .verify(token, state.config.issuer_str(), None)
-        .ok()?;
+pub(super) fn verified_claims(
+    state: &AppState,
+    keys: &Keyring,
+    token: &str,
+) -> Option<MachineClaims> {
+    let claims: MachineClaims = keys.verify(token, state.config.issuer_str(), None).ok()?;
     if claims.sub != format!("client:{}", claims.client_id)
         || blank(&claims.client_id)
         || blank(&claims.aud)
@@ -91,10 +96,15 @@ pub(super) async fn issue(
             client_id: client.id.clone(),
             jti: Uuid::new_v4().to_string(),
         };
+        // One snapshot, read under the signing key lock for this signature only. A failed read is a server error,
+        // like a failed signature.
+        let keys = state
+            .keyring
+            .for_signing()
+            .await
+            .map_err(|_| Failure::server("signing keys unavailable"))?;
         Some(
-            state
-                .keyring
-                .sign(&claims)
+            keys.sign(&claims)
                 .map_err(|_| Failure::server("service signing failed"))?,
         )
     } else {
@@ -141,17 +151,12 @@ fn token_response(
     exp: i64,
     clock: time::OffsetDateTime,
 ) -> Result<TokenResponse, Failure> {
-    let remaining = exp
-        .saturating_sub(clock.unix_timestamp())
-        .min(ACCESS_TOKEN_TTL.whole_seconds());
-    if remaining <= 0 {
-        return Err(Failure::server("service issuance expired"));
-    }
+    let expires_in = remaining_lifetime(exp, clock)
+        .ok_or_else(|| Failure::server("service issuance expired"))?;
     Ok(TokenResponse {
         access_token,
         token_type: "Bearer".to_owned(),
-        expires_in: u64::try_from(remaining)
-            .map_err(|_| Failure::server("service issuance expired"))?,
+        expires_in,
         id_token: None,
         refresh_token: None,
         scope: Some(scope.to_owned()),
@@ -160,12 +165,12 @@ fn token_response(
 
 pub(super) fn owned_token(
     state: &AppState,
+    keys: &Keyring,
     client: &ClientRow,
     token: &str,
 ) -> Option<(String, time::OffsetDateTime)> {
     let target = client.target_client_id.as_deref()?;
-    let claims: MachineClaims = state
-        .keyring
+    let claims: MachineClaims = keys
         .verify(token, state.config.issuer_str(), Some(target))
         .ok()?;
     if claims.aud != target

@@ -173,6 +173,7 @@ fn client_row(
     scopes_json: &str,
 ) -> ClientRow {
     ClientRow {
+        id_token_signed_response_alg: "ES256".to_owned(),
         target_client_id: None,
         id: id.to_owned(),
         name: format!("Device {id}"),
@@ -526,7 +527,9 @@ async fn public_client_polls_an_approval_once_and_gets_verified_tokens(backend: 
     let user = live_user(&server, "pat").await;
     let (device, _session) = approved(&server, PUBLIC, "openid profile email", &user).await;
 
+    let start = OffsetDateTime::now_utc().unix_timestamp();
     let reply = poll(&server, PUBLIC, &device).await;
+    let end = OffsetDateTime::now_utc().unix_timestamp();
     assert!(
         reply.is_tokens(),
         "the approved poll is answered 200 with tokens"
@@ -547,6 +550,16 @@ async fn public_client_polls_an_approval_once_and_gets_verified_tokens(backend: 
     let id_text = reply.body["id_token"].as_str().unwrap_or("");
     let access = verified(&server, access_text, PUBLIC).await;
     let id = verified(&server, id_text, PUBLIC).await;
+    let exp = access["exp"].as_i64().expect("signed exp");
+    let iat = access["iat"].as_i64().expect("signed iat");
+    assert_eq!(exp - iat, 600, "the signed lifetime is 600 seconds");
+    let remaining = reply.body["expires_in"]
+        .as_i64()
+        .expect("remaining lifetime");
+    assert!(
+        (exp - end).clamp(1, 600) <= remaining && remaining <= (exp - start).clamp(1, 600),
+        "expires_in is the lifetime left on the signed token at the response clock"
+    );
     let sid = assert_access_claims(&access, &user, PUBLIC, "openid profile email");
     assert_id_claims(&id, &user, PUBLIC, &sid);
     assert_state(&server, &device, "consumed", "the approved poll").await;

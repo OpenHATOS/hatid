@@ -3,6 +3,7 @@
 pub mod app;
 pub mod audit;
 pub mod group;
+pub mod key;
 pub mod login;
 pub mod logout;
 pub mod session;

@@ -5,8 +5,12 @@
 //!
 //! - A signed access JWT that verifies for this client (issuer, audience, `client_id`, subject, JTI and
 //!   expiry) ends that one access token, by its JTI. Its refresh family keeps working.
-//! - Anything else is a refresh token. Its whole family ends: the current token, the rotated ones, and every
-//!   access token the family issued.
+//! - An opaque value of the exact shape this server issues as a refresh token (32 random bytes, unpadded
+//!   base64url) is a refresh token, and its whole family ends: the current token, the rotated ones, and every
+//!   access token the family issued. That shape is checked without reading the signing keys, because no signed
+//!   JWT has it. A key read that fails therefore cannot change the answer for a real refresh token.
+//! - Anything else is judged with the signing keys first, and then is a refresh token by the same rule. A
+//!   failed key read is a server error for such a value, and it is never taken as a refresh token.
 //!
 //! Every answer that is not a refusal is `200` with an empty body, whatever became of the token: unknown,
 //! forged, expired, already ended, an ID token, or another client's token. Only a `401 invalid_client`
@@ -26,12 +30,15 @@ use axum::body::{Body, to_bytes};
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use hatid::UserId;
 use uuid::Uuid;
 
 use super::token::{Failure, authenticate_client, basic_credentials};
 use super::{AccessClaims, access_identity, no_store};
 use crate::AppState;
+use crate::crypto::signing::Keyring;
 use crate::store::{AccessIdentity, ClientCredentialCheck, ClientRow, Revocation, SecretHash, now};
 
 /// The largest body the endpoint reads. A revocation form carries one token and the client's credentials,
@@ -93,36 +100,59 @@ async fn revoke_request(state: &AppState, headers: &HeaderMap, body: Body) -> Re
         secret_hash: client.secret_hash.as_deref(),
     };
 
-    let stored = if let Some((jti, expires)) = super::service::owned_token(state, &client, token) {
+    let stored = if is_issued_refresh_token(token) {
+        // An issued refresh token is never a signed JWT, so nothing about it needs the keys. Its family ends
+        // directly, and a key failure cannot change the answer.
         state
             .store
-            .revoke_service_token(
-                &state.tenant.id,
-                credential,
-                client.target_client_id.as_deref().unwrap_or_default(),
-                &jti,
-                expires,
-            )
+            .revoke_refresh_family(&state.tenant.id, credential, &SecretHash::of(token))
             .await
     } else {
-        match access_token_of(state, &client, token) {
-            Some((user, identity)) => {
-                state
-                    .store
-                    .revoke_access_token(
-                        &state.tenant.id,
-                        &user,
-                        credential,
-                        &identity.jti,
-                        identity.expires_at,
-                    )
-                    .await
-            }
-            None => {
-                state
-                    .store
-                    .revoke_refresh_family(&state.tenant.id, credential, &SecretHash::of(token))
-                    .await
+        // Any other value is judged with the keys first. A failed read is a server error, never a revocation of
+        // the value as a refresh token, so the snapshot is read first and dropped before the store call.
+        let keys = state
+            .keyring
+            .current()
+            .await
+            .map_err(|_| Failure::server("signing keys unavailable"))?;
+        let owned = super::service::owned_token(state, &keys, &client, token);
+        let human = if owned.is_none() {
+            access_token_of(state, &keys, &client, token)
+        } else {
+            None
+        };
+        drop(keys);
+        if let Some((jti, expires)) = owned {
+            state
+                .store
+                .revoke_service_token(
+                    &state.tenant.id,
+                    credential,
+                    client.target_client_id.as_deref().unwrap_or_default(),
+                    &jti,
+                    expires,
+                )
+                .await
+        } else {
+            match human {
+                Some((user, identity)) => {
+                    state
+                        .store
+                        .revoke_access_token(
+                            &state.tenant.id,
+                            &user,
+                            credential,
+                            &identity.jti,
+                            identity.expires_at,
+                        )
+                        .await
+                }
+                None => {
+                    state
+                        .store
+                        .revoke_refresh_family(&state.tenant.id, credential, &SecretHash::of(token))
+                        .await
+                }
             }
         }
     };
@@ -136,16 +166,27 @@ async fn revoke_request(state: &AppState, headers: &HeaderMap, body: Body) -> Re
     }
 }
 
+/// Whether `token` has the exact shape of a refresh token this server issues: 32 random bytes as unpadded base64url,
+/// which is 43 characters. The decode is strict, so only the canonical encoding passes, and a signed JWT never
+/// passes because its dots are outside the alphabet. The shape is all that is read. A value that has it is judged
+/// as a refresh token, and the store finds nothing when it names none.
+fn is_issued_refresh_token(token: &str) -> bool {
+    token.len() == 43
+        && URL_SAFE_NO_PAD
+            .decode(token)
+            .is_ok_and(|bytes| bytes.len() == 32)
+}
+
 /// The verified identity of an access token this client was issued, with the subject it names. `None` for
 /// anything else: a token from another issuer, a token for another audience or client, an ID token, an
 /// expired token, or a token whose claims are malformed. Such a token is then judged as a refresh token.
 fn access_token_of(
     state: &AppState,
+    keys: &Keyring,
     client: &ClientRow,
     token: &str,
 ) -> Option<(UserId, AccessIdentity)> {
-    let claims: AccessClaims = state
-        .keyring
+    let claims: AccessClaims = keys
         .verify(token, state.config.issuer_str(), Some(&client.id))
         .ok()?;
     let identity = access_identity(&claims)?;
@@ -213,5 +254,43 @@ async fn purge_expired(state: &AppState) {
         .await
     {
         tracing::warn!(error = %err, "purging expired revocation tombstones failed");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::random_value;
+
+    #[test]
+    fn issued_refresh_tokens_have_the_shape_judged_without_keys() {
+        for _ in 0..64 {
+            let issued = random_value();
+            assert!(
+                is_issued_refresh_token(&issued),
+                "a value the session module issues has the refresh token shape"
+            );
+        }
+    }
+
+    #[test]
+    fn other_values_do_not_have_the_refresh_token_shape() {
+        let dotted = format!("{}.{}", "a".repeat(21), "b".repeat(21));
+        assert!(
+            !is_issued_refresh_token(&dotted),
+            "a value with dots is never a refresh token shape"
+        );
+        assert!(
+            !is_issued_refresh_token("not-a-token"),
+            "a short value is not judged as a refresh token shape"
+        );
+        assert!(
+            !is_issued_refresh_token(&"A".repeat(44)),
+            "one character too long is not the refresh token shape"
+        );
+        assert!(
+            !is_issued_refresh_token(&format!("{}!", "A".repeat(42))),
+            "a character outside the base64url alphabet is refused"
+        );
     }
 }

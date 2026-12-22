@@ -13,8 +13,8 @@ use crate::admin::{
     AdminSession, ApiError, AuditPage, AuditQuery, Client, CreateClientRequest,
     CreateClientResponse, CreateGroupRequest, CreateUserRequest, CreateUserResponse,
     EnrollmentLink, Group, MembershipChange, RenameGroupRequest, ResetLink,
-    RevokeAllSessionsResponse, RevokeSessionResponse, RotateSecretResponse, UpdateClientRequest,
-    UpdateUserRequest, User, WhoAmI,
+    RevokeAllSessionsResponse, RevokeSessionResponse, RotateKeyResponse, RotateSecretResponse,
+    SigningKey, UpdateClientRequest, UpdateUserRequest, User, WhoAmI,
 };
 use crate::{ClientId, GroupId, SessionId, UserId};
 
@@ -475,6 +475,43 @@ impl AdminClient {
             .send()
             .await?;
         ensure_success(response).await
+    }
+
+    /// Every signing key of the tenant, newest first. Key material is never in the answer.
+    ///
+    /// # Errors
+    /// Returns [`ClientError::UnsafeUrl`] if the server URL breaks the transport rules,
+    /// [`ClientError::Api`] when the server refuses the call, and transport or decoding errors otherwise.
+    pub async fn list_keys(&self) -> Result<Vec<SigningKey>, ClientError> {
+        let response = self
+            .request(Method::GET, &["api", "v1", "keys"])?
+            .send()
+            .await?;
+        decode(response).await
+    }
+
+    /// Rotates the signing key. `kid` must be the key signing now, as [`Self::list_keys`] reports it. The new
+    /// key signs at once, and tokens the old key signed stay valid for their normal life. The key ID is sent as
+    /// one escaped path segment, and no body is sent.
+    ///
+    /// # Errors
+    /// Returns [`ClientError::UnsafeUrl`] if the server URL breaks the transport rules,
+    /// [`ClientError::Api`] for an unknown key (404), a key that is not the one signing now (409), a stale
+    /// administrator authority (403), or a refused token, and transport or decoding errors otherwise.
+    /// An empty ID, `.` or `..` is refused with [`ClientError::UnsafeUrl`] before any request, since URL
+    /// parsing would turn it into another route.
+    pub async fn rotate_key(&self, kid: &str) -> Result<RotateKeyResponse, ClientError> {
+        if kid.is_empty() || kid == "." || kid == ".." {
+            return Err(unsafe_url(
+                "key ID",
+                "a key ID must be one non-empty path segment that is not . or ..",
+            ));
+        }
+        let response = self
+            .request(Method::POST, &["api", "v1", "keys", kid, "rotate"])?
+            .send()
+            .await?;
+        decode(response).await
     }
 
     /// A page of the tenant's audit events, oldest first by time and then by event ID. Only an

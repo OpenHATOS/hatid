@@ -5162,3 +5162,723 @@ async fn service_cli_live_sqlite() {
 async fn service_cli_live_postgres() {
     service_cli_live_on(Backend::Postgres).await;
 }
+
+/// The fields a signing key may carry on the wire: the required ones, then the ones shown only once they
+/// have an end.
+const KEY_FIELDS_REQUIRED: [&str; 5] = ["kid", "alg", "status", "created_at", "activates_at"];
+const KEY_FIELDS_OPTIONAL: [&str; 2] = ["signing_ends_at", "published_until"];
+/// The statuses a signing key may report, in the order the server defines them.
+const KEY_STATUSES: [&str; 5] = ["pending", "signing", "published", "logout_only", "retired"];
+
+/// Checks one signing key from `hatid --json key list` or a rotation: exactly the fields the wire type
+/// defines, no key material, and an algorithm and status from the sets the server defines.
+fn assert_key_shape(key: &Value) {
+    let object = key
+        .as_object()
+        .unwrap_or_else(|| panic!("signing key shape invalid"));
+    for field in KEY_FIELDS_REQUIRED {
+        assert!(object.contains_key(field), "signing key field missing");
+    }
+    for field in object.keys() {
+        assert!(
+            KEY_FIELDS_REQUIRED.contains(&field.as_str())
+                || KEY_FIELDS_OPTIONAL.contains(&field.as_str()),
+            "signing key carries an unexpected field"
+        );
+    }
+    assert!(
+        matches!(key["alg"].as_str(), Some("ES256" | "RS256")),
+        "signing key algorithm is not supported"
+    );
+    assert!(
+        key["status"]
+            .as_str()
+            .is_some_and(|status| KEY_STATUSES.contains(&status)),
+        "signing key status is not defined"
+    );
+}
+
+/// Checks a key list: an array of well-formed keys, with no key ID listed twice.
+fn assert_key_rows(list: &Value) {
+    let keys = list
+        .as_array()
+        .unwrap_or_else(|| panic!("key list shape invalid"));
+    assert!(!keys.is_empty(), "key list is empty");
+    let mut kids: Vec<&str> = Vec::new();
+    for key in keys {
+        assert_key_shape(key);
+        let kid = service_string(key, "kid");
+        assert!(!kids.contains(&kid), "a key ID is listed twice");
+        kids.push(kid);
+    }
+}
+
+/// The key ID of the one key of `alg` that is signing now. A list with no such key, or with two, fails.
+fn signing_kid(list: &Value, alg: &str) -> String {
+    let signing: Vec<&Value> = list
+        .as_array()
+        .unwrap_or_else(|| panic!("key list shape invalid"))
+        .iter()
+        .filter(|key| key["alg"] == alg && key["status"] == "signing")
+        .collect();
+    assert!(signing.len() == 1, "one key of each algorithm is signing");
+    service_string(signing[0], "kid").to_owned()
+}
+
+/// The listed key with `kid`. A key that is not listed fails.
+fn key_with_kid<'a>(list: &'a Value, kid: &str) -> &'a Value {
+    list.as_array()
+        .unwrap_or_else(|| panic!("key list shape invalid"))
+        .iter()
+        .find(|key| key["kid"] == kid)
+        .unwrap_or_else(|| panic!("the key is not listed"))
+}
+
+/// How many listed keys report `status`.
+fn keys_with_status(list: &Value, status: &str) -> usize {
+    list.as_array()
+        .unwrap_or_else(|| panic!("key list shape invalid"))
+        .iter()
+        .filter(|key| key["status"] == status)
+        .count()
+}
+
+/// A repeated rotation of a key that is no longer signing: exit 1, nothing on stdout, and the fixed
+/// message on stderr.
+fn assert_not_current_refusal(output: &Output) {
+    assert!(
+        output.status.code() == Some(1),
+        "a key that is not signing now is refused with exit 1"
+    );
+    assert!(
+        stdout_text(output).is_empty(),
+        "a refused rotation prints nothing on stdout"
+    );
+    assert!(
+        stderr_text(output).contains("not the one signing now"),
+        "the refusal names the key that is not signing now"
+    );
+}
+
+/// The stored administrator sign-in still reaches the server.
+async fn assert_sign_in_works(sandbox: &Sandbox) {
+    let whoami = service_cli(sandbox, &["--json", "whoami"]).await;
+    assert!(whoami.status.success(), "the CLI sign-in is refused");
+}
+
+/// Registers a public application with the RS256 ID token algorithm through the CLI, reads it back in both
+/// formats and in the list, then sets it back to ES256. Returns its ID. Nothing here needs a key endpoint.
+async fn id_token_alg_registration(sandbox: &Sandbox) -> String {
+    let added = service_cli(
+        sandbox,
+        &[
+            "--json",
+            "app",
+            "add",
+            "Notes",
+            "--type",
+            "public",
+            "--redirect",
+            APP_REDIRECT,
+            "--id-token-alg",
+            "RS256",
+        ],
+    )
+    .await;
+    let body = service_json(&added);
+    assert!(
+        body["client"]["id_token_signed_response_alg"] == "RS256",
+        "registration keeps RS256"
+    );
+    assert!(
+        body["client_secret"].is_null(),
+        "a public application has no secret"
+    );
+    let id = service_string(&body["client"], "id").to_owned();
+
+    let shown = service_json(&service_cli(sandbox, &["--json", "app", "show", id.as_str()]).await);
+    assert!(
+        shown["id_token_signed_response_alg"] == "RS256",
+        "show reads RS256"
+    );
+    let text = service_cli(sandbox, &["app", "show", id.as_str()]).await;
+    assert!(text.status.success(), "text show failed");
+    assert!(
+        stdout_text(&text).contains("ID token algorithm: RS256"),
+        "text show prints RS256"
+    );
+    let listed = service_json(&service_cli(sandbox, &["--json", "app", "list"]).await);
+    assert!(
+        listed
+            .as_array()
+            .is_some_and(|clients| clients.iter().any(|c| {
+                c["id"].as_str() == Some(id.as_str())
+                    && c["id_token_signed_response_alg"] == "RS256"
+            })),
+        "list reads RS256"
+    );
+
+    let updated = service_json(
+        &service_cli(
+            sandbox,
+            &[
+                "--json",
+                "app",
+                "update",
+                id.as_str(),
+                "--id-token-alg",
+                "ES256",
+            ],
+        )
+        .await,
+    );
+    assert!(
+        updated["id_token_signed_response_alg"] == "ES256",
+        "update returns ES256"
+    );
+    let back = service_json(&service_cli(sandbox, &["--json", "app", "show", id.as_str()]).await);
+    assert!(
+        back["id_token_signed_response_alg"] == "ES256",
+        "show reads ES256 after the update"
+    );
+    id
+}
+
+async fn id_token_alg_cli_live_on(backend: Backend) {
+    let Some(server) = start(backend).await else {
+        return;
+    };
+    let (browser, _) = register_admin_with_passkey(&server, "alice").await;
+    let (sandbox, _) = admin_sandbox(&server, &browser).await;
+    let id = id_token_alg_registration(&sandbox).await;
+    assert_sign_in_works(&sandbox).await;
+    let deleted = service_cli(&sandbox, &["app", "delete", id.as_str()]).await;
+    assert!(deleted.status.success(), "delete command failed");
+}
+
+#[tokio::test]
+async fn id_token_alg_cli_live_sqlite() {
+    id_token_alg_cli_live_on(Backend::Sqlite).await;
+}
+
+#[tokio::test]
+async fn id_token_alg_cli_live_postgres() {
+    id_token_alg_cli_live_on(Backend::Postgres).await;
+}
+
+/// The signing-key lifecycle through the CLI on one server: registration with RS256, the key list in both
+/// formats, two manual ES256 rotations (one per format), a repeated rotation refused with 409, an unknown
+/// key, and the administrator's sign-in working throughout. It needs `GET /api/v1/keys` and
+/// `POST /api/v1/keys/{kid}/rotate`, so it fails until the server serves them.
+async fn signing_key_cli_live_on(backend: Backend) {
+    let Some(server) = start(backend).await else {
+        return;
+    };
+    let (browser, _) = register_admin_with_passkey(&server, "alice").await;
+    let (sandbox, _) = admin_sandbox(&server, &browser).await;
+    let app_id = id_token_alg_registration(&sandbox).await;
+    assert_sign_in_works(&sandbox).await;
+
+    let listed = service_cli(&sandbox, &["--json", "key", "list"]).await;
+    assert!(
+        listed.status.success(),
+        "key list endpoint did not return the signing keys"
+    );
+    let before = service_json(&listed);
+    assert_key_rows(&before);
+    let rs_kid = signing_kid(&before, "RS256");
+    let first_kid = signing_kid(&before, "ES256");
+    let before_count = before.as_array().map_or(0, Vec::len);
+
+    let table = service_cli(&sandbox, &["key", "list"]).await;
+    assert!(table.status.success(), "text key list failed");
+    let table_text = stdout_text(&table);
+    for header in [
+        "key ID",
+        "algorithm",
+        "status",
+        "signs until",
+        "published until",
+    ] {
+        assert!(table_text.contains(header), "key table header missing");
+    }
+    assert!(
+        table_text.contains(first_kid.as_str()) && table_text.contains(rs_kid.as_str()),
+        "key table lists both signing keys"
+    );
+    assert!(
+        table_text.contains("ES256") && table_text.contains("RS256"),
+        "key table shows both algorithms"
+    );
+
+    let rotated = service_cli(&sandbox, &["--json", "key", "rotate", first_kid.as_str()]).await;
+    assert!(
+        rotated.status.success(),
+        "key rotate endpoint did not rotate the signing key"
+    );
+    let first = service_json(&rotated);
+    assert_key_shape(&first["key"]);
+    assert_key_shape(&first["replaced"]);
+    assert!(
+        first["replaced"]["kid"] == first_kid.as_str(),
+        "rotation names the replaced key"
+    );
+    assert!(
+        first["key"]["alg"] == "ES256" && first["key"]["status"] == "signing",
+        "the successor is ES256 and signs at once"
+    );
+    let second_kid = service_string(&first["key"], "kid").to_owned();
+    assert!(second_kid != first_kid, "the successor has its own key ID");
+
+    let text = service_cli(&sandbox, &["key", "rotate", second_kid.as_str()]).await;
+    assert!(text.status.success(), "text rotation failed");
+    let text_out = stdout_text(&text);
+    assert!(
+        text_out.contains(&format!("Replaced key ID: {second_kid}")),
+        "text rotation names the replaced key"
+    );
+    assert!(
+        text_out.contains(
+            "Apps that cached the key set may refuse sign-ins until they fetch it again."
+        ),
+        "text rotation warns about cached key sets"
+    );
+    let third_kid = line_value(&text_out, "New key ID: ");
+    assert!(third_kid != second_kid, "the second successor is new");
+
+    signing_key_cli_settles(
+        &sandbox,
+        &app_id,
+        &rs_kid,
+        before_count,
+        [&first_kid, &second_kid, &third_kid],
+    )
+    .await;
+}
+
+/// The end of the lifecycle, after two manual rotations: a repeated rotation and an unknown key are
+/// refused, the list holds exactly the keys the rotations should leave, and the sign-in still works.
+/// Then the application is deleted.
+async fn signing_key_cli_settles(
+    sandbox: &Sandbox,
+    app_id: &str,
+    rs_kid: &str,
+    before_count: usize,
+    [first_kid, second_kid, third_kid]: [&String; 3],
+) {
+    let repeated_json =
+        service_cli(sandbox, &["--json", "key", "rotate", first_kid.as_str()]).await;
+    assert_not_current_refusal(&repeated_json);
+    let repeated_text = service_cli(sandbox, &["key", "rotate", first_kid.as_str()]).await;
+    assert_not_current_refusal(&repeated_text);
+
+    let unknown = service_cli(sandbox, &["key", "rotate", "no-such-key"]).await;
+    assert!(
+        unknown.status.code() == Some(1)
+            && stdout_text(&unknown).is_empty()
+            && stderr_text(&unknown).contains("hatid key list"),
+        "an unknown key is refused with the fixed message"
+    );
+
+    let after = service_json(&service_cli(sandbox, &["--json", "key", "list"]).await);
+    assert_key_rows(&after);
+    assert!(
+        after.as_array().map_or(0, Vec::len) == before_count + 2,
+        "each rotation adds one key"
+    );
+    assert!(
+        keys_with_status(&after, "signing") == 2,
+        "one ES256 and one RS256 key sign"
+    );
+    assert!(
+        signing_kid(&after, "ES256") == third_kid.as_str(),
+        "the newest ES256 key signs"
+    );
+    assert!(
+        signing_kid(&after, "RS256") == rs_kid,
+        "the RS256 key is untouched"
+    );
+    for kid in [first_kid.as_str(), second_kid.as_str()] {
+        let ended = key_with_kid(&after, kid);
+        assert!(
+            ended["status"] == "published",
+            "a rotated key is published, not signing"
+        );
+        assert!(
+            ended.get("signing_ends_at").is_some() && ended.get("published_until").is_some(),
+            "a rotated key has its end times"
+        );
+    }
+    let after_text = service_cli(sandbox, &["key", "list"]).await;
+    assert!(after_text.status.success(), "text key list failed after");
+    assert!(
+        stdout_text(&after_text).contains(third_kid.as_str()),
+        "key table lists the newest key"
+    );
+    assert_sign_in_works(sandbox).await;
+
+    let deleted = service_cli(sandbox, &["app", "delete", app_id]).await;
+    assert!(deleted.status.success(), "delete command failed");
+}
+
+#[tokio::test]
+async fn signing_key_cli_live_sqlite() {
+    signing_key_cli_live_on(Backend::Sqlite).await;
+}
+
+#[tokio::test]
+async fn signing_key_cli_live_postgres() {
+    signing_key_cli_live_on(Backend::Postgres).await;
+}
+
+/// One request as the local fake admin API received it: its request line, whether it carried a bearer
+/// header, and its body. The token itself is never recorded.
+struct SeenRequest {
+    line: String,
+    bearer: bool,
+    body: String,
+}
+
+/// A loopback admin API that answers one request per reply, in order, and reports each request it
+/// receives. The fake serves no other path, so every command under test gets exactly the replies it
+/// is given. Returns the server URL, with its trailing slash, and the channel of requests.
+fn mock_admin(
+    replies: Vec<(&'static str, String)>,
+) -> (String, std::sync::mpsc::Receiver<SeenRequest>) {
+    use std::io::{Read, Write};
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind a loopback port");
+    let server = format!(
+        "http://127.0.0.1:{}/",
+        listener.local_addr().expect("the bound address").port()
+    );
+    let (sent, received) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for (status, body) in replies {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut raw = Vec::new();
+            let mut chunk = [0_u8; 1024];
+            let split = loop {
+                if let Some(at) = raw.windows(4).position(|window| window == b"\r\n\r\n") {
+                    break at;
+                }
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break raw.len(),
+                    Ok(read) => raw.extend_from_slice(&chunk[..read]),
+                }
+            };
+            let head = String::from_utf8_lossy(&raw[..split]).into_owned();
+            let length = head
+                .lines()
+                .filter_map(|line| line.split_once(':'))
+                .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            let mut body_bytes = raw.get(split + 4..).unwrap_or_default().to_vec();
+            while body_bytes.len() < length {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => body_bytes.extend_from_slice(&chunk[..read]),
+                }
+            }
+            let _ = sent.send(SeenRequest {
+                line: head.lines().next().unwrap_or_default().to_owned(),
+                bearer: head.lines().any(|line| {
+                    line.to_ascii_lowercase()
+                        .starts_with("authorization: bearer ")
+                }),
+                body: String::from_utf8_lossy(&body_bytes).into_owned(),
+            });
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+    (server, received)
+}
+
+/// A sign-in for `server` that the CLI accepts without refreshing: it names the server as its issuer and
+/// expires well after the test.
+fn mock_sign_in(sandbox: &Sandbox, server: &str) {
+    sandbox.write_config(server);
+    let tokens = TokenSet {
+        access_token: token_naming(server.trim_end_matches('/')),
+        refresh_token: Some("refresh-token-for-test".to_owned()),
+        id_token: None,
+        expires_at: OffsetDateTime::now_utc() + TimeDuration::hours(1),
+        scope: format!("openid {ADMIN_SCOPE}"),
+    };
+    sandbox
+        .token_store()
+        .save("default", &tokens)
+        .expect("store the sign-in");
+}
+
+const KEY_LIST: &str = r#"[{"kid":"kid-new","alg":"RS256","status":"signing","created_at":"2026-12-22T00:00:00Z","activates_at":"2026-12-22T00:00:00Z"},{"kid":"kid-old","alg":"ES256","status":"published","created_at":"2026-12-01T00:00:00Z","activates_at":"2026-12-01T00:00:00Z","signing_ends_at":"2026-12-22T00:00:00Z","published_until":"2026-12-22T00:15:00Z"}]"#;
+
+const KEY_ROTATED: &str = r#"{"key":{"kid":"kid-new","alg":"ES256","status":"signing","created_at":"2026-12-22T00:00:00Z","activates_at":"2026-12-22T00:00:00Z"},"replaced":{"kid":"kid-old","alg":"ES256","status":"published","created_at":"2026-12-01T00:00:00Z","activates_at":"2026-12-01T00:00:00Z","signing_ends_at":"2026-12-22T00:00:00Z","published_until":"2026-12-22T00:15:00Z"}}"#;
+
+/// A registered client as an older server answers it: no algorithm field.
+const CLIENT_BEFORE_0015: &str = r#"{"id":"8f3c2a1e-6b4d-4e2a-9c1f-0d5e7a9b2c3d","name":"Notes","client_type":"public","redirect_uris":["https://app.example.test/cb"],"grant_types":["authorization_code"],"scopes":["openid"],"skip_consent":true}"#;
+
+/// The same client with the algorithm the server now stores.
+const CLIENT_RS256: &str = r#"{"id":"8f3c2a1e-6b4d-4e2a-9c1f-0d5e7a9b2c3d","name":"Notes","client_type":"public","redirect_uris":["https://app.example.test/cb"],"grant_types":["authorization_code"],"scopes":["openid"],"skip_consent":true,"id_token_signed_response_alg":"RS256"}"#;
+
+#[tokio::test]
+async fn key_list_prints_a_table_and_json_is_one_document() {
+    let (server, seen) = mock_admin(vec![
+        ("200 OK", KEY_LIST.to_owned()),
+        ("200 OK", KEY_LIST.to_owned()),
+    ]);
+    let sandbox = Sandbox::new();
+    mock_sign_in(&sandbox, &server);
+
+    let table = run(sandbox.command(&["key", "list"])).await;
+    assert_eq!(table.status.code(), Some(0), "{}", stderr_text(&table));
+    let text = stdout_text(&table);
+    for header in [
+        "key ID",
+        "algorithm",
+        "status",
+        "signs until",
+        "published until",
+    ] {
+        assert!(text.contains(header), "the table has {header}: {text}");
+    }
+    assert!(text.contains("kid-new") && text.contains("RS256"), "{text}");
+    assert!(text.contains("2026-12-22T00:15:00Z"), "{text}");
+    let first = seen.recv().expect("the list was requested");
+    assert_eq!(first.line, "GET /api/v1/keys HTTP/1.1");
+    assert!(first.bearer, "the list carries the sign-in");
+    assert!(first.body.is_empty(), "a list sends no body");
+
+    let json = run(sandbox.command(&["--json", "key", "list"])).await;
+    assert_eq!(json.status.code(), Some(0), "{}", stderr_text(&json));
+    let keys = stdout_json(&json);
+    assert_eq!(
+        keys.as_array().map(Vec::len),
+        Some(2),
+        "every key, as one JSON array"
+    );
+    assert_eq!(keys[0]["kid"], "kid-new");
+    seen.recv().expect("the JSON list was requested");
+}
+
+#[tokio::test]
+async fn key_rotate_posts_once_with_no_body_and_warns_about_cached_sets() {
+    let (server, seen) = mock_admin(vec![
+        ("200 OK", KEY_ROTATED.to_owned()),
+        ("200 OK", KEY_ROTATED.to_owned()),
+    ]);
+    let sandbox = Sandbox::new();
+    mock_sign_in(&sandbox, &server);
+
+    let text_run = run(sandbox.command(&["key", "rotate", "kid-old"])).await;
+    assert_eq!(
+        text_run.status.code(),
+        Some(0),
+        "{}",
+        stderr_text(&text_run)
+    );
+    let text = stdout_text(&text_run);
+    assert!(text.contains("New key ID: kid-new"), "{text}");
+    assert!(text.contains("Replaced key ID: kid-old"), "{text}");
+    assert!(
+        text.contains(
+            "Apps that cached the key set may refuse sign-ins until they fetch it again."
+        ),
+        "{text}"
+    );
+    let sent = seen.recv().expect("the rotation was requested");
+    assert_eq!(sent.line, "POST /api/v1/keys/kid-old/rotate HTTP/1.1");
+    assert!(sent.bearer, "the rotation carries the sign-in");
+    assert!(sent.body.is_empty(), "a rotation sends no body");
+
+    let json = run(sandbox.command(&["--json", "key", "rotate", "kid-old"])).await;
+    assert_eq!(json.status.code(), Some(0), "{}", stderr_text(&json));
+    assert_eq!(stdout_json(&json)["key"]["kid"], "kid-new");
+    seen.recv().expect("the JSON rotation was requested");
+}
+
+#[tokio::test]
+async fn key_rotate_refusals_are_fixed_text_and_never_echo_the_server() {
+    let marker = "server-echo-marker";
+    let body_404 = format!(r#"{{"error":"not_found","message":"no key {marker}"}}"#);
+    let body_409 = format!(r#"{{"error":"not_current","message":"key {marker} is not current"}}"#);
+    let (server, seen) = mock_admin(vec![
+        ("404 Not Found", body_404),
+        ("409 Conflict", body_409),
+    ]);
+    let sandbox = Sandbox::new();
+    mock_sign_in(&sandbox, &server);
+
+    for (label, code, needle) in [
+        ("404", 1, "hatid key list"),
+        ("409", 1, "not the one signing now"),
+    ] {
+        let kid = if label == "404" {
+            "kid-gone"
+        } else {
+            "kid-old"
+        };
+        let output = run(sandbox.command(&["--json", "key", "rotate", kid])).await;
+        assert_eq!(
+            output.status.code(),
+            Some(code),
+            "{label}: {}",
+            stderr_text(&output)
+        );
+        assert!(
+            stdout_text(&output).is_empty(),
+            "{label}: --json prints nothing on failure"
+        );
+        let err = stderr_text(&output);
+        assert!(err.contains(needle), "{label}: {err}");
+        assert!(!err.contains(marker), "{label}: the server text stays out");
+        seen.recv().expect("the refused rotation was requested");
+    }
+}
+
+#[tokio::test]
+async fn app_add_sends_the_algorithm_only_when_the_flag_names_one() {
+    let (server, seen) = mock_admin(vec![
+        (
+            "200 OK",
+            format!(r#"{{"client":{CLIENT_RS256},"client_secret":null}}"#),
+        ),
+        (
+            "200 OK",
+            format!(r#"{{"client":{CLIENT_BEFORE_0015},"client_secret":null}}"#),
+        ),
+    ]);
+    let sandbox = Sandbox::new();
+    mock_sign_in(&sandbox, &server);
+
+    let named = run(sandbox.command(&[
+        "app",
+        "add",
+        "Notes",
+        "--type",
+        "public",
+        "--redirect",
+        "https://app.example.test/cb",
+        "--id-token-alg",
+        "RS256",
+    ]))
+    .await;
+    assert_eq!(named.status.code(), Some(0), "{}", stderr_text(&named));
+    let body = serde_json::from_str::<Value>(&seen.recv().expect("the add was requested").body)
+        .expect("the add body is JSON");
+    assert_eq!(
+        body["id_token_signed_response_alg"], "RS256",
+        "the flag is sent exactly"
+    );
+
+    let plain = run(sandbox.command(&[
+        "app",
+        "add",
+        "Notes",
+        "--type",
+        "public",
+        "--redirect",
+        "https://app.example.test/cb",
+    ]))
+    .await;
+    assert_eq!(plain.status.code(), Some(0), "{}", stderr_text(&plain));
+    let body = serde_json::from_str::<Value>(&seen.recv().expect("the add was requested").body)
+        .expect("the add body is JSON");
+    assert!(
+        body.get("id_token_signed_response_alg").is_none(),
+        "no flag sends no algorithm, so the server keeps ES256"
+    );
+}
+
+#[tokio::test]
+async fn app_update_sends_only_the_algorithm_and_show_reads_older_clients_as_es256() {
+    let (server, seen) = mock_admin(vec![
+        ("200 OK", CLIENT_RS256.to_owned()),
+        ("200 OK", CLIENT_BEFORE_0015.to_owned()),
+    ]);
+    let sandbox = Sandbox::new();
+    mock_sign_in(&sandbox, &server);
+
+    let updated = run(sandbox.command(&[
+        "app",
+        "update",
+        "8f3c2a1e-6b4d-4e2a-9c1f-0d5e7a9b2c3d",
+        "--id-token-alg",
+        "RS256",
+    ]))
+    .await;
+    assert_eq!(updated.status.code(), Some(0), "{}", stderr_text(&updated));
+    let sent = seen.recv().expect("the update was requested");
+    assert_eq!(
+        sent.line,
+        "PATCH /api/v1/clients/8f3c2a1e-6b4d-4e2a-9c1f-0d5e7a9b2c3d HTTP/1.1"
+    );
+    let body = serde_json::from_str::<Value>(&sent.body).expect("the update body is JSON");
+    assert_eq!(
+        body,
+        json!({"id_token_signed_response_alg": "RS256"}),
+        "nothing else is sent"
+    );
+
+    let shown =
+        run(sandbox.command(&["app", "show", "8f3c2a1e-6b4d-4e2a-9c1f-0d5e7a9b2c3d"])).await;
+    assert_eq!(shown.status.code(), Some(0), "{}", stderr_text(&shown));
+    assert!(
+        stdout_text(&shown).contains("ID token algorithm: ES256"),
+        "an older server's client reads as ES256: {}",
+        stdout_text(&shown)
+    );
+    seen.recv().expect("the show was requested");
+}
+
+#[tokio::test]
+async fn an_id_token_algorithm_that_conflicts_is_a_usage_error_before_any_request() {
+    let sandbox = Sandbox::new();
+    sandbox.write_config("http://127.0.0.1:9/");
+    for args in [
+        vec![
+            "app",
+            "add",
+            "caller",
+            "--target",
+            "8f3c2a1e-6b4d-4e2a-9c1f-0d5e7a9b2c3d",
+            "--scope",
+            "api:read",
+            "--id-token-alg",
+            "RS256",
+        ],
+        vec![
+            "app",
+            "add",
+            "resource",
+            "--resource-only",
+            "--id-token-alg",
+            "RS256",
+        ],
+        vec![
+            "app",
+            "update",
+            "8f3c2a1e-6b4d-4e2a-9c1f-0d5e7a9b2c3d",
+            "--id-token-alg",
+            "HS256",
+        ],
+    ] {
+        let output = run(sandbox.command(&args)).await;
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{args:?}: {}",
+            stderr_text(&output)
+        );
+        assert!(
+            stdout_text(&output).is_empty(),
+            "{args:?}: nothing is printed"
+        );
+    }
+}

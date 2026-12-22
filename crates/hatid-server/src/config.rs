@@ -48,6 +48,8 @@ pub struct Config {
     pub trusted_proxies: Vec<Cidr>,
     /// Attempts allowed per fixed 15-minute window, for each rate-limit scope.
     pub rate_limits: RateLimits,
+    /// Days between scheduled signing key activations. Defaults to 90.
+    pub key_rotation_days: u16,
     /// The most verbose level logged for this server's own crates. Dependencies are capped at
     /// `warn`. Defaults to `info`.
     pub log_level: LogLevel,
@@ -154,6 +156,7 @@ impl fmt::Debug for Config {
             .field("data_dir", &self.data_dir)
             .field("trusted_proxies", &self.trusted_proxies)
             .field("rate_limits", &self.rate_limits)
+            .field("key_rotation_days", &self.key_rotation_days)
             .field("log_level", &self.log_level)
             .field("log_format", &self.log_format)
             .finish()
@@ -203,6 +206,9 @@ pub enum ConfigError {
     /// are refused. The name is the setting's key, never the value.
     #[error("rate limit {0} must be a whole number from 1 to 10000")]
     InvalidRateLimit(&'static str),
+    /// The signing key rotation period is outside the supported range.
+    #[error("key_rotation_days must be a whole number from 7 to 365")]
+    InvalidKeyRotationDays,
     /// The log level is not one of the five names. The value is not included.
     #[error(
         "log level must be one of error, warn, info, debug or trace (set HATID_LOG_LEVEL or log_level)"
@@ -227,6 +233,7 @@ struct FileConfig {
     rate_limit_account: Option<i64>,
     rate_limit_token_ip: Option<i64>,
     rate_limit_client: Option<i64>,
+    key_rotation_days: Option<i64>,
     log_level: Option<String>,
     log_format: Option<String>,
 }
@@ -346,10 +353,20 @@ impl Config {
             data_dir,
             trusted_proxies,
             rate_limits,
+            key_rotation_days: rotation_days(env, file.key_rotation_days)?,
             log_level,
             log_format,
         })
     }
+}
+
+fn rotation_days(env: &HashMap<String, String>, file: Option<i64>) -> Result<u16, ConfigError> {
+    let days = match env.get("HATID_KEY_ROTATION_DAYS") {
+        Some(raw) => raw.trim().parse::<u16>().ok(),
+        None => u16::try_from(file.unwrap_or(90)).ok(),
+    };
+    days.filter(|n| (7..=365).contains(n))
+        .ok_or(ConfigError::InvalidKeyRotationDays)
 }
 
 /// Parses the `HATID_TRUSTED_PROXIES` value. Entries are separated by commas, and whitespace

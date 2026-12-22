@@ -243,6 +243,7 @@ async fn admin_client_manages_registered_clients(backend: Backend) {
 
     let created = admin
         .create_client(&CreateClientRequest {
+            id_token_signed_response_alg: None,
             target_client_id: None,
             post_logout_redirect_uris: None,
             name: "Vault".to_owned(),
@@ -267,6 +268,7 @@ async fn admin_client_manages_registered_clients(backend: Backend) {
 
     let public = admin
         .create_client(&CreateClientRequest {
+            id_token_signed_response_alg: None,
             target_client_id: None,
             post_logout_redirect_uris: None,
             name: "Notes".to_owned(),
@@ -290,6 +292,7 @@ async fn admin_client_manages_registered_clients(backend: Backend) {
         .update_client(
             &id,
             &UpdateClientRequest {
+                id_token_signed_response_alg: None,
                 name: Some("Vault two".to_owned()),
                 ..UpdateClientRequest::default()
             },
@@ -335,6 +338,7 @@ async fn admin_client_maps_client_refusals(backend: Backend) {
     let admin = AdminClient::new(server.base.clone(), tokens.access_token.clone());
     let public = admin
         .create_client(&CreateClientRequest {
+            id_token_signed_response_alg: None,
             target_client_id: None,
             post_logout_redirect_uris: None,
             name: "Notes".to_owned(),
@@ -362,6 +366,7 @@ async fn admin_client_maps_client_refusals(backend: Backend) {
         .update_client(
             &ClientId(CLI_CLIENT_ID.to_owned()),
             &UpdateClientRequest {
+                id_token_signed_response_alg: None,
                 name: Some("Renamed".to_owned()),
                 ..UpdateClientRequest::default()
             },
@@ -374,6 +379,7 @@ async fn admin_client_maps_client_refusals(backend: Backend) {
     }
     match admin
         .create_client(&CreateClientRequest {
+            id_token_signed_response_alg: None,
             target_client_id: None,
             post_logout_redirect_uris: None,
             name: "Bad".to_owned(),
