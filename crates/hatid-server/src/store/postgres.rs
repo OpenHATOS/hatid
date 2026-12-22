@@ -470,6 +470,7 @@ fn tenant_from_row(row: &PgRow) -> Result<TenantRow, sqlx::Error> {
         slug: row.try_get("slug")?,
         issuer: row.try_get("issuer")?,
         issuer_locked: row.try_get("issuer_locked")?,
+        issuer_epoch: row.try_get("issuer_epoch")?,
         created_at: row.try_get("created_at")?,
     })
 }
@@ -3110,7 +3111,7 @@ impl Store for PgStore {
 
     async fn default_tenant(&self) -> Result<Option<TenantRow>, StoreError> {
         let row = sqlx::query(
-            "SELECT id, slug, issuer, issuer_locked, created_at FROM tenants WHERE slug = 'default'",
+            "SELECT id, slug, issuer, issuer_locked, issuer_epoch, created_at FROM tenants WHERE slug = 'default'",
         )
         .fetch_optional(&self.pool)
         .await?;
@@ -3123,6 +3124,7 @@ impl Store for PgStore {
             slug: slug.to_owned(),
             issuer: issuer.to_owned(),
             issuer_locked: false,
+            issuer_epoch: None,
             created_at: now(),
         };
         sqlx::query(
@@ -3154,6 +3156,21 @@ impl Store for PgStore {
             .execute(&self.pool)
             .await?;
         Ok(())
+    }
+
+    async fn users_awaiting_passkey(&self, tenant: &TenantId) -> Result<Vec<UserId>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT id FROM users WHERE tenant_id = $1 AND passkeys_retired_at IS NOT NULL \
+             AND NOT EXISTS (SELECT 1 FROM passkeys p WHERE p.tenant_id = users.tenant_id AND p.user_id = users.id) \
+             ORDER BY id",
+        )
+        .bind(tenant.0)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|row| Ok(UserId(row.try_get("id")?)))
+            .collect::<Result<_, sqlx::Error>>()
+            .map_err(StoreError::from)
     }
 
     async fn create_user(&self, tenant: &TenantId, user: NewUser) -> Result<UserRow, StoreError> {
