@@ -169,6 +169,19 @@ async fn add_pair_from_account(
     auth
 }
 
+/// The pair ID of `username` in the tenant, read from the store. For a test that posts a removal the page does not
+/// offer, such as a last factor's.
+async fn pair_id_in_store(server: &TestServer, username: &str) -> String {
+    let (_user, pair) = server
+        .app_state
+        .store
+        .password_for_username(&server.app_state.tenant.id, username)
+        .await
+        .expect("read the user")
+        .expect("the user exists");
+    pair.expect("the user holds a pair").id.to_string()
+}
+
 /// Removes the passkey `id` from a signed-in account, through the form the account page names. Returns the
 /// `Location` of the answer, which is where the account page sends the browser next.
 async fn remove_passkey(
@@ -186,13 +199,17 @@ async fn remove_passkey(
         .expect("send the removal")
 }
 
-/// Removes the pair from a signed-in account, through the form the account page names, which sends no fields.
-async fn remove_pair(server: &TestServer, browser: &reqwest::Client) -> reqwest::Response {
+/// Posts the removal of the pair `id` from a signed-in account, through the form the account page names.
+async fn remove_pair(
+    server: &TestServer,
+    browser: &reqwest::Client,
+    id: &str,
+) -> reqwest::Response {
     browser
         .post(server.base.join("/account/password/remove").expect("path"))
         .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
         .header(ORIGIN, origin_of(server))
-        .body(String::new())
+        .body(format!("password_id={id}"))
         .send()
         .await
         .expect("send the removal")
@@ -239,7 +256,9 @@ async fn pair_only_account_keeps_its_last_factor(backend: Backend) {
     );
     assert!(!html.contains("$argon2"), "the page shows no password hash");
 
-    let answer = remove_pair(&server, &browser).await;
+    // The page hides the removal control of a last factor, so the ID is read from the store.
+    let id = pair_id_in_store(&server, &name).await;
+    let answer = remove_pair(&server, &browser, &id).await;
     assert_eq!(answer.status(), StatusCode::SEE_OTHER);
     assert_eq!(location_of(&answer), "/account?notice=last");
 
@@ -353,12 +372,13 @@ async fn repeated_pair_removal_gets_a_notice_that_names_no_passkey(backend: Back
     let browser = signin(&server, &mut passkey).await;
     add_pair_from_account(&server, &browser, "nia-password-set-from-account").await;
 
-    let first = remove_pair(&server, &browser).await;
+    let id = pair_id_in_store(&server, "nia").await;
+    let first = remove_pair(&server, &browser, &id).await;
     assert_eq!(first.status(), StatusCode::SEE_OTHER);
     assert_eq!(location_of(&first), "/account?notice=password-removed");
 
-    // The pair is gone, so a second removal finds nothing. The notice must not name a passkey.
-    let second = remove_pair(&server, &browser).await;
+    // The pair is gone, so the same ID, now stale, finds nothing. The notice must not name a passkey.
+    let second = remove_pair(&server, &browser, &id).await;
     assert_eq!(second.status(), StatusCode::SEE_OTHER);
     assert_eq!(location_of(&second), "/account?notice=missing");
 

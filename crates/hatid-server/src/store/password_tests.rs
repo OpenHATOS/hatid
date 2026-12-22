@@ -197,6 +197,15 @@ fn account_password_audit(user: &UserId) -> AuditEvent {
     }
 }
 
+/// The audit event of a removal from an account page, as the handler builds it.
+fn password_removal_audit(user: &UserId) -> AuditEvent {
+    AuditEvent {
+        actor: Some(user.clone()),
+        action: "user.password.remove".to_owned(),
+        detail: json!({ "user_id": user.0.to_string() }),
+    }
+}
+
 async fn put_ceremony(
     store: &DynStore,
     tenant: &TenantId,
@@ -808,12 +817,42 @@ async fn account_set_reports_the_replacement_it_made(store: DynStore) {
     );
 }
 
-/// Passkey only, or pair only: the last factor cannot be removed. Two removals of the last two
-/// factors at once leave exactly one.
-async fn the_last_factor_cannot_be_removed(store: DynStore) {
+/// The ID of `user`'s pair as the store reports it. Panics when the user has no pair.
+async fn pair_id_of(store: &DynStore, tenant: &TenantId, user: &UserId) -> Uuid {
+    store
+        .password_credential(tenant, user)
+        .await
+        .expect("read pair")
+        .expect("the user has a pair")
+        .id
+}
+
+/// How many audit events with `action` the tenant holds.
+async fn audit_count(store: &DynStore, tenant: &TenantId, action: &str) -> usize {
+    store
+        .list_audit(tenant)
+        .await
+        .expect("list audit")
+        .iter()
+        .filter(|row| row.action == action)
+        .count()
+}
+
+/// A pair ID from before a replacement is missing: the current pair stays, and no removal is audited. The
+/// current ID then removes the pair.
+async fn a_stale_pair_id_after_replacement_removes_nothing(store: DynStore) {
     let tenant = new_tenant(&store, "default").await;
     let alice = new_user_in(&store, &tenant.id, "alice").await;
     enroll_pair(&store, &tenant.id, &alice.id, EARLIER_STEP).await;
+    store
+        .add_passkey(&tenant.id, passkey(&alice.id))
+        .await
+        .expect("add passkey");
+    let stale = pair_id_of(&store, &tenant.id, &alice.id).await;
+    set_account_pair(&store, &tenant.id, &alice.id, false).await;
+    let current = pair_id_of(&store, &tenant.id, &alice.id).await;
+    assert_ne!(stale, current, "the replacement has a new pair ID");
+
     let hash = recent_session_hash(&store, &tenant.id, &alice.id, Duration::minutes(5)).await;
     let recent = RecentSession {
         id_hash: &hash,
@@ -821,7 +860,139 @@ async fn the_last_factor_cannot_be_removed(store: DynStore) {
         max_age: Duration::minutes(5),
     };
     let removal = store
-        .remove_password_recent(&tenant.id, &recent, account_password_audit(&alice.id))
+        .remove_password_recent(
+            &tenant.id,
+            &recent,
+            stale,
+            password_removal_audit(&alice.id),
+        )
+        .await
+        .expect("remove password");
+    assert_eq!(removal, FactorRemoval::NotFound, "a stale ID is missing");
+    assert_eq!(
+        pair_id_of(&store, &tenant.id, &alice.id).await,
+        current,
+        "the current pair stays"
+    );
+    assert_eq!(
+        audit_count(&store, &tenant.id, "user.password.remove").await,
+        0,
+        "a stale ID writes no removal audit"
+    );
+
+    let removal = store
+        .remove_password_recent(
+            &tenant.id,
+            &recent,
+            current,
+            password_removal_audit(&alice.id),
+        )
+        .await
+        .expect("remove password");
+    assert_eq!(removal, FactorRemoval::Removed, "the current ID removes it");
+    assert_eq!(
+        audit_count(&store, &tenant.id, "user.password.remove").await,
+        1,
+        "the removal is audited once"
+    );
+}
+
+/// A recent session of one user with another user's pair ID is missing. Nothing of either user's pair
+/// changes, and the session's own pair ID then removes its pair.
+async fn another_users_pair_id_removes_nothing(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    enroll_pair(&store, &tenant.id, &alice.id, EARLIER_STEP).await;
+    store
+        .add_passkey(&tenant.id, passkey(&alice.id))
+        .await
+        .expect("add passkey");
+    let bob = new_user_in(&store, &tenant.id, "bob").await;
+    enroll_pair(&store, &tenant.id, &bob.id, EARLIER_STEP).await;
+    store
+        .add_passkey(&tenant.id, passkey(&bob.id))
+        .await
+        .expect("add passkey");
+    let alice_pair = pair_id_of(&store, &tenant.id, &alice.id).await;
+    let bob_pair = pair_id_of(&store, &tenant.id, &bob.id).await;
+
+    let hash = recent_session_hash(&store, &tenant.id, &bob.id, Duration::minutes(5)).await;
+    let recent = RecentSession {
+        id_hash: &hash,
+        user: &bob.id,
+        max_age: Duration::minutes(5),
+    };
+    let removal = store
+        .remove_password_recent(
+            &tenant.id,
+            &recent,
+            alice_pair,
+            password_removal_audit(&bob.id),
+        )
+        .await
+        .expect("remove password");
+    assert_eq!(
+        removal,
+        FactorRemoval::NotFound,
+        "another user's ID is missing"
+    );
+    assert_eq!(
+        pair_id_of(&store, &tenant.id, &alice.id).await,
+        alice_pair,
+        "the other user's pair stays"
+    );
+    assert_eq!(
+        pair_id_of(&store, &tenant.id, &bob.id).await,
+        bob_pair,
+        "the session's own pair stays"
+    );
+    assert_eq!(
+        audit_count(&store, &tenant.id, "user.password.remove").await,
+        0,
+        "a refused ID writes no removal audit"
+    );
+
+    let removal = store
+        .remove_password_recent(
+            &tenant.id,
+            &recent,
+            bob_pair,
+            password_removal_audit(&bob.id),
+        )
+        .await
+        .expect("remove password");
+    assert_eq!(
+        removal,
+        FactorRemoval::Removed,
+        "the session's own ID removes its pair"
+    );
+    assert_eq!(
+        pair_id_of(&store, &tenant.id, &alice.id).await,
+        alice_pair,
+        "removing the session's pair leaves the other user's pair"
+    );
+}
+
+/// Passkey only, or pair only: the last factor cannot be removed. Two removals of the last two
+/// factors at once leave exactly one.
+async fn the_last_factor_cannot_be_removed(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    enroll_pair(&store, &tenant.id, &alice.id, EARLIER_STEP).await;
+    let alice_pair = pair_id_of(&store, &tenant.id, &alice.id).await;
+    let hash = recent_session_hash(&store, &tenant.id, &alice.id, Duration::minutes(5)).await;
+    let recent = RecentSession {
+        id_hash: &hash,
+        user: &alice.id,
+        max_age: Duration::minutes(5),
+    };
+    let removal = store
+        .remove_password_recent(
+            &tenant.id,
+            &recent,
+            alice_pair,
+            password_removal_audit(&alice.id),
+        )
         .await
         .expect("remove password");
     assert_eq!(removal, FactorRemoval::LastFactor, "the only factor stays");
@@ -839,6 +1010,7 @@ async fn the_last_factor_cannot_be_removed(store: DynStore) {
         .await
         .expect("list passkeys")[0]
         .id;
+    let bob_pair = pair_id_of(&store, &tenant.id, &bob.id).await;
 
     let mut set = tokio::task::JoinSet::new();
     {
@@ -870,7 +1042,7 @@ async fn the_last_factor_cannot_be_removed(store: DynStore) {
                 max_age: Duration::minutes(5),
             };
             store
-                .remove_password_recent(&tenant, &recent, account_password_audit(&user))
+                .remove_password_recent(&tenant, &recent, bob_pair, password_removal_audit(&user))
                 .await
                 .expect("remove password")
         });
@@ -1508,6 +1680,8 @@ macro_rules! password_cases {
             the_last_factor_cannot_be_removed,
             set_password_needs_a_recent_session_and_its_ceremony,
             tenants_do_not_share_pairs,
+            a_stale_pair_id_after_replacement_removes_nothing,
+            another_users_pair_id_removes_nothing,
             a_refund_lowers_only_a_live_count,
             a_refund_never_goes_below_zero,
             charges_and_refunds_running_together_end_at_their_sum,

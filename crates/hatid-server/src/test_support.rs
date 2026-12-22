@@ -1560,6 +1560,87 @@ pub async fn post_empty_form(
     answer(request.send().await.expect("send the request")).await
 }
 
+/// Removes the password pair the account page shows, as its removal form does: `GET /account` from `browser`,
+/// then a same-origin POST of the `password_id` the page holds. The assertions name nothing from the page.
+pub async fn remove_current_password(
+    browser: &reqwest::Client,
+    server: &TestServer,
+) -> PasswordAnswer {
+    let page = browser
+        .get(server.base.join("/account").expect("account path"))
+        .send()
+        .await
+        .expect("send the account request");
+    assert_eq!(
+        page.status(),
+        StatusCode::OK,
+        "the account page answers 200"
+    );
+    let page = page.text().await.expect("read the account page");
+    let shown = shown_password_id(&page);
+    let request = browser
+        .post(
+            server
+                .base
+                .join("/account/password/remove")
+                .expect("removal path"),
+        )
+        .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .header(ORIGIN, origin(&server.issuer))
+        .body(format!("password_id={shown}"));
+    answer(request.send().await.expect("send the request")).await
+}
+
+/// Posts a removal of `user`'s current pair for a last factor. The account page hides that control, so the ID is
+/// read from the store and posted as the form would send it. This shows the store's refusal, which is `notice=last`.
+/// The answer is returned unread beyond its status, headers and body.
+pub async fn attempt_last_password_removal(
+    browser: &reqwest::Client,
+    server: &TestServer,
+    user: &UserId,
+) -> PasswordAnswer {
+    let pair = server
+        .app_state
+        .store
+        .password_credential(&server.app_state.tenant.id, user)
+        .await
+        .expect("read the pair")
+        .expect("the user holds a pair");
+    let request = browser
+        .post(
+            server
+                .base
+                .join("/account/password/remove")
+                .expect("removal path"),
+        )
+        .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .header(ORIGIN, origin(&server.issuer))
+        .body(format!("password_id={}", pair.id.as_hyphenated()));
+    answer(request.send().await.expect("send the request")).await
+}
+
+/// The one `password_id` the account page holds in its hidden field. Its assertions name no part of the page.
+#[must_use]
+pub fn shown_password_id(page: &str) -> String {
+    const MARK: &str = "name=\"password_id\" value=\"";
+    let mut parts = page.split(MARK);
+    parts.next();
+    let value = parts
+        .next()
+        .expect("the account page holds a password_id field");
+    assert!(
+        parts.next().is_none(),
+        "the account page holds exactly one password_id field"
+    );
+    let end = value.find('"').expect("the password_id field is closed");
+    let id = &value[..end];
+    assert!(
+        Uuid::try_parse(id).is_ok(),
+        "the password_id field holds an ID"
+    );
+    id.to_owned()
+}
+
 /// The time the server's clock reads now, which is the clock its TOTP steps and rate windows use.
 #[must_use]
 pub fn server_time(server: &TestServer) -> OffsetDateTime {

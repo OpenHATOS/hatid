@@ -3497,6 +3497,7 @@ impl Store for PgStore {
         &self,
         tenant: &TenantId,
         session: &super::RecentSession<'_>,
+        expected: Uuid,
         audit: AuditEvent,
     ) -> Result<super::FactorRemoval, StoreError> {
         let mut tx = self.pool.begin().await?;
@@ -3520,10 +3521,12 @@ impl Store for PgStore {
             return Ok(super::FactorRemoval::ReauthRequired);
         }
         let has_pair: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM password_credentials WHERE tenant_id = $1 AND user_id = $2)",
+            "SELECT EXISTS (SELECT 1 FROM password_credentials \
+             WHERE tenant_id = $1 AND user_id = $2 AND id = $3)",
         )
         .bind(tenant.0)
         .bind(session.user.0)
+        .bind(expected)
         .fetch_one(&mut *tx)
         .await?;
         if !has_pair {
@@ -3539,11 +3542,14 @@ impl Store for PgStore {
         if count <= 1 {
             return Ok(super::FactorRemoval::LastFactor);
         }
-        sqlx::query("DELETE FROM password_credentials WHERE tenant_id = $1 AND user_id = $2")
-            .bind(tenant.0)
-            .bind(session.user.0)
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query(
+            "DELETE FROM password_credentials WHERE tenant_id = $1 AND user_id = $2 AND id = $3",
+        )
+        .bind(tenant.0)
+        .bind(session.user.0)
+        .bind(expected)
+        .execute(&mut *tx)
+        .await?;
         audit_tx(&mut tx, tenant.0, &audit, at).await?;
         tx.commit().await?;
         Ok(super::FactorRemoval::Removed)

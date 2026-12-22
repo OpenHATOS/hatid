@@ -973,7 +973,7 @@ async fn a_mixed_user_can_lose_either_factor(backend: Backend) {
     // Lose the pair: a passkey sign-in removes it, the password then fails, and the passkey still signs in.
     clock.advance(step());
     let passkey_browser = signin(&server, &mut passkey).await;
-    let removed = post_empty_form(&passkey_browser, &server, "/account/password/remove").await;
+    let removed = remove_current_password(&passkey_browser, &server).await;
     assert!(
         removed.status == StatusCode::SEE_OTHER,
         "the account page removes the pair"
@@ -1077,7 +1077,7 @@ async fn assert_last_administrator_is_kept(
         StatusCode::CONFLICT,
         "the last usable administrator stays in the group",
     );
-    let removed = post_empty_form(dana_browser, server, "/account/password/remove").await;
+    let removed = attempt_last_password_removal(dana_browser, server, dana).await;
     assert!(
         removed
             .header("location")

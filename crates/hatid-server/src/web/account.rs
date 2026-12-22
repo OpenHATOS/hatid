@@ -80,6 +80,9 @@ struct PasswordView {
     /// `set` or `unset`, the status the page states.
     state: &'static str,
     has_password: bool,
+    /// The pair's ID, which the removal form posts back so that only this pair can be removed. It is empty
+    /// when there is no pair. It is an identifier, never the hash or the key.
+    id: String,
     created: String,
     last_used: String,
     /// The pair may be removed: it is not the last factor, because a passkey remains.
@@ -178,6 +181,9 @@ pub async fn page(
     };
     let passkey_count = rows.len();
     let has_password = pair.is_some();
+    let password_id = pair
+        .as_ref()
+        .map_or_else(String::new, |pair| pair.id.to_string());
     let (password_created, password_last_used) = pair.map_or_else(
         || (String::new(), String::new()),
         |pair| {
@@ -212,6 +218,7 @@ pub async fn page(
             password: PasswordView {
                 state: if has_password { "set" } else { "unset" },
                 has_password,
+                id: password_id,
                 created: password_created,
                 last_used: password_last_used,
                 removable: has_password && passkey_count > 0,

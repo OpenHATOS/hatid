@@ -28,10 +28,12 @@ const REAUTH_REQUIRED: &str =
 const SIGNIN_FOR_ACCOUNT: &str = "/signin?return_to=%2Faccount";
 /// The referrer policy of the account page. Its removal form is a same-origin POST.
 const ACCOUNT_REFERRER_POLICY: &str = "same-origin";
-/// The most bytes a removal request body may hold. The form is empty, so any larger body is refused.
+/// The most bytes a removal request body may hold. The form has one short field, so any larger body is refused.
 const REMOVE_BODY_LIMIT: usize = 8 * 1024;
-/// Shown when a removal request carries a body. The form has no fields, and nothing from the body is shown.
-const NO_FIELDS: &str = "The removal form takes no fields, so this request was refused.";
+/// The one field of the removal form: the ID of the pair the account page showed, as a hidden field.
+const PAIR_FIELD: &str = "password_id=";
+/// Shown when a removal request is not exactly the one-field form. It names no field and echoes nothing.
+const NOT_THE_FORM: &str = "The removal request was not the expected form, so it was refused.";
 
 /// The body that finishes a setup from the account page.
 #[derive(Deserialize)]
@@ -130,13 +132,15 @@ pub async fn finish(
     }
 }
 
-/// `POST /account/password/remove`: removes the user's pair. It takes no fields, so an empty form is
-/// the whole request. The answer is a redirect back to the account page with a notice, or to sign in
-/// again when the sign-in is not recent. The store refuses to remove the last usable factor.
+/// `POST /account/password/remove`: removes the user's pair if it is the pair the account page showed. The
+/// form has one hidden field, `password_id`, holding that pair's ID. The answer is a redirect back to the
+/// account page with a notice, or to sign in again when the sign-in is not recent. The store refuses to
+/// remove the last usable factor, and treats an ID that is not the user's current pair as missing.
 ///
 /// The body is read to the end, up to [`REMOVE_BODY_LIMIT`] bytes of the actual body, before the sign-in
-/// or the store is looked at. A body that is too large is refused with 413, and any other non-empty body
-/// with 400. Neither refusal changes the pair, and neither echoes the body.
+/// or the store is looked at. A body that is too large is refused with 413. A body that is not exactly the
+/// one-field form, including an empty one, is refused with 400. Neither refusal changes the pair, and
+/// neither echoes the body.
 pub async fn remove(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -150,11 +154,13 @@ pub async fn remove(
             CROSS_ORIGIN,
         ));
     }
-    match axum::body::to_bytes(body, REMOVE_BODY_LIMIT).await {
-        Ok(bytes) if bytes.is_empty() => {}
-        Ok(_) => return refused_form(StatusCode::BAD_REQUEST),
+    let expected = match axum::body::to_bytes(body, REMOVE_BODY_LIMIT).await {
+        Ok(bytes) => match removal_pair(&bytes) {
+            Some(id) => id,
+            None => return refused_form(StatusCode::BAD_REQUEST),
+        },
         Err(_) => return refused_form(StatusCode::PAYLOAD_TOO_LARGE),
-    }
+    };
     let Some(user) = user else {
         return account_response(Redirect::to(SIGNIN_FOR_ACCOUNT).into_response());
     };
@@ -173,7 +179,7 @@ pub async fn remove(
     };
     let answer = match state
         .store
-        .remove_password_recent(&state.tenant.id, &session, audit)
+        .remove_password_recent(&state.tenant.id, &session, expected, audit)
         .await
     {
         Ok(FactorRemoval::Removed) => see_account("password-removed"),
@@ -200,9 +206,23 @@ fn see_account(notice: &str) -> Response {
     Redirect::to(&format!("/account?notice={notice}")).into_response()
 }
 
-/// A refusal of a removal body that is not the empty form. It is `no-store` and names no field.
+/// A refusal of a removal body that is not the one-field form. It is `no-store` and names no field.
 fn refused_form(status: StatusCode) -> Response {
-    no_store(message_page(status, "Request refused", NO_FIELDS))
+    no_store(message_page(status, "Request refused", NOT_THE_FORM))
+}
+
+/// The pair ID in a removal body that is exactly `password_id=<ID>`, with no other field. The ID must be the
+/// canonical lowercase hyphenated form the page shows, so any other encoding (percent escapes, braces, a
+/// repeated or unknown field, an empty body) is refused.
+fn removal_pair(body: &[u8]) -> Option<Uuid> {
+    let text = std::str::from_utf8(body).ok()?;
+    let mut fields = text.split('&');
+    let value = fields.next()?.strip_prefix(PAIR_FIELD)?;
+    if fields.next().is_some() {
+        return None;
+    }
+    let id = Uuid::try_parse(value).ok()?;
+    (id.as_hyphenated().to_string() == value).then_some(id)
 }
 
 /// The session when it is a sign-in from the last five minutes. Anything else asks for a sign-in.
