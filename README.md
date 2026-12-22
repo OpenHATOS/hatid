@@ -181,7 +181,7 @@ When the 20 are used up, password sign-in is refused until the 24-hour window en
 
 Setting, replacing and removing a pair need a sign-in from the last 5 minutes, as adding a passkey does. Setting a pair sets the password and the key together, so changing the password also means adding the new key to the app. These changes do not end other sessions. The account page shows whether a pair is set, and it never shows the key, the password or the hash.
 
-The removal form carries one hidden field, `password_id`, with the ID of the pair the account page showed. The removal runs only if that ID is still the user's current pair. The check and the delete run under the same lock. A page that is stale, because the pair was replaced, removed or reset after it was shown, gets the notice `missing` and changes nothing. A removal body with any other field, or a repeated or differently written ID, is refused with status 400.
+The removal form carries one hidden field, `password_id`, with the ID of the pair the account page showed. The removal runs only if that ID is still the user's current pair. The check and the delete run under the same lock. A page that is stale, because the pair was replaced or removed after it was shown, gets the notice `missing` and changes nothing if the sign-in is recent. A completed reset ends every session, so the same stale form then redirects to sign-in. A removal body with any other field, or a repeated or differently written ID, is refused with status 400.
 
 A user cannot remove the last usable factor. Either kind may be the last one. A user with only a pair can be made an administrator, and then counts as a usable administrator if the account is enabled, is in `hatid-admins`, and holds that pair.
 
