@@ -160,7 +160,7 @@ async fn admin_bearer(server: &TestServer, session: &reqwest::Client, scope: &st
 
 /// An access token that this server's key signs with `subject` and `scope`. It stands in for a token whose
 /// subject the store does not confirm as an administrator.
-fn sign_access_token(server: &TestServer, subject: &str, scope: &str) -> String {
+async fn sign_access_token(server: &TestServer, subject: &str, scope: &str) -> String {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("the clock is after 1970")
@@ -178,6 +178,9 @@ fn sign_access_token(server: &TestServer, subject: &str, scope: &str) -> String 
     let token = server
         .app_state
         .keyring
+        .current()
+        .await
+        .expect("read the signing keys")
         .sign(&claims)
         .expect("sign the test token");
     format!("Bearer {token}")
@@ -470,8 +473,8 @@ async fn key_routes_refuse_missing_or_non_admin_credentials(backend: Backend) {
         .as_str()
         .expect("carol's ID")
         .to_owned();
-    let not_member = sign_access_token(&server, &carol_id, ADMIN_SCOPE);
-    let ghost = sign_access_token(&server, &Uuid::new_v4().to_string(), ADMIN_SCOPE);
+    let not_member = sign_access_token(&server, &carol_id, ADMIN_SCOPE).await;
+    let ghost = sign_access_token(&server, &Uuid::new_v4().to_string(), ADMIN_SCOPE).await;
 
     let cases: [(Option<&str>, StatusCode, &str); 4] = [
         (Some(plain.as_str()), StatusCode::FORBIDDEN, "forbidden"),

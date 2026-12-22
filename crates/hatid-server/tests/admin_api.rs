@@ -159,13 +159,13 @@ fn tampered(token: &str) -> String {
 
 /// An access token that this server's key signs with the given subject and scope. It models a
 /// token minted before a user's rights changed, so the claim is out of date.
-fn sign_access_token(server: &TestServer, subject: &str, scope: &str) -> String {
-    sign_access_token_expiring(server, subject, scope, 600)
+async fn sign_access_token(server: &TestServer, subject: &str, scope: &str) -> String {
+    sign_access_token_expiring(server, subject, scope, 600).await
 }
 
 /// Like [`sign_access_token`], but it expires `lifetime_secs` after now. A negative lifetime is a
 /// token that has already expired.
-fn sign_access_token_expiring(
+async fn sign_access_token_expiring(
     server: &TestServer,
     subject: &str,
     scope: &str,
@@ -189,6 +189,9 @@ fn sign_access_token_expiring(
     server
         .app_state
         .keyring
+        .current()
+        .await
+        .expect("read the signing keys")
         .sign(&claims)
         .expect("sign the test token")
 }
@@ -589,7 +592,7 @@ async fn refuses_non_administrators(server: &TestServer, admin_tokens: &Value) {
     // database, not from the claim.
     let claimed = format!(
         "Bearer {}",
-        sign_access_token(server, &bob_id.to_string(), "openid profile hatid:admin")
+        sign_access_token(server, &bob_id.to_string(), "openid profile hatid:admin").await
     );
     let claim_list = api(server, Method::GET, "/api/v1/users", Some(&claimed), None).await;
     assert_eq!(
@@ -602,7 +605,7 @@ async fn refuses_non_administrators(server: &TestServer, admin_tokens: &Value) {
     // A verified token whose subject is not a user of this tenant is unauthorized.
     let ghost = format!(
         "Bearer {}",
-        sign_access_token(server, &Uuid::new_v4().to_string(), "openid hatid:admin")
+        sign_access_token(server, &Uuid::new_v4().to_string(), "openid hatid:admin").await
     );
     let ghost_list = api(server, Method::GET, "/api/v1/users", Some(&ghost), None).await;
     assert_eq!(
@@ -898,7 +901,7 @@ async fn reset_requires_an_administrator(backend: Backend) {
     .await;
     assert_eq!(plain.status, StatusCode::FORBIDDEN, "{}", plain.body);
 
-    let without_scope = sign_access_token(&server, &alice_id, "openid profile groups");
+    let without_scope = sign_access_token(&server, &alice_id, "openid profile groups").await;
     let no_scope = api(
         &server,
         Method::POST,
@@ -910,7 +913,7 @@ async fn reset_requires_an_administrator(backend: Backend) {
     assert_eq!(no_scope.status, StatusCode::FORBIDDEN, "{}", no_scope.body);
 
     // A token whose lifetime has ended is stale, whatever its scope says.
-    let stale = sign_access_token_expiring(&server, &alice_id, ADMIN_SCOPE, -60);
+    let stale = sign_access_token_expiring(&server, &alice_id, ADMIN_SCOPE, -60).await;
     let expired = api(
         &server,
         Method::POST,
@@ -921,7 +924,7 @@ async fn reset_requires_an_administrator(backend: Backend) {
     .await;
     assert_eq!(expired.status, StatusCode::UNAUTHORIZED, "{}", expired.body);
 
-    let ghost = sign_access_token(&server, &Uuid::new_v4().to_string(), ADMIN_SCOPE);
+    let ghost = sign_access_token(&server, &Uuid::new_v4().to_string(), ADMIN_SCOPE).await;
     let unknown_subject = api(
         &server,
         Method::POST,
@@ -963,7 +966,7 @@ async fn admin_and_userinfo(server: &TestServer, auth: &str) -> (StatusCode, Sta
 }
 
 /// An access token for `subject` whose generation claim is `generation`, signed by this server's key.
-fn sign_access_token_at_generation(
+async fn sign_access_token_at_generation(
     server: &TestServer,
     subject: &str,
     scope: &str,
@@ -990,15 +993,18 @@ fn sign_access_token_at_generation(
     server
         .app_state
         .keyring
+        .current()
+        .await
+        .expect("read the signing keys")
         .sign(&claims)
         .expect("sign the test token")
 }
 
 /// The `Authorization` header value for a token that was minted without a generation claim.
-fn legacy_bearer(server: &TestServer, subject: &UserId) -> String {
+async fn legacy_bearer(server: &TestServer, subject: &UserId) -> String {
     format!(
         "Bearer {}",
-        sign_access_token(server, &subject.to_string(), ADMIN_REQUEST)
+        sign_access_token(server, &subject.to_string(), ADMIN_REQUEST).await
     )
 }
 
@@ -1258,7 +1264,7 @@ async fn disabled_administrator_tokens_are_refused(backend: Backend) {
     let (alice, carol, mut passkey) = administrator_setup(&server).await;
     let carol_client = signin(&server, &mut passkey).await;
     let current = bearer_header(&token_response(&server, &carol_client, ADMIN_REQUEST).await);
-    let legacy = legacy_bearer(&server, &carol);
+    let legacy = legacy_bearer(&server, &carol).await;
     assert_eq!(
         admin_and_userinfo(&server, &current).await,
         (StatusCode::OK, StatusCode::OK),
@@ -1288,7 +1294,7 @@ async fn disabled_administrator_tokens_are_refused(backend: Backend) {
     assert_eq!(held, 1, "a disable raises the generation once");
     let at_held = format!(
         "Bearer {}",
-        sign_access_token_at_generation(&server, &carol.to_string(), ADMIN_REQUEST, held)
+        sign_access_token_at_generation(&server, &carol.to_string(), ADMIN_REQUEST, held).await
     );
     assert_eq!(
         admin_and_userinfo(&server, &at_held).await,
@@ -1306,7 +1312,7 @@ async fn reenabling_does_not_revive_tokens_from_before_the_disable(backend: Back
     let (alice, carol, mut passkey) = administrator_setup(&server).await;
     let carol_client = signin(&server, &mut passkey).await;
     let before = bearer_header(&token_response(&server, &carol_client, ADMIN_REQUEST).await);
-    let legacy = legacy_bearer(&server, &carol);
+    let legacy = legacy_bearer(&server, &carol).await;
 
     set_enabled(&server, &alice, &carol, false).await;
     set_enabled(&server, &alice, &carol, true).await;
@@ -1340,11 +1346,11 @@ async fn a_token_claiming_a_generation_its_user_does_not_hold_is_refused(backend
     let subject = carol.to_string();
     let held = format!(
         "Bearer {}",
-        sign_access_token_at_generation(&server, &subject, ADMIN_REQUEST, 0)
+        sign_access_token_at_generation(&server, &subject, ADMIN_REQUEST, 0).await
     );
     let ahead = format!(
         "Bearer {}",
-        sign_access_token_at_generation(&server, &subject, ADMIN_REQUEST, 1)
+        sign_access_token_at_generation(&server, &subject, ADMIN_REQUEST, 1).await
     );
     assert_eq!(
         admin_and_userinfo(&server, &held).await,
@@ -3495,7 +3501,7 @@ async fn typed_client_drives_the_user_lifecycle(backend: Backend) {
 // ---- issue #16 stage 2: the admin routes judge the session a token names -----------------------------
 
 /// Signs an administrator's access token that names `sid` as its session, as a verified token would.
-fn sign_access_token_in_session(server: &TestServer, subject: &str, sid: &str) -> String {
+async fn sign_access_token_in_session(server: &TestServer, subject: &str, sid: &str) -> String {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("the clock is after 1970")
@@ -3514,6 +3520,9 @@ fn sign_access_token_in_session(server: &TestServer, subject: &str, sid: &str) -
     server
         .app_state
         .keyring
+        .current()
+        .await
+        .expect("read the signing keys")
         .sign(&claims)
         .expect("sign the test token")
 }
@@ -3623,7 +3632,7 @@ async fn admin_routes_judge_the_session_a_token_names(backend: Backend) {
     );
 
     // A token minted before sessions were linked names none, and is judged by its generation alone.
-    let legacy = sign_access_token(&server, &subject, ADMIN_SCOPE);
+    let legacy = sign_access_token(&server, &subject, ADMIN_SCOPE).await;
     assert_eq!(
         whoami_with(&server, &legacy).await.status,
         StatusCode::OK,
@@ -3633,7 +3642,7 @@ async fn admin_routes_judge_the_session_a_token_names(backend: Backend) {
     // An expired session that was never revoked still authorizes, because expiry is not revocation.
     let expired = direct_session(&server, &alice, "cookie-expired", Duration::seconds(3)).await;
     tokio::time::sleep(std::time::Duration::from_millis(3500)).await;
-    let expired_token = sign_access_token_in_session(&server, &subject, &expired.to_string());
+    let expired_token = sign_access_token_in_session(&server, &subject, &expired.to_string()).await;
     assert_eq!(
         whoami_with(&server, &expired_token).await.status,
         StatusCode::OK,
@@ -3641,7 +3650,7 @@ async fn admin_routes_judge_the_session_a_token_names(backend: Backend) {
     );
 
     // Malformed, unknown, and another user's session are each refused.
-    let malformed = sign_access_token_in_session(&server, &subject, "not-a-uuid");
+    let malformed = sign_access_token_in_session(&server, &subject, "not-a-uuid").await;
     let refused = whoami_with(&server, &malformed).await;
     assert_eq!(
         refused.status,
@@ -3649,7 +3658,8 @@ async fn admin_routes_judge_the_session_a_token_names(backend: Backend) {
         "a malformed sid: {}",
         refused.body
     );
-    let unknown = sign_access_token_in_session(&server, &subject, &Uuid::new_v4().to_string());
+    let unknown =
+        sign_access_token_in_session(&server, &subject, &Uuid::new_v4().to_string()).await;
     assert_eq!(
         whoami_with(&server, &unknown).await.status,
         StatusCode::UNAUTHORIZED,
@@ -3661,7 +3671,7 @@ async fn admin_routes_judge_the_session_a_token_names(backend: Backend) {
         Uuid::parse_str(&create_plain_user(&server, &bob_auth, bob_name).await).expect("UUID"),
     );
     let bobs = direct_session(&server, &bob, "cookie-bob", Duration::hours(1)).await;
-    let foreign = sign_access_token_in_session(&server, &subject, &bobs.to_string());
+    let foreign = sign_access_token_in_session(&server, &subject, &bobs.to_string()).await;
     assert_eq!(
         whoami_with(&server, &foreign).await.status,
         StatusCode::UNAUTHORIZED,

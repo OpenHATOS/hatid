@@ -435,6 +435,9 @@ pub enum RateFault {
     Cleanup,
 }
 
+/// The name the signing key table takes while a key-read fault is injected.
+const SIGNING_KEYS_HIDDEN: &str = "hatid_test_hidden_signing_keys";
+
 /// The trigger name for an audit fault on `action`. Action names contain dots, which trigger names may not.
 fn audit_fault_trigger(action: &str) -> String {
     format!("hatid_test_audit_fault_{}", action.replace('.', "_"))
@@ -537,6 +540,36 @@ impl TestServer {
             Backend::Postgres => vec![format!("DROP TRIGGER IF EXISTS {trigger} ON audit_events")],
         };
         self.run_statements(&statements).await;
+    }
+
+    /// Makes every read of the signing keys fail with a database error, by hiding their table on either backend. A
+    /// request that reads the keys fails before it verifies or signs anything. Removed by
+    /// [`TestServer::clear_signing_key_read_fault`].
+    pub async fn inject_signing_key_read_fault(&self) {
+        self.run_statements(&[format!(
+            "ALTER TABLE signing_keys RENAME TO {SIGNING_KEYS_HIDDEN}"
+        )])
+        .await;
+    }
+
+    /// Restores the table [`TestServer::inject_signing_key_read_fault`] hid.
+    pub async fn clear_signing_key_read_fault(&self) {
+        self.run_statements(&[format!(
+            "ALTER TABLE {SIGNING_KEYS_HIDDEN} RENAME TO signing_keys"
+        )])
+        .await;
+    }
+
+    /// Signs `claims` with the server's current signing key for ES256 access tokens, as the server itself would. A
+    /// test uses it to make a token that verifies, or one that is refused for its claims.
+    pub async fn sign_for_tests<C: serde::Serialize>(&self, claims: &C) -> String {
+        self.app_state
+            .keyring
+            .current()
+            .await
+            .expect("read the signing keys")
+            .sign(claims)
+            .expect("sign the test token")
     }
 
     /// The stored digest of a canonical user code under the server's user-code key. A fixture uses it to create a

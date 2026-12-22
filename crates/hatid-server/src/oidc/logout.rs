@@ -175,7 +175,7 @@ async fn request(state: &AppState, headers: &HeaderMap, bytes: &[u8], from_post:
     let params = parse(bytes)?;
     let hint = match &params.hint {
         None => None,
-        Some(token) => Some(read_hint(state, token)?),
+        Some(token) => Some(read_hint(state, token).await?),
     };
 
     // The client the request names, or the one the hint was issued to. The two must agree.
@@ -505,11 +505,16 @@ async fn take_pending(state: &AppState, id: &str) -> Result<Option<Pending>, Res
 
 /// Reads the signed ID token hint. A token that fails any check is refused with the fixed invalid answer, and its
 /// contents are not used.
-fn read_hint(state: &AppState, token: &str) -> Result<Hint, Response> {
-    let claims = state
-        .keyring
-        .verify_id_hint(token, state.config.issuer_str())
-        .map_err(|_| invalid())?;
+async fn read_hint(state: &AppState, token: &str) -> Result<Hint, Response> {
+    // The keys are read before the hint is judged: a failed read is a server error, never the invalid answer.
+    let claims = {
+        let keys = state.keyring.current().await.map_err(|_| {
+            tracing::error!("signing keys unavailable for the logout hint");
+            internal()
+        })?;
+        keys.verify_id_hint(token, state.config.issuer_str())
+            .map_err(|_| invalid())?
+    };
     let object = claims.as_object().ok_or_else(invalid)?;
     if ACCESS_ONLY_CLAIMS
         .iter()

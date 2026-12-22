@@ -1001,6 +1001,9 @@ async fn assert_human_endpoints_refuse(m: &Matrix, token: &IssuedToken) {
         .server
         .app_state
         .keyring
+        .current()
+        .await
+        .expect("read the signing keys")
         .sign(&forged_claims)
         .expect("sign synthetic admin-looking machine token");
     let forged_bearer = format!("Bearer {forged}");
@@ -1546,10 +1549,13 @@ async fn lifecycle_patch_and_rotation(
     issue_verified(m, &m.caller, "api:read").await
 }
 
-fn sign_claims(server: &TestServer, claims: &Value) -> String {
+async fn sign_claims(server: &TestServer, claims: &Value) -> String {
     server
         .app_state
         .keyring
+        .current()
+        .await
+        .expect("read the signing keys")
         .sign(claims)
         .expect("sign synthetic machine token")
 }
@@ -1633,7 +1639,7 @@ async fn forged_revocation_attempts(m: &Matrix, token_a: &IssuedToken) {
             .as_str()
             .expect("fixture machine JTI")
     );
-    let wrong_audience_token = sign_claims(&m.server, &wrong_audience);
+    let wrong_audience_token = sign_claims(&m.server, &wrong_audience).await;
     let wrong_audience_reply = post_form(
         &m.server,
         "/revoke",
@@ -1646,7 +1652,7 @@ async fn forged_revocation_attempts(m: &Matrix, token_a: &IssuedToken) {
     for field in ["jti", "scope"] {
         let mut empty = token_a.claims.clone();
         empty[field] = json!("");
-        let signed = sign_claims(&m.server, &empty);
+        let signed = sign_claims(&m.server, &empty).await;
         let response = post_form(
             &m.server,
             "/revoke",
@@ -1668,7 +1674,7 @@ async fn forged_revocation_attempts(m: &Matrix, token_a: &IssuedToken) {
             .as_str()
             .expect("fixture wrong issuer JTI")
     );
-    let wrong_issuer_token = sign_claims(&m.server, &wrong_issuer);
+    let wrong_issuer_token = sign_claims(&m.server, &wrong_issuer).await;
     let wrong_issuer_reply = post_form(
         &m.server,
         "/revoke",
@@ -1682,7 +1688,7 @@ async fn forged_revocation_attempts(m: &Matrix, token_a: &IssuedToken) {
     expired["iat"] = m.fixture["claims"]["expired"]["iat"].clone();
     expired["exp"] = m.fixture["claims"]["expired"]["exp"].clone();
     expired["jti"] = m.fixture["claims"]["expired"]["jti"].clone();
-    let expired_token = sign_claims(&m.server, &expired);
+    let expired_token = sign_claims(&m.server, &expired).await;
     let fixture_now = m.fixture["now"].as_i64().expect("fixture clock");
     assert!(
         verify_machine_token(

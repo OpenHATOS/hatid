@@ -144,7 +144,7 @@ async fn register_rp(server: &TestServer) {
 }
 
 /// An ID token as this server mints one for `user`, bound to `sid` and `auth_time`, expiring `expires_in` from now.
-fn id_hint(
+async fn id_hint(
     server: &TestServer,
     user: &UserId,
     sid: Uuid,
@@ -155,6 +155,9 @@ fn id_hint(
     server
         .app_state
         .keyring
+        .current()
+        .await
+        .expect("read the signing keys")
         .sign(&json!({
             "iss": server.app_state.config.issuer_str(),
             "sub": user.0.to_string(),
@@ -313,7 +316,7 @@ async fn valid_matching_hint_ends_only_the_current_session(backend: Backend) {
     let current = live(&server, &alice).await;
     let sibling = live(&server, &alice).await;
     let (sid, auth_time) = listed(&server, &alice, &current).await;
-    let hint = id_hint(&server, &alice, sid, auth_time, Duration::minutes(10));
+    let hint = id_hint(&server, &alice, sid, auth_time, Duration::minutes(10)).await;
     let browser = browser_for(&current);
 
     let response = get_end_session(
@@ -479,7 +482,7 @@ async fn hints_for_another_user_or_session_end_nothing_silently(backend: Backend
     let browser = browser_for(&current);
 
     let (bob_sid, bob_auth) = listed(&server, &bob, &bob_session).await;
-    let bob_hint = id_hint(&server, &bob, bob_sid, bob_auth, Duration::minutes(10));
+    let bob_hint = id_hint(&server, &bob, bob_sid, bob_auth, Duration::minutes(10)).await;
     let cross_user = get_end_session(
         &server,
         &browser,
@@ -507,7 +510,8 @@ async fn hints_for_another_user_or_session_end_nothing_silently(backend: Backend
         sibling_sid,
         sibling_auth,
         Duration::minutes(10),
-    );
+    )
+    .await;
     let older = get_end_session(
         &server,
         &browser,
@@ -542,7 +546,7 @@ async fn post_without_a_visible_cookie_never_ends_a_session(backend: Backend) {
     let alice = new_user(&server, "alice").await;
     let current = live(&server, &alice).await;
     let (sid, auth_time) = listed(&server, &alice, &current).await;
-    let hint = id_hint(&server, &alice, sid, auth_time, Duration::minutes(10));
+    let hint = id_hint(&server, &alice, sid, auth_time, Duration::minutes(10)).await;
 
     let response = post_end_session(
         &server,
@@ -576,7 +580,7 @@ async fn unregistered_redirect_is_a_local_error_and_changes_nothing(backend: Bac
     let alice = new_user(&server, "alice").await;
     let current = live(&server, &alice).await;
     let (sid, auth_time) = listed(&server, &alice, &current).await;
-    let hint = id_hint(&server, &alice, sid, auth_time, Duration::minutes(10));
+    let hint = id_hint(&server, &alice, sid, auth_time, Duration::minutes(10)).await;
     let browser = browser_for(&current);
 
     let response = get_end_session(
@@ -630,7 +634,8 @@ async fn expired_hint_counts_only_for_the_live_session_and_an_id_token(backend: 
         sid,
         auth_time - Duration::seconds(1),
         Duration::minutes(-5),
-    );
+    )
+    .await;
     let refused = get_end_session(
         &server,
         &browser,
@@ -650,6 +655,9 @@ async fn expired_hint_counts_only_for_the_live_session_and_an_id_token(backend: 
     let access_shaped = server
         .app_state
         .keyring
+        .current()
+        .await
+        .expect("read the signing keys")
         .sign(&json!({
             "iss": server.app_state.config.issuer_str(),
             "sub": alice.0.to_string(),
@@ -679,7 +687,7 @@ async fn expired_hint_counts_only_for_the_live_session_and_an_id_token(backend: 
         "the access-shaped hint ended nothing"
     );
 
-    let expired = id_hint(&server, &alice, sid, auth_time, Duration::minutes(-5));
+    let expired = id_hint(&server, &alice, sid, auth_time, Duration::minutes(-5)).await;
     let ended = get_end_session(
         &server,
         &browser,
@@ -835,7 +843,7 @@ async fn valid_hint_ends_the_linked_bearer_and_refresh(backend: Backend) {
     let current_tokens = tokens_for(&server, &browser_for(&current)).await;
     let sibling_tokens = tokens_for(&server, &browser_for(&sibling)).await;
     let (sid, auth_time) = listed(&server, &alice, &current).await;
-    let hint = id_hint(&server, &alice, sid, auth_time, Duration::minutes(10));
+    let hint = id_hint(&server, &alice, sid, auth_time, Duration::minutes(10)).await;
 
     let ended = get_end_session(
         &server,
@@ -1051,7 +1059,7 @@ async fn blind_post_keeps_the_return_once_the_live_cookie_binds(backend: Backend
     let alice = new_user(&server, "alice").await;
     let current = live(&server, &alice).await;
     let (sid, auth_time) = listed(&server, &alice, &current).await;
-    let hint = id_hint(&server, &alice, sid, auth_time, Duration::minutes(10));
+    let hint = id_hint(&server, &alice, sid, auth_time, Duration::minutes(10)).await;
     let browser = browser_for(&current);
 
     let posted = post_end_session(
@@ -1104,7 +1112,7 @@ async fn blind_post_mismatch_drops_the_return(backend: Backend) {
     let current = live(&server, &alice).await;
     let sibling = live(&server, &alice).await;
     let (sid, auth_time) = listed(&server, &alice, &sibling).await;
-    let hint = id_hint(&server, &alice, sid, auth_time, Duration::minutes(10));
+    let hint = id_hint(&server, &alice, sid, auth_time, Duration::minutes(10)).await;
     let browser = browser_for(&current);
 
     let posted = post_end_session(
@@ -1152,7 +1160,7 @@ async fn blind_post_expired_mismatch_is_a_local_error(backend: Backend) {
     let current = live(&server, &alice).await;
     let sibling = live(&server, &alice).await;
     let (sid, auth_time) = listed(&server, &alice, &sibling).await;
-    let hint = id_hint(&server, &alice, sid, auth_time, Duration::minutes(-5));
+    let hint = id_hint(&server, &alice, sid, auth_time, Duration::minutes(-5)).await;
     let browser = browser_for(&current);
 
     let posted = post_end_session(
@@ -1196,7 +1204,7 @@ async fn blind_post_expired_match_keeps_the_return(backend: Backend) {
     let alice = new_user(&server, "alice").await;
     let current = live(&server, &alice).await;
     let (sid, auth_time) = listed(&server, &alice, &current).await;
-    let hint = id_hint(&server, &alice, sid, auth_time, Duration::minutes(-5));
+    let hint = id_hint(&server, &alice, sid, auth_time, Duration::minutes(-5)).await;
     let browser = browser_for(&current);
 
     let posted = post_end_session(
@@ -1238,7 +1246,7 @@ async fn post_with_the_cookie_still_asks_first(backend: Backend) {
     let alice = new_user(&server, "alice").await;
     let current = live(&server, &alice).await;
     let (sid, auth_time) = listed(&server, &alice, &current).await;
-    let hint = id_hint(&server, &alice, sid, auth_time, Duration::minutes(10));
+    let hint = id_hint(&server, &alice, sid, auth_time, Duration::minutes(10)).await;
     let browser = browser_for(&current);
 
     let posted = post_end_session(
@@ -1550,7 +1558,7 @@ async fn invalid_registered_target_stays_local(backend: Backend) {
 
     let second = live(&server, &alice).await;
     let (sid, auth_time) = listed(&server, &alice, &second).await;
-    let hint = id_hint(&server, &alice, sid, auth_time, Duration::minutes(10));
+    let hint = id_hint(&server, &alice, sid, auth_time, Duration::minutes(10)).await;
     let direct = get_end_session(
         &server,
         &browser_for(&second),
