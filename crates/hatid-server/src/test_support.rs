@@ -21,6 +21,7 @@ use hatid::UserId;
 use p256::ecdsa::signature::Signer as _;
 use p256::ecdsa::{Signature, SigningKey};
 use reqwest::StatusCode;
+use reqwest::header::{CONTENT_TYPE, HeaderMap, ORIGIN};
 use reqwest::redirect::Policy;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
@@ -36,6 +37,7 @@ use crate::bootstrap::Bootstrap;
 use crate::client_ip::Cidr;
 use crate::config::{Config, RateLimits};
 use crate::crypto::master_key::MasterKey;
+use crate::crypto::totp::TotpKey;
 use crate::store::{PasskeyRow, RateClock, now};
 use crate::{AppState, build_app_with_state_and_clock, web};
 
@@ -115,6 +117,12 @@ impl ManualClock {
     pub fn advance(&self, by: time::Duration) {
         let mut now = self.now.lock().expect("the test clock is not poisoned");
         *now += by;
+    }
+
+    /// The time the clock reads now.
+    #[must_use]
+    pub fn now(&self) -> OffsetDateTime {
+        *self.now.lock().expect("the test clock is not poisoned")
     }
 
     /// The clock as the server reads it.
@@ -207,6 +215,14 @@ impl TestServer {
     /// so the path stays valid, and it never drops the schema. Dropping the replica therefore leaves
     /// this server running. Dropping this server before the replica is the caller's error.
     pub async fn replica(&self) -> TestServer {
+        self.replica_with_clock(self.app_state.rate_clock.clone())
+            .await
+    }
+
+    /// [`TestServer::replica`] with `clock` in place of this server's clock. The clock drives rate-limit windows and
+    /// TOTP steps, so a replica given its own clock can judge a code at a different time from this server. Pass the
+    /// same [`ManualClock`] to both to move them together.
+    pub async fn replica_with_clock(&self, clock: RateClock) -> TestServer {
         let config = (*self.app_state.config).clone();
         let master =
             MasterKey::load_or_create(&config.data_dir, None).expect("load the shared master key");
@@ -215,7 +231,7 @@ impl TestServer {
             .expect("bind a loopback port");
         let port = listener.local_addr().expect("bound address").port();
         let (router, Bootstrap { setup_link, .. }, app_state) =
-            build_app_with_state_and_clock(config, master, self.app_state.rate_clock.clone())
+            build_app_with_state_and_clock(config, master, clock)
                 .await
                 .expect("bootstrap the replica");
         TestServer {
@@ -811,6 +827,97 @@ impl TestServer {
             .collect()
     }
 
+    /// Every non-NULL value of every table and view in this server's database, read over a fresh connection. A
+    /// binary column gives its raw bytes; any other column gives its text form. Used to check that a secret is
+    /// never stored.
+    pub async fn stored_values_for_tests(&self) -> Vec<StoredValue> {
+        match self.backend {
+            Backend::Sqlite => {
+                let mut conn = sqlx::SqliteConnection::connect(&self.database_url)
+                    .await
+                    .expect("open the test database");
+                let tables: Vec<String> = sqlx::query_scalar(
+                    "SELECT name FROM sqlite_master WHERE type IN ('table', 'view') \
+                     AND name NOT GLOB 'sqlite_*' ORDER BY name",
+                )
+                .fetch_all(&mut conn)
+                .await
+                .expect("list the tables");
+                let mut values = Vec::new();
+                for table in tables {
+                    let columns: Vec<String> =
+                        sqlx::query_scalar("SELECT name FROM pragma_table_info(?)")
+                            .bind(&table)
+                            .fetch_all(&mut conn)
+                            .await
+                            .expect("list the columns");
+                    for column in columns {
+                        // `CAST` gives the bytes of a text or blob value, and the text of a number.
+                        let select = format!(
+                            "SELECT CAST({} AS BLOB) FROM {}",
+                            quote_identifier(&column),
+                            quote_identifier(&table)
+                        );
+                        let bytes: Vec<Option<Vec<u8>>> =
+                            sqlx::query_scalar(sqlx::AssertSqlSafe(select))
+                                .fetch_all(&mut conn)
+                                .await
+                                .expect("read a column");
+                        values.extend(bytes.into_iter().flatten().map(|bytes| StoredValue {
+                            table: table.clone(),
+                            column: column.clone(),
+                            bytes,
+                        }));
+                    }
+                }
+                values
+            }
+            Backend::Postgres => {
+                let mut conn = sqlx::PgConnection::connect(&self.database_url)
+                    .await
+                    .expect("open the test database");
+                let columns: Vec<(String, String, String)> = sqlx::query_as(
+                    "SELECT table_name::text, column_name::text, data_type::text \
+                     FROM information_schema.columns WHERE table_schema = current_schema() \
+                     ORDER BY table_name, ordinal_position",
+                )
+                .fetch_all(&mut conn)
+                .await
+                .expect("list the columns");
+                let mut values = Vec::new();
+                for (table, column, data_type) in columns {
+                    let from = format!("FROM {} ", quote_identifier(&table));
+                    let bytes: Vec<Option<Vec<u8>>> = if data_type == "bytea" {
+                        sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                            "SELECT {} {from}",
+                            quote_identifier(&column)
+                        )))
+                        .fetch_all(&mut conn)
+                        .await
+                        .expect("read a column")
+                    } else {
+                        let texts: Vec<Option<String>> = sqlx::query_scalar(sqlx::AssertSqlSafe(
+                            format!("SELECT ({})::text {from}", quote_identifier(&column)),
+                        ))
+                        .fetch_all(&mut conn)
+                        .await
+                        .expect("read a column");
+                        texts
+                            .into_iter()
+                            .map(|text| text.map(String::into_bytes))
+                            .collect()
+                    };
+                    values.extend(bytes.into_iter().flatten().map(|bytes| StoredValue {
+                        table: table.clone(),
+                        column: column.clone(),
+                        bytes,
+                    }));
+                }
+                values
+            }
+        }
+    }
+
     /// Runs `statements` one at a time, each on a fresh connection to this server's database.
     async fn run_statements(&self, statements: &[String]) {
         match self.backend {
@@ -922,6 +1029,23 @@ impl Drop for TestDatabase {
     }
 }
 
+/// One non-NULL value of one column, as the database holds it. It is not `Debug`, so a failure message cannot print
+/// a secret by accident.
+#[derive(Clone)]
+pub struct StoredValue {
+    /// The table or view the column belongs to.
+    pub table: String,
+    /// The column the value is in.
+    pub column: String,
+    /// The value's bytes.
+    pub bytes: Vec<u8>,
+}
+
+/// A SQL identifier in double quotes, with any embedded quote doubled. Names come from the database's own catalog.
+fn quote_identifier(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
 /// One stored device grant, as the database holds it. The codes appear only as hashes.
 #[derive(Clone, PartialEq, Eq)]
 pub struct DeviceGrantRecord {
@@ -974,7 +1098,7 @@ pub fn setup_token(server: &TestServer) -> String {
 }
 
 /// A client that keeps cookies and does not follow redirects.
-fn cookie_client() -> reqwest::Client {
+pub fn cookie_client() -> reqwest::Client {
     reqwest::Client::builder()
         .cookie_store(true)
         .redirect(Policy::none())
@@ -1298,6 +1422,367 @@ pub async fn signin_attempt(
     )
     .await;
     (client, status, finished)
+}
+
+/// The authenticator app behind a password factor. It holds the TOTP key that a setup start returned, and shows the
+/// code an app would show at any instant, so a test chooses the time step. It never prints its key.
+pub struct TestAuthenticator {
+    key: TotpKey,
+}
+
+impl std::fmt::Debug for TestAuthenticator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TestAuthenticator { .. }")
+    }
+}
+
+impl TestAuthenticator {
+    /// The authenticator a setup start response enrolls. Panics unless the response names the settings every
+    /// authenticator app supports: SHA-1, six digits and a thirty-second period.
+    #[must_use]
+    pub fn from_start(started: &Value) -> Self {
+        assert!(
+            started["algorithm"] == "SHA1" && started["digits"] == 6 && started["period"] == 30,
+            "the setup names SHA-1, six digits and a thirty-second period"
+        );
+        let manual = started["key"]
+            .as_str()
+            .expect("the setup start names a manual-entry key");
+        let key = TotpKey::from_manual_entry(manual).expect("the manual-entry key decodes");
+        Self { key }
+    }
+
+    /// The code the app shows at `at`.
+    #[must_use]
+    pub fn code_at(&self, at: OffsetDateTime) -> String {
+        self.key.code_at(at)
+    }
+
+    /// A six-digit code that no time step within one period of `at` accepts, so a test can send a wrong code and
+    /// know that it is wrong.
+    #[must_use]
+    pub fn wrong_code_at(&self, at: OffsetDateTime) -> String {
+        let live: Vec<String> = [-30_i64, 0, 30]
+            .iter()
+            .map(|&by| self.code_at(at + time::Duration::seconds(by)))
+            .collect();
+        (0..1_000_000_u32)
+            .map(|n| format!("{n:06}"))
+            .find(|code| !live.contains(code))
+            .expect("some six-digit code is wrong")
+    }
+}
+
+/// An answer from a password route: the status, the headers and the raw body. The helpers never print the body,
+/// because a refused input may be in it.
+pub struct PasswordAnswer {
+    /// The status the route answered with.
+    pub status: StatusCode,
+    /// The response headers.
+    pub headers: HeaderMap,
+    /// The body, as text.
+    pub text: String,
+}
+
+impl PasswordAnswer {
+    /// The body parsed as JSON, or `Value::Null` when it is not JSON.
+    #[must_use]
+    pub fn json(&self) -> Value {
+        serde_json::from_str(&self.text).unwrap_or(Value::Null)
+    }
+
+    /// Whether the answer sets a cookie.
+    #[must_use]
+    pub fn sets_cookie(&self) -> bool {
+        self.headers.contains_key(reqwest::header::SET_COOKIE)
+    }
+
+    /// A header's value as text, or `None` when it is absent or not text.
+    #[must_use]
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers.get(name).and_then(|value| value.to_str().ok())
+    }
+}
+
+/// Reads a response into a [`PasswordAnswer`].
+async fn answer(response: reqwest::Response) -> PasswordAnswer {
+    let status = response.status();
+    let headers = response.headers().clone();
+    let text = response.text().await.expect("read the response body");
+    PasswordAnswer {
+        status,
+        headers,
+        text,
+    }
+}
+
+/// Sends `raw` as the JSON body of a POST to `path`, with `origin` as the `Origin` header when it is given. `None`
+/// sends no header at all, so a test can check the refusal of a missing origin.
+pub async fn post_raw(
+    client: &reqwest::Client,
+    server: &TestServer,
+    path: &str,
+    origin: Option<&str>,
+    raw: &str,
+) -> PasswordAnswer {
+    let mut request = client
+        .post(server.base.join(path).expect("request path"))
+        .header(CONTENT_TYPE, "application/json")
+        .body(raw.to_owned());
+    if let Some(origin) = origin {
+        request = request.header(ORIGIN, origin);
+    }
+    answer(request.send().await.expect("send the request")).await
+}
+
+/// Posts `body` as JSON from this server's own origin, as its pages do. Every password route needs that origin.
+pub async fn post_password(
+    client: &reqwest::Client,
+    server: &TestServer,
+    path: &str,
+    body: &Value,
+) -> PasswordAnswer {
+    let origin = origin(&server.issuer);
+    post_raw(client, server, path, Some(&origin), &body.to_string()).await
+}
+
+/// Posts an empty form from this server's own origin, as the account page's removal form does.
+pub async fn post_empty_form(
+    client: &reqwest::Client,
+    server: &TestServer,
+    path: &str,
+) -> PasswordAnswer {
+    let request = client
+        .post(server.base.join(path).expect("request path"))
+        .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .header(ORIGIN, origin(&server.issuer))
+        .body(String::new());
+    answer(request.send().await.expect("send the request")).await
+}
+
+/// Removes the password pair the account page shows, as its removal form does: `GET /account` from `browser`,
+/// then a same-origin POST of the `password_id` the page holds. The assertions name nothing from the page.
+pub async fn remove_current_password(
+    browser: &reqwest::Client,
+    server: &TestServer,
+) -> PasswordAnswer {
+    let page = browser
+        .get(server.base.join("/account").expect("account path"))
+        .send()
+        .await
+        .expect("send the account request");
+    assert_eq!(
+        page.status(),
+        StatusCode::OK,
+        "the account page answers 200"
+    );
+    let page = page.text().await.expect("read the account page");
+    let shown = shown_password_id(&page);
+    let request = browser
+        .post(
+            server
+                .base
+                .join("/account/password/remove")
+                .expect("removal path"),
+        )
+        .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .header(ORIGIN, origin(&server.issuer))
+        .body(format!("password_id={shown}"));
+    answer(request.send().await.expect("send the request")).await
+}
+
+/// Posts a removal of `user`'s current pair for a last factor. The account page hides that control, so the ID is
+/// read from the store and posted as the form would send it. This shows the store's refusal, which is `notice=last`.
+/// The answer is returned unread beyond its status, headers and body.
+pub async fn attempt_last_password_removal(
+    browser: &reqwest::Client,
+    server: &TestServer,
+    user: &UserId,
+) -> PasswordAnswer {
+    let pair = server
+        .app_state
+        .store
+        .password_credential(&server.app_state.tenant.id, user)
+        .await
+        .expect("read the pair")
+        .expect("the user holds a pair");
+    let request = browser
+        .post(
+            server
+                .base
+                .join("/account/password/remove")
+                .expect("removal path"),
+        )
+        .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .header(ORIGIN, origin(&server.issuer))
+        .body(format!("password_id={}", pair.id.as_hyphenated()));
+    answer(request.send().await.expect("send the request")).await
+}
+
+/// The one `password_id` the account page holds in its hidden field. Its assertions name no part of the page.
+#[must_use]
+pub fn shown_password_id(page: &str) -> String {
+    const MARK: &str = "name=\"password_id\" value=\"";
+    let mut parts = page.split(MARK);
+    parts.next();
+    let value = parts
+        .next()
+        .expect("the account page holds a password_id field");
+    assert!(
+        parts.next().is_none(),
+        "the account page holds exactly one password_id field"
+    );
+    let end = value.find('"').expect("the password_id field is closed");
+    let id = &value[..end];
+    assert!(
+        Uuid::try_parse(id).is_ok(),
+        "the password_id field holds an ID"
+    );
+    id.to_owned()
+}
+
+/// The time the server's clock reads now, which is the clock its TOTP steps and rate windows use.
+#[must_use]
+pub fn server_time(server: &TestServer) -> OffsetDateTime {
+    (server.app_state.rate_clock)()
+}
+
+/// Pairs a password and an authenticator app through the enrollment link `token`, over HTTP. It starts the setup,
+/// answers the code the authenticator shows on the server's clock, and finishes with `password`. Asserts that the
+/// setup completes and redirects to the sign-in page. Returns the authenticator for later codes.
+pub async fn enroll_user_password(
+    server: &TestServer,
+    token: &str,
+    password: &str,
+) -> TestAuthenticator {
+    pair_through_link(server, "enroll", token, password).await
+}
+
+/// [`enroll_user_password`] through a reset link. The pair it sets replaces every factor the user had.
+pub async fn reset_user_password(
+    server: &TestServer,
+    token: &str,
+    password: &str,
+) -> TestAuthenticator {
+    pair_through_link(server, "reset", token, password).await
+}
+
+/// The setup shared by [`enroll_user_password`] and [`reset_user_password`]. `flow` is `enroll` or `reset`.
+async fn pair_through_link(
+    server: &TestServer,
+    flow: &str,
+    token: &str,
+    password: &str,
+) -> TestAuthenticator {
+    let client = plain_client();
+    let started = post_password(
+        &client,
+        server,
+        &format!("/{flow}/password/start"),
+        &json!({ "token": token }),
+    )
+    .await;
+    assert_eq!(started.status, StatusCode::OK, "the {flow} setup starts");
+    let started = started.json();
+    let authenticator = TestAuthenticator::from_start(&started);
+    let code = authenticator.code_at(server_time(server));
+    let finished = post_password(
+        &client,
+        server,
+        &format!("/{flow}/password/finish"),
+        &json!({
+            "token": token,
+            "ceremony_id": started["ceremony_id"],
+            "password": password,
+            "code": code,
+        }),
+    )
+    .await;
+    assert_eq!(finished.status, StatusCode::OK, "the {flow} setup finishes");
+    assert_eq!(
+        finished.json()["redirect"],
+        "/signin?notice=password-ready",
+        "the setup names the sign-in page"
+    );
+    authenticator
+}
+
+/// Signs in with a password and a code, from a cookie-less browser that asks for `return_to` afterwards. Returns the
+/// browser, which holds the session if the sign-in succeeded, and the answer.
+pub async fn signin_password_attempt(
+    server: &TestServer,
+    username: &str,
+    password: &str,
+    code: &str,
+    return_to: &str,
+) -> (reqwest::Client, PasswordAnswer) {
+    let client = cookie_client();
+    let answer = post_password(
+        &client,
+        server,
+        "/signin/password",
+        &json!({
+            "username": username,
+            "password": password,
+            "code": code,
+            "return_to": return_to,
+        }),
+    )
+    .await;
+    (client, answer)
+}
+
+/// Signs in as `username` with the code `auth` shows now on the server's clock, asking for `/`. Asserts that the
+/// sign-in succeeds and sets a cookie. Returns the browser holding the session.
+pub async fn signin_password(
+    server: &TestServer,
+    username: &str,
+    password: &str,
+    auth: &TestAuthenticator,
+) -> reqwest::Client {
+    let code = auth.code_at(server_time(server));
+    let (client, answer) = signin_password_attempt(server, username, password, &code, "/").await;
+    assert_eq!(
+        answer.status,
+        StatusCode::OK,
+        "password sign-in answers 200"
+    );
+    assert!(
+        answer.sets_cookie(),
+        "password sign-in sets the session cookie"
+    );
+    client
+}
+
+impl TestServer {
+    /// Moves the expiry of the ceremony `id` to `expires_at`, as a fixture, so a test can end a setup without waiting
+    /// out its lifetime. Only that column changes. The SQLite text uses the store's own timestamp layout.
+    pub async fn set_ceremony_expiry_for_tests(&self, id: Uuid, expires_at: OffsetDateTime) {
+        match self.backend {
+            Backend::Sqlite => {
+                let mut conn = sqlx::SqliteConnection::connect(&self.database_url)
+                    .await
+                    .expect("open the test database");
+                sqlx::query("UPDATE webauthn_ceremonies SET expires_at = ?1 WHERE id = ?2")
+                    .bind(stored_text(expires_at))
+                    .bind(id.to_string())
+                    .execute(&mut conn)
+                    .await
+                    .expect("move the ceremony");
+            }
+            Backend::Postgres => {
+                let mut conn = sqlx::PgConnection::connect(&self.database_url)
+                    .await
+                    .expect("open the test database");
+                sqlx::query("UPDATE webauthn_ceremonies SET expires_at = $1 WHERE id = $2")
+                    .bind(expires_at)
+                    .bind(id)
+                    .execute(&mut conn)
+                    .await
+                    .expect("move the ceremony");
+            }
+        }
+    }
 }
 
 /// Base64url without padding, as WebAuthn encodes binary fields.

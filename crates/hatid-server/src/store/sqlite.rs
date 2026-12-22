@@ -39,11 +39,11 @@ use super::sqlite_file;
 use super::{
     AuditEvent, AuditPage, AuditQuery, AuditRow, AuthCodeRow, BootstrapCompletion,
     CREDENTIAL_REGISTERED, CeremonyRow, ClientCheck, ClientCredentialCheck, ClientPatch, ClientRow,
-    CodeBinding, GroupRow, InspectedToken, Introspection, NewUser, PasskeyRow, RateBucket,
-    RateCharge, RateClock, RefreshFacts, RefreshTokenRow, Revocation, SecretHash, ServiceIssuance,
-    SessionRow, SigningKeyRow, Store, StoreError, TenantRow, USERNAME_TAKEN, UserRow,
-    VerifiedPasskey, continues, continues_code, device_judgment_at, issued_audit_event,
-    new_user_row, now, unique_violation,
+    CodeBinding, CodeBudget, CodeBudgetError, CodeMatch, GroupRow, InspectedToken, Introspection,
+    NewUser, PasskeyRow, RateBucket, RateCharge, RateClock, RefreshFacts, RefreshTokenRow,
+    Revocation, SecretHash, ServiceIssuance, SessionRow, SigningKeyRow, Store, StoreError,
+    TenantRow, USERNAME_TAKEN, UserRow, VerifiedPasskey, continues, continues_code,
+    device_judgment_at, issued_audit_event, new_user_row, now, unique_violation,
 };
 use super::{
     CLIENT_CHANGED, CLIENT_TAKEN, CONSENT_CHANGED, CONSENT_KIND, CONSENT_REAP_BATCH,
@@ -88,6 +88,10 @@ impl StatementProbe {
 
 pub(super) struct SqliteStore {
     pool: SqlitePool,
+    /// Serializes this store's rate-limit writes (charge, refund, purge) before they take a pool
+    /// connection, so a queued write holds none. Purge is autocommit, and not every writer uses
+    /// `BEGIN IMMEDIATE`; the database remains the arbiter across processes.
+    rate_limit_writes: tokio::sync::Mutex<()>,
     /// Connections taken by the test seam `hold_every_connection_for_tests`, released on drop.
     #[cfg(feature = "test-support")]
     held: std::sync::Mutex<Vec<sqlx::pool::PoolConnection<sqlx::Sqlite>>>,
@@ -97,6 +101,7 @@ impl SqliteStore {
     fn from_pool(pool: SqlitePool) -> Self {
         Self {
             pool,
+            rate_limit_writes: tokio::sync::Mutex::new(()),
             #[cfg(feature = "test-support")]
             held: std::sync::Mutex::new(Vec::new()),
         }
@@ -649,6 +654,33 @@ fn client_from_row(row: &SqliteRow) -> Result<ClientRow, sqlx::Error> {
         target_client_id: row.try_get("target_client_id")?,
         id_token_signed_response_alg: row.try_get("id_token_signed_response_alg")?,
     })
+}
+
+fn password_from_row(row: &SqliteRow) -> Result<super::PasswordTotpRow, sqlx::Error> {
+    Ok(super::PasswordTotpRow {
+        id: col_uuid(row, "id")?,
+        password_hash: row.try_get("password_hash")?,
+        sealed_totp_key: row.try_get("sealed_totp_key")?,
+        last_totp_step: row.try_get("last_totp_step")?,
+        created_at: col_ts(row, "created_at")?,
+        last_used_at: col_opt_ts(row, "last_used_at")?,
+    })
+}
+
+/// Reads the pair of a user-and-pair join, whose pair columns are aliased `pair_*`. A row with no pair
+/// (a left join with no match) reads as `None`.
+fn pair_from_joined_row(row: &SqliteRow) -> Result<Option<super::PasswordTotpRow>, sqlx::Error> {
+    let Some(id) = row.try_get::<Option<String>, _>("pair_id")? else {
+        return Ok(None);
+    };
+    Ok(Some(super::PasswordTotpRow {
+        id: decode_uuid(&id)?,
+        password_hash: row.try_get("pair_hash")?,
+        sealed_totp_key: row.try_get("pair_sealed")?,
+        last_totp_step: row.try_get("pair_step")?,
+        created_at: col_ts(row, "pair_created")?,
+        last_used_at: col_opt_ts(row, "pair_used")?,
+    }))
 }
 
 fn passkey_from_row(row: &SqliteRow) -> Result<PasskeyRow, sqlx::Error> {
@@ -1513,7 +1545,7 @@ async fn issue_enrollment_locked(
         Some(true) => {}
     }
     let enrolled: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM passkeys WHERE tenant_id = ?1 AND user_id = ?2)",
+        "SELECT EXISTS (SELECT 1 FROM user_factors WHERE tenant_id = ?1 AND user_id = ?2)",
     )
     .bind(tenant)
     .bind(&user_text)
@@ -1547,13 +1579,13 @@ async fn complete_enrollment_locked(
     token_hash: &SecretHash,
     completion: &super::EnrollmentCompletion,
 ) -> Result<Option<UserRow>, StoreError> {
-    let user_text = completion.passkey.user_id.0.to_string();
+    let user_text = completion.credential.user_id().0.to_string();
     // A disabled user's link is not spent, so it stays unused and the disable's revocation governs it.
     if enabled_tx(conn, tenant, &user_text).await? != Some(true) {
         return Ok(None);
     }
     let enrolled: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM passkeys WHERE tenant_id = ?1 AND user_id = ?2)",
+        "SELECT EXISTS (SELECT 1 FROM user_factors WHERE tenant_id = ?1 AND user_id = ?2)",
     )
     .bind(tenant)
     .bind(&user_text)
@@ -1563,6 +1595,14 @@ async fn complete_enrollment_locked(
         return Ok(None);
     }
     let at = encode_ts(now());
+    if let super::NewCredential::Password(pair) = &completion.credential {
+        // The setup ceremony is spent in this transaction, with the link, or nothing is written.
+        if pair.ceremony_kind != super::ENROLL_PASSWORD_KIND
+            || !delete_setup_ceremony_tx(conn, tenant, pair, &at).await?
+        {
+            return Ok(None);
+        }
+    }
     let spent = sqlx::query(
         "UPDATE enrollment_tokens SET used_at = ?1 WHERE tenant_id = ?2 AND token_hash = ?3 \
          AND user_id = ?4 AND purpose = 'enroll' AND used_at IS NULL AND revoked_at IS NULL \
@@ -1587,9 +1627,259 @@ async fn complete_enrollment_locked(
     .fetch_one(&mut *conn)
     .await?;
     let user = user_from_row(&row)?;
-    insert_passkey_tx(conn, tenant, &user_text, &completion.passkey).await?;
+    insert_credential_tx(conn, tenant, &completion.credential).await?;
     audit_tx(conn, tenant, &completion.audit, &at).await?;
     Ok(Some(user))
+}
+
+/// Deletes every passkey and the password pair of the user, and every setup ceremony bound to the user, for a
+/// reset. Returns the passkeys deleted and whether a pair was deleted.
+async fn clear_factors_for_reset_tx(
+    conn: &mut SqliteConnection,
+    tenant: &str,
+    user: &str,
+) -> Result<(u64, bool), StoreError> {
+    let superseded_passkeys =
+        sqlx::query("DELETE FROM passkeys WHERE tenant_id = ?1 AND user_id = ?2")
+            .bind(tenant)
+            .bind(user)
+            .execute(&mut *conn)
+            .await?
+            .rows_affected();
+    let superseded_password =
+        sqlx::query("DELETE FROM password_credentials WHERE tenant_id = ?1 AND user_id = ?2")
+            .bind(tenant)
+            .bind(user)
+            .execute(&mut *conn)
+            .await?
+            .rows_affected()
+            > 0;
+    // Every setup ceremony bound to the user ends with the reset, so none can finish after it.
+    sqlx::query("DELETE FROM webauthn_ceremonies WHERE tenant_id = ?1 AND user_id = ?2")
+        .bind(tenant)
+        .bind(user)
+        .execute(&mut *conn)
+        .await?;
+    Ok((superseded_passkeys, superseded_password))
+}
+
+/// Stores a password and TOTP pair. The caller has already spent its setup ceremony in the same transaction.
+async fn insert_password_tx(
+    conn: &mut SqliteConnection,
+    tenant: &str,
+    pair: &super::NewPasswordTotp,
+) -> Result<(), StoreError> {
+    sqlx::query(
+        "INSERT INTO password_credentials (id, tenant_id, user_id, password_hash, sealed_totp_key, \
+         last_totp_step, created_at, last_used_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL)",
+    )
+    .bind(pair.id.to_string())
+    .bind(tenant)
+    .bind(pair.user_id.0.to_string())
+    .bind(&pair.password_hash)
+    .bind(pair.sealed_totp_key.as_slice())
+    .bind(pair.used_step)
+    .bind(encode_ts(pair.created_at))
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// Stores the credential a completed enrollment or reset adds.
+async fn insert_credential_tx(
+    conn: &mut SqliteConnection,
+    tenant: &str,
+    credential: &super::NewCredential,
+) -> Result<(), StoreError> {
+    match credential {
+        super::NewCredential::Passkey(passkey) => {
+            insert_passkey_tx(conn, tenant, &passkey.user_id.0.to_string(), passkey).await
+        }
+        super::NewCredential::Password(pair) => insert_password_tx(conn, tenant, pair).await,
+    }
+}
+
+/// Deletes the setup ceremony that `pair` names, if it is live at `at`, of the pair's kind, and bound to the
+/// pair's user. Returns whether exactly one row went. The caller holds the user's write lock and commits
+/// only if this succeeds, so the ceremony and the write it allows stand or fall together.
+async fn delete_setup_ceremony_tx(
+    conn: &mut SqliteConnection,
+    tenant: &str,
+    pair: &super::NewPasswordTotp,
+    at: &str,
+) -> Result<bool, StoreError> {
+    let deleted = sqlx::query(
+        "DELETE FROM webauthn_ceremonies WHERE tenant_id = ?1 AND id = ?2 AND kind = ?3 \
+         AND user_id = ?4 AND expires_at > ?5",
+    )
+    .bind(tenant)
+    .bind(pair.id.to_string())
+    .bind(pair.ceremony_kind)
+    .bind(pair.user_id.0.to_string())
+    .bind(at)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    Ok(deleted == 1)
+}
+
+/// Sets the session user's password and TOTP pair under the write lock, if the session is recent and the
+/// setup ceremony is live. See [`Store::set_password_recent`](super::Store::set_password_recent).
+async fn set_password_recent_locked(
+    conn: &mut SqliteConnection,
+    tenant: &str,
+    session: &super::RecentSession<'_>,
+    pair: &super::NewPasswordTotp,
+    audit: &AuditEvent,
+) -> Result<super::AccountChange, StoreError> {
+    let user_text = session.user.0.to_string();
+    if pair.user_id != *session.user {
+        return Ok(super::AccountChange::ReauthRequired);
+    }
+    let at = now();
+    if !session_valid_tx(
+        conn,
+        tenant,
+        session.id_hash,
+        &user_text,
+        at,
+        Some(session.max_age),
+    )
+    .await?
+    {
+        return Ok(super::AccountChange::ReauthRequired);
+    }
+    let at_text = encode_ts(at);
+    if pair.ceremony_kind != super::ACCOUNT_PASSWORD_KIND
+        || !delete_setup_ceremony_tx(conn, tenant, pair, &at_text).await?
+    {
+        return Ok(super::AccountChange::CeremonyGone);
+    }
+    let replaced =
+        sqlx::query("DELETE FROM password_credentials WHERE tenant_id = ?1 AND user_id = ?2")
+            .bind(tenant)
+            .bind(&user_text)
+            .execute(&mut *conn)
+            .await?
+            .rows_affected()
+            > 0;
+    insert_password_tx(conn, tenant, pair).await?;
+    let audit = super::password_set_audit(audit, replaced);
+    audit_tx(conn, tenant, &audit, &at_text).await?;
+    Ok(super::AccountChange::Applied)
+}
+
+/// Deletes the session user's password and TOTP pair under the write lock, if the session is recent and
+/// the pair is not the user's last usable factor. See
+/// [`Store::remove_password_recent`](super::Store::remove_password_recent).
+async fn remove_password_recent_locked(
+    conn: &mut SqliteConnection,
+    tenant: &str,
+    session: &super::RecentSession<'_>,
+    expected: Uuid,
+    audit: &AuditEvent,
+) -> Result<super::FactorRemoval, StoreError> {
+    let user_text = session.user.0.to_string();
+    let at = now();
+    if !session_valid_tx(
+        conn,
+        tenant,
+        session.id_hash,
+        &user_text,
+        at,
+        Some(session.max_age),
+    )
+    .await?
+    {
+        return Ok(super::FactorRemoval::ReauthRequired);
+    }
+    let expected_text = expected.to_string();
+    let has_pair: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM password_credentials \
+         WHERE tenant_id = ?1 AND user_id = ?2 AND id = ?3)",
+    )
+    .bind(tenant)
+    .bind(&user_text)
+    .bind(&expected_text)
+    .fetch_one(&mut *conn)
+    .await?;
+    if !has_pair {
+        return Ok(super::FactorRemoval::NotFound);
+    }
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM user_factors WHERE tenant_id = ?1 AND user_id = ?2",
+    )
+    .bind(tenant)
+    .bind(&user_text)
+    .fetch_one(&mut *conn)
+    .await?;
+    if count <= 1 {
+        return Ok(super::FactorRemoval::LastFactor);
+    }
+    sqlx::query(
+        "DELETE FROM password_credentials WHERE tenant_id = ?1 AND user_id = ?2 AND id = ?3",
+    )
+    .bind(tenant)
+    .bind(&user_text)
+    .bind(&expected_text)
+    .execute(&mut *conn)
+    .await?;
+    audit_tx(conn, tenant, audit, &encode_ts(at)).await?;
+    Ok(super::FactorRemoval::Removed)
+}
+
+/// Starts a session for a password and code sign-in under the write lock. The checks are those of
+/// [`Store::create_session_with_password`](super::Store::create_session_with_password).
+async fn create_session_with_password_locked(
+    conn: &mut SqliteConnection,
+    session: &SessionRow,
+    verified: &super::VerifiedPassword,
+    audit: &AuditEvent,
+    clock: &super::RateClock,
+) -> Result<super::PasswordSession, StoreError> {
+    let tenant = session.tenant_id.0.to_string();
+    let user = session.user_id.0.to_string();
+    if enabled_tx(conn, &tenant, &user).await? != Some(true) {
+        return Ok(super::PasswordSession::Rejected);
+    }
+    let at = now();
+    if session.expires_at <= at {
+        return Ok(super::PasswordSession::Rejected);
+    }
+    let last: Option<i64> = sqlx::query_scalar(
+        "SELECT last_totp_step FROM password_credentials \
+         WHERE tenant_id = ?1 AND user_id = ?2 AND id = ?3",
+    )
+    .bind(&tenant)
+    .bind(&user)
+    .bind(verified.id.to_string())
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(last) = last else {
+        return Ok(super::PasswordSession::Rejected);
+    };
+    // The step window is judged against the clock as the write lock is held.
+    let current = clock().unix_timestamp().div_euclid(super::TOTP_STEP_SECS);
+    if verified.step < 0 || verified.step < current - 1 || verified.step > current + 1 {
+        return Ok(super::PasswordSession::Rejected);
+    }
+    if verified.step <= last {
+        return Ok(super::PasswordSession::Replayed);
+    }
+    sqlx::query(
+        "UPDATE password_credentials SET last_totp_step = ?1, last_used_at = ?2 \
+         WHERE tenant_id = ?3 AND user_id = ?4 AND id = ?5",
+    )
+    .bind(verified.step)
+    .bind(encode_ts(at))
+    .bind(&tenant)
+    .bind(&user)
+    .bind(verified.id.to_string())
+    .execute(&mut *conn)
+    .await?;
+    insert_session_tx(conn, session).await?;
+    audit_tx(conn, &tenant, audit, &encode_ts(session.created_at)).await?;
+    Ok(super::PasswordSession::Started)
 }
 
 /// Whether `id_hash` is a session of `user` in the tenant, unexpired at `at`, and, when `max_age` is
@@ -1839,7 +2129,7 @@ async fn issue_reset_locked(
         Some(true) => {}
     }
     let enrolled: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM passkeys WHERE tenant_id = ?1 AND user_id = ?2)",
+        "SELECT EXISTS (SELECT 1 FROM user_factors WHERE tenant_id = ?1 AND user_id = ?2)",
     )
     .bind(tenant)
     .bind(&user_text)
@@ -1872,12 +2162,12 @@ async fn complete_reset_locked(
     token_hash: &SecretHash,
     completion: &super::ResetCompletion,
 ) -> Result<Option<super::ResetOutcome>, StoreError> {
-    let user_text = completion.passkey.user_id.0.to_string();
+    let user_text = completion.credential.user_id().0.to_string();
     if enabled_tx(conn, tenant, &user_text).await? != Some(true) {
         return Ok(None);
     }
     let enrolled: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM passkeys WHERE tenant_id = ?1 AND user_id = ?2)",
+        "SELECT EXISTS (SELECT 1 FROM user_factors WHERE tenant_id = ?1 AND user_id = ?2)",
     )
     .bind(tenant)
     .bind(&user_text)
@@ -1887,6 +2177,14 @@ async fn complete_reset_locked(
         return Ok(None);
     }
     let at = encode_ts(now());
+    if let super::NewCredential::Password(pair) = &completion.credential {
+        // The setup ceremony is spent in this transaction, with the link, or nothing is written.
+        if pair.ceremony_kind != super::RESET_PASSWORD_KIND
+            || !delete_setup_ceremony_tx(conn, tenant, pair, &at).await?
+        {
+            return Ok(None);
+        }
+    }
     let spent = sqlx::query(
         "UPDATE enrollment_tokens SET used_at = ?1 WHERE tenant_id = ?2 AND token_hash = ?3 \
          AND user_id = ?4 AND purpose = 'reset' AND used_at IS NULL AND revoked_at IS NULL \
@@ -1902,13 +2200,8 @@ async fn complete_reset_locked(
     if spent != 1 {
         return Ok(None);
     }
-    let superseded_passkeys =
-        sqlx::query("DELETE FROM passkeys WHERE tenant_id = ?1 AND user_id = ?2")
-            .bind(tenant)
-            .bind(&user_text)
-            .execute(&mut *conn)
-            .await?
-            .rows_affected();
+    let (superseded_passkeys, superseded_password) =
+        clear_factors_for_reset_tx(conn, tenant, &user_text).await?;
     // Sessions are tombstoned, not deleted: a grant linked to a session keeps a valid reference to it.
     let revoked_sessions = sqlx::query(
         "UPDATE sessions SET revoked_at = ?1 WHERE tenant_id = ?2 AND user_id = ?3 \
@@ -1947,9 +2240,9 @@ async fn complete_reset_locked(
     .bind(&user_text)
     .execute(&mut *conn)
     .await?;
-    // The new passkey is inserted after the old ones are gone, so re-registering the same
+    // The new credential is inserted after the old ones are gone, so re-registering the same
     // authenticator succeeds. A credential that belongs to another user conflicts and rolls back all of it.
-    insert_passkey_tx(conn, tenant, &user_text, &completion.passkey).await?;
+    insert_credential_tx(conn, tenant, &completion.credential).await?;
     audit_tx(conn, tenant, &completion.audit, &at).await?;
     let row = sqlx::query(
         "SELECT id, tenant_id, username, email, email_verified, display_name, created_at, enabled, access_generation \
@@ -1962,6 +2255,7 @@ async fn complete_reset_locked(
     Ok(Some(super::ResetOutcome {
         user: user_from_row(&row)?,
         superseded_passkeys,
+        superseded_password,
         revoked_sessions,
         revoked_refresh_tokens,
         revoked_auth_codes,
@@ -2006,7 +2300,7 @@ async fn remove_passkey_recent_locked(
     session: &super::RecentSession<'_>,
     passkey_id: Uuid,
     audit: &AuditEvent,
-) -> Result<super::PasskeyRemoval, StoreError> {
+) -> Result<super::FactorRemoval, StoreError> {
     let user_text = session.user.0.to_string();
     let at = now();
     if !session_valid_tx(
@@ -2019,7 +2313,7 @@ async fn remove_passkey_recent_locked(
     )
     .await?
     {
-        return Ok(super::PasskeyRemoval::ReauthRequired);
+        return Ok(super::FactorRemoval::ReauthRequired);
     }
     let owner: Option<String> =
         sqlx::query_scalar("SELECT user_id FROM passkeys WHERE tenant_id = ?1 AND id = ?2")
@@ -2028,16 +2322,17 @@ async fn remove_passkey_recent_locked(
             .fetch_optional(&mut *conn)
             .await?;
     if owner.as_deref() != Some(user_text.as_str()) {
-        return Ok(super::PasskeyRemoval::NotFound);
+        return Ok(super::FactorRemoval::NotFound);
     }
-    let count: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM passkeys WHERE tenant_id = ?1 AND user_id = ?2")
-            .bind(tenant)
-            .bind(&user_text)
-            .fetch_one(&mut *conn)
-            .await?;
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM user_factors WHERE tenant_id = ?1 AND user_id = ?2",
+    )
+    .bind(tenant)
+    .bind(&user_text)
+    .fetch_one(&mut *conn)
+    .await?;
     if count <= 1 {
-        return Ok(super::PasskeyRemoval::LastPasskey);
+        return Ok(super::FactorRemoval::LastFactor);
     }
     sqlx::query("DELETE FROM passkeys WHERE tenant_id = ?1 AND id = ?2 AND user_id = ?3")
         .bind(tenant)
@@ -2046,7 +2341,7 @@ async fn remove_passkey_recent_locked(
         .execute(&mut *conn)
         .await?;
     audit_tx(conn, tenant, audit, &encode_ts(at)).await?;
-    Ok(super::PasskeyRemoval::Removed)
+    Ok(super::FactorRemoval::Removed)
 }
 
 /// Reads the user row inside the caller's write transaction.
@@ -2511,7 +2806,7 @@ async fn is_usable_admin_tx(
         "SELECT EXISTS (SELECT 1 FROM group_members gm JOIN groups g ON g.id = gm.group_id \
          JOIN users u ON u.tenant_id = gm.tenant_id AND u.id = gm.principal_id \
          WHERE g.tenant_id = ?1 AND g.name = ?2 AND u.id = ?3 AND u.enabled = 1 \
-         AND EXISTS (SELECT 1 FROM passkeys p WHERE p.tenant_id = u.tenant_id AND p.user_id = u.id))",
+         AND EXISTS (SELECT 1 FROM user_factors p WHERE p.tenant_id = u.tenant_id AND p.user_id = u.id))",
     )
     .bind(tenant)
     .bind(ADMINS_GROUP)
@@ -2530,7 +2825,7 @@ async fn usable_admin_count_tx(
         "SELECT COUNT(*) FROM group_members gm JOIN groups g ON g.id = gm.group_id \
          JOIN users u ON u.tenant_id = gm.tenant_id AND u.id = gm.principal_id \
          WHERE g.tenant_id = ?1 AND g.name = ?2 AND u.enabled = 1 \
-         AND EXISTS (SELECT 1 FROM passkeys p WHERE p.tenant_id = u.tenant_id AND p.user_id = u.id)",
+         AND EXISTS (SELECT 1 FROM user_factors p WHERE p.tenant_id = u.tenant_id AND p.user_id = u.id)",
     )
     .bind(tenant)
     .bind(ADMINS_GROUP)
@@ -2612,6 +2907,7 @@ async fn delete_user_rows_tx(
     for statement in [
         "DELETE FROM group_members WHERE tenant_id = ?1 AND principal_id = ?2",
         "DELETE FROM passkeys WHERE tenant_id = ?1 AND user_id = ?2",
+        "DELETE FROM password_credentials WHERE tenant_id = ?1 AND user_id = ?2",
         // Grants reference sessions without a delete action, so they go before the sessions they name.
         "DELETE FROM auth_codes WHERE tenant_id = ?1 AND user_id = ?2",
         "DELETE FROM refresh_tokens WHERE tenant_id = ?1 AND user_id = ?2",
@@ -3007,7 +3303,7 @@ impl Store for SqliteStore {
              JOIN users u ON u.tenant_id = e.tenant_id AND u.id = e.user_id \
              WHERE e.tenant_id = ?1 AND e.token_hash = ?2 AND e.purpose = 'enroll' \
              AND e.used_at IS NULL AND e.revoked_at IS NULL AND u.enabled = 1 \
-             AND NOT EXISTS (SELECT 1 FROM passkeys p \
+             AND NOT EXISTS (SELECT 1 FROM user_factors p \
                  WHERE p.tenant_id = u.tenant_id AND p.user_id = u.id)",
         )
         .bind(tenant.0.to_string())
@@ -3066,7 +3362,7 @@ impl Store for SqliteStore {
              JOIN users u ON u.tenant_id = e.tenant_id AND u.id = e.user_id \
              WHERE e.tenant_id = ?1 AND e.token_hash = ?2 AND e.purpose = 'reset' \
              AND e.used_at IS NULL AND e.revoked_at IS NULL AND u.enabled = 1 \
-             AND EXISTS (SELECT 1 FROM passkeys p \
+             AND EXISTS (SELECT 1 FROM user_factors p \
                  WHERE p.tenant_id = u.tenant_id AND p.user_id = u.id)",
         )
         .bind(tenant.0.to_string())
@@ -3121,7 +3417,7 @@ impl Store for SqliteStore {
         session: &super::RecentSession<'_>,
         passkey_id: Uuid,
         audit: AuditEvent,
-    ) -> Result<super::PasskeyRemoval, StoreError> {
+    ) -> Result<super::FactorRemoval, StoreError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let outcome = remove_passkey_recent_locked(
             &mut tx,
@@ -3131,7 +3427,149 @@ impl Store for SqliteStore {
             &audit,
         )
         .await?;
-        if outcome == super::PasskeyRemoval::Removed {
+        if outcome == super::FactorRemoval::Removed {
+            tx.commit().await?;
+        }
+        Ok(outcome)
+    }
+
+    async fn password_credential(
+        &self,
+        tenant: &TenantId,
+        user: &UserId,
+    ) -> Result<Option<super::PasswordTotpRow>, StoreError> {
+        let row = sqlx::query(
+            "SELECT id, password_hash, sealed_totp_key, last_totp_step, created_at, last_used_at \
+             FROM password_credentials WHERE tenant_id = ?1 AND user_id = ?2",
+        )
+        .bind(tenant.0.to_string())
+        .bind(user.0.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.as_ref().map(password_from_row).transpose()?)
+    }
+
+    async fn password_for_username(
+        &self,
+        tenant: &TenantId,
+        username: &str,
+    ) -> Result<Option<(UserRow, Option<super::PasswordTotpRow>)>, StoreError> {
+        let row = sqlx::query(
+            "SELECT u.id, u.tenant_id, u.username, u.email, u.email_verified, u.display_name, \
+             u.created_at, u.enabled, u.access_generation, \
+             p.id AS pair_id, p.password_hash AS pair_hash, p.sealed_totp_key AS pair_sealed, \
+             p.last_totp_step AS pair_step, p.created_at AS pair_created, p.last_used_at AS pair_used \
+             FROM users u LEFT JOIN password_credentials p \
+             ON p.tenant_id = u.tenant_id AND p.user_id = u.id \
+             WHERE u.tenant_id = ?1 AND u.username = ?2",
+        )
+        .bind(tenant.0.to_string())
+        .bind(username)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        Ok(Some((user_from_row(&row)?, pair_from_joined_row(&row)?)))
+    }
+
+    async fn set_password_recent(
+        &self,
+        tenant: &TenantId,
+        session: &super::RecentSession<'_>,
+        new: super::NewPasswordTotp,
+        audit: AuditEvent,
+    ) -> Result<super::AccountChange, StoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let outcome =
+            set_password_recent_locked(&mut tx, &tenant.0.to_string(), session, &new, &audit)
+                .await?;
+        if outcome == super::AccountChange::Applied {
+            tx.commit().await?;
+        }
+        Ok(outcome)
+    }
+
+    async fn remove_password_recent(
+        &self,
+        tenant: &TenantId,
+        session: &super::RecentSession<'_>,
+        expected: Uuid,
+        audit: AuditEvent,
+    ) -> Result<super::FactorRemoval, StoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let outcome = remove_password_recent_locked(
+            &mut tx,
+            &tenant.0.to_string(),
+            session,
+            expected,
+            &audit,
+        )
+        .await?;
+        if outcome == super::FactorRemoval::Removed {
+            tx.commit().await?;
+        }
+        Ok(outcome)
+    }
+
+    async fn peek_ceremony(
+        &self,
+        tenant: &TenantId,
+        id: Uuid,
+        kind: &str,
+    ) -> Result<Option<CeremonyRow>, StoreError> {
+        let row = sqlx::query(
+            "SELECT id, tenant_id, kind, state_json, user_id, expires_at FROM webauthn_ceremonies \
+             WHERE tenant_id = ?1 AND id = ?2 AND kind = ?3",
+        )
+        .bind(tenant.0.to_string())
+        .bind(id.to_string())
+        .bind(kind)
+        .fetch_optional(&self.pool)
+        .await?;
+        let ceremony = row.as_ref().map(ceremony_from_row).transpose()?;
+        Ok(ceremony.filter(|ceremony| ceremony.expires_at > now()))
+    }
+
+    async fn refund_rate_limit(
+        &self,
+        tenant: &TenantId,
+        bucket: &RateBucket,
+        window_end: OffsetDateTime,
+        clock: &RateClock,
+    ) -> Result<(), StoreError> {
+        // The clock is read under the write lock, as a charge reads it. A refund touches only the exact live
+        // window the charge named, so a window that has since rolled over keeps its count.
+        let _queue = self.rate_limit_writes.lock().await;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let current = encode_ts(clock());
+        sqlx::query(
+            "UPDATE rate_limits SET count = count - 1 \
+             WHERE tenant_id = ?1 AND scope = ?2 AND bucket = ?3 AND window_end = ?4 \
+             AND window_end > ?5 AND count > 0",
+        )
+        .bind(tenant.0.to_string())
+        .bind(bucket.scope)
+        .bind(&bucket.key)
+        .bind(encode_ts(window_end))
+        .bind(current)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn create_session_with_password(
+        &self,
+        session: SessionRow,
+        verified: &super::VerifiedPassword,
+        audit: AuditEvent,
+        clock: &RateClock,
+    ) -> Result<super::PasswordSession, StoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let outcome =
+            create_session_with_password_locked(&mut tx, &session, verified, &audit, clock).await?;
+        if outcome == super::PasswordSession::Started {
             tx.commit().await?;
         }
         Ok(outcome)
@@ -4423,11 +4861,54 @@ impl Store for SqliteStore {
         // BEGIN IMMEDIATE takes the write lock before the clock is read, so a charge that waited for
         // another writer judges its window at the time it actually runs. The guard rolls back on drop,
         // so a cancelled or failed charge never leaves the connection in an open transaction.
+        let _queue = self.rate_limit_writes.lock().await;
         let mut conn = self.pool.acquire().await?;
         let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
         let charge = charge_locked(&mut tx, tenant, bucket, window, cap, clock).await?;
         tx.commit().await?;
         Ok(charge)
+    }
+
+    async fn check_code_budget(
+        &self,
+        tenant: &TenantId,
+        bucket: &RateBucket,
+        window: time::Duration,
+        limit: u32,
+        clock: &RateClock,
+        check: CodeMatch<'_>,
+    ) -> Result<CodeBudget, CodeBudgetError> {
+        let _queue = self.rate_limit_writes.lock().await;
+        let mut conn = self.pool.acquire().await?;
+        let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
+        let charge = charge_locked(
+            &mut tx,
+            tenant,
+            bucket,
+            window,
+            limit.saturating_add(1),
+            clock,
+        )
+        .await?;
+        if charge.count > limit {
+            tx.commit().await?;
+            return Ok(CodeBudget::Spent);
+        }
+        let at = clock();
+        match check(at) {
+            Ok(Some(step)) => {
+                tx.rollback().await?;
+                Ok(CodeBudget::Matched(step))
+            }
+            Ok(None) => {
+                tx.commit().await?;
+                Ok(CodeBudget::Wrong)
+            }
+            Err(failed) => {
+                tx.rollback().await?;
+                Err(CodeBudgetError::Check(failed))
+            }
+        }
     }
 
     async fn delete_expired_rate_limits(
@@ -4436,6 +4917,7 @@ impl Store for SqliteStore {
         clock: &RateClock,
         limit: u32,
     ) -> Result<u64, StoreError> {
+        let _queue = self.rate_limit_writes.lock().await;
         let result = sqlx::query(
             "DELETE FROM rate_limits WHERE rowid IN (\
              SELECT rowid FROM rate_limits WHERE tenant_id = ?1 AND window_end <= ?2 LIMIT ?3)",

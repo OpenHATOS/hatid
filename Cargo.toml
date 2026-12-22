@@ -59,14 +59,25 @@ p256 = { version = "0.14", default-features = false, features = ["ecdsa", "pkcs8
 aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sys"] }
 pkcs1 = "0.8"
 rand = "0.10"
+# Password hashing and TOTP: `std` stays off so the TOTP module reads no clock and uses no crate RNG
+argon2 = { version = "0.6", features = ["zeroize"] }
+totp-rs = { version = "6", default-features = false, features = ["alloc", "zeroize"] }
+zeroize = "1"
 # Logging
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "json"] }
 # Test fixtures and async test runtime
 assert_cmd = "2"
 tempfile = "3"
-tokio = { version = "1", features = ["macros", "net", "rt", "io-util", "time", "signal"] }
+tokio = { version = "1", features = ["macros", "net", "rt", "io-util", "time", "signal", "sync"] }
 # HTTP: the test server's client (test-only) and the client library's token and admin calls
 reqwest = { version = "0.13", default-features = false, features = ["cookies", "json"] }
 # Client library: the OS credential store (service `hatid`, account = profile)
 keyring = "3"
+
+# Argon2 runs in tests and dev builds at a usable speed. Only these two crates are optimized.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3

@@ -36,7 +36,7 @@ const VERIFIED_WITHOUT_EMAIL: &str =
     "email_verified is true, but the user has no email address after this change";
 
 /// Shown when a change would leave no usable administrator.
-pub(super) const LAST_ADMINISTRATOR: &str = "this change would leave no usable administrator: keep at least one enabled administrator with a passkey";
+pub(super) const LAST_ADMINISTRATOR: &str = "this change would leave no usable administrator: keep at least one enabled administrator with a passkey or a password and authenticator code";
 
 /// Shown when the store refuses a change because the administrator no longer holds the rights it needs.
 const FORBIDDEN_CHANGE: &str = "this administrator may no longer make this change; sign in again";
@@ -45,11 +45,10 @@ const FORBIDDEN_CHANGE: &str = "this administrator may no longer make this chang
 pub(super) const NO_SUCH_USER: &str = "no user of this tenant has that ID";
 
 /// Shown when a reissue names a user who already has a passkey.
-const ALREADY_ENROLLED: &str = "this user already has a passkey, so no enrollment link is needed";
+const ALREADY_ENROLLED: &str = "this user already has a passkey or a password and authenticator code, so no enrollment link is needed";
 
 /// Shown when a reset names a user who has no passkey yet, who needs an enrollment link instead.
-const NOT_ENROLLED: &str =
-    "this user has no passkey yet, so an enrollment link is needed instead of a reset link";
+const NOT_ENROLLED: &str = "this user has no passkey or password and authenticator code yet, so an enrollment link is needed instead of a reset link";
 
 /// The longest username the server accepts.
 const USERNAME_MAX_LEN: usize = 64;

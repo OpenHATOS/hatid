@@ -16,10 +16,10 @@ use super::ClientPatch;
 use super::{
     AccountChange, AdminAuthority, AuditEvent, AuditRow, AuthCodeRow, BootstrapCompletion,
     CREDENTIAL_REGISTERED, CeremonyRow, ClientCheck, ClientRow, CodeBinding, DynStore,
-    EnrollmentCompletion, EnrollmentIssue, NewEnrollment, NewUser, PasskeyRemoval, PasskeyRow,
-    RATE_BUCKET_KEY_MAX, RateBucket, RateCharge, RateClock, RecentSession, RefreshTokenRow,
-    ResetCompletion, ResetIssue, SecretHash, SessionRow, SigningKeyRow, StoreError, TenantRow,
-    USERNAME_TAKEN, UserRow, VerifiedPasskey, hash_secret, now,
+    EnrollmentCompletion, EnrollmentIssue, FactorRemoval, NewCredential, NewEnrollment, NewUser,
+    PasskeyRow, RATE_BUCKET_KEY_MAX, RateBucket, RateCharge, RateClock, RecentSession,
+    RefreshTokenRow, ResetCompletion, ResetIssue, SecretHash, SessionRow, SigningKeyRow,
+    StoreError, TenantRow, USERNAME_TAKEN, UserRow, VerifiedPasskey, hash_secret, now,
 };
 use super::{
     GroupDelete, GroupWrite, Membership, Revocation, UserDelete, UserPatch, UserState, UserWrite,
@@ -2951,7 +2951,7 @@ fn enrollment_complete_audit(user: &UserId) -> AuditEvent {
 
 fn enrollment_completion(user: &UserId, credential_id: &str) -> EnrollmentCompletion {
     EnrollmentCompletion {
-        passkey: passkey_for(user, credential_id),
+        credential: NewCredential::Passkey(passkey_for(user, credential_id)),
         audit: enrollment_complete_audit(user),
     }
 }
@@ -4247,7 +4247,7 @@ pub(super) fn reset_issue_audit(actor: &UserId, user: &UserId) -> AuditEvent {
 
 pub(super) fn reset_completion(user: &UserId, credential_id: &str) -> ResetCompletion {
     ResetCompletion {
-        passkey: passkey_for(user, credential_id),
+        credential: NewCredential::Passkey(passkey_for(user, credential_id)),
         audit: AuditEvent {
             actor: Some(user.clone()),
             action: "user.reset.complete".to_owned(),
@@ -4825,7 +4825,7 @@ async fn removal_keeps_the_last_passkey(store: DynStore) {
             )
             .await
             .unwrap(),
-        PasskeyRemoval::Removed
+        FactorRemoval::Removed
     );
     assert_eq!(
         store
@@ -4837,7 +4837,7 @@ async fn removal_keeps_the_last_passkey(store: DynStore) {
             )
             .await
             .unwrap(),
-        PasskeyRemoval::LastPasskey,
+        FactorRemoval::LastFactor,
         "the only remaining passkey cannot be removed"
     );
     assert_eq!(
@@ -4889,7 +4889,7 @@ async fn removal_is_scoped_to_the_session_user_and_checks_recency(store: DynStor
             )
             .await
             .unwrap(),
-        PasskeyRemoval::NotFound,
+        FactorRemoval::NotFound,
         "carol cannot remove dave's passkey by its ID"
     );
     let old = RecentSession {
@@ -4907,7 +4907,7 @@ async fn removal_is_scoped_to_the_session_user_and_checks_recency(store: DynStor
             )
             .await
             .unwrap(),
-        PasskeyRemoval::ReauthRequired
+        FactorRemoval::ReauthRequired
     );
     assert_eq!(
         store
@@ -4971,7 +4971,7 @@ async fn concurrent_removals_leave_one_passkey(store: DynStore) {
     }
     let mut removed = 0;
     for task in tasks {
-        if task.await.expect("join").expect("removal") == PasskeyRemoval::Removed {
+        if task.await.expect("join").expect("removal") == FactorRemoval::Removed {
             removed += 1;
         }
     }
@@ -12456,6 +12456,19 @@ pub(super) fn expect_new_device_grants(
     );
 }
 
+/// Migration 0016 adds `password_credentials`, which a snapshot from before 0016 cannot hold. The upgrade must leave
+/// it empty, and it is removed from the post-upgrade snapshot here so the remaining tables are compared exactly.
+/// `user_factors` is a view, so the table snapshots do not list it.
+pub(super) fn expect_new_password_credentials(
+    after: &mut std::collections::BTreeMap<String, Vec<String>>,
+) {
+    assert_eq!(
+        after.remove("password_credentials"),
+        Some(Vec::new()),
+        "password_credentials is the table migration 0016 adds, and it starts empty"
+    );
+}
+
 /// Populates a 0010 SQLite database with one representative row in each table the upgrade must keep.
 pub(super) async fn sqlite_0010_population(
     pool: &sqlx::SqlitePool,
@@ -12605,6 +12618,7 @@ async fn sqlite_0011_upgrade_keeps_populated_rows_and_adds_rate_limits() {
         .expect("inspection connection");
     let mut after = sqlite_table_snapshot(&mut inspect).await;
     expect_new_device_grants(&mut after);
+    expect_new_password_credentials(&mut after);
     assert_eq!(
         after, before,
         "every existing row keeps its exact values across the upgrade"
@@ -12678,6 +12692,7 @@ async fn postgres_0011_upgrade_keeps_populated_rows_and_adds_rate_limits() {
         .expect("inspection connection");
     let mut after = postgres_table_snapshot(&mut inspect).await;
     expect_new_device_grants(&mut after);
+    expect_new_password_credentials(&mut after);
     assert_eq!(
         after, before,
         "every existing row keeps its exact values across the upgrade"
@@ -15493,7 +15508,7 @@ async fn disabled_user_passkey_changes_need_a_live_session(store: DynStore) {
         .expect("remove passkey");
     assert_eq!(
         removed,
-        PasskeyRemoval::ReauthRequired,
+        FactorRemoval::ReauthRequired,
         "the disable ended the session, so a disabled user removes no passkey"
     );
     assert_eq!(
@@ -18010,7 +18025,7 @@ async fn reset_and_recent_sessions_are_tenant_scoped(store: DynStore) {
             )
             .await
             .expect("remove with a foreign session"),
-        PasskeyRemoval::ReauthRequired
+        FactorRemoval::ReauthRequired
     ));
     let keys = store
         .passkeys_for_user(&home.id, &carol.id)
@@ -18484,7 +18499,7 @@ async fn failed_reset_leaves_every_prior_state_and_the_link(store: DynStore) {
                 &tenant.id,
                 &hash_secret("failing-link"),
                 ResetCompletion {
-                    passkey: passkey_for(&carol.id, "cred-carol-audit"),
+                    credential: NewCredential::Passkey(passkey_for(&carol.id, "cred-carol-audit")),
                     audit: unknown_actor_audit(),
                 },
             )
@@ -18590,7 +18605,7 @@ async fn failed_account_changes_append_no_audit(store: DynStore) {
             )
             .await
             .expect("stale"),
-        PasskeyRemoval::ReauthRequired
+        FactorRemoval::ReauthRequired
     ));
     assert!(matches!(
         store
@@ -18602,7 +18617,7 @@ async fn failed_account_changes_append_no_audit(store: DynStore) {
             )
             .await
             .expect("missing"),
-        PasskeyRemoval::NotFound
+        FactorRemoval::NotFound
     ));
     assert!(matches!(
         store
@@ -18614,7 +18629,7 @@ async fn failed_account_changes_append_no_audit(store: DynStore) {
             )
             .await
             .expect("last"),
-        PasskeyRemoval::LastPasskey
+        FactorRemoval::LastFactor
     ));
     assert_eq!(
         audit_actions(&store, &tenant.id).await.len(),
@@ -18705,7 +18720,7 @@ async fn account_sessions_must_be_live_and_in_scope(store: DynStore) {
                 )
                 .await
                 .expect("remove"),
-            PasskeyRemoval::ReauthRequired
+            FactorRemoval::ReauthRequired
         ));
     }
     let code_for = |tenant: &TenantId, raw: &str| auth_code_row(tenant, &carol.id, raw);

@@ -55,6 +55,10 @@ pub struct AppState {
     /// The purpose-limited key that keys device user-code hashes. Derived from the master key, so it is
     /// the same after a restart and on every replica that shares the master key.
     pub(crate) user_code_key: Arc<crypto::user_code_key::UserCodeKey>,
+    /// The master key. Seals and opens each password pair's TOTP key, bound to its tenant, user and pair.
+    pub(crate) master: Arc<MasterKey>,
+    /// Bounded Argon2id hashing for password sign-in and setup.
+    pub(crate) passwords: Arc<crypto::password::PasswordHasher>,
 }
 
 /// Why the server could not be built.
@@ -133,6 +137,8 @@ pub async fn build_state_with_clock(
         config: Arc::new(config),
         rate_clock,
         user_code_key: Arc::new(crypto::user_code_key::UserCodeKey::derive(&master)),
+        master: Arc::clone(&master),
+        passwords: Arc::new(crypto::password::PasswordHasher::for_this_host()),
     };
     Ok((state, boot))
 }

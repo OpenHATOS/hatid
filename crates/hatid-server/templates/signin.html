@@ -11,4 +11,20 @@
   </form>
   <p id="status" role="status" aria-live="polite"></p>
   <noscript><p>Sign-in needs JavaScript to use your passkey.</p></noscript>
+
+  <details class="alternative" data-password-section>
+    <summary>Sign in with a password and an authenticator app</summary>
+    <div data-password-body hidden>
+      <p>Use this if you cannot use a passkey. Enter your username, your password, and the six-digit code your authenticator app shows now.</p>
+      <form id="password-signin-form" method="post" action="/signin/password" data-password-flow="signin" data-finish="/signin/password">
+        <input type="hidden" name="return_to" value="{{ return_to }}">
+        <label>Username <input type="text" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" required></label>
+        <label>Password <input type="password" name="password" autocomplete="current-password" required></label>
+        <label>Code from your app <input type="text" name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9 ]*" required></label>
+        <button type="submit">Sign in with password and code</button>
+      </form>
+      <p data-password-status role="status" aria-live="polite"></p>
+    </div>
+    <noscript><p>Signing in with a password needs JavaScript.</p></noscript>
+  </details>
 {% endblock %}

@@ -22,6 +22,8 @@ mod audit_page_tests;
 #[cfg(test)]
 mod audit_tests;
 #[cfg(test)]
+mod code_budget_tests;
+#[cfg(test)]
 mod consent_tests;
 #[cfg(test)]
 mod contract_tests;
@@ -35,6 +37,10 @@ mod device_tests;
 mod introspection_tests;
 #[cfg(test)]
 mod key_migration_tests;
+#[cfg(test)]
+mod password_migration_tests;
+#[cfg(test)]
+mod password_tests;
 #[cfg(test)]
 mod service_tests;
 #[cfg(test)]
@@ -614,6 +620,114 @@ pub struct PasskeyRow {
     pub last_used_at: Option<OffsetDateTime>,
 }
 
+/// The setup ceremony kind for a password and TOTP pair set by an enrollment link.
+pub const ENROLL_PASSWORD_KIND: &str = "enroll-password";
+/// The setup ceremony kind for a pair set by an administrator's reset link.
+pub const RESET_PASSWORD_KIND: &str = "reset-password";
+/// The setup ceremony kind for a pair set from an account page.
+pub const ACCOUNT_PASSWORD_KIND: &str = "account-password";
+/// Length of a TOTP time step, in seconds. A step is the Unix time divided by this, rounded down.
+const TOTP_STEP_SECS: i64 = 30;
+
+/// A new password and TOTP pair, stored together with the setup ceremony that proved it. The pair's ID is
+/// that ceremony's ID. The tenant comes from the method call. A pair starts with `last_totp_step` set to
+/// `used_step`, so the code that proved the setup cannot also sign in.
+#[derive(Clone, PartialEq, Eq)]
+pub struct NewPasswordTotp {
+    /// The setup ceremony's ID, which becomes the pair's ID.
+    pub id: Uuid,
+    /// The user the pair belongs to.
+    pub user_id: UserId,
+    /// The setup kind the ceremony must hold: `enroll-password`, `reset-password` or `account-password`.
+    pub ceremony_kind: &'static str,
+    /// The Argon2id PHC string.
+    pub password_hash: String,
+    /// The TOTP key, sealed with the master key.
+    pub sealed_totp_key: Vec<u8>,
+    /// The time step of the code that proved the setup.
+    pub used_step: i64,
+    /// When the pair was made.
+    pub created_at: OffsetDateTime,
+}
+
+// Manual `Debug`: the hash, the sealed key and the step never reach logs or debug output.
+impl fmt::Debug for NewPasswordTotp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NewPasswordTotp")
+            .field("id", &redacted_uuid(Some(self.id)))
+            .field("user_id", &self.user_id)
+            .field("ceremony_kind", &self.ceremony_kind)
+            .field("password_hash", &"[redacted]")
+            .field("sealed_totp_key", &"[redacted]")
+            .field("used_step", &"[redacted]")
+            .field("created_at", &self.created_at)
+            .finish()
+    }
+}
+
+/// A stored password and TOTP pair. Its password hash and sealed key are never printed.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PasswordTotpRow {
+    /// The pair's ID, which is the ID of the setup ceremony that made it.
+    pub id: Uuid,
+    /// The Argon2id PHC string.
+    pub password_hash: String,
+    /// The TOTP key, sealed with the master key.
+    pub sealed_totp_key: Vec<u8>,
+    /// The time step of the last accepted code. A code at or before this step is a replay.
+    pub last_totp_step: i64,
+    /// When the pair was made.
+    pub created_at: OffsetDateTime,
+    /// When the pair last signed a user in. `None` if it never has.
+    pub last_used_at: Option<OffsetDateTime>,
+}
+
+// Manual `Debug`, as for `NewPasswordTotp`.
+impl fmt::Debug for PasswordTotpRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PasswordTotpRow")
+            .field("id", &redacted_uuid(Some(self.id)))
+            .field("password_hash", &"[redacted]")
+            .field("sealed_totp_key", &"[redacted]")
+            .field("last_totp_step", &"[redacted]")
+            .field("created_at", &self.created_at)
+            .field("last_used_at", &self.last_used_at)
+            .finish()
+    }
+}
+
+/// A password and TOTP proof that has passed verification, before the store commits a session for it. The
+/// store checks the pair's identity and the step again under the user's lock.
+#[derive(Clone, PartialEq, Eq)]
+pub struct VerifiedPassword {
+    /// The pair the password and code were checked against.
+    pub id: Uuid,
+    /// The time step the code matched.
+    pub step: i64,
+}
+
+// Manual `Debug`: the step is not printed.
+impl fmt::Debug for VerifiedPassword {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VerifiedPassword")
+            .field("id", &redacted_uuid(Some(self.id)))
+            .field("step", &"[redacted]")
+            .finish()
+    }
+}
+
+/// The outcome of a password and code sign-in at commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PasswordSession {
+    /// The session is stored, and the pair's step and last use are recorded.
+    Started,
+    /// The step was already used, or an older step, so nothing was written.
+    Replayed,
+    /// The pair is gone or changed, the user is missing or disabled, the step is outside the window, or the
+    /// session has already expired. Nothing was written.
+    Rejected,
+}
+
 /// Longest key a rate-limit bucket may carry, in bytes. Keys are public identifiers, so a bounded
 /// length keeps index entries bounded.
 pub const RATE_BUCKET_KEY_MAX: usize = 64;
@@ -689,6 +803,48 @@ pub struct RateCharge {
     pub count: u32,
     /// When the current window ends. A charge at or after this instant starts a new window.
     pub window_end: OffsetDateTime,
+}
+
+/// The check a code budget runs at most once, after its charge, under the bucket's lock. It receives the
+/// store's clock reading and returns the matched time step, or `None` for a wrong code. It is
+/// synchronous: it must not await, hash, or call out. A check that cannot run returns [`CodeCheckFailed`].
+pub type CodeMatch<'a> =
+    Box<dyn FnOnce(OffsetDateTime) -> Result<Option<i64>, CodeCheckFailed> + Send + 'a>;
+
+/// A code check that could not run. It carries no detail, so no input can reach an error or a log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CodeCheckFailed;
+
+/// What a code budget decided for one attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodeBudget {
+    /// The code matched at this time step. The attempt's charge was rolled back, so it spends nothing.
+    Matched(i64),
+    /// The code did not match. The attempt stays counted.
+    Wrong,
+    /// The budget was already used up, so the check was not run. The attempt stays counted.
+    Spent,
+}
+
+/// Why a code budget did not decide. Both cases roll back the attempt's charge.
+#[derive(Debug)]
+pub enum CodeBudgetError {
+    /// The store failed to charge, check or commit. Nothing was spent.
+    Store(StoreError),
+    /// The check failed after the charge. The charge was rolled back, so nothing was spent.
+    Check(CodeCheckFailed),
+}
+
+impl From<StoreError> for CodeBudgetError {
+    fn from(err: StoreError) -> Self {
+        Self::Store(err)
+    }
+}
+
+impl From<sqlx::Error> for CodeBudgetError {
+    fn from(err: sqlx::Error) -> Self {
+        Self::Store(StoreError::Db(err))
+    }
 }
 
 /// An in-flight WebAuthn ceremony, taken exactly once.
@@ -1161,7 +1317,42 @@ pub trait Store: Send + Sync {
         session: &RecentSession<'_>,
         passkey_id: Uuid,
         audit: AuditEvent,
-    ) -> Result<PasskeyRemoval, StoreError>;
+    ) -> Result<FactorRemoval, StoreError>;
+    /// Returns the user's password and TOTP pair, or `None` if the user has none. Changes nothing.
+    async fn password_credential(
+        &self,
+        tenant: &TenantId,
+        user: &UserId,
+    ) -> Result<Option<PasswordTotpRow>, StoreError>;
+    /// Looks up a user by exact username, with the user's pair if they have one. `None` means no such
+    /// user. The pair is `None` for a user without one. Changes nothing.
+    async fn password_for_username(
+        &self,
+        tenant: &TenantId,
+        username: &str,
+    ) -> Result<Option<(UserRow, Option<PasswordTotpRow>)>, StoreError>;
+    /// Sets the user's password and TOTP pair from an account page, replacing any earlier pair, and
+    /// appends `audit`, in one transaction. Nothing is written unless `session` is a recent sign-in of the
+    /// pair's user and the setup ceremony of kind `account-password` is live and bound to that user. The
+    /// ceremony is deleted in the same transaction. Other sessions are not ended.
+    async fn set_password_recent(
+        &self,
+        tenant: &TenantId,
+        session: &RecentSession<'_>,
+        new: NewPasswordTotp,
+        audit: AuditEvent,
+    ) -> Result<AccountChange, StoreError>;
+    /// Deletes the session user's password and TOTP pair, if `session` is a recent sign-in of that user, the
+    /// pair's ID is `expected`, and the pair is not the user's last usable factor. The checks run under the
+    /// user's lock. A pair with another ID, such as one replaced since the page was shown, or another user's,
+    /// answers [`FactorRemoval::NotFound`] with nothing deleted and nothing audited.
+    async fn remove_password_recent(
+        &self,
+        tenant: &TenantId,
+        session: &RecentSession<'_>,
+        expected: Uuid,
+        audit: AuditEvent,
+    ) -> Result<FactorRemoval, StoreError>;
     /// Returns the user with this ID in this tenant.
     async fn get_user(
         &self,
@@ -1473,6 +1664,47 @@ pub trait Store: Send + Sync {
         id: Uuid,
         kind: &str,
     ) -> Result<Option<CeremonyRow>, StoreError>;
+    /// Reads a live ceremony of `kind` without spending it. Returns `None` if it is missing, expired, or of
+    /// another kind.
+    async fn peek_ceremony(
+        &self,
+        tenant: &TenantId,
+        id: Uuid,
+        kind: &str,
+    ) -> Result<Option<CeremonyRow>, StoreError>;
+    /// Lowers the count of the bucket's live window by one, never below zero. The window is the one a
+    /// charge returned, identified by `window_end`, which must be the value that charge returned. The store
+    /// reads `clock` under the bucket's lock. A window that has ended, a missing bucket, a zero count, or a
+    /// window that has since rolled over is left alone.
+    async fn refund_rate_limit(
+        &self,
+        tenant: &TenantId,
+        bucket: &RateBucket,
+        window_end: OffsetDateTime,
+        clock: &RateClock,
+    ) -> Result<(), StoreError>;
+
+    /// Charges one code attempt to a bucket, then decides it in one transaction under the bucket's lock.
+    /// The charge uses the same window arithmetic as [`Store::charge_rate_limit`], with cap `limit + 1`.
+    /// If the count is over `limit`, the result is [`CodeBudget::Spent`]: `check` is not called, and the
+    /// charge is kept. Otherwise `check` runs once at the clock reading taken under the lock. A matched
+    /// step rolls the charge back, a wrong code keeps it, and a failed check rolls it back and returns
+    /// [`CodeBudgetError::Check`]. A store failure, or a commit or rollback that fails, returns
+    /// [`CodeBudgetError::Store`].
+    ///
+    /// Cancellation: dropping the future before the commit is issued rolls the charge back and spends
+    /// nothing. Once the commit has been issued, the database decides the outcome, and dropping the future
+    /// no longer undoes it. `check` borrows the caller's sealed key and binding, so the callback never
+    /// copies them, and its error carries no input.
+    async fn check_code_budget(
+        &self,
+        tenant: &TenantId,
+        bucket: &RateBucket,
+        window: time::Duration,
+        limit: u32,
+        clock: &RateClock,
+        check: CodeMatch<'_>,
+    ) -> Result<CodeBudget, CodeBudgetError>;
 
     /// Charges one attempt to a bucket. Under the bucket's lock the store reads `clock`, and then either
     /// advances the live window or starts a new one of length `window` when the old one has ended. A live
@@ -1523,6 +1755,20 @@ pub trait Store: Send + Sync {
         session: SessionRow,
         passkey_id: Uuid,
     ) -> Result<bool, StoreError>;
+    /// Starts a session for a password and code sign-in, in one transaction under the user's lock. The pair
+    /// `verified.id` must belong to the session's user, and the user must be enabled. The session must not
+    /// yet have expired by the wall clock. `verified.step` must lie within one step either side of the
+    /// current step read from `clock`, and must be newer than the pair's last step. Otherwise nothing is
+    /// written and the outcome is [`PasswordSession::Rejected`] or [`PasswordSession::Replayed`]. On success
+    /// the pair's step and last use are stored, the session is inserted, and `audit` is appended, all
+    /// together. The session and the setup ceremonies use the wall clock, and `clock` judges steps only.
+    async fn create_session_with_password(
+        &self,
+        session: SessionRow,
+        verified: &VerifiedPassword,
+        audit: AuditEvent,
+        clock: &RateClock,
+    ) -> Result<PasswordSession, StoreError>;
     /// Returns the session with this ID hash, or `None` if it is missing or expired.
     async fn get_session(
         &self,
@@ -2595,12 +2841,32 @@ pub enum EnrollmentIssue {
     Disabled,
 }
 
-/// What completes an enrollment: the passkey to store, and the audit event to append in the same
-/// transaction. The passkey's user is the only user the link may enroll.
+/// The credential a completed enrollment or reset stores: one passkey, or one password and TOTP pair. A
+/// pair also needs its setup ceremony to be live at commit. A passkey's ceremony is spent by the caller.
+#[derive(Debug, Clone, PartialEq)]
+pub enum NewCredential {
+    /// A registered passkey.
+    Passkey(PasskeyRow),
+    /// A password and TOTP pair, with its setup ceremony.
+    Password(NewPasswordTotp),
+}
+
+impl NewCredential {
+    /// The user the credential belongs to. The only user a link or reset may change.
+    fn user_id(&self) -> &UserId {
+        match self {
+            Self::Passkey(passkey) => &passkey.user_id,
+            Self::Password(pair) => &pair.user_id,
+        }
+    }
+}
+
+/// What completes an enrollment: the credential to store, and the audit event to append in the same
+/// transaction. The credential's user is the only user the link may enroll.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EnrollmentCompletion {
-    /// The passkey to store.
-    pub passkey: PasskeyRow,
+    /// The credential to store.
+    pub credential: NewCredential,
     /// The audit event that records the enrollment.
     pub audit: AuditEvent,
 }
@@ -2619,11 +2885,11 @@ pub enum ResetIssue {
     Disabled,
 }
 
-/// What completes a reset: the passkey that replaces the user's credentials, and the audit event.
+/// What completes a reset: the credential that replaces the user's factors, and the audit event.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResetCompletion {
-    /// The passkey to store. Its user is the only user the link may recover.
-    pub passkey: PasskeyRow,
+    /// The credential to store. Its user is the only user the link may recover.
+    pub credential: NewCredential,
     /// The audit event that records the recovery.
     pub audit: AuditEvent,
 }
@@ -2635,6 +2901,8 @@ pub struct ResetOutcome {
     pub user: UserRow,
     /// Passkeys deleted because the reset superseded them.
     pub superseded_passkeys: u64,
+    /// Whether the reset deleted an existing password and TOTP pair.
+    pub superseded_password: bool,
     /// Browser sessions newly and explicitly revoked (tombstoned). Sessions already revoked are not counted,
     /// and no row is removed.
     pub revoked_sessions: u64,
@@ -2659,23 +2927,25 @@ pub struct RecentSession<'a> {
 /// The outcome of a passkey added from an account page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AccountChange {
-    /// The passkey is stored.
+    /// The credential is stored.
     Applied,
     /// The session is missing, expired, belongs to another user, or is not recent. Nothing was written.
     ReauthRequired,
+    /// The setup ceremony is missing, expired, of another kind, or of another user, so nothing was written.
+    CeremonyGone,
 }
 
-/// The outcome of a passkey removed from an account page.
+/// The outcome of a factor removed from an account page: a passkey, or the password and TOTP pair.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PasskeyRemoval {
-    /// The passkey is deleted.
+pub enum FactorRemoval {
+    /// The factor is deleted.
     Removed,
     /// The session is missing, expired, belongs to another user, or is not recent. Nothing was written.
     ReauthRequired,
-    /// No passkey with that ID belongs to the session's user.
+    /// No factor of that kind with that ID belongs to the session's user.
     NotFound,
-    /// It is the user's only passkey. A user always keeps one, so nothing was written.
-    LastPasskey,
+    /// It is the user's only usable factor. A user always keeps one, so nothing was written.
+    LastFactor,
 }
 
 /// A browser session as its owner or an administrator lists it. It carries no hash and no cookie value.
@@ -2785,6 +3055,22 @@ pub struct AuditEvent {
     pub action: String,
     /// The event's details.
     pub detail: serde_json::Value,
+}
+
+/// The audit event of an account password set, with its `replaced` flag set to `replaced`. The store calls
+/// this under its write lock, after it has deleted the user's pair, so the flag records what the store did
+/// and never the flag a caller supplied.
+#[must_use]
+pub(crate) fn password_set_audit(audit: &AuditEvent, replaced: bool) -> AuditEvent {
+    let mut detail = audit.detail.clone();
+    if let Some(object) = detail.as_object_mut() {
+        object.insert("replaced".to_owned(), serde_json::Value::Bool(replaced));
+    }
+    AuditEvent {
+        actor: audit.actor.clone(),
+        action: audit.action.clone(),
+        detail,
+    }
 }
 
 /// The `token.issued` audit event for a token issue to `client_id` for `user_id`. The single constructor for

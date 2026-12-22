@@ -1,10 +1,12 @@
 {% extends "base.html" %}
-{% block title %}Your passkeys{% endblock %}
+{% block title %}Your sign-in methods{% endblock %}
 {% block content %}
-  <h1>Passkeys for {{ username }}</h1>
+  <h1>Sign-in methods for {{ username }}</h1>
   {% if !notice.is_empty() %}
   <p class="notice" role="status">{{ notice }}</p>
   {% endif %}
+
+  <h2>Passkeys</h2>
   {% if passkeys.is_empty() %}
   <p>This account has no passkeys.</p>
   {% endif %}
@@ -14,7 +16,7 @@
       <strong>{{ passkey.name }}</strong>
       <span>Added {{ passkey.created }}</span>
       {% if !passkey.last_used.is_empty() %}<span>Last used {{ passkey.last_used }}</span>{% endif %}
-      {% if recent %}
+      {% if recent && !passkey_is_last %}
       <form method="post" action="/account/passkeys/remove">
         <input type="hidden" name="passkey_id" value="{{ passkey.id }}">
         <button type="submit">Remove this passkey</button>
@@ -23,6 +25,9 @@
     </li>
   {% endfor %}
   </ul>
+  {% if passkey_is_last %}
+  <p class="hint">This passkey is your only sign-in method. Set up a password and authenticator app, or add another passkey, before you remove it.</p>
+  {% endif %}
   {% if recent %}
   <h2>Add a passkey</h2>
   <form id="add-passkey" method="post" action="/account" data-passkey-flow="register" data-start="/account/passkeys/start" data-finish="/account/passkeys/finish">
@@ -32,9 +37,51 @@
   <p id="status" role="status" aria-live="polite"></p>
   <noscript><p>Adding a passkey needs JavaScript.</p></noscript>
   {% else %}
-  <p class="warning" role="alert">Sign in again to change your passkeys. Changes need a sign-in from the last five minutes.</p>
+  <p class="warning" role="alert">Sign in again to change your sign-in methods. Changes need a sign-in from the last five minutes.</p>
   <p><a href="/signin?return_to=%2Faccount">Sign in again</a></p>
   {% endif %}
+
+  <h2>Password and authenticator app</h2>
+  {% if password.has_password %}
+  <p data-password-state="{{ password.state }}">A password and authenticator app are set up{% if !password.created.is_empty() %}, added {{ password.created }}{% endif %}{% if !password.last_used.is_empty() %}. Last used {{ password.last_used }}{% endif %}.</p>
+  {% else %}
+  <p data-password-state="{{ password.state }}">No password is set up. A password and authenticator app let you sign in without a passkey.</p>
+  {% endif %}
+  {% if recent %}
+    {% if password.has_password %}
+      {% if password.removable %}
+      <form method="post" action="/account/password/remove"><input type="hidden" name="password_id" value="{{ password.id }}"><button type="submit">Remove the password and authenticator app</button></form>
+      {% else %}
+      <p class="hint">This is your only sign-in method. Add a passkey before you remove the password and authenticator app.</p>
+      {% endif %}
+    {% endif %}
+    <div data-password-section>
+      <div data-password-body hidden>
+        {% if password.has_password %}
+        <h3>Replace the password and authenticator app</h3>
+        <p>The new password and key replace the current ones. Your passkeys and your sessions are not changed.</p>
+        {% else %}
+        <h3>Set up a password and authenticator app</h3>
+        <p>The password must be at least 12 characters. You will also need a six-digit code from an authenticator app for each sign-in.</p>
+        {% endif %}
+        <form id="account-password-form" method="post" action="/account/password/finish" data-password-flow="setup" data-start="/account/password/start" data-finish="/account/password/finish">
+          <p><button type="button" data-password-begin>Get a setup key</button></p>
+          <div data-password-key hidden>
+            <p>In your authenticator app, choose to enter a setup key, and type this key. Use time-based codes with SHA-1, 6 digits, every 30 seconds.</p>
+            <p><code class="setup-key" tabindex="-1" data-password-key-text></code></p>
+          </div>
+          <div data-password-fields hidden>
+            <label>New password <input type="password" name="password" autocomplete="new-password" minlength="12" required></label>
+            <label>Code from your app <input type="text" name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9 ]*" required></label>
+            <button type="submit">{% if password.has_password %}Replace{% else %}Save{% endif %} the password and authenticator app</button>
+          </div>
+        </form>
+        <p data-password-status role="status" aria-live="polite"></p>
+      </div>
+      <noscript><p>Setting up a password and authenticator app needs JavaScript.</p></noscript>
+    </div>
+  {% endif %}
+
   <h2>Your sessions</h2>
   <p>Each session is one browser that signed in. Ending a session signs that browser out.</p>
   <ul class="sessions">

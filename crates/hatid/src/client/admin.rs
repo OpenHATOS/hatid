@@ -160,8 +160,8 @@ impl AdminClient {
         ensure_success(response).await
     }
 
-    /// Issues a fresh enrollment link for an existing user who has no passkey yet. The link replaces
-    /// any earlier one for that user.
+    /// Issues a fresh enrollment link for an existing user who has no usable sign-in factor. The link
+    /// replaces any earlier one for that user.
     ///
     /// # Errors
     /// Returns [`ClientError::UnsafeUrl`] if the server URL breaks the transport rules,
@@ -176,14 +176,14 @@ impl AdminClient {
         decode(response).await
     }
 
-    /// Issues a one-hour account-recovery link for an existing user who has at least one passkey. The
-    /// link replaces any earlier reset link for that user. Opening it and registering a new passkey
-    /// replaces the user's passkeys and ends their sessions.
+    /// Issues a one-hour account-recovery link for an existing user who has at least one passkey or
+    /// password and authenticator pair. The link replaces any earlier reset link for that user. Opening
+    /// it and completing a new factor replaces the user's passkeys and pair and ends their sessions.
     ///
     /// # Errors
     /// Returns [`ClientError::UnsafeUrl`] if the server URL breaks the transport rules,
-    /// [`ClientError::Api`] when the server refuses the request (unknown user, no passkey yet, or not an
-    /// administrator), and transport errors otherwise.
+    /// [`ClientError::Api`] when the server refuses the request (unknown user, no usable factor yet, or
+    /// not an administrator), and transport errors otherwise.
     pub async fn reset_user(&self, user: &UserId) -> Result<ResetLink, ClientError> {
         let id = user.to_string();
         let response = self

@@ -30,8 +30,8 @@ use hatid::{TenantId, UserId};
 
 use super::contract_tests::{
     UPGRADE_FIXTURE_TABLES, create_postgres_schema, expect_new_device_grants,
-    postgres_0010_population, postgres_table_snapshot, sqlite_0010_population,
-    sqlite_table_snapshot,
+    expect_new_password_credentials, postgres_0010_population, postgres_table_snapshot,
+    sqlite_0010_population, sqlite_table_snapshot,
 };
 use super::key_migration_tests::{assert_0015_defaults_postgres, assert_0015_defaults_sqlite};
 use super::postgres::PgStore;
@@ -152,6 +152,7 @@ fn assert_other_tables_preserved(before: &Snapshot, after: &Snapshot) {
     before_tables.remove("clients");
     after_tables.remove("clients");
     expect_new_device_grants(&mut after_tables);
+    expect_new_password_credentials(&mut after_tables);
     assert!(
         after_tables == before_tables,
         "every other populated table is unchanged"
@@ -393,6 +394,7 @@ async fn sqlite_0014_preserves_populated_0013_and_legacy_writer() {
     assert!(
         matches!(after.tables.remove("service_token_revocations"), Some(rows) if rows.is_empty())
     );
+    expect_new_password_credentials(&mut after.tables);
     assert!(before == after, "all existing rows are preserved");
     sqlx::query("INSERT INTO clients (tenant_id, id, name, client_type, secret_hash, redirect_uris_json, grant_types_json, scopes_json, skip_consent) VALUES (?1, 'legacy-writer', 'Legacy', 'public', NULL, '[]', '[]', '[]', FALSE)")
         .bind(TENANT_EXACT).execute(&pool).await.expect("legacy writer");
@@ -444,6 +446,7 @@ async fn postgres_0014_preserves_populated_0013_and_legacy_writer() {
     assert!(
         matches!(after.tables.remove("service_token_revocations"), Some(rows) if rows.is_empty())
     );
+    expect_new_password_credentials(&mut after.tables);
     assert!(before == after, "all existing rows are preserved");
     sqlx::query("INSERT INTO clients (tenant_id, id, name, client_type, secret_hash, redirect_uris_json, grant_types_json, scopes_json, skip_consent) VALUES ($1, 'legacy-writer', 'Legacy', 'public', NULL, '[]', '[]', '[]', FALSE)")
         .bind(Uuid::parse_str(TENANT_EXACT).expect("tenant fixture")).execute(&pool).await.expect("legacy writer");

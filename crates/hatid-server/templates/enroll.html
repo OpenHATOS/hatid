@@ -1,8 +1,8 @@
 {% extends "base.html" %}
-{% block title %}Register a passkey for {{ username }}{% endblock %}
+{% block title %}Set up sign-in for {{ username }}{% endblock %}
 {% block content %}
-  <h1>Register a passkey for {{ username }}</h1>
-  <p>An administrator created the account <strong>{{ username }}</strong>{% if !display_name.is_empty() %} ({{ display_name }}){% endif %}. Register a passkey to finish setting it up. The passkey is bound to the issuer below, and it is the only way this account signs in.</p>
+  <h1>Set up sign-in for {{ username }}</h1>
+  <p>An administrator created the account <strong>{{ username }}</strong>{% if !display_name.is_empty() %} ({{ display_name }}){% endif %}. Register a passkey to finish setting it up. The passkey is bound to the issuer below.</p>
   <p class="issuer">Issuer: <strong>{{ issuer }}</strong></p>
   {% if warn_localhost %}
   <p class="warning" role="alert">This issuer is <code>localhost</code>, but this page was opened from another host. A passkey bound to <code>localhost</code> cannot be used from here. Open this link on the server itself, at <code>localhost</code>. The issuer was fixed when this database was first started (issue #10), and a restart with a different issuer is refused.</p>
@@ -16,4 +16,26 @@
   </form>
   <p id="status" role="status" aria-live="polite"></p>
   <noscript><p>Registering a passkey needs JavaScript.</p></noscript>
+
+  <details class="alternative" data-password-section>
+    <summary>Set up a password and an authenticator app instead</summary>
+    <div data-password-body hidden>
+      <p>Use this if you cannot register a passkey. The account then signs in with a password and a six-digit code from an authenticator app. The password must be at least 12 characters.</p>
+      <form id="enroll-password-form" method="post" action="/enroll/password/finish" data-password-flow="setup" data-start="/enroll/password/start" data-finish="/enroll/password/finish">
+        <input type="hidden" name="token" value="{{ token }}">
+        <p><button type="button" data-password-begin>Get a setup key</button></p>
+        <div data-password-key hidden>
+          <p>In your authenticator app, choose to enter a setup key, and type this key. Use time-based codes with SHA-1, 6 digits, every 30 seconds.</p>
+          <p><code class="setup-key" tabindex="-1" data-password-key-text></code></p>
+        </div>
+        <div data-password-fields hidden>
+          <label>New password <input type="password" name="password" autocomplete="new-password" minlength="12" required></label>
+          <label>Code from your app <input type="text" name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9 ]*" required></label>
+          <button type="submit">Finish setup</button>
+        </div>
+      </form>
+      <p data-password-status role="status" aria-live="polite"></p>
+    </div>
+    <noscript><p>Setting up a password and an authenticator app needs JavaScript.</p></noscript>
+  </details>
 {% endblock %}

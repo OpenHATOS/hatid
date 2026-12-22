@@ -6,7 +6,7 @@ how to back up and restore. The short start is in the [repository README](../../
 Settings are listed in [Images and settings](../../README.md#images-and-settings).
 
 Run every command from the repository root unless a step says otherwise. The commands assume a
-POSIX shell with `openssl`, `tar`, `mktemp` and `stat`.
+POSIX shell with `openssl`, `tar`, `mktemp`, `stat` and `date`.
 
 ## What is and is not published yet
 
@@ -160,7 +160,7 @@ address before the first start.
   There is no issuer migration: changing a stored issuer is pending (issue #27). Choose the public
   address before the first setup link is used. The examples in this guide use a host with no path.
   That is how this guide deploys hatid, not a general statement about issuer paths.
-- **Passkeys** need HTTPS everywhere except `localhost`, so the public address must be `https`.
+- **Passkeys and password sign-in** need HTTPS everywhere except `localhost`, so the public address must be `https`.
 - **Trusted proxy.** hatid ignores `X-Forwarded-For` unless the TCP peer is a trusted proxy.
   `HATID_TRUSTED_PROXIES` is blank by default, which trusts no proxy. Leave it blank until you have
   verified the exact peer address that hatid sees from your proxy, and then set only that address or
@@ -322,7 +322,7 @@ hatid runs its database migrations at startup, from the image. Upgrade a deploym
    them with the backup, not in the working tree.
 5. Pin the new image by digest (see above), keep the volumes, and start with `up -d --no-build`.
 6. Check readiness inside the host (`hatid-server healthcheck`), `/jwks` through the public URL, and a
-   real sign-in.
+   real sign-in with each method in use. The notes for your version say which methods apply.
 
 **Downgrade is not supported.** An older binary must not run against a database that a newer
 version has migrated. A failed upgrade is rolled back this way instead:
@@ -350,6 +350,13 @@ This version adds migration `0015`, an RS256 key for each deployment, and key ro
 - **Mixed versions.** Replace every replica before anyone selects RS256 for an application or rotates a key. An older replica keeps the key set it loaded when it started. It does not publish the RS256 key, it does not see rotations, and it issues ES256 ID tokens even for an application set to RS256. After a rotation it can keep signing with a key that has been erased from the database. On the new replicas, that key leaves `/jwks` 15 minutes after it stops signing, so tokens signed with it fail verification at relying parties once it has left. An old replica keeps that key in its own `/jwks` until it is replaced.
 - **Clocks.** Replicas that share the database need clocks within 5 minutes of each other.
 - **Checks.** After the start, `/jwks` lists an RS256 key next to the ES256 key. Verify a real passkey sign-in through the public URL.
+
+### Upgrading to password and authenticator pairs
+
+- **Migration.** `0016` adds the table that holds each password and authenticator pair, and a view that lists every passkey and every pair. It adds no rows, so existing passkeys are unchanged.
+- **Mixed versions.** Replace every replica before anyone sets up a pair. An older replica treats a user whose only factor is a pair as having none. It would issue an enrollment link to that user, and its reset would leave the pair in place.
+- **Clocks.** Authenticator codes are accepted for the current 30-second step and one step either side of the server's time. A phone clock up to 30 seconds from the server's is always accepted. From 30 to 60 seconds, some codes are refused, depending on the moment, and at 60 seconds or more every code is refused. The 5-minute bound above is not enough for pairs. Keep every clock synchronized, for example with NTP.
+- **Checks.** Each sign-in method in use must sign in for real through the public URL before traffic is restored. A method is in use only when an enabled account, cleared for public sign-in, holds it. A deployment may have no passkeys. Then the passkey check does not apply. Check a passkey sign-in only if such a user has a passkey, and check a password sign-in with a code from an authenticator app only if such a user has a pair. A method held only by disabled accounts is not checked, and do not enable an account to make the check possible. For each signed-in user, the new session must appear under that user's ID in `hatid session list`. Also check `/jwks` against the recorded keys, and check that no setup link was printed.
 
 ### Rolling back to an image without the readiness probe
 
@@ -397,6 +404,8 @@ PGIMG=docker.io/library/postgres:17@sha256:1b1eb5b6a5814539681da4115da7c68dba070
 ```
 
 `$HOME/hatid-backup.*` is an example. Use storage you control.
+
+After you stop the stack, in the sections below, record its stop time in UTC with `date -u +%Y-%m-%dT%H:%M:%SZ > "$BACKUP_DIR/stopped-at.txt"`. A restore uses that time as the start of the audit evidence.
 
 ### PostgreSQL stack
 
@@ -467,7 +476,7 @@ docker compose -f deploy/compose/docker-compose.yml start
 
 ### Confidentiality
 
-The `hatid-data` archive holds the master key, and the `pgdata` archive holds the database password
+Any archive that holds the database also holds users' password hashes and their sealed authenticator keys, so treat it as secret as well. The `hatid-data` archive holds the master key, and the `pgdata` archive holds the database password
 hash and the data. Treat both as secret. Keep `$BACKUP_DIR` at mode `0700`, and the archives at mode
 `0600`. Encrypt them or keep them offline, and never copy them into a shared location. Never print
 them. Do not archive the `pgsocket` volume: it holds a socket and no data.
@@ -589,18 +598,46 @@ The SQLite volume holds the master key, and it is restored with its owner and mo
 
 ### Starting the restored project
 
-Start the restored project only when the source is stopped. Use the same `HATID_ISSUER` and
-`HATID_PORT` as the source, and the same image digest. Keep the secret file that matches `pgdata`:
+Start the restored project only when the source is stopped. Use the same `HATID_ISSUER`, `HATID_PORT` and image digest as the source, and keep the secret file that matches `pgdata`. The issuer URL does not change. Before you start the project, take the reverse proxy's public listener down, as [Checks before traffic](#checks-before-traffic) describes.
+
+Set `STACK` to the Compose file for your stack. Then start the project with it.
 
 ```sh
-docker compose -p "$NEW" -f deploy/compose/docker-compose.postgres.yml up -d --no-build
-docker compose -p "$NEW" -f deploy/compose/docker-compose.postgres.yml ps -a
+STACK=deploy/compose/docker-compose.postgres.yml   # PostgreSQL stack
+# STACK=deploy/compose/docker-compose.yml          # SQLite stack
+docker compose -p "$NEW" -f "$STACK" up -d --no-build
+docker compose -p "$NEW" -f "$STACK" ps -a
 ```
 
-The restored project must become healthy (`hatid-server healthcheck` passes in its container), and
-`/jwks` must show the keys recorded before the backup, as [keys in a restored backup](#keys-in-a-restored-backup) describes. A fresh passkey sign-in with an existing credential must work. It must print no new setup
-link. Only after those checks, decide what to do with the old project. Remove it with `down` and by
-name, after you confirm you no longer need its volumes.
+A healthy container is not enough to send users to the restored project. Only after the checks below pass, decide what to do with the old project. Remove it with `down` and by name, after you confirm you no longer need its volumes.
+
+### Checks before traffic
+
+Traffic stays closed until every check here passes. The restored project keeps the source's issuer URL, and it is reached only privately, on the host or a private network, never through the public listener.
+
+1. **Private access.** Stop the reverse proxy's public listener, or bind its server block to `127.0.0.1` only. Reach the restored project through a private route that presents the issuer's scheme, host and port. Do not change DNS, `HATID_ISSUER` or the issuer host.
+2. **Ready.** `hatid-server healthcheck` exits 0 inside the container.
+3. **Keys.** The `/jwks` answer matches the values recorded before the backup, by each `kid` and public key, as [keys in a restored backup](#keys-in-a-restored-backup) describes.
+4. **No setup link.** Read the container log without printing any part of it. The check passes only when the log can be read, is not empty, and contains no setup link. A log that cannot be read, or an empty one, fails the check.
+5. **Accounts.** Reconcile every account as [Users to reset](#users-to-reset) describes, before any sign-in check. Finish each controlled reset or enrollment, or disable the account again. Opening does not wait for every user to return.
+6. **Fresh sign-ins.** Each method in use has one fresh sign-in through the private route, made by a person who controls the passkey device or the authenticator app. A method is in use when an enabled account, cleared in step 5, holds a factor of that kind. If only disabled accounts hold a factor, that method has no sign-in check here, and do not enable an account to make the check possible. Use a user whose factor is current, and do not test a retired credential. For each sign-in, the new session must appear under that user's ID in `hatid session list <user ID>`, and the account page must show that user's username. This checks identity and the restored data for that user only. It does not clear any other user for traffic.
+7. **Open.** Only when steps 1 to 6 pass, and every account that [Users to reset](#users-to-reset) selects has either finished its controlled reset or enrollment, or remains disabled or deleted, restore the public listener with its upstream on this project. Then check `/jwks` and one fresh sign-in per method in use through the public URL, as the upgrade checks above say. If any check fails, keep traffic closed and find the cause first.
+
+### Users to reset
+
+A pair can be replaced or removed after the backup, and a reset of any kind can retire it. The snapshot holds each pair as it was when the backup was taken, and it cannot tell which pairs were retired. This section covers the accounts that may hold a pair, and the factor each account needs.
+
+No command or field reports which accounts hold a pair. `hatid user show` prints the enabled state and nothing about factors. So the pair holders are known only from the record, or from the conservative rule below.
+
+- **Source-disabled accounts.** An account that the source disabled stays disabled. That covers an account disabled at backup time, and an account with a `user.disable` event after the backup. This procedure never enables it. An account that this restore disables may be enabled again, but only for its controlled reset.
+- **Independent record.** Keep a record of every audit event from the backup stop time in `stopped-at.txt` onward. It must be kept outside the backup set and the restored project, and it must cover the whole interval, with every action and no filter. Keep it current as the events happen, by exporting with `hatid --json audit --from <stop time>` and paging with `--cursor` until no next cursor is returned, and store each export off the host at once. Do not depend on the source still being available. A gap in time, an export that failed, or a record that was filtered makes the record incomplete.
+- **Complete record.** Read every event after the backup. Disable each account named by `user.password.set` or `user.password.remove`. Disable each account named by `user.reset.complete` with any method, because a passkey reset also retires a pair. Disable each account named by `user.enrollment.complete` with method `password_totp`. Each of these stays disabled until its controlled reset. A `user.delete` after the backup means the account is deleted again with `hatid user delete`.
+- **Incomplete or absent record.** No field reports pair holders, so treat every account that existed at backup time as a possible pair holder. Disable every account that the source did not already disable, and keep it disabled until its controlled reset.
+- **Entitlement.** If you cannot establish whether an account is entitled to access, keep it disabled.
+- **Administrators first.** Before you disable a restored administrator, confirm independently that another administrator is still authorized and controls a current passkey that has not been retired. A restored passkey may also have been retired, and a pair is not enough until its account has been reset. If no such administrator would remain, first run `docker compose -p "$NEW" -f "$STACK" exec hatid /usr/local/bin/hatid-server setup-link` on the host, with the public listener down. Open the printed link through the private route, and register a passkey for the new administrator. The recovery link works after the issuer is locked. The link is secret, so keep it out of logs and chat. Only then disable the last usable restored administrator, or continue with the resets.
+- **Controlled reset, always in isolation.** A reset needs an enabled account with a factor, and a disabled account cannot get a reset link. So for each account to be reset, take the public listener down first, then enable the account with `hatid user enable`, issue the reset with `hatid user reset --id <user ID>`, and have the user set a new pair or passkey through the link. Use `hatid user show` to get the user ID. Issuing a link revokes nothing, and the old pair stays valid while the account is enabled, until the reset completes. So if the reset does not complete, disable the account again before the public listener comes back. This applies to the first reopen and to any later reset.
+- **No factor.** An account with no passkey and no pair cannot be reset. `hatid user reset` refuses it with a conflict and issues nothing. If the account is entitled to access, enroll it in the same isolated way instead: take the public listener down, enable the account, run `hatid user enroll --id <user ID>`, and have the user register a factor through the link. Otherwise keep it disabled.
+- **When access may return.** Only the accounts that the rules above select must finish a controlled reset or enrollment, or remain disabled or deleted. With a complete record, an enabled account that no event names keeps its pair and needs no reset. Restore the public listener only after each selected account has completed its reset or enrollment, or has been disabled again. Accounts that are still disabled stay disabled.
 
 ### When a restore refuses to start
 
@@ -622,15 +659,25 @@ Compare `/jwks` with a value recorded earlier, by each key's `kid` and public ke
 
 Treat a difference as a restore problem when a key that the backup published, and that is still within its publication window, is missing or has different key values. Also stop when `/jwks` shows an extra key that the audit log and `hatid key list` do not explain. Before you send traffic to the restored project, account for every change between the backup and the restored project, using the `key.create`, `key.rotate` and `key.retire` events and the `hatid key list` output. Restore traffic only when every change is accounted for.
 
+### Passwords in a restored backup
+
+A backup holds each password and authenticator pair with its key sealed under the master key. A pair opens only with the master key from the same backup, so restore both together, as the steps above say. A pair replaced or removed after the backup can be present again in the snapshot, and the snapshot cannot tell which pairs were retired. Handle the affected users as [Users to reset](#users-to-reset) describes. A pair set up after the backup is absent from the restored project, and its user may have other factors there, so check that user in isolation before relying on it.
+
 ## Upgrade and recovery checklist
 
 - The public `https` issuer is set, and it is the same in every restore.
+- Every replica runs the same version before any pair is set up.
+- The issuer URL is the same as the source's, and the restored project is reached only privately until the checks pass.
 - The image is pinned by digest. The image user is 65532.
-- The source stack is stopped before the restored project starts on the same port.
+- The source stack is stopped before the restored project starts, and the public listener stays closed until every check in [Checks before traffic](#checks-before-traffic) passes.
 - Both archives exist, mode `0600`, in a `0700` directory, and their key and database come from the
   same backup. No `.partial` file is left.
 - The PostgreSQL password file in place matches the `pgdata` you restore.
 - The restore has been tested into a new project before you rely on it.
+- Every restored account named by the complete record, or every restored account when the record is incomplete, is disabled until its controlled reset or enrollment. Accounts the source disabled stay disabled. Deleted accounts are deleted again.
+- Before any restored administrator was disabled, another administrator was independently confirmed as authorized with a current, unretired passkey, or was created by setup-link recovery. A new recovery administrator is not disabled by this procedure.
+- Every controlled reset or enrollment was done with the public listener down. The public listener came back only after each selected account completed it or was disabled again.
+- Each method in use, held by an enabled account cleared in the accounts step, has one fresh, trusted sign-in through the private route, and the identity, the keys and the absence of a setup link were checked. A method held only by disabled accounts has no sign-in check, and no account was enabled to make one possible.
 - Every difference in `/jwks` from the recorded values is accounted for by the `key.*` audit events and `hatid key list`, before traffic is restored.
 - Nothing from the restored data is printed to logs or chat.
 

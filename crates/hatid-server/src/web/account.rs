@@ -1,7 +1,9 @@
-//! The account page. A signed-in user lists their own passkeys, adds one and removes another. Adding
-//! and removing need a sign-in from the last five minutes (see [`session::RECENT_SIGN_IN`]). The add
-//! ceremony checks that again when it finishes, and the store checks it under the user's lock when the
-//! change is committed, so a sign-in that ages out between the steps cannot make a change.
+//! The account page. A signed-in user lists their own passkeys, adds one and removes another, and sees the
+//! status of their password and authenticator-app pair, which they can set up, replace or remove. The page
+//! shows the pair's times and never its hash or key. Adding and removing need a sign-in from the last five
+//! minutes (see [`session::RECENT_SIGN_IN`]). The add ceremony checks that again when it finishes, and
+//! the store checks it under the user's lock when the change is committed, so a sign-in that ages out
+//! between the steps cannot make a change.
 //!
 //! Every state-changing request must name this server's origin (see [`super::same_origin`]). The
 //! listing never includes passkey state or credential IDs: each row shows only a name and two times.
@@ -31,7 +33,7 @@ use super::{
 use crate::AppState;
 use crate::session::{RECENT_SIGN_IN, SessionUser, clear_cookie, is_recent};
 use crate::store::{
-    AccountChange, AuditEvent, CREDENTIAL_REGISTERED, PasskeyRemoval, PasskeyRow, RecentSession,
+    AccountChange, AuditEvent, CREDENTIAL_REGISTERED, FactorRemoval, PasskeyRow, RecentSession,
     SessionActor, SessionRevocation, SessionSummary, StoreError, now,
 };
 
@@ -56,8 +58,11 @@ const MAX_NAME_CHARS: usize = 64;
 struct AccountPage {
     username: String,
     passkeys: Vec<PasskeyView>,
+    password: PasswordView,
     sessions: Vec<SessionView>,
     recent: bool,
+    /// The only passkey is the last factor, because no pair exists. The page shows no removal for it.
+    passkey_is_last: bool,
     notice: &'static str,
 }
 
@@ -67,6 +72,21 @@ struct PasskeyView {
     name: String,
     created: String,
     last_used: String,
+}
+
+/// The password and authenticator-app pair as the account page shows it. It has the pair's status and times,
+/// never its hash or key.
+struct PasswordView {
+    /// `set` or `unset`, the status the page states.
+    state: &'static str,
+    has_password: bool,
+    /// The pair's ID, which the removal form posts back so that only this pair can be removed. It is empty
+    /// when there is no pair. It is an identifier, never the hash or the key.
+    id: String,
+    created: String,
+    last_used: String,
+    /// The pair may be removed: it is not the last factor, because a passkey remains.
+    removable: bool,
 }
 
 /// One row of the session list. `id` is the session's public ID, the only handle the page names. The page
@@ -150,6 +170,29 @@ pub async fn page(
         Ok(rows) => rows,
         Err(err) => return internal_error(err),
     };
+    // The pair is read for its status only. Its hash and sealed key are never copied into the page.
+    let pair = match state
+        .store
+        .password_credential(&state.tenant.id, &user.user_id)
+        .await
+    {
+        Ok(pair) => pair,
+        Err(err) => return internal_error(err),
+    };
+    let passkey_count = rows.len();
+    let has_password = pair.is_some();
+    let password_id = pair
+        .as_ref()
+        .map_or_else(String::new, |pair| pair.id.to_string());
+    let (password_created, password_last_used) = pair.map_or_else(
+        || (String::new(), String::new()),
+        |pair| {
+            (
+                format_time(pair.created_at),
+                pair.last_used_at.map_or_else(String::new, format_time),
+            )
+        },
+    );
     let passkeys = rows
         .into_iter()
         .map(|row| PasskeyView {
@@ -172,9 +215,18 @@ pub async fn page(
         &AccountPage {
             username: user.username.clone(),
             passkeys,
+            password: PasswordView {
+                state: if has_password { "set" } else { "unset" },
+                has_password,
+                id: password_id,
+                created: password_created,
+                last_used: password_last_used,
+                removable: has_password && passkey_count > 0,
+            },
             sessions,
             recent: is_recent(user.auth_time, now()),
-            notice: notice_text(query.notice.as_deref()),
+            passkey_is_last: passkey_count == 1 && !has_password,
+            notice: account_notice(query.notice.as_deref(), has_password),
         },
     ))
 }
@@ -293,7 +345,7 @@ pub async fn add_finish(
         Ok(AccountChange::Applied) => Ok(account_response(
             Json(json!({ "redirect": "/account?notice=added" })).into_response(),
         )),
-        Ok(AccountChange::ReauthRequired) => {
+        Ok(AccountChange::ReauthRequired | AccountChange::CeremonyGone) => {
             Err(ApiError::new(StatusCode::UNAUTHORIZED, REAUTH_REQUIRED))
         }
         Err(StoreError::Conflict(message)) if message == CREDENTIAL_REGISTERED => {
@@ -349,10 +401,10 @@ async fn remove_passkey(
         .remove_passkey_recent(&state.tenant.id, &session, passkey_id, audit)
         .await
     {
-        Ok(PasskeyRemoval::Removed) => see_account("removed"),
-        Ok(PasskeyRemoval::ReauthRequired) => Redirect::to(SIGNIN_FOR_ACCOUNT).into_response(),
-        Ok(PasskeyRemoval::NotFound) => see_account("missing"),
-        Ok(PasskeyRemoval::LastPasskey) => see_account("last"),
+        Ok(FactorRemoval::Removed) => see_account("removed"),
+        Ok(FactorRemoval::ReauthRequired) => Redirect::to(SIGNIN_FOR_ACCOUNT).into_response(),
+        Ok(FactorRemoval::NotFound) => see_account("missing"),
+        Ok(FactorRemoval::LastFactor) => see_account("last"),
         Err(err) => internal_error(err),
     }
 }
@@ -570,15 +622,32 @@ fn see_account(notice: &str) -> Response {
     Redirect::to(&format!("{ACCOUNT_PATH}?notice={notice}")).into_response()
 }
 
+/// The message for a notice on the account page. `last` answers both a passkey removal and a pair removal, and
+/// the account's state says which one it was: a pair-only account has a pair and no other factor, so the pair is
+/// the one the account keeps. Any other account with `last` is refusing its last passkey.
+fn account_notice(code: Option<&str>, has_password: bool) -> &'static str {
+    match code {
+        Some("last") if has_password => {
+            "You cannot remove the password and authenticator app while it is your only sign-in method. Add a passkey first, then remove it."
+        }
+        _ => notice_text(code),
+    }
+}
+
 /// The message for a notice code. An unknown code shows nothing, so the query cannot inject text.
 fn notice_text(code: Option<&str>) -> &'static str {
     match code {
         Some("added") => "Passkey added.",
         Some("removed") => "Passkey removed.",
         Some("last") => {
-            "You cannot remove your last passkey. Add another passkey first, then remove this one."
+            "You cannot remove your last sign-in method. Add a passkey or set up a password and authenticator app first, then remove this one."
         }
-        Some("missing") => "That passkey is no longer on this account.",
+        Some("password-set") => {
+            "Password and authenticator app saved. Wait for the next code in your app before you sign in with them."
+        }
+        Some("password-removed") => "Password and authenticator app removed.",
+        // Both removals answer `missing` when the factor they named is no longer on the account, so the text names none.
+        Some("missing") => "That sign-in method is no longer on this account.",
         Some("session-ended") => "Session ended.",
         Some("session-already-ended") => "That session had already ended.",
         Some("session-missing") => "That session is no longer on this account.",
