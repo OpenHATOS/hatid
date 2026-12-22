@@ -509,7 +509,7 @@ async fn authorization_code(
     if redeemed.is_none() {
         return Err(Failure::invalid_grant());
     }
-    Ok(issued.response)
+    finish_response(issued.response, issued.access_exp, now())
 }
 
 /// `grant_type=refresh_token`. The token is looked up and checked first, with nothing revoked. The
@@ -598,7 +598,7 @@ async fn refresh_token(
         // client dropped. In every case the response is the same invalid_grant.
         return Err(Failure::invalid_grant());
     }
-    Ok(issued.response)
+    finish_response(issued.response, issued.access_exp, now())
 }
 
 /// The user a grant is for, as the token endpoint reads it before it signs anything. A disabled user
@@ -628,9 +628,40 @@ fn issued_event(user: &UserRow, client: &ClientRow) -> AuditEvent {
 ///
 /// The access token always comes with the scope. The ID token comes only with `openid` and
 /// its user claims follow the granted scopes. The refresh token comes only with `offline_access`.
+///
+/// `response.expires_in` is provisional. A grant sends the response only through `finish_response`, after its
+/// last awaited write, so the lifetime is read from the clock at that point.
 pub(super) struct Issued {
     pub(super) response: TokenResponse,
     pub(super) successor: Option<RefreshTokenRow>,
+    /// The `exp` the signed access token carries, read from the claims that were signed.
+    pub(super) access_exp: i64,
+}
+
+/// Whole seconds left on a signed access token that expires at `exp`, read at `clock`. The lifetime is capped at
+/// the access lifetime, so a clock behind the signing time reports the cap and no more. `None` when the token is
+/// spent at `clock` (at or past `exp`), or when the count does not fit a `u64`. Shared with the machine path.
+pub(super) fn remaining_lifetime(exp: i64, clock: OffsetDateTime) -> Option<u64> {
+    let remaining = exp
+        .saturating_sub(clock.unix_timestamp())
+        .min(ACCESS_TOKEN_TTL.whole_seconds());
+    if remaining <= 0 {
+        return None;
+    }
+    u64::try_from(remaining).ok()
+}
+
+/// The response for tokens already stored. A grant calls this after its last awaited write, passing a clock read
+/// at that point, so the lifetime is the lifetime left on the signed token when the tokens are sent. A token already
+/// spent is a server error with a fixed message, and no tokens are sent.
+pub(super) fn finish_response(
+    mut response: TokenResponse,
+    access_exp: i64,
+    clock: OffsetDateTime,
+) -> Result<TokenResponse, Failure> {
+    response.expires_in = remaining_lifetime(access_exp, clock)
+        .ok_or_else(|| Failure::server("access token expired before the response"))?;
+    Ok(response)
 }
 
 #[expect(
@@ -661,11 +692,12 @@ pub(super) async fn build_tokens(
         Vec::new()
     };
 
+    let access_exp = (issued_at + ACCESS_TOKEN_TTL).unix_timestamp();
     let access = AccessClaims {
         iss: issuer.to_owned(),
         sub: subject.clone(),
         aud: client.id.clone(),
-        exp: (issued_at + ACCESS_TOKEN_TTL).unix_timestamp(),
+        exp: access_exp,
         iat: issued_at.unix_timestamp(),
         scope: scope.to_owned(),
         client_id: client.id.clone(),
@@ -743,5 +775,83 @@ pub(super) async fn build_tokens(
             scope: Some(scope.to_owned()),
         },
         successor,
+        access_exp,
     })
+}
+
+#[cfg(test)]
+mod lifetime_tests {
+    use super::*;
+
+    fn at(seconds: i64) -> OffsetDateTime {
+        OffsetDateTime::from_unix_timestamp(seconds).expect("a valid synthetic timestamp")
+    }
+
+    #[test]
+    fn remaining_lifetime_is_read_at_the_response_clock() {
+        // A token signed at `issued` expires 600 seconds later. The lifetime is read from the clock, not the signing time.
+        let issued = 1_700_000_000;
+        let exp = issued + 600;
+        assert_eq!(remaining_lifetime(exp, at(issued)), Some(600));
+        assert_eq!(remaining_lifetime(exp, at(issued + 30)), Some(570));
+        assert_eq!(remaining_lifetime(exp, at(exp - 1)), Some(1));
+    }
+
+    #[test]
+    fn a_fractional_second_rounds_down_to_whole_seconds() {
+        let exp = 1_700_000_600;
+        let clock = at(exp - 1) + time::Duration::milliseconds(500);
+        assert_eq!(remaining_lifetime(exp, clock), Some(1));
+    }
+
+    #[test]
+    fn a_clock_behind_the_signing_time_is_capped_at_the_access_lifetime() {
+        let issued = 1_700_000_000;
+        let exp = issued + 600;
+        assert_eq!(remaining_lifetime(exp, at(issued - 30)), Some(600));
+        assert_eq!(remaining_lifetime(exp, at(issued - 3_600)), Some(600));
+    }
+
+    #[test]
+    fn a_token_at_or_past_its_expiry_has_no_lifetime() {
+        let exp = 1_700_000_600;
+        assert_eq!(remaining_lifetime(exp, at(exp)), None);
+        assert_eq!(remaining_lifetime(exp, at(exp + 1)), None);
+        assert_eq!(remaining_lifetime(exp, at(exp + 3_600)), None);
+    }
+
+    #[test]
+    fn finish_reads_the_clock_it_is_given_not_the_signing_time() {
+        let issued = 1_700_000_000;
+        let exp = issued + 600;
+        let response = |expires_in| TokenResponse {
+            access_token: String::new(),
+            token_type: "Bearer".to_owned(),
+            expires_in,
+            id_token: None,
+            refresh_token: None,
+            scope: None,
+        };
+        // A response that kept the access lifetime of 600 would fail the elapsed and final-second cases.
+        let after_30s = finish_response(response(600), exp, at(issued + 30))
+            .ok()
+            .unwrap();
+        assert_eq!(after_30s.expires_in, 570);
+        let last_second = finish_response(response(600), exp, at(exp - 1))
+            .ok()
+            .unwrap();
+        assert_eq!(last_second.expires_in, 1);
+        let backwards = finish_response(response(0), exp, at(issued - 30))
+            .ok()
+            .unwrap();
+        assert_eq!(backwards.expires_in, 600);
+        assert!(finish_response(response(600), exp, at(exp)).is_err());
+        assert!(finish_response(response(600), exp, at(exp + 1)).is_err());
+    }
+
+    #[test]
+    fn an_extreme_expiry_saturates_instead_of_overflowing() {
+        assert_eq!(remaining_lifetime(i64::MIN, at(1_700_000_000)), None);
+        assert_eq!(remaining_lifetime(i64::MAX, at(1_700_000_000)), Some(600));
+    }
 }

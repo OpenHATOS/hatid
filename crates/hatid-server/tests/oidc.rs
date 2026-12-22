@@ -154,6 +154,11 @@ async fn redeem(server: &TestServer, code: &str, verifier: &str) -> Reply {
 
 /// Verifies an ID token against the server's published JWKS and returns its claims.
 async fn verified_id_claims(server: &TestServer, id_token: &str) -> Value {
+    verified_claims(server, id_token, CLI_CLIENT_ID).await
+}
+
+/// Verifies a token against the server's published JWKS for `audience` and returns its claims.
+async fn verified_claims(server: &TestServer, token: &str, audience: &str) -> Value {
     let jwks = plain_client()
         .get(server.base.join("/jwks").expect("jwks path"))
         .send()
@@ -164,10 +169,10 @@ async fn verified_id_claims(server: &TestServer, id_token: &str) -> Value {
         .expect("JWKS JSON");
     // The key is the one the ID token's header names, so a JWKS with several keys is still checked
     // against the right one.
-    let kid = jsonwebtoken::decode_header(id_token)
-        .expect("the ID token has a header")
+    let kid = jsonwebtoken::decode_header(token)
+        .expect("the token has a header")
         .kid
-        .expect("the ID token names its key");
+        .expect("the token names its key");
     let key = jwks["keys"]
         .as_array()
         .expect("the JWKS lists keys")
@@ -182,11 +187,28 @@ async fn verified_id_claims(server: &TestServer, id_token: &str) -> Value {
     let issuer = server.base.as_str().trim_end_matches('/');
     let mut validation = Validation::new(Algorithm::ES256);
     validation.set_issuer(&[issuer]);
-    validation.set_audience(&[CLI_CLIENT_ID]);
+    validation.set_audience(&[audience]);
     validation.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
-    jsonwebtoken::decode::<Value>(id_token, &decoding, &validation)
-        .expect("the ID token verifies against the JWKS")
+    jsonwebtoken::decode::<Value>(token, &decoding, &validation)
+        .expect("the token verifies against the JWKS")
         .claims
+}
+
+/// Checks the lifetime of a token response's access token. The signed token verifies against the JWKS and its
+/// `exp` is exactly 600 seconds after its `iat`. `expires_in` is the lifetime left on that `exp` at a clock read
+/// between `start` and `end`, the whole-second clock before and after the request. Returns the verified claims.
+async fn assert_access_lifetime(server: &TestServer, body: &Value, start: i64, end: i64) -> Value {
+    let access = body["access_token"].as_str().expect("access token");
+    let claims = verified_claims(server, access, CLI_CLIENT_ID).await;
+    let exp = claims["exp"].as_i64().expect("signed exp");
+    let iat = claims["iat"].as_i64().expect("signed iat");
+    assert_eq!(exp - iat, 600, "the signed lifetime is 600 seconds");
+    let remaining = body["expires_in"].as_i64().expect("remaining lifetime");
+    assert!(
+        (exp - end).clamp(1, 600) <= remaining && remaining <= (exp - start).clamp(1, 600),
+        "expires_in is the lifetime left on the signed token at the response clock"
+    );
+    claims
 }
 
 async fn userinfo(server: &TestServer, authorization: Option<&str>) -> Reply {
@@ -322,11 +344,13 @@ async fn auth_code_pkce_flow(backend: Backend) {
     let (admin, _passkey) = register_admin_with_passkey(&server, "alice").await;
     let code = authorize_code(&server, &admin, VERIFIER).await;
 
+    let start = OffsetDateTime::now_utc().unix_timestamp();
     let issued = redeem(&server, &code, VERIFIER).await;
+    let end = OffsetDateTime::now_utc().unix_timestamp();
     assert_eq!(issued.status, StatusCode::OK, "{}", issued.body);
     assert_eq!(issued.cache_control.as_deref(), Some("no-store"));
     assert_eq!(issued.body["token_type"], "Bearer");
-    assert_eq!(issued.body["expires_in"], 600);
+    assert_access_lifetime(&server, &issued.body, start, end).await;
     assert_eq!(issued.body["scope"], CLI_SCOPE);
     let access = issued.body["access_token"].as_str().expect("access token");
     let id_token = issued.body["id_token"].as_str().expect("ID token");
@@ -574,6 +598,7 @@ async fn refresh_rotates(backend: Backend) {
         .expect("refresh token")
         .to_owned();
 
+    let start = OffsetDateTime::now_utc().unix_timestamp();
     let rotated = post_form(
         &server,
         "/token",
@@ -585,7 +610,9 @@ async fn refresh_rotates(backend: Backend) {
         ],
     )
     .await;
+    let end = OffsetDateTime::now_utc().unix_timestamp();
     assert_eq!(rotated.status, StatusCode::OK, "{}", rotated.body);
+    assert_access_lifetime(&server, &rotated.body, start, end).await;
     assert_eq!(rotated.cache_control.as_deref(), Some("no-store"));
     assert!(rotated.body["access_token"].is_string());
     let next = rotated.body["refresh_token"]
