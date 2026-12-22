@@ -48,10 +48,16 @@ async fn jwks_is_published_for_five_minutes(backend: Backend) {
     );
     let body: Value = response.json().await.expect("jwks is JSON");
     let keys = body["keys"].as_array().expect("keys is an array");
-    // Until the bootstrap creates the RS256 key, the set holds exactly the one ES256 key.
-    assert_eq!(keys.len(), 1, "the set publishes the single ES256 key");
-    assert!(keys[0]["alg"] == "ES256", "the published key is ES256");
-    assert!(keys[0].get("d").is_none(), "no private member is published");
+    assert_eq!(keys.len(), 2, "one key per signing algorithm");
+    for alg in ["ES256", "RS256"] {
+        let key = keys
+            .iter()
+            .find(|key| key["alg"] == alg)
+            .expect("both signing algorithms are published");
+        for private in ["d", "p", "q", "dp", "dq", "qi", "oth"] {
+            assert!(key.get(private).is_none(), "no private member is published");
+        }
+    }
 }
 
 async fn discovery_lists_both_id_token_algorithms(backend: Backend) {
