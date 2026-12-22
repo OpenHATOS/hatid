@@ -213,7 +213,9 @@ Server-only logic (storage, crypto key management, flows, templates) stays in
   checked before the database is opened. The new issuer is an HTTPS origin with
   a domain name, and it has no path, query, fragment, credentials, IP address or
   port 0. The command takes the exclusive lease and applies pending migrations,
-  which commit on their own. It then makes the following changes in one
+  which commit on their own. A wrong `--from`, and a repeat that finds the new
+  issuer already stored, return before any pending migration runs. The command
+  then makes the following changes in one
   transaction.
   - It sets `tenants.issuer` to the new issuer, and sets a fresh
     `tenants.issuer_epoch` (UUID v4) on each actual change, including a change of
@@ -226,7 +228,10 @@ Server-only logic (storage, crypto key management, flows, templates) stays in
     event per user. A change of port or scheme keeps the passkeys.
   - It ends sessions, refresh tokens and unused authorization codes. It marks
     unused setup tokens used, and unused enrollment and reset links revoked. It
-    deletes pending WebAuthn ceremonies and device grants.
+    deletes every pending WebAuthn ceremony of any kind, which covers setup,
+    sign-in, enrollment, reset, account, password, consent, device confirmation
+    and logout ceremonies. It also deletes device grants, so a pending device
+    sign-in must start again.
   - It writes one `issuer.change` audit event.
 
   The command never reads or creates the master key or a signing key. A tenant
@@ -236,8 +241,8 @@ Server-only logic (storage, crypto key management, flows, templates) stays in
   even after a return to that issuer. A tenant with a null epoch adds no header.
   Offline verifiers keep accepting old-issuer tokens until they expire.
 - **Recovery after a move.** A temporary administrator, created by
-  `hatid-server setup-link` on the new issuer, enrolls each original
-  administrator and each user with no factor left. Users with a password and
+  `hatid-server setup-link` on the new issuer, enrolls each user with no factor
+  left, including an original administrator in that state. Users with a password and
   authenticator pair sign in with it and add a passkey. The original accounts
   keep their user IDs and subjects. The temporary administrator is deleted once
   the original administrators can sign in.

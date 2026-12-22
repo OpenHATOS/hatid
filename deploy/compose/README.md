@@ -395,14 +395,19 @@ user ID and subject, and no option forces it.
 ### What the move changes
 
 - **Passkeys.** When the host name changes, every passkey is deleted, because a passkey works only on
-  the host that created it. Each affected user is marked, and the account page shows a marker until
-  that user enrolls a passkey. `hatid user list` and `hatid user show` report the same state. A user
+  the host that created it. Each affected user is marked. `hatid user list` and `hatid user show`
+  report that mark in text and `--json` output, until that user enrolls a passkey. A user
   with a password and authenticator pair keeps the pair and signs in with it at the new address. A
   user with no factor left gets an enrollment link. When only the port or the scheme changes, the
   passkeys are kept.
 - **Sessions and tokens.** Browser sessions end. Refresh tokens and unused authorization codes are
   revoked. Access tokens, ID tokens, machine tokens and logout hints issued for the old issuer are
   refused. That stays true if the instance later returns to the old issuer.
+- **Pending setup and recovery state.** Unused setup tokens are marked used, and unused enrollment and
+  reset links are revoked. Every pending WebAuthn ceremony is deleted, whatever its kind. That covers
+  setup, sign-in, enrollment, reset, account, password, consent, device confirmation and logout
+  ceremonies. Device grants are deleted too, so a device sign-in that is still waiting must start
+  again. Any of these links or ceremonies that is used after the move fails.
 - **Relying parties.** The `sub` claim does not change, but the pair of `iss` and `sub` does. An
   application that keys accounts on both sees new accounts until its operator relinks them. Point
   each application at the new issuer, its discovery document and its `/jwks`, then restart it. The
@@ -447,8 +452,10 @@ user ID and subject, and no option forces it.
    Confirm with `ps -a` in the same Compose file. The PostgreSQL service may keep running for the
    command, but stop it too before a physical backup, as the [Backup](#backup) section says.
 
-2. **Back up both volumes.** Follow [Preparing a backup](#preparing-a-backup). The database and the
-   master key are in the two volumes, and they must come from the same moment. Record the image
+2. **Back up the data volumes.** Follow [Preparing a backup](#preparing-a-backup). Archive every volume
+   of the stack from the same stopped state. The SQLite stack has one volume, `hatid_hatid-data`, which
+   holds both the database and the master key. The PostgreSQL stack has `hatid-postgres_pgdata` for the
+   database and `hatid-postgres_hatid-data` for the master key. Record the image
    digest and the Compose files with the backup. Keep the master key in the backup. The command does
    not read it and does not create one. A start with no key file creates a new one, and that key
    cannot open the sealed data.
@@ -469,15 +476,17 @@ user ID and subject, and no option forces it.
    ```
 
    The command checks both arguments before it opens the database. It applies any pending schema
-   migrations only after that, and only while it holds the exclusive lock. Those migrations commit on
-   their own. A later failure of the issuer change does not undo them. The command prints the two
+   migrations only after that, and only while it holds the exclusive lock. A wrong `--from`, and a
+   repeat that finds `<NEW_ISSUER>` already stored, return before any pending migration runs. Those
+   migrations commit on their own. A later failure of the issuer change does not undo them. The command prints the two
    issuers and the counts of what it changed, and no usernames. It exits 0 when the change is done or
    when the stored issuer already is `<NEW_ISSUER>`. A repeat changes nothing. It exits 1 when the
    issuer did not change.
 
 4. **Set the new issuer and start.** Set `HATID_ISSUER` to `<NEW_ISSUER>` in your shell or in
-   `deploy/compose/.env`. Compose uses `http://localhost:8080` when the variable is unset, and a start
-   with that value is refused. Keep the proxy's public listener closed. Then start with the following.
+   `deploy/compose/.env`. If the variable is unset, Compose uses `http://localhost:8080`, and a start
+   with that value is refused unless `<NEW_ISSUER>` is that same address. Keep the proxy's public
+   listener closed. Then start with the following.
 
    ```sh
    docker compose -f deploy/compose/docker-compose.yml up -d --no-build
@@ -497,9 +506,11 @@ user ID and subject, and no option forces it.
    On the PostgreSQL stack, replace the file name with `deploy/compose/docker-compose.postgres.yml`.
    Open the printed link through a private route on the new address, and create a temporary
    administrator with an unused username and a passkey. Then sign in as that administrator with
-   `hatid login --server <NEW_ISSUER>`. Run `hatid user enroll <name>` for each original administrator
-   and for each user with no factor left. Each of them opens the link and registers a passkey. Each
-   original administrator then signs in, and checks its username with `hatid whoami`. Last, an
+   `hatid login --server <NEW_ISSUER>`. Run `hatid user enroll <name>` for each user with no factor
+   left, including an original administrator in that state. `enroll` is for users with no usable
+   sign-in factor, so an administrator who still has a passkey or a pair does not need it. Each of
+   them opens the link and registers a passkey. Each original administrator then signs in, and checks
+   its username with `hatid whoami`. Last, an
    original administrator runs `hatid user delete <temporary name>`.
 
    Users with a password and authenticator pair do not need an enrollment link. They sign in with the
@@ -538,7 +549,7 @@ user ID and subject, and no option forces it.
    query finds the backend.
 
    ```sql
-   SELECT l.pid, a.state, a.backend_start FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid WHERE l.locktype = 'advisory' AND l.granted;
+   SELECT l.pid, a.state FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid WHERE l.locktype = 'advisory' AND l.granted AND a.datname = current_database()
    ```
 
    Run it with `docker compose -f deploy/compose/docker-compose.postgres.yml exec postgres psql -U hatid -d hatid -c "<query>"`.
@@ -546,7 +557,12 @@ user ID and subject, and no option forces it.
    again.
 5. For SQLite, a network file system, a bind mount of only the database file, a hard link to the
    database, and a deleted lease file all defeat the lock. The lease file is `<database>-hatid-lease`,
-   mode `0600`. Never delete it.
+   mode `0600`. Never delete it. On Windows, the lock is only as strong as the directory that holds it.
+   Keep the database in a private directory that only the trusted operator and the hatid service can
+   write, and set its ACLs to keep other users out. Windows has no Unix owner, mode or hard-link check,
+   so hatid cannot verify those properties there. Do not replace or delete the lock file or the
+   database while hatid may run, and do not reach either one through another path, such as an alias or
+   a link.
 6. Offline checks accept old-issuer tokens until they expire, as the list above says.
 7. Clock skew does not decide which tokens hatid refuses. The check compares the epoch, and it reads no
    clock. Expiry of an offline token still depends on the application's clock.
@@ -822,9 +838,10 @@ stored issuer. In a release from before the issuer change command, migrations ca
 check. Treat the volumes of that project as used, and restore again from the archives into a fresh
 project with a new name, using the stored issuer.
 
-In a release that ships the command, the refusal runs no migration and writes no key, tenant or token.
-It can still create the data directory, the master key file if it is missing, and the SQLite lease
-file. Then set `HATID_ISSUER` back to the stored value and start the same project. A move to another
+In a release that ships the command, the refusal runs no migration and writes no signing key, tenant or
+token. The one exception is two first starts racing on an empty database, which can both migrate
+before one of them is refused. Before the refusal, a start can still create the data directory, the
+master key file if it is missing, and the SQLite lease file. Then set `HATID_ISSUER` back to the stored value and start the same project. A move to another
 address is a separate step, described in [Moving to a new address](#moving-to-a-new-address).
 
 ### Keys in a restored backup
