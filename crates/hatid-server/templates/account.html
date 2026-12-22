@@ -64,11 +64,11 @@
         <h3>Set up a password and authenticator app</h3>
         <p>The password must be at least 12 characters. You will also need a six-digit code from an authenticator app for each sign-in.</p>
         {% endif %}
-        <form id="account-password-form" data-password-flow="setup" data-start="/account/password/start" data-finish="/account/password/finish">
+        <form id="account-password-form" method="post" action="/account/password/finish" data-password-flow="setup" data-start="/account/password/start" data-finish="/account/password/finish">
           <p><button type="button" data-password-begin>Get a setup key</button></p>
           <div data-password-key hidden>
             <p>In your authenticator app, choose to enter a setup key, and type this key. Use time-based codes with SHA-1, 6 digits, every 30 seconds.</p>
-            <p><code class="setup-key" data-password-key-text></code></p>
+            <p><code class="setup-key" tabindex="-1" data-password-key-text></code></p>
           </div>
           <div data-password-fields hidden>
             <label>New password <input type="password" name="password" autocomplete="new-password" minlength="12" required></label>

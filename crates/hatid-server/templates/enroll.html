@@ -1,7 +1,7 @@
 {% extends "base.html" %}
-{% block title %}Register a passkey for {{ username }}{% endblock %}
+{% block title %}Set up sign-in for {{ username }}{% endblock %}
 {% block content %}
-  <h1>Register a passkey for {{ username }}</h1>
+  <h1>Set up sign-in for {{ username }}</h1>
   <p>An administrator created the account <strong>{{ username }}</strong>{% if !display_name.is_empty() %} ({{ display_name }}){% endif %}. Register a passkey to finish setting it up. The passkey is bound to the issuer below.</p>
   <p class="issuer">Issuer: <strong>{{ issuer }}</strong></p>
   {% if warn_localhost %}
@@ -21,12 +21,12 @@
     <summary>Set up a password and an authenticator app instead</summary>
     <div data-password-body hidden>
       <p>Use this if you cannot register a passkey. The account then signs in with a password and a six-digit code from an authenticator app. The password must be at least 12 characters.</p>
-      <form id="enroll-password-form" data-password-flow="setup" data-start="/enroll/password/start" data-finish="/enroll/password/finish">
+      <form id="enroll-password-form" method="post" action="/enroll/password/finish" data-password-flow="setup" data-start="/enroll/password/start" data-finish="/enroll/password/finish">
         <input type="hidden" name="token" value="{{ token }}">
         <p><button type="button" data-password-begin>Get a setup key</button></p>
         <div data-password-key hidden>
           <p>In your authenticator app, choose to enter a setup key, and type this key. Use time-based codes with SHA-1, 6 digits, every 30 seconds.</p>
-          <p><code class="setup-key" data-password-key-text></code></p>
+          <p><code class="setup-key" tabindex="-1" data-password-key-text></code></p>
         </div>
         <div data-password-fields hidden>
           <label>New password <input type="password" name="password" autocomplete="new-password" minlength="12" required></label>

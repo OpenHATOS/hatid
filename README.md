@@ -159,21 +159,21 @@ An enrollment or reset link opens a set-up page that shows a key. Enter the key 
 
 The password must have at least 12 Unicode characters and at most 1024 bytes, and it must not be the username. Passwords of 64 characters or more are accepted. The server does not trim spaces or change characters, so the password is compared exactly as typed, and leading or trailing spaces are part of it.
 
-Use an authenticator app that supports the common settings: SHA-1, 6 digits and a 30-second period. The server accepts the code for the current 30-second step and for one step either side of it. A phone or server clock more than 30 seconds out of step causes refusals.
+Use an authenticator app that supports the common settings: SHA-1, 6 digits and a 30-second period. The server accepts the code for the current 30-second step and for one step either side of it. Keep the phone and the server clocks synchronized, for example with NTP. A difference of up to 30 seconds between them is always accepted. Between 30 and 60 seconds, some codes are accepted and others are refused, depending on the moment. At 60 seconds or more, every code is refused.
 
-A wrong code keeps the set-up, so the user can try again with the same key. A password that breaks the rules keeps it too. A set-up lasts five minutes. Five wrong codes, or an expired set-up, end that set-up, and the user starts it again from the same link while the link is still valid. After setup, the user waits for the next code before signing in, because a code used during set-up cannot also sign in.
+A wrong code keeps the set-up, so the user can try again with the same key. A password that breaks the rules keeps it too. A set-up lasts five minutes, and it allows five wrong codes. After the fifth, the next attempt is refused with status 410 without its code being checked, and the set-up ends. An expired set-up also ends. The user then asks for a new key from the same link while the link is still valid, and a new key starts a new count. After setup, the user waits for the next code before signing in, because a code used during set-up cannot also sign in.
 
 ### Signing in
 
 The sign-in page takes the username, the password and the code in one submission. The passkey stays the first choice on the page.
 
-Every refusal gets the same answer: status 401 and the same message. That covers a wrong password, a wrong code, an unknown username, a user with no pair, a disabled user, a code that was already used, and a spent code budget. When the attempts for a username use up their window, the server answers 429 with a `Retry-After` header, as it does for other refusals. That answer does not show whether the password was right.
+Every refused credential gets the same answer: status 401 and the same message. That covers a wrong password, a wrong code, an unknown username, a user with no pair, a disabled user, a code that was already used, and a spent code budget. When the attempts for a username use up their window, the server answers 429 with a `Retry-After` header, as it does for other refusals. That answer does not show whether the password was right. When the server's password-hashing slots are all in use, it answers 503 with a `Retry-After` header of 2 seconds and the message "The server is busy with other sign-ins. Wait a moment and try again." Nothing is signed in and no code is charged. The attempt still counts toward the username's `password` count, which is charged before the password is checked, so wait for the header's delay and then try again.
 
 A code signs in once. After a code is accepted, that code and any earlier code are refused, on every replica.
 
 ### Wrong codes
 
-Each pair allows 20 wrong codes in 24 hours. A wrong password never uses one, and a correct code costs nothing. Only a correct password with a wrong code counts. Set-up allows 5 wrong codes, and they count toward the same 20. A user who used 5 during set-up therefore has 15 left for sign-in. A reset starts a new count.
+Each pair allows 20 wrong codes in 24 hours. The 24 hours start at the first charge against the pair and do not slide. A wrong password never uses one, and a correct code costs nothing. Only a correct password with a wrong code counts. Set-up allows 5 wrong codes, and they count toward the same 20, because the pair keeps the count its set-up made. A set-up can complete after at most four wrong codes, so at least 16 remain for sign-in. A reset starts a new count.
 
 When the 20 are used up, password sign-in is refused until the 24-hour window ends. The user can still sign in with a passkey, and an administrator can reset the user.
 
@@ -200,7 +200,7 @@ A `user.signin.failure` event with the reason `code_budget_spent` means the pass
 
 Replace every replica before anyone sets up a pair. An older replica treats a user whose only factor is a pair as having none, so it would issue an enrollment link to that user, and its reset would leave the pair in place. See [Upgrades](deploy/compose/README.md#upgrades).
 
-Replicas that share the database share the wrong-code counts and the codes already used, so they should agree on the time to well within 30 seconds. A replica that is 30 seconds behind rejects a code that another replica accepted, until the next code.
+Replicas that share the database share the wrong-code counts and the codes already used. Keep their clocks synchronized, for example with NTP. A replica whose clock is a whole step (30 seconds) away from another can refuse, at the edge of its window, a code that the other accepts, until the next code.
 
 A backup holds each pair with its key sealed by the master key. A pair opens only with the master key from the same backup. A restore also brings back passwords and pairs that were replaced or removed after the backup, so reset those users. See [Passwords in a restored backup](deploy/compose/README.md#passwords-in-a-restored-backup).
 
@@ -896,7 +896,7 @@ trusted_proxies = ["10.0.0.1"]
 ### How windows count
 
 - Each limit uses a fixed window of 15 minutes, except the code budget, which uses 24 hours. The first charge in a window starts it, and the window ends when its length has passed. A charge at or after the window end starts a new window, and its count begins again at 1.
-- The client address is charged for each browser passkey ceremony POST, each device page POST and each OAuth token, revocation, device authorization or introspection POST, including malformed and refused ones. The account and client charges apply only after the presented identity is parsed: the account once the credential, link or session user is known, the OAuth client once its ID is read. A request that fails before that point counts only against the address limit. If a device authorization form cannot be parsed, only the client address is charged, even when HTTP Basic credentials are present. A success does not reset a count. A correct code gives back only its own charge on the code budget, so it never clears a miss.
+- The client address is charged for each browser passkey ceremony POST, each password route POST (see below), each device page POST and each OAuth token, revocation, device authorization or introspection POST, including malformed and refused ones. The account and client charges apply only after the presented identity is parsed: the account once the credential, link or session user is known, the OAuth client once its ID is read. A request that fails before that point counts only against the address limit. If a device authorization form cannot be parsed, only the client address is charged, even when HTTP Basic credentials are present. A success does not reset a count. A correct code gives back only its own charge on the code budget, so it never clears a miss.
 - With matching limits, each count stops at one more than its limit, so a refused attempt does not raise it further. Replicas with different configurations, for example during a staggered configuration change, can charge a bucket under different caps. A live count is never lowered by a charge: a charge under a lower cap keeps a count that is already above it, and only raises a count that is below its cap. Counts therefore only rise within a window.
 - Requests that run at the same moment are counted one at a time, so exactly the limit's worth is admitted in a window.
 - Replicas that share a database need synchronized clocks, because the window end is set from each replica's clock.
@@ -907,7 +907,7 @@ trusted_proxies = ["10.0.0.1"]
 
 - **Browser passkey routes.** The ceremony `start` and `finish` POST requests for sign-in, setup, enrollment, reset and passkey registration from the account page are charged to the client address before their bodies are read, so a malformed request counts too. Setup is charged to the address only, because no account exists yet.
 - **Password routes.** `POST /signin/password`, the `start` and `finish` POSTs for password enrollment and reset, the `start` and `finish` POSTs for setting a password from the account page, and the removal form are charged to the client address before their bodies are read, as their passkey twins are. Password sign-in is charged to the `password` count for the typed username before the password is checked. That count uses the `rate_limit_account` limit and the 15-minute window, and an unknown username is charged to one of the `unknown` shards. Enrollment, reset and account set-up routes are charged to the account, as their passkey twins are. The removal form is charged to the client address only.
-- **Code budget.** Each pair has a `totp` count of 20 wrong codes in 24 hours, and each set-up has 5 wrong codes that count toward the same 20. These limits are fixed and are not settings. A code is charged before it is checked, and a correct code gives back its own charge. A spent count refuses the code without checking it. A reset starts a new count, because the new pair has a new key.
+- **Code budget.** Each pair has a `totp` count of 20 wrong codes in 24 hours, and each set-up has 5 wrong codes that count toward the same 20 for the pair it makes. A set-up can complete after at most four of them. These limits are fixed and are not settings. A code is charged before it is checked, and a correct code gives back its own charge. A spent count refuses the code without checking it. A reset starts a new count, because the new pair has a new key.
 - **Account charge.** Sign-in finish is charged to the account that owns the presented credential, not to the user handle the client claims. Enrollment and reset, start and finish, are charged to the owner of the presented link. Account passkey registration, start and finish, is charged to the signed-in account. An unknown credential or link is charged to one of 256 shards, `unknown.000` to `unknown.255`, under the same threshold as a known account. A shard is chosen from the first two bytes of a SHA-256 over a fixed domain label, the flow name, a zero byte and the presented value, taken modulo 256. One value always lands in the same shard. Different values can share a shard, and each shard has its own count.
 - **Token endpoints.** `POST /token`, `POST /revoke`, `POST /device_authorization` and `POST /introspect` are charged to the client address first, on every request, successful or not. The OAuth client is charged next, after its ID is read from the request and before its secret is compared or any grant, refresh token, family or device code is changed. A missing or unregistered client is charged to one of the same 256 shards. A registered and an unregistered client therefore face the same threshold. Each poll of a device sign-in is a `POST /token`, so it is charged too. A public caller of `/introspect` is charged to its client bucket before it is refused with 401.
 - **Browser device pages.** `POST /device` and `POST /device/decision` are charged to the client address before their bodies are read, on every request, successful or not. A request that fails the same-origin check, or comes from a browser with no live session, is charged to the client address only, and never reaches the code lookup or the confirmation. A signed-in request is then charged to its account after the same-origin check and before its form is read, so before any code is looked up or any confirmation is consumed. `GET /device` is not charged.
@@ -941,12 +941,12 @@ The table `rate_limits` holds one row for each scope and key, with the window en
 - `account`: a canonical user ID, or `unknown.NNN`.
 - `client`: `id.` followed by a 40-character hex digest of the client ID, or `unknown.NNN`.
 - `password`: a canonical user ID, or `unknown.NNN`.
-- `totp`: a SHA-256 digest of the credential ID, under a fixed domain label, so the credential ID itself is never stored.
+- `totp`: `id.` followed by a 40-character hex digest of the credential ID: the first 160 bits of a SHA-256 under a fixed domain label, so the credential ID itself is never stored.
 
 No raw username, token, code, credential ID, client secret or token hash is stored, or appears in a log line or a response. Unknown shards store only the index.
 
 The key count is bounded in part only:
-- Unknown shards are bounded: at most 256 for `account` and at most 256 for `client`.
+- Unknown shards are bounded: at most 256 each for `account`, `password` and `client`.
 - Known account and client keys take one row per identity.
 - `ip` and `token-ip` keys take one row per observed address, or per IPv6 /64. Their number grows with the distinct sources seen in a window. A row is eligible for cleanup only after its window has ended, and it stays until a successful cleanup deletes it, so an address seen once can keep a row for longer than 15 minutes while cleanup is behind.
 
@@ -958,7 +958,7 @@ The key count is bounded in part only:
 - The `password` count works the same way for password sign-in only. Anyone who knows a username can block that person's password sign-in for up to 15 minutes, and passkey sign-in is not affected.
 - The `totp` count is per pair. Anyone who knows the password can use up its 20 wrong codes and block password sign-in for up to 24 hours. A reset ends this, because it replaces the pair.
 - Shards are shared across the flows that use them, and different values can share one. A refusal from a shard can therefore refuse an unrelated unknown request for the same window.
-- Rate-limit refusals write no audit event in this release. A sign-in that the limiter admits and that then fails is recorded as `user.signin.failure` with a fixed reason and no request data; a successful passkey sign-in is recorded as `user.signin`.
+- Rate-limit refusals write no audit event in this release. A sign-in that the limiter admits and that then fails is recorded as `user.signin.failure` with a fixed reason and no request data; a successful passkey or password sign-in is recorded as `user.signin`, with its method.
 
 ## Health checks and logging
 

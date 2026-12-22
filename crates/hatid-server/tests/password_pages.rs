@@ -405,6 +405,95 @@ async fn account_password_controls_need_a_recent_sign_in(backend: Backend) {
     );
 }
 
+/// The value of attribute `name` in an opening tag, or `None` when the tag does not carry it.
+fn attribute_of<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
+    let key = format!(" {name}=\"");
+    let start = tag.find(&key)? + key.len();
+    let end = tag[start..].find('"')? + start;
+    Some(&tag[start..end])
+}
+
+/// The opening tag of every form that carries `data-password-flow`, in page order.
+fn password_form_tags(html: &str) -> Vec<&str> {
+    html.match_indices("data-password-flow=")
+        .map(|(at, _)| {
+            let open = html[..at]
+                .rfind("<form")
+                .expect("the flow attribute sits in a form");
+            let close = html[open..].find('>').expect("the form tag closes") + open;
+            &html[open..=close]
+        })
+        .collect()
+}
+
+/// Asserts that the page has `expected` password forms, and that each one posts (`method="post"`) to its own
+/// finish route, which is the local `action` it names. No action carries a query string, so no field can reach a
+/// URL even when the script does not run.
+fn assert_password_forms_post(html: &str, expected: usize) {
+    let tags = password_form_tags(html);
+    assert_eq!(tags.len(), expected, "the password forms on the page");
+    for tag in tags {
+        assert_eq!(
+            attribute_of(tag, "method"),
+            Some("post"),
+            "a password form posts, so its fields are never sent in a URL: {tag}"
+        );
+        let action = attribute_of(tag, "action").expect("a password form names its action");
+        assert_eq!(
+            Some(action),
+            attribute_of(tag, "data-finish"),
+            "the action is the form's finish route"
+        );
+        assert!(
+            action.starts_with('/') && !action.contains('?'),
+            "the action is a local path with no query string"
+        );
+    }
+}
+
+async fn password_forms_post_to_their_own_routes(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let sign_in_page = get(&server, &plain_client(), "/signin").await;
+    assert_password_forms_post(&sign_in_page.text().await.expect("the sign-in body"), 1);
+
+    let (_user, token) = unenrolled_with_link(&server, "ivy").await;
+    let enroll = get(&server, &plain_client(), &format!("/enroll?token={token}")).await;
+    assert_password_forms_post(&enroll.text().await.expect("the enrollment body"), 1);
+
+    let (user, _passkey) = passkey_user(&server, "jo").await;
+    let reset_token = new_token();
+    let tenant = server.app_state.tenant.id.clone();
+    server
+        .app_state
+        .store
+        .issue_reset(
+            &tenant,
+            &user,
+            new_enrollment(&reset_token),
+            AuditEvent {
+                actor: None,
+                action: "user.reset.issue".to_owned(),
+                detail: json!({ "user_id": user.0.to_string() }),
+            },
+        )
+        .await
+        .expect("issue the reset link");
+    let reset = get(
+        &server,
+        &plain_client(),
+        &format!("/reset?token={reset_token}"),
+    )
+    .await;
+    assert_password_forms_post(&reset.text().await.expect("the recovery body"), 1);
+
+    let (_user, mut passkey) = passkey_user(&server, "kim").await;
+    let browser = signin(&server, &mut passkey).await;
+    let account = get(&server, &browser, "/account").await;
+    assert_password_forms_post(&account.text().await.expect("the account body"), 1);
+}
+
 async fn password_notices_show_fixed_text_only(backend: Backend) {
     let Some(server) = start_or_skip(backend).await else {
         return;
@@ -538,6 +627,7 @@ on_both_backends!(
     recovery_page_has_the_same_shape_and_no_key,
     account_page_shows_pair_status_with_the_passkey_first,
     account_password_controls_need_a_recent_sign_in,
+    password_forms_post_to_their_own_routes,
     password_notices_show_fixed_text_only,
     password_script_is_served_as_a_self_contained_asset,
     passkey_script_stays_served_and_unknown_assets_are_not_found,

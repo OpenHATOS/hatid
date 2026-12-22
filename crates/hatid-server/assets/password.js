@@ -62,10 +62,11 @@
 
   /** A local path on this site, or an absolute http(s) URL the server validated. Anything else becomes "/". */
   function safeRedirect(target) {
-    if (typeof target === "string" && target.charAt(0) === "/" && target.charAt(1) !== "/") {
+    // Printable ASCII only, with no backslash: a browser reads "\" as "/", so "/\host" would leave the site.
+    if (typeof target === "string" && /^\/(?![\/\\])[\x21-\x5b\x5d-\x7e]*$/.test(target)) {
       return target;
     }
-    if (typeof target === "string" && /^https?:\/\/[^\s\\]+$/.test(target)) {
+    if (typeof target === "string" && /^https?:\/\/[\x21-\x5b\x5d-\x7e]+$/.test(target)) {
       return target;
     }
     return "/";
@@ -134,7 +135,8 @@
           false,
           "Add the key to your authenticator app, then enter your new password and the code it shows."
         );
-        form.querySelector('[name="password"]').focus();
+        // The button that asked for the key is now hidden, so focus moves to the key, which the user reads first.
+        form.querySelector("[data-password-key-text]").focus();
       })
       .catch(function (error) {
         setBusy(section, false, describe(error));
@@ -163,6 +165,8 @@
           // The setup ended: it expired, or its attempts ran out. The link may still work for a new key.
           resetSetup(form);
           setBusy(section, false, error.message + " Get a new setup key to start again.");
+          // The field that had focus is hidden now, so focus returns to the button that asks for a new key.
+          form.querySelector("[data-password-begin]").focus();
           return;
         }
         // A wrong code or a password that breaks the rules keeps the key. Only the code is cleared.
