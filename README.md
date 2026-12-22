@@ -1001,6 +1001,12 @@ just deny      # cargo-deny: licenses, advisories, bans, sources
 
 See the [OpenID Connect conformance spike](deploy/conformance/README.md) for the opt-in profile inventory and runner.
 
+### Rehearsing a populated upgrade
+
+On Linux, run `bash scripts/test-upgrade.sh` from a clean checkout with Git history through [the schema 0012 baseline](https://github.com/OpenHATOS/hatid/commit/ffe29ce554a4936a7c83522f0c0a8bb10048c2d4). Run `cargo fetch --locked` first to cache the dependencies for the offline baseline build. Set `HATID_TEST_POSTGRES_URL` privately to a **disposable** PostgreSQL 17 server on loopback. Use a direct database URL without query parameters or fragments and a role with `CREATEDB`. Never point it at an operator database.
+
+The script builds both servers and requires all five checks on both backends. Ordinary workspace tests alone do not exercise the prior release. The checks cover the starting schema, upgrade and two restarts, failure during migration 0015 and retry, startup refusals, and rollback using the prior server and matching key. The test copies a stopped SQLite directory or clones an idle PostgreSQL database with `TEMPLATE`. It uses software passkeys and a database trigger to interrupt a transaction. For deployment backups and volume restores, follow the [operator guide](deploy/compose/README.md#upgrades).
+
 ## License
 
 `hatid-server` and `hatid-cli` are licensed under AGPL-3.0-only (see `LICENSE`).
