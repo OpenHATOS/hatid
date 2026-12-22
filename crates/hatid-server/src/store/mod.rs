@@ -36,6 +36,8 @@ mod introspection_tests;
 #[cfg(test)]
 mod key_migration_tests;
 #[cfg(test)]
+mod password_migration_tests;
+#[cfg(test)]
 mod service_tests;
 #[cfg(test)]
 mod signing_key_tests;
