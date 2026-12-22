@@ -44,10 +44,10 @@ fn write_toml(dir: &Path, name: &str, body: &str) -> PathBuf {
 
 /// The rotation days from a successful load. Fails the test if the load was refused.
 fn accepted<E: Display + Debug>(result: Result<Config, E>, label: &str) -> u16 {
-    match result {
-        Ok(config) => config.key_rotation_days,
-        Err(_) => panic!("{label}: the configuration must be accepted"),
-    }
+    result.map_or_else(
+        |_| panic!("{label}: the configuration must be accepted"),
+        |config| config.key_rotation_days,
+    )
 }
 
 /// The text of a refusal, both Display and Debug. Fails the test if the load was accepted.
