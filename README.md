@@ -41,7 +41,7 @@ Notes for a real deployment:
 - The issuer must be an origin with no path, such as `https://id.example.org`. The server serves every endpoint at the root, so it refuses to start with an issuer like `https://example.org/auth`. A reverse proxy must serve hatid at the root of its own host.
 - The issuer is fixed by the first start. The first start stores the issuer in the database, for its default tenant. Every later start must use the same `HATID_ISSUER`. A start with a different issuer is refused, and the message shows the stored issuer. Set `HATID_ISSUER` before the first start. Releases from before the issuer change command can run migrations before that check, and the operator guide covers what to do with a refused restore. If a start is refused, set `HATID_ISSUER` back to the stored value and restart. To move an instance to a new address, stop every hatid process and run `hatid-server change-issuer --from <current> --to <new>`, as the [operator guide](deploy/compose/README.md#moving-to-a-new-address) describes. That command ships with issue #27, so a release without it cannot change the stored issuer. A backup taken before a move must not be started with its old issuer. See [Rollback](deploy/compose/README.md#rollback). The first passkey still locks the issuer, which decides whether a setup link is an automatic first-setup link or a recovery link.
 - To use another host port, set `HATID_PORT` and `HATID_ISSUER` together, for example `HATID_PORT=18080 HATID_ISSUER=http://localhost:18080`.
-- `down` keeps the volumes. The `hatid-data` volume holds the master key that seals your data; back it up. `down -v` deletes it.
+- `down` keeps the volumes. The `hatid-data` volume holds the master key that seals your data; back it up. `down -v` deletes it. Without `HATID_MASTER_KEY`, a start on a volume with no `master.key` creates a new key, which cannot open data sealed by the old one.
 
 ## Images and settings
 
@@ -1000,6 +1000,12 @@ just deny      # cargo-deny: licenses, advisories, bans, sources
 ```
 
 See the [OpenID Connect conformance spike](deploy/conformance/README.md) for the opt-in profile inventory and runner.
+
+### Rehearsing a populated upgrade
+
+On Linux, run `bash scripts/test-upgrade.sh` from a clean checkout with Git history through [the schema 0012 baseline](https://github.com/OpenHATOS/hatid/commit/ffe29ce554a4936a7c83522f0c0a8bb10048c2d4). Run `cargo fetch --locked` first to cache the dependencies for the offline baseline build. Set `HATID_TEST_POSTGRES_URL` privately to a **disposable** PostgreSQL 17 server on loopback. Use a direct database URL without query parameters or fragments and a role with `CREATEDB`. Never point it at an operator database.
+
+The script builds both servers and requires all five checks on both backends. Ordinary workspace tests alone do not exercise the prior release. The checks cover the starting schema, upgrade and two restarts, failure during migration 0015 and retry, startup refusals, and rollback using the prior server and matching key. The test copies a stopped SQLite directory or clones an idle PostgreSQL database with `TEMPLATE`. It uses software passkeys and a database trigger to interrupt a transaction. For deployment backups and volume restores, follow the [operator guide](deploy/compose/README.md#upgrades).
 
 ## License
 

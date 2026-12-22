@@ -203,8 +203,16 @@ Server-only logic (storage, crypto key management, flows, templates) stays in
   write of a tenant, key, group, client, setup token or issuer. A refused start
   can still create the data directory, the master key file if it is absent, and
   the SQLite lease file. One exception applies: two first starts racing on an
-  empty database can both migrate before one is refused. The first passkey still sets
-  `issuer_locked`, which marks first setup apart from recovery.
+  empty database can both migrate before one is refused. Key checks come after the
+  issuer check. A malformed `HATID_MASTER_KEY`, or an unreadable `master.key`, stops
+  the start before migrations. A valid key that is wrong, and a new key that the start
+  created because `master.key` was missing, stop it after the pending migrations
+  commit. That refusal writes no database signing key, sealed copy, group, client,
+  setup token or audit event. Releases from before the issuer change command check
+  the issuer after migrations. `hatid-server setup-link` is not a start. It applies
+  pending migrations and writes a setup token without the issuer or master key check.
+  The first passkey still sets `issuer_locked`, which marks first setup apart from
+  recovery.
   *(Builder's call.)*
 - **Moving to a new issuer (issue #27).** Only the local command
   `hatid-server change-issuer --from <current> --to <new>` changes a stored

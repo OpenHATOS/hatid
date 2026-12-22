@@ -314,7 +314,7 @@ hatid runs its database migrations at startup, from the image. Upgrade a deploym
    whether it needs a manual step.
 2. If you run more than one hatid instance against one database, all of them must run the same
    image digest (issue #19). Upgrade them together, not one at a time with mixed versions.
-3. Stop the stack, so that the data is quiet and consistent. For the PostgreSQL stack, stop both
+3. Record the live `/jwks` response and the issuer privately with the backup. Close the public listener and stop the stack so that the data is quiet and consistent. For the PostgreSQL stack, stop both
    services, with `docker compose -f deploy/compose/docker-compose.postgres.yml stop`, because the
    physical backup needs PostgreSQL stopped too. For SQLite, stop `hatid`. Confirm with `ps -a`.
 4. Take a backup of the data volumes, as described below. Do this before every upgrade. In the same
@@ -322,8 +322,14 @@ hatid runs its database migrations at startup, from the image. Upgrade a deploym
    files and the reverse proxy configuration you run. A rollback needs these exact files, so keep
    them with the backup, not in the working tree.
 5. Pin the new image by digest (see above), keep the volumes, and start with `up -d --no-build`.
-6. Check readiness inside the host (`hatid-server healthcheck`), `/jwks` through the public URL, and a
-   real sign-in with each method in use. The notes for your version say which methods apply.
+6. Keep the public listener closed. Check readiness on the host with `hatid-server healthcheck`.
+   For browser checks, bind the reverse proxy to loopback only and use a browser on the host
+   with a temporary local hosts entry that maps the issuer hostname to `127.0.0.1`. Keep the
+   configured issuer, port and trusted TLS certificate unchanged. Verify that the browser reaches
+   the upgraded stack through this private route. Check `/jwks` and sign in with each method in use.
+   The notes for your version say which methods apply.
+7. If any check fails, keep traffic blocked and follow the rollback steps below. After all checks
+   pass, remove the temporary hosts entry and restore the public listener.
 
 **Downgrade is not supported.** An older binary must not run against a database that a newer
 version has migrated. A failed upgrade is rolled back this way instead:
@@ -334,30 +340,68 @@ version has migrated. A failed upgrade is rolled back this way instead:
    the old backup and the other from the new.
 3. Put back the exact Compose files, override files and proxy configuration recorded in step 4, and
    start the old image digest recorded there against that restored data.
-4. Check the old version the way it was built to be checked, then restore traffic. See the next
+4. Keep public traffic blocked while you check the old version through the private route in step 6.
+   Restore traffic only after the checks pass. See the next
    section for images that predate the readiness probe.
 
 Never point an old binary at an upgraded database, and never restore a database without the master
 key it was sealed with.
+
+### Upgrading from schema 0012 to 0017
+
+This upgrade applies migrations `0013` to `0017` at one start. It needs downtime for the whole deployment. The prior release is source commit `ffe29ce554a4936a7c83522f0c0a8bb10048c2d4`, which has schema 0012. Rollback needs an image built from that commit, recorded by digest before the upgrade, as step 4 of [Upgrades](#upgrades) requires.
+
+- **Replicas.** Stop every replica of the 0012 version, and confirm with `ps -a` or your orchestrator that none runs. The prior release takes no serving lease, so the new image cannot detect a 0012 process that still runs. Then start replicas of the new image only. A 0012 replica that still runs keeps the key set and rules it loaded, and it does not know the new tables and columns.
+- **Start order.** A serving start runs these steps in this order.
+  1. It uses `HATID_MASTER_KEY` if it is set. Otherwise it reads `master.key` in the data directory, and it creates a new random key when that file is missing. A malformed key stops the start here, before any database step. A new key cannot open data sealed by the old one.
+  2. On an existing database, it refuses a stored issuer that differs from `HATID_ISSUER`, before any migration.
+  3. It applies pending migrations. SQLite applies the pending migrations in one transaction. A failure inside that transaction leaves schema 0012 and the next start retries. PostgreSQL commits each migration on its own, so an interruption can leave some of `0013` to `0017` applied. The next start with the same image applies the rest.
+  4. It opens the stored signing keys with the master key. If they do not open with the key from step 1, the start stops here, after the migrations of step 3 are committed. The refusal writes no database signing key, sealed copy, group, client, setup token or audit event.
+- **Before the first start.** Confirm the original master key is available. When using file storage, keep the matching `master.key` in the volume. Without it, step 1 creates a new key, and step 4 refuses the start with the schema already at `0017`. The way back is then a restore, not a downgrade. Do not delete the data to get past the refusal.
+- **Setup link.** `hatid-server setup-link` from the new image is not a start. It applies pending migrations, skips the issuer check, does not load or check the master key, and inserts a row in `setup_tokens`. The link expires one hour after it is issued. Run it only after the start above has passed, and keep the printed link secret.
+- **Migrations.**
+  - `0013` adds the device grant table. It adds the device grant to the built-in `hatid-cli` client only when that client still has its old default grants. Other clients keep their grants. No application other than the built-in CLI gets the device grant by default.
+  - `0014` adds schema support for machine access. It adds a target column on clients and a table of revoked machine tokens. Revoked token IDs are stored as hashes. The migration inserts no client rows, so a machine application exists only after you register one.
+  - `0015` adds the key windows, a `sealed_public_jwk` column that is empty after the migration, and an ID token algorithm for each application, which starts as `ES256`. For each algorithm of a tenant with more than one open key, it keeps the newest key open and ends each older one at the creation time of its successor. It reseals no private key. After the key check, the start seals a public copy for each key that has none, and it creates the RS256 key for the default tenant when that key is missing, with its `key.create` event.
+  - `0016` adds the table of password and authenticator pairs and a view of factors. It adds no rows, so passkeys are unchanged.
+  - `0017` adds `issuer_epoch` to tenants and `passkeys_retired_at` to users. Both start NULL. Tokens from before the upgrade carry no epoch header, so they still verify until they expire.
+- **What survives.** The migrations delete no row. Users, subjects, user IDs, passkeys, groups, application secrets, sessions, refresh tokens and audit events stay as they were. Existing signing keys keep their bytes. The migrations do not invalidate authorization codes or pending ceremonies. Each expires by its own TTL, which is 60 seconds for a code and 5 minutes for a ceremony, so an unexpired code can be redeemed until its TTL passes. Apart from new columns, the migrations change two kinds of existing value. They change the grants of `hatid-cli` (`0013`), and they set an end time on older duplicate keys (`0015`).
+- **What changes for relying parties.** The server signs each application’s ID tokens with `ES256` unless you select `RS256`. Access tokens stay `ES256`. A relying party that needs `preferred_username` must request `profile` and sign in again, as [claims](../../docs/claims.md#upgrade-and-relying-parties) describes.
+- **Grants and revocation.** The migrations do not change how sessions, refresh tokens, authorization codes or access tokens end. The revocation and introspection rules of the new release apply from its first start, as the [revocation section](../../README.md#revoking-a-token-revoke) of the README describes.
+- **Checks before traffic.** Use the private route in step 6 of [Upgrades](#upgrades) to sign in with each method in use. Check that `/jwks` lists the RS256 key next to the ES256 key, and that no setup link was printed.
+- **Rollback.** There is no downgrade. To return to 0012, restore the backup from step 4 of [Upgrades](#upgrades), as [Rolling back to schema 0012](#rolling-back-to-schema-0012) describes. The 0012 image also refuses an upgraded database, because sqlx rejects applied migrations that it does not know. Do not rely on that refusal.
+
+#### Rolling back to schema 0012
+
+A backup can bring back a credential or grant revoked after the backup. Run the following checks with public traffic closed. Keep the new database intact and isolated until recovery is complete. If the issuer changed or a signing key was compromised, stop here. An 0012 server cannot enforce the new issuer epoch or the current key retirement policy.
+
+1. **Establish the last authorized state.** Preserve the independent audit record from the backup through shutdown and the final user, group, membership and application inventories. Stop every new server. If the upgrade failed before serving, confirm from deployment records which changes, if any, could have occurred. Where the record is incomplete, require fresh authorization for affected access or keep it disabled.
+2. **Allow short-lived credentials to expire.** Wait until at least one hour after both the backup and the final shutdown, plus any clock skew and verifier leeway. This covers the prior setup, enrollment and reset links, pending ceremonies, authorization codes and ten-minute access and ID tokens. A restored generation counter can repeat an old value. Do not rely on a single counter increment to invalidate tokens from the newer installation.
+3. **Restore in isolation.** Use the stopped backup, its matching master key, the saved 0012 configuration and the prior image digest. Follow [Restore](#restore) using the same issuer and new volumes. Before signing in, compare the issuer and each published key by `kid` and public key material with the **pre-upgrade** record. The 0012 release has no `hatid key list`. Stop on unexplained differences. Back up the key set before upgrading even if the newer server never reaches readiness.
+4. **Secure an administrator.** Independently verify a still-authorized administrator and an unretired passkey. Otherwise use the prior server’s local `setup-link` command to register a temporary recovery administrator privately. Retain this access until an authorized original administrator has signed in successfully. Never weaken the last-administrator check.
+5. **End restored grants.** For every restored user, run `hatid session revoke-all <user ID>` before allowing access. This ends sessions, unused codes and refresh tokens, including those of an account disabled and later enabled after the backup. Revoking your own sessions requires signing in again. Keep the project isolated if any required revocation fails.
+6. **Reconcile by ID.** Compare all restored records with the authorized inventory, including renamed or updated users, group memberships, administrator rights, application registrations and redirect URIs. Remove deleted records, keep disabled accounts disabled, and remove withdrawn permissions. Rotate any confidential application secret that may have changed, then provision the replacement privately. Records created since the backup are absent. Recreate only approved records supported by 0012 and account for changed IDs and subjects at relying parties. Keep unsupported clients and flows offline.
+7. **Check restored passkeys.** For any account with replaced, removed or unverified passkeys, require a controlled reset while isolated. Use enrollment for accounts without a stored factor. Reissue only authorized links. An 0012 server cannot use a password and authenticator pair. Leave accounts disabled if recovery cannot be completed. Once the original administrator works, remove any temporary administrator.
+8. **Verify before reopening.** Check readiness and discovery, sign in with a trusted passkey, verify the expected subject and memberships, and confirm revoked access still fails. Apply [Checks before traffic](#checks-before-traffic) using the 0012 key comparison in step 3. A relying party must discard stale cached keys and reconcile its own sessions. Restore traffic only when the checks pass and no access remains in doubt.
 
 ### Upgrading to the signing key lifecycle
 
 This version adds migration `0015`, an RS256 key for each deployment, and key rotation. Read these points before you start it.
 
 - **Migration.** `0015` adds the key windows, a column for a sealed public copy of each key, and the ID token algorithm of every application, which starts as `ES256`. For each algorithm of a tenant with more than one key without an end time, it keeps the newest key open and ends each older one at the creation time of its successor. No private key is resealed. Check the keys with `hatid key list` after the start.
-- **Startup.** Migrations run first, as before. Then the start checks the existing key material with the master key before it writes anything. A wrong master key fails the start and writes no key, no sealed copy and no event. With the right master key, the start creates the missing RS256 key for the default tenant, with its `key.create` event, and seals a public copy for each existing key that has none.
+- **Startup.** Migrations run first, as before. Then the start checks the existing key material with the master key before it writes any signing key, sealed copy or audit event. A wrong master key fails the start and writes none of them. With the right master key, the start creates the missing RS256 key for the default tenant, with its `key.create` event, and seals a public copy for each existing key that has none.
 - **Overdue keys.** The hourly check also runs at start. If the ES256 key is already past its rotation period, the check rotates it, and the successor signs at least 24 hours after that scheduling decision, which is a floor on its activation time and not a guarantee of notice.
 - **Older versions.** An older binary cannot start on the migrated database. To go back, use the rollback steps above.
 - **Mixed versions.** Replace every replica before anyone selects RS256 for an application or rotates a key. An older replica keeps the key set it loaded when it started. It does not publish the RS256 key, it does not see rotations, and it issues ES256 ID tokens even for an application set to RS256. After a rotation it can keep signing with a key that has been erased from the database. On the new replicas, that key leaves `/jwks` 15 minutes after it stops signing, so tokens signed with it fail verification at relying parties once it has left. An old replica keeps that key in its own `/jwks` until it is replaced.
 - **Clocks.** Replicas that share the database need clocks within 5 minutes of each other.
-- **Checks.** After the start, `/jwks` lists an RS256 key next to the ES256 key. Verify a real passkey sign-in through the public URL.
+- **Checks.** After the start, `/jwks` lists an RS256 key next to the ES256 key. If passkeys are in use, verify a real passkey sign-in through the private route in step 6 of [Upgrades](#upgrades).
 
 ### Upgrading to password and authenticator pairs
 
 - **Migration.** `0016` adds the table that holds each password and authenticator pair, and a view that lists every passkey and every pair. It adds no rows, so existing passkeys are unchanged.
 - **Mixed versions.** Replace every replica before anyone sets up a pair. An older replica treats a user whose only factor is a pair as having none. It would issue an enrollment link to that user, and its reset would leave the pair in place.
 - **Clocks.** Authenticator codes are accepted for the current 30-second step and one step either side of the server's time. A phone clock up to 30 seconds from the server's is always accepted. From 30 to 60 seconds, some codes are refused, depending on the moment, and at 60 seconds or more every code is refused. The 5-minute bound above is not enough for pairs. Keep every clock synchronized, for example with NTP.
-- **Checks.** Each sign-in method in use must sign in for real through the public URL before traffic is restored. A method is in use only when an enabled account, cleared for public sign-in, holds it. A deployment may have no passkeys. Then the passkey check does not apply. Check a passkey sign-in only if such a user has a passkey, and check a password sign-in with a code from an authenticator app only if such a user has a pair. A method held only by disabled accounts is not checked, and do not enable an account to make the check possible. For each signed-in user, the new session must appear under that user's ID in `hatid session list`. Also check `/jwks` against the recorded keys, and check that no setup link was printed.
+- **Checks.** Each sign-in method in use must sign in for real through the private route in step 6 of [Upgrades](#upgrades) before traffic is restored. A method is in use only when an enabled account, cleared for public sign-in, holds it. A deployment may have no passkeys. Then the passkey check does not apply. Check a passkey sign-in only if such a user has a passkey, and check a password sign-in with a code from an authenticator app only if such a user has a pair. A method held only by disabled accounts is not checked, and do not enable an account to make the check possible. For each signed-in user, the new session must appear under that user's ID in `hatid session list`. Also check `/jwks` against the recorded keys, and check that no setup link was printed.
 
 ### Rolling back to an image without the readiness probe
 
@@ -381,7 +425,7 @@ umask 077 && docker compose -f deploy/compose/docker-compose.yml -f deploy/compo
 
 Use the recorded Compose files from step 4 when they match the old version. The override is still
 needed if the current files are used. Do not treat `/readyz` as the check for such an image, because
-the old version may not serve it. Verify a real passkey sign-in through the public URL, and check that `/jwks`
+the old version may not serve it. Verify a real passkey sign-in through the private route in step 6 of [Upgrades](#upgrades), and check that `/jwks`
 answers for your configured issuer, before you send users to the old version.
 Point any health-gated load balancer back at the instance only after that sign-in succeeds.
 
@@ -544,7 +588,7 @@ user ID and subject, and no option forces it.
    - Each relying party and each CLI profile is updated and restarted.
 
    Then restore the public listener to the new address. Check `/jwks` and one fresh sign-in per method
-   through the public URL, as [Upgrades](#upgrades) describes.
+   through the public URL to confirm the restored listener works.
 
 ### Same host, another host, and two copies
 
@@ -961,7 +1005,9 @@ In a release that ships the command, the refusal runs no migration and writes no
 token. The one exception is two first starts racing on an empty database, which can both migrate
 before one of them is refused. Before the refusal, a start can still create the data directory, the
 master key file if it is missing, and the SQLite lease file. Then set `HATID_ISSUER` back to the stored value and start the same project. A move to another
-address is a separate step, described in [Moving to a new address](#moving-to-a-new-address).
+address is a separate step, described in [Moving to a new address](#moving-to-a-new-address). `hatid-server setup-link` is not a start, and it skips the issuer and master key checks. It applies pending migrations and writes a setup token, so run it only after the start has passed the checks in [Upgrading from schema 0012 to 0017](#upgrading-from-schema-0012-to-0017).
+
+A malformed `HATID_MASTER_KEY`, or a `master.key` file that cannot be read, stops the start before migrations. A valid key that is wrong stops it after the pending migrations commit. So does a new key that the start created because `master.key` was missing. The refusal writes no database signing key, sealed copy, group, client, setup token or audit event. A start that creates `master.key` on a volume that already holds data leaves a new key that cannot open that data. Put back the `master.key` file from the same backup, over the file that was created, and do not delete the data to get past the refusal.
 
 ### Keys in a restored backup
 
