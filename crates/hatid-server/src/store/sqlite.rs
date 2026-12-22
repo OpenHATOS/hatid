@@ -88,6 +88,10 @@ impl StatementProbe {
 
 pub(super) struct SqliteStore {
     pool: SqlitePool,
+    /// Serializes this store's rate-limit writes (charge, refund, purge) before they take a pool
+    /// connection, so a queued write holds none. Purge is autocommit, and not every writer uses
+    /// `BEGIN IMMEDIATE`; the database remains the arbiter across processes.
+    rate_limit_writes: tokio::sync::Mutex<()>,
     /// Connections taken by the test seam `hold_every_connection_for_tests`, released on drop.
     #[cfg(feature = "test-support")]
     held: std::sync::Mutex<Vec<sqlx::pool::PoolConnection<sqlx::Sqlite>>>,
@@ -97,6 +101,7 @@ impl SqliteStore {
     fn from_pool(pool: SqlitePool) -> Self {
         Self {
             pool,
+            rate_limit_writes: tokio::sync::Mutex::new(()),
             #[cfg(feature = "test-support")]
             held: std::sync::Mutex::new(Vec::new()),
         }
@@ -3521,6 +3526,7 @@ impl Store for SqliteStore {
     ) -> Result<(), StoreError> {
         // The clock is read under the write lock, as a charge reads it. A refund touches only the exact live
         // window the charge named, so a window that has since rolled over keeps its count.
+        let _queue = self.rate_limit_writes.lock().await;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let current = encode_ts(clock());
         sqlx::query(
@@ -4841,6 +4847,7 @@ impl Store for SqliteStore {
         // BEGIN IMMEDIATE takes the write lock before the clock is read, so a charge that waited for
         // another writer judges its window at the time it actually runs. The guard rolls back on drop,
         // so a cancelled or failed charge never leaves the connection in an open transaction.
+        let _queue = self.rate_limit_writes.lock().await;
         let mut conn = self.pool.acquire().await?;
         let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
         let charge = charge_locked(&mut tx, tenant, bucket, window, cap, clock).await?;
@@ -4854,6 +4861,7 @@ impl Store for SqliteStore {
         clock: &RateClock,
         limit: u32,
     ) -> Result<u64, StoreError> {
+        let _queue = self.rate_limit_writes.lock().await;
         let result = sqlx::query(
             "DELETE FROM rate_limits WHERE rowid IN (\
              SELECT rowid FROM rate_limits WHERE tenant_id = ?1 AND window_end <= ?2 LIMIT ?3)",
