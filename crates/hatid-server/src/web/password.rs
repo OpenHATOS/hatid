@@ -30,7 +30,9 @@ use super::{ApiError, CEREMONY_EXPIRED, store_ceremony};
 use crate::AppState;
 use crate::crypto::password::{PasswordError, PasswordRule, Secret, check_new_password};
 use crate::crypto::totp::{TotpBinding, TotpKey};
-use crate::store::{NewPasswordTotp, SecretHash, StoreError, now};
+use crate::store::{
+    CodeBudget, CodeCheckFailed, CodeMatch, NewPasswordTotp, SecretHash, StoreError, now,
+};
 
 /// The setup kind of an enrollment link's pair. The ceremony must hold this kind when it is proved.
 pub(crate) const ENROLL_KIND: &str = "enroll-password";
@@ -264,10 +266,10 @@ pub(crate) fn new_pair(proof: Proof, user: &UserId, kind: &'static str) -> NewPa
     }
 }
 
-/// Checks a six-digit code against a sealed key, after charging the pair's budget. The charge comes
-/// first, so parallel guesses on any number of replicas cannot pass the limit. A match gives its
-/// charge back. A miss keeps it. A spent budget returns [`CodeCheck::Spent`] without the code being
-/// looked at. This is the only place that compares a code.
+/// Checks a six-digit code against a sealed key under the pair's budget. The budget decides in one
+/// transaction: the check runs only within the limit, and only after the charge, and a match rolls
+/// its charge back. The sealed key, binding and code are borrowed, never copied. The check reports
+/// nothing about its input, so a failure carries no key or code text.
 pub(crate) async fn check_code(
     state: &AppState,
     binding: &TotpBinding<'_>,
@@ -275,22 +277,14 @@ pub(crate) async fn check_code(
     limit: u32,
     code: &str,
 ) -> Result<CodeCheck, ApiError> {
-    let charge = crate::rate_limit::charge_code(state, binding.credential, limit).await?;
-    if charge.count > limit {
-        return Ok(CodeCheck::Spent);
-    }
-    let key = TotpKey::open(sealed, &state.master, binding)
-        .map_err(|_| ApiError::internal_labeled("sealed TOTP key did not open"))?;
-    let at = (state.rate_clock)();
-    match key
-        .matching_step(code, at)
-        .map_err(|_| ApiError::internal_labeled("TOTP check failed"))?
-    {
-        Some(step) => {
-            crate::rate_limit::refund_code(state, binding.credential, charge.window_end).await;
-            Ok(CodeCheck::Match(step))
-        }
-        None => Ok(CodeCheck::Wrong),
+    let check: CodeMatch<'_> = Box::new(move |at| {
+        let key = TotpKey::open(sealed, &state.master, binding).map_err(|_| CodeCheckFailed)?;
+        key.matching_step(code, at).map_err(|_| CodeCheckFailed)
+    });
+    match crate::rate_limit::check_code(state, binding.credential, limit, check).await? {
+        CodeBudget::Matched(step) => Ok(CodeCheck::Match(step)),
+        CodeBudget::Wrong => Ok(CodeCheck::Wrong),
+        CodeBudget::Spent => Ok(CodeCheck::Spent),
     }
 }
 

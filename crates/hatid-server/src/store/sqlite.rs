@@ -39,11 +39,11 @@ use super::sqlite_file;
 use super::{
     AuditEvent, AuditPage, AuditQuery, AuditRow, AuthCodeRow, BootstrapCompletion,
     CREDENTIAL_REGISTERED, CeremonyRow, ClientCheck, ClientCredentialCheck, ClientPatch, ClientRow,
-    CodeBinding, GroupRow, InspectedToken, Introspection, NewUser, PasskeyRow, RateBucket,
-    RateCharge, RateClock, RefreshFacts, RefreshTokenRow, Revocation, SecretHash, ServiceIssuance,
-    SessionRow, SigningKeyRow, Store, StoreError, TenantRow, USERNAME_TAKEN, UserRow,
-    VerifiedPasskey, continues, continues_code, device_judgment_at, issued_audit_event,
-    new_user_row, now, unique_violation,
+    CodeBinding, CodeBudget, CodeBudgetError, CodeMatch, GroupRow, InspectedToken, Introspection,
+    NewUser, PasskeyRow, RateBucket, RateCharge, RateClock, RefreshFacts, RefreshTokenRow,
+    Revocation, SecretHash, ServiceIssuance, SessionRow, SigningKeyRow, Store, StoreError,
+    TenantRow, USERNAME_TAKEN, UserRow, VerifiedPasskey, continues, continues_code,
+    device_judgment_at, issued_audit_event, new_user_row, now, unique_violation,
 };
 use super::{
     CLIENT_CHANGED, CLIENT_TAKEN, CONSENT_CHANGED, CONSENT_KIND, CONSENT_REAP_BATCH,
@@ -4867,6 +4867,48 @@ impl Store for SqliteStore {
         let charge = charge_locked(&mut tx, tenant, bucket, window, cap, clock).await?;
         tx.commit().await?;
         Ok(charge)
+    }
+
+    async fn check_code_budget(
+        &self,
+        tenant: &TenantId,
+        bucket: &RateBucket,
+        window: time::Duration,
+        limit: u32,
+        clock: &RateClock,
+        check: CodeMatch<'_>,
+    ) -> Result<CodeBudget, CodeBudgetError> {
+        let _queue = self.rate_limit_writes.lock().await;
+        let mut conn = self.pool.acquire().await?;
+        let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
+        let charge = charge_locked(
+            &mut tx,
+            tenant,
+            bucket,
+            window,
+            limit.saturating_add(1),
+            clock,
+        )
+        .await?;
+        if charge.count > limit {
+            tx.commit().await?;
+            return Ok(CodeBudget::Spent);
+        }
+        let at = clock();
+        match check(at) {
+            Ok(Some(step)) => {
+                tx.rollback().await?;
+                Ok(CodeBudget::Matched(step))
+            }
+            Ok(None) => {
+                tx.commit().await?;
+                Ok(CodeBudget::Wrong)
+            }
+            Err(failed) => {
+                tx.rollback().await?;
+                Err(CodeBudgetError::Check(failed))
+            }
+        }
     }
 
     async fn delete_expired_rate_limits(

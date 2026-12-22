@@ -26,7 +26,7 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::client_ip::{bucket_key, client_ip_of};
-use crate::store::{RateBucket, RateCharge, RateClock};
+use crate::store::{CodeBudget, CodeBudgetError, CodeMatch, RateBucket, RateCharge, RateClock};
 use crate::web::ApiError;
 
 /// The length of one fixed window. A window starts at the first charge that finds none live.
@@ -280,37 +280,42 @@ pub async fn charge_password(
     charge(state, bucket, state.config.rate_limits.account).await
 }
 
-/// Charges one attempt against a password pair's code budget, in a window of [`CODE_WINDOW`], and
-/// returns the store's count. The caller decides whether the count is over `limit`. The credential ID
-/// is hashed into the key, never stored raw.
+/// Decides one password code attempt under the pair's budget, in one store transaction. The check runs
+/// at most once and only while the budget allows it; a matched code spends nothing, and a wrong or spent
+/// attempt keeps its charge. The credential ID is hashed into the key, never stored raw.
 ///
 /// # Errors
 ///
-/// Returns `Failed` when the store fails. Nothing is counted then, and the caller fails closed.
-pub async fn charge_code(
+/// Returns `Failed` when the store fails or the check cannot run. Nothing is spent then, and the caller
+/// fails closed.
+pub async fn check_code(
     state: &AppState,
     credential: Uuid,
     limit: u32,
-) -> Result<RateCharge, Refusal> {
+    check: CodeMatch<'_>,
+) -> Result<CodeBudget, Refusal> {
     let bucket = code_bucket(credential)?;
-    charge_within(state, &bucket, CODE_WINDOW, limit).await
-}
-
-/// Gives back one code attempt that matched, by lowering the count of the window it was charged in.
-/// A failure is logged with a fixed line and otherwise ignored: the attempt then costs one unit, which
-/// is the safe direction.
-pub async fn refund_code(state: &AppState, credential: Uuid, window_end: OffsetDateTime) {
-    let refunded = match code_bucket(credential) {
-        Ok(bucket) => state
-            .store
-            .refund_rate_limit(&state.tenant.id, &bucket, window_end, &state.rate_clock)
-            .await
-            .is_ok(),
-        Err(_) => false,
-    };
-    if !refunded {
-        tracing::warn!("a matched code could not be refunded; the attempt stays counted");
-    }
+    state
+        .store
+        .check_code_budget(
+            &state.tenant.id,
+            &bucket,
+            CODE_WINDOW,
+            limit,
+            &state.rate_clock,
+            check,
+        )
+        .await
+        .map_err(|err| match err {
+            CodeBudgetError::Store(err) => {
+                tracing::error!(error = %err, "rate-limit charge failed");
+                Refusal::Failed
+            }
+            CodeBudgetError::Check(_) => {
+                tracing::error!("a code check could not run; nothing was spent");
+                Refusal::Failed
+            }
+        })
 }
 
 /// The refusal for a charge over its limit. `Retry-After` is the whole seconds to the window end,

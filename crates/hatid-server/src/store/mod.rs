@@ -22,6 +22,8 @@ mod audit_page_tests;
 #[cfg(test)]
 mod audit_tests;
 #[cfg(test)]
+mod code_budget_tests;
+#[cfg(test)]
 mod consent_tests;
 #[cfg(test)]
 mod contract_tests;
@@ -801,6 +803,48 @@ pub struct RateCharge {
     pub count: u32,
     /// When the current window ends. A charge at or after this instant starts a new window.
     pub window_end: OffsetDateTime,
+}
+
+/// The check a code budget runs at most once, after its charge, under the bucket's lock. It receives the
+/// store's clock reading and returns the matched time step, or `None` for a wrong code. It is
+/// synchronous: it must not await, hash, or call out. A check that cannot run returns [`CodeCheckFailed`].
+pub type CodeMatch<'a> =
+    Box<dyn FnOnce(OffsetDateTime) -> Result<Option<i64>, CodeCheckFailed> + Send + 'a>;
+
+/// A code check that could not run. It carries no detail, so no input can reach an error or a log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CodeCheckFailed;
+
+/// What a code budget decided for one attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodeBudget {
+    /// The code matched at this time step. The attempt's charge was rolled back, so it spends nothing.
+    Matched(i64),
+    /// The code did not match. The attempt stays counted.
+    Wrong,
+    /// The budget was already used up, so the check was not run. The attempt stays counted.
+    Spent,
+}
+
+/// Why a code budget did not decide. Both cases roll back the attempt's charge.
+#[derive(Debug)]
+pub enum CodeBudgetError {
+    /// The store failed to charge, check or commit. Nothing was spent.
+    Store(StoreError),
+    /// The check failed after the charge. The charge was rolled back, so nothing was spent.
+    Check(CodeCheckFailed),
+}
+
+impl From<StoreError> for CodeBudgetError {
+    fn from(err: StoreError) -> Self {
+        Self::Store(err)
+    }
+}
+
+impl From<sqlx::Error> for CodeBudgetError {
+    fn from(err: sqlx::Error) -> Self {
+        Self::Store(StoreError::Db(err))
+    }
 }
 
 /// An in-flight WebAuthn ceremony, taken exactly once.
@@ -1639,6 +1683,28 @@ pub trait Store: Send + Sync {
         window_end: OffsetDateTime,
         clock: &RateClock,
     ) -> Result<(), StoreError>;
+
+    /// Charges one code attempt to a bucket, then decides it in one transaction under the bucket's lock.
+    /// The charge uses the same window arithmetic as [`Store::charge_rate_limit`], with cap `limit + 1`.
+    /// If the count is over `limit`, the result is [`CodeBudget::Spent`]: `check` is not called, and the
+    /// charge is kept. Otherwise `check` runs once at the clock reading taken under the lock. A matched
+    /// step rolls the charge back, a wrong code keeps it, and a failed check rolls it back and returns
+    /// [`CodeBudgetError::Check`]. A store failure, or a commit or rollback that fails, returns
+    /// [`CodeBudgetError::Store`].
+    ///
+    /// Cancellation: dropping the future before the commit is issued rolls the charge back and spends
+    /// nothing. Once the commit has been issued, the database decides the outcome, and dropping the future
+    /// no longer undoes it. `check` borrows the caller's sealed key and binding, so the callback never
+    /// copies them, and its error carries no input.
+    async fn check_code_budget(
+        &self,
+        tenant: &TenantId,
+        bucket: &RateBucket,
+        window: time::Duration,
+        limit: u32,
+        clock: &RateClock,
+        check: CodeMatch<'_>,
+    ) -> Result<CodeBudget, CodeBudgetError>;
 
     /// Charges one attempt to a bucket. Under the bucket's lock the store reads `clock`, and then either
     /// advances the live window or starts a new one of length `window` when the old one has ended. A live
