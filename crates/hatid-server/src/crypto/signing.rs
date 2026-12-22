@@ -274,7 +274,7 @@ impl Keyring {
     }
 
     /// The instant this snapshot was judged at. `None` for the legacy loader, whose snapshot is not bounded by
-    /// the key windows and stays in use for the life of the process until P4 replaces it.
+    /// the key windows and stays in use for the life of the process.
     #[must_use]
     pub fn at(&self) -> Option<OffsetDateTime> {
         self.at
