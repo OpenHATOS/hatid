@@ -276,29 +276,36 @@ impl Site {
     /// Runs `serve` for `release` and waits until `/readyz` answers 200.
     pub async fn start(&self, release: Release, start: Start) -> Running {
         let mut proc = Proc::spawn(self.binary(release), &["serve"], &self.env(&start));
-        let started = Instant::now();
+        let deadline = Instant::now() + DEADLINE;
         loop {
-            if ready(self.port).await {
-                return Running { proc };
+            match probe(self.port, deadline).await {
+                Probe::Ready => return Running { proc },
+                Probe::Stalled => {
+                    panic!("the server did not answer readiness within the time bound")
+                }
+                Probe::NotReady => {}
             }
             assert!(
                 proc.try_exit().is_none(),
                 "the server exited before it was ready"
             );
-            assert!(
-                started.elapsed() < DEADLINE,
-                "the server never became ready"
-            );
-            tokio::time::sleep(POLL).await;
+            assert!(Instant::now() < deadline, "the server never became ready");
+            pause(deadline).await;
         }
     }
 
     /// Runs `serve` for `release`, which must exit with a nonzero status and never become ready.
     pub async fn refused(&self, release: Release, start: Start) -> Refusal {
         let mut proc = Proc::spawn(self.binary(release), &["serve"], &self.env(&start));
-        let started = Instant::now();
+        let deadline = Instant::now() + DEADLINE;
         loop {
-            assert!(!ready(self.port).await, "a refused start became ready");
+            match probe(self.port, deadline).await {
+                Probe::Ready => panic!("a refused start became ready"),
+                Probe::Stalled => {
+                    panic!("the refused start did not answer readiness within the time bound")
+                }
+                Probe::NotReady => {}
+            }
             if let Some(outcome) = proc.try_finish() {
                 assert!(
                     matches!(outcome.code, Some(code) if code != 0),
@@ -307,10 +314,10 @@ impl Site {
                 return Refusal { text: outcome.text };
             }
             assert!(
-                started.elapsed() < DEADLINE,
+                Instant::now() < deadline,
                 "the refused start did not exit within the time bound"
             );
-            tokio::time::sleep(POLL).await;
+            pause(deadline).await;
         }
     }
 
@@ -811,6 +818,33 @@ async fn ready(port: u16) -> bool {
     }
 }
 
+/// What one readiness probe found. `Stalled` means no answer came before the deadline, which also
+/// covers a connection that is accepted and never answered.
+#[derive(Debug, PartialEq, Eq)]
+enum Probe {
+    Ready,
+    NotReady,
+    Stalled,
+}
+
+/// Asks `/readyz` on `port` once, and waits no longer than `deadline` for the answer.
+async fn probe(port: u16, deadline: Instant) -> Probe {
+    let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+        return Probe::Stalled;
+    };
+    match tokio::time::timeout(left, ready(port)).await {
+        Ok(true) => Probe::Ready,
+        Ok(false) => Probe::NotReady,
+        Err(_) => Probe::Stalled,
+    }
+}
+
+/// Sleeps for one poll interval, or until `deadline` when that comes first.
+async fn pause(deadline: Instant) {
+    let left = deadline.saturating_duration_since(Instant::now());
+    tokio::time::sleep(POLL.min(left)).await;
+}
+
 fn free_port() -> u16 {
     let listener = must(StdListener::bind("127.0.0.1:0"), "reserve a loopback port");
     must(listener.local_addr(), "read the reserved port").port()
@@ -1058,4 +1092,32 @@ async fn close_sqlite(conn: SqliteConnection) {
 
 async fn close_pg(conn: PgConnection) {
     let _ = conn.close().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A loopback listener accepts one connection and never answers it. The accept and the probe run
+    /// together under one outer timeout: the accept proves that the request reached the listener, and
+    /// the one accepted socket stays open until the probe returns. The probe must report the stall
+    /// before its deadline, so the outer timeout never ends the test.
+    #[tokio::test]
+    async fn stalled_readiness_probe_is_bounded_by_its_deadline() {
+        let listener = must(
+            tokio::net::TcpListener::bind("127.0.0.1:0").await,
+            "reserve a stalled loopback port",
+        );
+        let port = must(listener.local_addr(), "read the stalled port").port();
+        let deadline = Instant::now() + Duration::from_millis(300);
+        let joined = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(listener.accept(), probe(port, deadline))
+        })
+        .await;
+        let stalled = matches!(joined, Ok((Ok((_socket, _)), Probe::Stalled)));
+        assert!(
+            stalled,
+            "a stalled readiness probe is reported as stalled before the deadline"
+        );
+    }
 }
