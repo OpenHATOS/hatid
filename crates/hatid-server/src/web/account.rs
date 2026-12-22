@@ -31,7 +31,7 @@ use super::{
 use crate::AppState;
 use crate::session::{RECENT_SIGN_IN, SessionUser, clear_cookie, is_recent};
 use crate::store::{
-    AccountChange, AuditEvent, CREDENTIAL_REGISTERED, PasskeyRemoval, PasskeyRow, RecentSession,
+    AccountChange, AuditEvent, CREDENTIAL_REGISTERED, FactorRemoval, PasskeyRow, RecentSession,
     SessionActor, SessionRevocation, SessionSummary, StoreError, now,
 };
 
@@ -293,7 +293,7 @@ pub async fn add_finish(
         Ok(AccountChange::Applied) => Ok(account_response(
             Json(json!({ "redirect": "/account?notice=added" })).into_response(),
         )),
-        Ok(AccountChange::ReauthRequired) => {
+        Ok(AccountChange::ReauthRequired | AccountChange::CeremonyGone) => {
             Err(ApiError::new(StatusCode::UNAUTHORIZED, REAUTH_REQUIRED))
         }
         Err(StoreError::Conflict(message)) if message == CREDENTIAL_REGISTERED => {
@@ -349,10 +349,10 @@ async fn remove_passkey(
         .remove_passkey_recent(&state.tenant.id, &session, passkey_id, audit)
         .await
     {
-        Ok(PasskeyRemoval::Removed) => see_account("removed"),
-        Ok(PasskeyRemoval::ReauthRequired) => Redirect::to(SIGNIN_FOR_ACCOUNT).into_response(),
-        Ok(PasskeyRemoval::NotFound) => see_account("missing"),
-        Ok(PasskeyRemoval::LastPasskey) => see_account("last"),
+        Ok(FactorRemoval::Removed) => see_account("removed"),
+        Ok(FactorRemoval::ReauthRequired) => Redirect::to(SIGNIN_FOR_ACCOUNT).into_response(),
+        Ok(FactorRemoval::NotFound) => see_account("missing"),
+        Ok(FactorRemoval::LastFactor) => see_account("last"),
         Err(err) => internal_error(err),
     }
 }
