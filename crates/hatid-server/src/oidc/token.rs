@@ -677,11 +677,12 @@ pub(super) async fn build_tokens(
         // generation that is no longer current, so it fails at the server, as it should.
         access_generation: user.access_generation,
     };
-    // One snapshot signs both tokens, read after the claims' clock is set and used with no await in between. A
-    // failed read is a server error, so no token is issued without a key.
+    // One snapshot signs both tokens, read after the claims' clock is set and used with no await in between. It is
+    // read under the tenant's signing key lock, so a rotation still in progress is never the signer. A failed read
+    // is a server error, so no token is issued without a key.
     let keys = state
         .keyring
-        .current()
+        .for_signing()
         .await
         .map_err(|_| Failure::server("signing keys unavailable"))?;
     let access_token = keys.sign(&access).map_err(Failure::server)?;

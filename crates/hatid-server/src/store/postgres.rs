@@ -2367,17 +2367,33 @@ async fn lock_signing_keys_tx(
     Ok(())
 }
 
-/// Reads every key of the tenant in the order `signing_keys` uses, inside the caller's transaction. The
-/// caller holds the signing key lock, so the rows it judges are the rows it then changes.
+/// Takes the tenant's signing key lock in shared mode. It conflicts only with [`lock_signing_keys_tx`], so
+/// issuing readers do not block one another, and a reader waits for any rotation that holds the lock.
+async fn lock_signing_keys_shared_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tenant: Uuid,
+) -> Result<(), StoreError> {
+    sqlx::query("SELECT pg_advisory_xact_lock_shared(hashtextextended($1, 0))")
+        .bind(tenant.to_string())
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+/// Reads the tenant's keys in the order `signing_keys` uses, inside the caller's transaction, with the same
+/// `usable_after` filter. The caller holds the signing key lock, so the rows it judges are the rows it then changes.
 async fn signing_keys_in_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     tenant: Uuid,
+    usable_after: Option<OffsetDateTime>,
 ) -> Result<Vec<SigningKeyRow>, StoreError> {
     let rows = sqlx::query(
         "SELECT kid, tenant_id, alg, sealed_private_key, public_jwk_json, created_at, activate_at, retired_at, \
-         sealed_public_jwk FROM signing_keys WHERE tenant_id = $1 ORDER BY created_at, kid",
+         sealed_public_jwk FROM signing_keys WHERE tenant_id = $1 \
+         AND ($2::timestamptz IS NULL OR retired_at IS NULL OR retired_at > $2::timestamptz) ORDER BY created_at, kid",
     )
     .bind(tenant)
+    .bind(usable_after)
     .fetch_all(&mut **tx)
     .await?;
     Ok(rows
@@ -5889,7 +5905,7 @@ impl Store for PgStore {
         if let RotationMode::Now(admin) = mode {
             require_administrator_tx(&mut tx, tenant.0, admin, &audit).await?;
         }
-        let rows = signing_keys_in_tx(&mut tx, tenant.0).await?;
+        let rows = signing_keys_in_tx(&mut tx, tenant.0, None).await?;
         let at = cut_micros(now());
         let scheduled = matches!(mode, RotationMode::Scheduled);
         let Some(plan) = plan_rotation(&rows, expected_kid, &successor, scheduled, at)? else {
@@ -5966,7 +5982,7 @@ impl Store for PgStore {
             .execute(&mut *tx)
             .await?;
         lock_signing_keys_tx(&mut tx, tenant.0).await?;
-        let rows = signing_keys_in_tx(&mut tx, tenant.0).await?;
+        let rows = signing_keys_in_tx(&mut tx, tenant.0, None).await?;
         let erased = plan_erasure(&rows, cut_micros(ended_by))?;
         let at = cut_micros(now());
         for (kid, alg) in &erased {
@@ -5993,6 +6009,23 @@ impl Store for PgStore {
             .iter()
             .map(signing_key_from_row)
             .collect::<Result<_, _>>()?)
+    }
+
+    async fn signing_keys_after_lock(
+        &self,
+        tenant: &TenantId,
+        usable_after: Option<OffsetDateTime>,
+    ) -> Result<Vec<SigningKeyRow>, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        // READ COMMITTED is set before the lock. Under it, the read after the shared lock is granted sees every
+        // rotation that committed before the lock was granted, and none that is still open.
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .execute(&mut *tx)
+            .await?;
+        lock_signing_keys_shared_tx(&mut tx, tenant.0).await?;
+        let rows = signing_keys_in_tx(&mut tx, tenant.0, usable_after).await?;
+        tx.commit().await?;
+        Ok(rows)
     }
 
     async fn signing_keys(

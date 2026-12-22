@@ -969,7 +969,9 @@ pub(super) fn plan_rotation(
         return Ok(None);
     }
     let activate_at = if scheduled {
-        cut_micros(successor.activate_at).max(at)
+        // The window is measured from the clock read under the lock, not from when the request computed its start,
+        // because generation and the wait for the lock come between. A later requested start is kept.
+        cut_micros(successor.activate_at).max(at + crate::crypto::signing::KEY_PREPUBLISH)
     } else {
         at.max(cut_micros(expected.activate_at) + time::Duration::microseconds(1))
     };
@@ -1957,6 +1959,15 @@ pub trait Store: Send + Sync {
     /// Lists the tenant's keys whose `retired_at` is null or after `usable_after`, ordered by `created_at, kid`.
     /// `None` lists every row, including keys that ended long ago.
     async fn signing_keys(
+        &self,
+        tenant: &TenantId,
+        usable_after: Option<OffsetDateTime>,
+    ) -> Result<Vec<SigningKeyRow>, StoreError>;
+    /// Reads the rows that [`Store::signing_keys`] reads with the same filter and order, but only after the
+    /// tenant's signing key lock is held, so no rotation of the tenant is uncommitted when they are read. A
+    /// rotation that commits after the lock is judged by the caller's clock, which it reads before this call.
+    /// The read commits before it returns.
+    async fn signing_keys_after_lock(
         &self,
         tenant: &TenantId,
         usable_after: Option<OffsetDateTime>,

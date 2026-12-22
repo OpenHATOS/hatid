@@ -93,10 +93,11 @@ pub(super) async fn issue(
             client_id: client.id.clone(),
             jti: Uuid::new_v4().to_string(),
         };
-        // One snapshot, read for this signature only. A failed read is a server error, like a failed signature.
+        // One snapshot, read under the signing key lock for this signature only. A failed read is a server error,
+        // like a failed signature.
         let keys = state
             .keyring
-            .current()
+            .for_signing()
             .await
             .map_err(|_| Failure::server("signing keys unavailable"))?;
         Some(

@@ -4,10 +4,12 @@
 //! without printing them.
 
 use std::sync::Arc;
+use std::time::Duration as StdDuration;
 
 use hatid::{TenantId, UserId};
 use serde_json::json;
 use sqlx::postgres::PgConnectOptions;
+use sqlx::sqlite::SqliteConnection;
 use sqlx::{Connection, PgConnection};
 use time::macros::datetime;
 use time::{Duration, OffsetDateTime};
@@ -17,7 +19,11 @@ use super::contract_tests::{
     new_tenant, pg_lock_fixture_with, postgres_store, sqlite_store, two_administrators,
     wait_for_lock_waiters,
 };
+use super::sqlite::encode_ts;
 use super::*;
+use crate::crypto::key_material::{self, SigningAlg};
+use crate::crypto::master_key::MasterKey;
+use crate::crypto::signing::{KEY_PREPUBLISH, KeyService};
 
 const ES256: &str = "ES256";
 const RS256: &str = "RS256";
@@ -488,33 +494,123 @@ async fn activation_is_never_before_the_commit_clock(store: DynStore) {
             .expect("scheduled rotation"),
     );
     assert!(
-        scheduled.activate_at >= before,
-        "a past scheduled activation is raised to the commit clock"
+        scheduled.activate_at >= before + KEY_PREPUBLISH,
+        "a past scheduled activation is raised to a full pre-publication period after the commit clock"
     );
 
+    // The open key signs now. The scheduled key is still pending, so the manual rotation names the open key: it
+    // starts at once, and it closes the pending key with it.
     let (manual, replaced) = rotated(
         manual_attempt(
             &store,
             &tenant,
-            "kid-sched",
+            "kid-old",
             "kid-manual",
             &admin_authority(&root),
         )
         .await
-        .expect("manual rotation of the scheduled key"),
+        .expect("manual rotation of the signing key"),
     );
     assert!(
-        manual.activate_at > scheduled.activate_at,
-        "a manual successor starts after the signer it replaces"
+        manual.activate_at >= before,
+        "a manual successor is never before the commit clock"
     );
+    assert_eq!(replaced.kid, "kid-old");
     assert_eq!(replaced.retired_at, Some(manual.activate_at));
+    let rows = snapshot(&store, &tenant).await;
+    assert_eq!(
+        row_of(&rows, "kid-sched").retired_at,
+        Some(manual.activate_at),
+        "the pending scheduled key ends with the manual rotation"
+    );
+}
+
+/// A scheduled successor starts 24 hours after the lock is taken, even when the activation it was asked for was
+/// computed earlier, before generation and the wait for the lock. A later request is kept exactly as asked.
+async fn scheduled_successor_is_pre_published_from_the_lock(store: DynStore) {
+    let (early_tenant, _, _) = administered_tenant(&store).await;
+    let before = now();
+    let (early, _) = rotated(
+        store
+            .rotate_signing_key(
+                &early_tenant,
+                "kid-old",
+                key(
+                    &early_tenant,
+                    "kid-early",
+                    ES256,
+                    now() + Duration::hours(1),
+                ),
+                RotationMode::Scheduled,
+                rotate_audit(None, "kid-early", "kid-old", "scheduled"),
+            )
+            .await
+            .expect("scheduled rotation with a late-computed start"),
+    );
+    assert!(
+        early.activate_at >= before + KEY_PREPUBLISH,
+        "a scheduled successor is published for the full 24 hours from its lock"
+    );
+
+    let late_tenant = new_tenant(&store, "late").await.id;
+    store
+        .add_signing_key(key(
+            &late_tenant,
+            "kid-late-old",
+            ES256,
+            now() - Duration::hours(2),
+        ))
+        .await
+        .expect("the late tenant's signer");
+    let later = now() + Duration::days(30);
+    let (late, _) = rotated(
+        store
+            .rotate_signing_key(
+                &late_tenant,
+                "kid-late-old",
+                key(&late_tenant, "kid-late", ES256, later),
+                RotationMode::Scheduled,
+                rotate_audit(None, "kid-late", "kid-late-old", "scheduled"),
+            )
+            .await
+            .expect("scheduled rotation with a later start"),
+    );
+    assert!(
+        late.activate_at == later,
+        "a later requested start is kept as asked"
+    );
+}
+
+/// A key of `alg` whose sealed bytes open with `master`, so a test can read it through [`KeyService`].
+fn real_key(
+    master: &MasterKey,
+    tenant: &TenantId,
+    alg: SigningAlg,
+    activate_at: OffsetDateTime,
+) -> SigningKeyRow {
+    let material = key_material::generate(alg, master).expect("synthetic key material");
+    SigningKeyRow {
+        kid: material.kid,
+        tenant_id: tenant.clone(),
+        alg: alg.as_str().to_owned(),
+        sealed_private_key: material.sealed_private_key,
+        public_jwk_json: material.public_jwk_json,
+        created_at: activate_at,
+        activate_at,
+        retired_at: None,
+        sealed_public_jwk: Some(material.sealed_public_jwk),
+    }
+}
+
+fn master_key(dir: &std::path::Path) -> Arc<MasterKey> {
+    Arc::new(MasterKey::load_or_create(dir, None).expect("master key"))
 }
 
 /// Once a scheduled signer has ended, the erasure removes its private bytes with one event, with no
 /// actor. A second erasure finds nothing, and the open key keeps its bytes.
 async fn scheduled_end_erases_once(store: DynStore) {
     let (tenant, _, _) = administered_tenant(&store).await;
-    rotated(
+    let (next, _) = rotated(
         store
             .rotate_signing_key(
                 &tenant,
@@ -526,7 +622,15 @@ async fn scheduled_end_erases_once(store: DynStore) {
             .await
             .expect("scheduled rotation"),
     );
-    let ended_by = now() + Duration::seconds(1);
+    // The old key ends when its successor starts, which is 24 hours after the lock. Nothing has ended a moment
+    // before that instant, and the erasure runs once it has.
+    let ends = next.activate_at;
+    let early = store
+        .erase_ended_private_keys(&tenant, ends - Duration::microseconds(1))
+        .await
+        .expect("erasure before the end");
+    assert!(early.is_empty(), "a key that has not ended keeps its bytes");
+    let ended_by = ends;
     let first = store
         .erase_ended_private_keys(&tenant, ended_by)
         .await
@@ -752,6 +856,7 @@ mod sqlite_cases {
         manual_rotation_refuses_a_signer_without_a_public_copy,
         public_copy_is_sealed_once,
         activation_is_never_before_the_commit_clock,
+        scheduled_successor_is_pre_published_from_the_lock,
         scheduled_end_erases_once,
         erase_refuses_a_key_without_a_public_copy,
         rotation_refuses_an_invalid_successor,
@@ -773,6 +878,7 @@ mod postgres_cases {
         manual_rotation_refuses_a_signer_without_a_public_copy,
         public_copy_is_sealed_once,
         activation_is_never_before_the_commit_clock,
+        scheduled_successor_is_pre_published_from_the_lock,
         scheduled_end_erases_once,
         erase_refuses_a_key_without_a_public_copy,
         rotation_refuses_an_invalid_successor,
@@ -885,8 +991,8 @@ async fn postgres_rotation_audit_faults_are_atomic() {
 }
 
 /// Ends the signer on a schedule, so its private bytes are due for erasure.
-async fn schedule_end_of_signer(store: &DynStore, tenant: &TenantId) {
-    rotated(
+async fn schedule_end_of_signer(store: &DynStore, tenant: &TenantId) -> OffsetDateTime {
+    let (next, _) = rotated(
         store
             .rotate_signing_key(
                 tenant,
@@ -898,14 +1004,17 @@ async fn schedule_end_of_signer(store: &DynStore, tenant: &TenantId) {
             .await
             .expect("scheduled rotation"),
     );
+    next.activate_at
 }
 
 /// An erasure that hits an audit fault erases nothing, and the same erasure succeeds after the fault clears.
-async fn erasure_under_fault_erases_nothing(store: &DynStore, tenant: &TenantId) {
+async fn erasure_under_fault_erases_nothing(
+    store: &DynStore,
+    tenant: &TenantId,
+    ended_by: OffsetDateTime,
+) {
     let before = snapshot(store, tenant).await;
-    let failed = store
-        .erase_ended_private_keys(tenant, now() + Duration::seconds(1))
-        .await;
+    let failed = store.erase_ended_private_keys(tenant, ended_by).await;
     assert!(matches!(failed, Err(StoreError::Db(_))));
     assert!(
         snapshot(store, tenant).await == before,
@@ -921,18 +1030,18 @@ async fn sqlite_erase_audit_fault_erases_nothing() {
     let pool = concrete.pool_for_tests().clone();
     let store: DynStore = Arc::new(concrete);
     let (tenant, _, _) = administered_tenant(&store).await;
-    schedule_end_of_signer(&store, &tenant).await;
+    let ended_by = schedule_end_of_signer(&store, &tenant).await;
     sqlx::query(SQLITE_RETIRE_FAULT)
         .execute(&pool)
         .await
         .expect("install the fault");
-    erasure_under_fault_erases_nothing(&store, &tenant).await;
+    erasure_under_fault_erases_nothing(&store, &tenant, ended_by).await;
     sqlx::query(SQLITE_FAULT_DROP)
         .execute(&pool)
         .await
         .expect("remove the fault");
     let erased = store
-        .erase_ended_private_keys(&tenant, now() + Duration::seconds(1))
+        .erase_ended_private_keys(&tenant, ended_by)
         .await
         .expect("erasure after the fault clears");
     assert_eq!(erased, ["kid-old"]);
@@ -952,18 +1061,18 @@ async fn postgres_erase_audit_fault_erases_nothing() {
         .await
         .expect("install the fault function");
     let (tenant, _, _) = administered_tenant(&store).await;
-    schedule_end_of_signer(&store, &tenant).await;
+    let ended_by = schedule_end_of_signer(&store, &tenant).await;
     sqlx::query(POSTGRES_RETIRE_FAULT)
         .execute(&mut conn)
         .await
         .expect("install the fault");
-    erasure_under_fault_erases_nothing(&store, &tenant).await;
+    erasure_under_fault_erases_nothing(&store, &tenant, ended_by).await;
     sqlx::query(POSTGRES_FAULT_DROP)
         .execute(&mut conn)
         .await
         .expect("remove the fault");
     let erased = store
-        .erase_ended_private_keys(&tenant, now() + Duration::seconds(1))
+        .erase_ended_private_keys(&tenant, ended_by)
         .await
         .expect("erasure after the fault clears");
     assert_eq!(erased, ["kid-old"]);
@@ -1455,5 +1564,161 @@ async fn a_lagging_clock_signs_with_the_successor_of_an_erased_bootstrap(store: 
         kid_at(&rows, ES256, too_far),
         None,
         "a lag beyond the five-minute skew signs with nothing"
+    );
+}
+
+/// A token issued while another replica's rotation is still uncommitted must see the rotation. The signing
+/// read waits for the tenant's signing key lock, so it names the successor the rotation committed, and the
+/// signer it replaces is not chosen. Under the lock the rows the read judges are the rows it returns.
+#[tokio::test]
+async fn postgres_signing_read_waits_for_a_held_rotation() {
+    let app = format!("hatid-sign-wait-{}", Uuid::new_v4().simple());
+    let Some((store, options)) = pg_lock_fixture_with(&app, &[]).await else {
+        return;
+    };
+    let dir = tempfile::tempdir().expect("temp dir");
+    let master = master_key(dir.path());
+    let tenant = new_tenant(&store, "default").await.id;
+    let signer = real_key(
+        &master,
+        &tenant,
+        SigningAlg::Es256,
+        now() - Duration::hours(1),
+    );
+    store
+        .add_signing_key(signer.clone())
+        .await
+        .expect("the signer");
+
+    let (mut rival, mut observer) = rival_and_observer(&options).await;
+    let mut rival_tx = rival.begin().await.expect("begin rival transaction");
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(tenant.0.to_string())
+        .execute(&mut *rival_tx)
+        .await
+        .expect("rival takes the signing key lock");
+    let changed_at = now();
+    sqlx::query("UPDATE signing_keys SET retired_at = $1 WHERE tenant_id = $2 AND kid = $3")
+        .bind(changed_at)
+        .bind(tenant.0)
+        .bind(&signer.kid)
+        .execute(&mut *rival_tx)
+        .await
+        .expect("rival retires the signer");
+    let successor = real_key(&master, &tenant, SigningAlg::Es256, changed_at);
+    sqlx::query(
+        "INSERT INTO signing_keys (kid, tenant_id, alg, sealed_private_key, public_jwk_json, \
+         created_at, retired_at, activate_at, sealed_public_jwk) VALUES ($1, $2, $3, $4, $5, $6, NULL, $7, $8)",
+    )
+    .bind(&successor.kid)
+    .bind(tenant.0)
+    .bind(&successor.alg)
+    .bind(&successor.sealed_private_key)
+    .bind(&successor.public_jwk_json)
+    .bind(successor.created_at)
+    .bind(successor.activate_at)
+    .bind(&successor.sealed_public_jwk)
+    .execute(&mut *rival_tx)
+    .await
+    .expect("rival stores the successor");
+
+    let reader = {
+        let service = KeyService::new(store.clone(), master.clone(), tenant.clone());
+        tokio::spawn(async move { service.for_signing().await })
+    };
+    wait_for_lock_waiters(&mut observer, &app, 1).await;
+    rival_tx.commit().await.expect("commit the rotation");
+
+    let ring = reader
+        .await
+        .expect("reader task")
+        .expect("a snapshot once the rotation has committed");
+    assert!(
+        ring.signing_kid(SigningAlg::Es256) == Some(successor.kid.as_str()),
+        "the issuing snapshot names the successor the committed rotation stored"
+    );
+}
+
+/// Bounded poll slices before the commit, and the bound after it. Neither is a sleep.
+const PRECOMMIT_SLICE: StdDuration = StdDuration::from_millis(50);
+const PRECOMMIT_SLICES: usize = 4;
+const POSTCOMMIT_LIMIT: StdDuration = StdDuration::from_secs(10);
+
+/// The SQLite form of the held-rotation read. A rotation holds the write lock, and the issuing read does not
+/// return before it commits. After the commit it names the successor.
+#[tokio::test]
+async fn sqlite_signing_read_waits_for_a_held_rotation() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let url = format!("sqlite://{}/hatid.db?mode=rwc", dir.path().display());
+    let store = connect(&url).await.expect("open store");
+    let master = master_key(dir.path());
+    let tenant = new_tenant(&store, "default").await.id;
+    let signer = real_key(
+        &master,
+        &tenant,
+        SigningAlg::Es256,
+        now() - Duration::hours(1),
+    );
+    store
+        .add_signing_key(signer.clone())
+        .await
+        .expect("the signer");
+
+    let mut rival = SqliteConnection::connect(&url)
+        .await
+        .expect("rival connection");
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut rival)
+        .await
+        .expect("rival takes the write lock");
+    let changed_at = now();
+    sqlx::query("UPDATE signing_keys SET retired_at = ?1 WHERE tenant_id = ?2 AND kid = ?3")
+        .bind(encode_ts(changed_at))
+        .bind(tenant.0.to_string())
+        .bind(&signer.kid)
+        .execute(&mut rival)
+        .await
+        .expect("rival retires the signer");
+    let successor = real_key(&master, &tenant, SigningAlg::Es256, changed_at);
+    sqlx::query(
+        "INSERT INTO signing_keys (kid, tenant_id, alg, sealed_private_key, public_jwk_json, \
+         created_at, retired_at, activate_at, sealed_public_jwk) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?8)",
+    )
+    .bind(&successor.kid)
+    .bind(tenant.0.to_string())
+    .bind(&successor.alg)
+    .bind(&successor.sealed_private_key)
+    .bind(&successor.public_jwk_json)
+    .bind(encode_ts(successor.created_at))
+    .bind(encode_ts(successor.activate_at))
+    .bind(&successor.sealed_public_jwk)
+    .execute(&mut rival)
+    .await
+    .expect("rival stores the successor");
+
+    // The read is polled in place, never spawned. Each slice is bounded, and before the commit no slice may see it
+    // ready. That shows only that the read has not completed yet, not how SQLite queues it.
+    let service = KeyService::new(store.clone(), master.clone(), tenant.clone());
+    let mut reader = std::pin::pin!(service.for_signing());
+    for _ in 0..PRECOMMIT_SLICES {
+        assert!(
+            tokio::time::timeout(PRECOMMIT_SLICE, reader.as_mut())
+                .await
+                .is_err(),
+            "the issuing read is not ready before the rotation commits"
+        );
+    }
+    sqlx::query("COMMIT")
+        .execute(&mut rival)
+        .await
+        .expect("commit the rotation");
+
+    let ring = tokio::time::timeout(POSTCOMMIT_LIMIT, reader.as_mut())
+        .await
+        .expect("the issuing read finishes once the rotation has committed")
+        .expect("a snapshot once the rotation has committed");
+    assert!(
+        ring.signing_kid(SigningAlg::Es256) == Some(successor.kid.as_str()),
+        "the issuing snapshot names the successor the committed rotation stored"
     );
 }

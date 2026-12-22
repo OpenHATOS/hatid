@@ -514,7 +514,9 @@ async fn manual_and_scheduled_rotation_race_once(backend: Backend) {
     );
     let rs_open = open_key(&after, RS256);
     assert!(
-        rs_open.kid != rs_prior && rs_open.activate_at == whole_micros(at + LEAD),
+        rs_open.kid != rs_prior
+            && rs_open.activate_at >= whole_micros(at + LEAD)
+            && rs_open.activate_at <= whole_micros(at + LEAD + Duration::minutes(10)),
         "the RS256 key rotates once, as scheduled, with its 24-hour pre-publication"
     );
     assert!(
@@ -624,7 +626,8 @@ async fn restart_keeps_keys_and_schedule(backend: Backend) {
     for alg in [ES256, RS256] {
         let pending = pending_key(&rows_before, alg, at);
         assert!(
-            pending.activate_at == whole_micros(at + LEAD),
+            pending.activate_at >= whole_micros(at + LEAD)
+                && pending.activate_at <= whole_micros(at + LEAD + Duration::minutes(10)),
             "the pending key keeps its 24-hour activation across the restart"
         );
     }
@@ -754,6 +757,12 @@ async fn scheduled_retirement_erases_after_skew_and_keeps_public_verification(ba
     let retired_at = key_named(&rows, &es_prior.kid)
         .retired_at
         .expect("the old ES256 key has ended");
+    // Each algorithm rotates in its own transaction with its own locked clock, so the two ends can differ by a few
+    // moments. The erasure pass waits for the later end, so both keys are past their skew.
+    let rs_retired_at = key_named(&rows, &rs_prior.kid)
+        .retired_at
+        .expect("the old RS256 key has ended");
+    let latest_end = retired_at.max(rs_retired_at);
     let public_before = key_named(&rows, &es_prior.kid).sealed_public_jwk.clone();
     let old_jwks = jwks_of(&jwks_bytes(&a).await);
     verify(&old_jwks, &old_access);
@@ -765,7 +774,7 @@ async fn scheduled_retirement_erases_after_skew_and_keeps_public_verification(ba
     );
 
     // Five minutes past the end: the private bytes of both ended keys go, once, and each is audited.
-    pass(&a, retired_at + KEY_SKEW)
+    pass(&a, latest_end + KEY_SKEW)
         .await
         .expect("the erasure pass finishes");
     let erased = stored_keys(&a).await;
@@ -791,7 +800,7 @@ async fn scheduled_retirement_erases_after_skew_and_keeps_public_verification(ba
             "a scheduled erasure has no administrator"
         );
     }
-    pass(&a, retired_at + KEY_SKEW + Duration::minutes(1))
+    pass(&a, latest_end + KEY_SKEW + Duration::minutes(1))
         .await
         .expect("a second erasure pass finishes");
     assert!(
