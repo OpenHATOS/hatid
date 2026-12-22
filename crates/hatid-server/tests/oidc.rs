@@ -241,7 +241,11 @@ async fn discovery_matches_issuer(backend: Backend) {
         Some(format!("{issuer}/device_authorization").as_str()),
         "the device endpoint is the issuer plus /device_authorization"
     );
-    assert_eq!(doc.id_token_signing_alg_values_supported, ["ES256"]);
+    assert_eq!(
+        doc.id_token_signing_alg_values_supported,
+        ["ES256", "RS256"],
+        "discovery advertises both ID token algorithms"
+    );
     assert_eq!(
         doc.token_endpoint_auth_methods_supported,
         ["none", "client_secret_basic", "client_secret_post"]

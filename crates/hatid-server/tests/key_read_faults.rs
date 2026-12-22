@@ -5,7 +5,10 @@
 
 mod common;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use common::*;
+use hatid_server::store::{ClientRow, SecretHash};
 use reqwest::StatusCode;
 use reqwest::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, HeaderName, WWW_AUTHENTICATE};
 use serde_json::{Value, json};
@@ -240,6 +243,207 @@ async fn a_failed_key_read_on_the_logout_hint_is_a_server_error(backend: Backend
     server.clear_signing_key_read_fault().await;
 }
 
+/// A confidential machine client that may take the `api:read` scope, with a synthetic secret. Its target is a
+/// synthetic audience, so a token it is issued is a service token.
+const MACHINE_CLIENT: &str = "5f1e6c1a-7d2b-4c3e-9a8f-0b1c2d3e4f50";
+const MACHINE_SECRET: &str = "synthetic-key-read-secret";
+const MACHINE_TARGET: &str = "6a2f7d2b-8e3c-4d4f-8b9a-1c2d3e4f5061";
+const MACHINE_TARGET_SECRET: &str = "synthetic-key-read-resource-secret";
+
+async fn register_machine(server: &TestServer) {
+    let tenant = server.app_state.tenant.id.clone();
+    // The audience the machine client names must be a registered resource: a confidential client with no
+    // redirects, grants, scopes or target.
+    server
+        .app_state
+        .store
+        .upsert_client(
+            &tenant,
+            ClientRow {
+                id_token_signed_response_alg: "ES256".to_owned(),
+                target_client_id: None,
+                id: MACHINE_TARGET.to_owned(),
+                name: MACHINE_TARGET.to_owned(),
+                client_type: "confidential".to_owned(),
+                secret_hash: Some(SecretHash::of(MACHINE_TARGET_SECRET).as_str().to_owned()),
+                redirect_uris_json: json!([]).to_string(),
+                grant_types_json: json!([]).to_string(),
+                scopes_json: json!([]).to_string(),
+                skip_consent: false,
+                post_logout_redirect_uris_json: json!([]).to_string(),
+            },
+        )
+        .await
+        .expect("register the resource");
+    server
+        .app_state
+        .store
+        .upsert_client(
+            &tenant,
+            ClientRow {
+                id_token_signed_response_alg: "ES256".to_owned(),
+                target_client_id: Some(MACHINE_TARGET.to_owned()),
+                id: MACHINE_CLIENT.to_owned(),
+                name: MACHINE_CLIENT.to_owned(),
+                client_type: "confidential".to_owned(),
+                secret_hash: Some(SecretHash::of(MACHINE_SECRET).as_str().to_owned()),
+                redirect_uris_json: json!([]).to_string(),
+                grant_types_json: json!(["client_credentials"]).to_string(),
+                scopes_json: json!(["api:read"]).to_string(),
+                skip_consent: false,
+                post_logout_redirect_uris_json: json!([]).to_string(),
+            },
+        )
+        .await
+        .expect("register the machine client");
+}
+
+fn machine_basic() -> String {
+    format!(
+        "Basic {}",
+        STANDARD.encode(format!("{MACHINE_CLIENT}:{MACHINE_SECRET}"))
+    )
+}
+
+async fn post_token(server: &TestServer) -> reqwest::Response {
+    plain_client()
+        .post(server.base.join("/token").expect("token path"))
+        .header(AUTHORIZATION, machine_basic())
+        .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body("grant_type=client_credentials&scope=api%3Aread")
+        .send()
+        .await
+        .expect("request a token")
+}
+
+async fn post_introspect(server: &TestServer) -> reqwest::Response {
+    plain_client()
+        .post(server.base.join("/introspect").expect("introspect path"))
+        .header(AUTHORIZATION, machine_basic())
+        .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(format!("token={NOT_A_TOKEN}"))
+        .send()
+        .await
+        .expect("request introspection")
+}
+
+/// A failed key read on `/token` is the fixed server error: no token, no secret, and never cached.
+async fn a_failed_key_read_on_token_signing_issues_nothing(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    register_machine(&server).await;
+
+    // Precondition: without a fault the machine client gets a service token.
+    let issued = post_token(&server).await;
+    let issued_status = issued.status();
+    let issued_body: Value = issued.json().await.expect("the token answer is JSON");
+    assert_eq!(
+        issued_status,
+        StatusCode::OK,
+        "the control token is issued; refused with error code {}",
+        issued_body["error"]
+    );
+    assert!(
+        issued_body["access_token"]
+            .as_str()
+            .is_some_and(|token| !token.is_empty()),
+        "the control answer carries an access token"
+    );
+
+    server.inject_signing_key_read_fault().await;
+    let failed = post_token(&server).await;
+    assert_eq!(
+        failed.status(),
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "a failed key read while signing is a 500"
+    );
+    assert_eq!(
+        header(&failed, CACHE_CONTROL).as_deref(),
+        Some("no-store"),
+        "the failure is never cached"
+    );
+    let text = failed.text().await.expect("read the failure body");
+    let body: Value = serde_json::from_str(&text).expect("the failure is JSON");
+    assert!(
+        body["error"] == "server_error",
+        "the failure is a fixed server error"
+    );
+    assert!(
+        body.get("access_token").is_none(),
+        "no access token is returned with the failure"
+    );
+    assert!(
+        !text.contains(MACHINE_SECRET),
+        "the failure body does not echo the client secret"
+    );
+    server.clear_signing_key_read_fault().await;
+
+    // Recovery: the next issuance after the fault clears succeeds.
+    assert_eq!(
+        post_token(&server).await.status(),
+        StatusCode::OK,
+        "issuance recovers once the keys are readable"
+    );
+}
+
+/// A failed key read on `/introspect` is a server error, never `active: false`.
+async fn a_failed_key_read_on_introspection_is_not_inactive(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    register_machine(&server).await;
+
+    // Precondition: without a fault, a token that does not verify is inactive.
+    let inactive = post_introspect(&server).await;
+    assert_eq!(
+        inactive.status(),
+        StatusCode::OK,
+        "the control answer is 200"
+    );
+    let inactive_body: Value = inactive.json().await.expect("the answer is JSON");
+    assert!(
+        inactive_body["active"] == false,
+        "a token that does not verify is inactive without a fault"
+    );
+
+    server.inject_signing_key_read_fault().await;
+    let failed = post_introspect(&server).await;
+    assert_eq!(
+        failed.status(),
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "a failed key read is a 500"
+    );
+    assert_eq!(
+        header(&failed, CACHE_CONTROL).as_deref(),
+        Some("no-store"),
+        "the failure is never cached"
+    );
+    let text = failed.text().await.expect("read the failure body");
+    let body: Value = serde_json::from_str(&text).expect("the failure is JSON");
+    assert!(
+        body.get("active").is_none(),
+        "the failure carries no active field"
+    );
+    assert!(
+        body["error"] == "server_error",
+        "the failure is a fixed server error"
+    );
+    assert!(
+        !text.contains(MACHINE_SECRET) && !text.contains(NOT_A_TOKEN),
+        "the failure body echoes neither the secret nor the token"
+    );
+    server.clear_signing_key_read_fault().await;
+
+    let recovered = post_introspect(&server).await;
+    assert_eq!(recovered.status(), StatusCode::OK, "introspection recovers");
+    let recovered_body: Value = recovered.json().await.expect("the answer is JSON");
+    assert!(
+        recovered_body["active"] == false,
+        "after the fault clears the same token is inactive again"
+    );
+}
+
 macro_rules! on_both_backends {
     ($($case:ident),+ $(,)?) => {
         mod sqlite {
@@ -271,4 +475,6 @@ on_both_backends!(
     a_failed_key_read_is_not_an_invalid_token,
     a_failed_key_read_on_revoke_is_not_a_refresh_revocation,
     a_failed_key_read_on_the_logout_hint_is_a_server_error,
+    a_failed_key_read_on_token_signing_issues_nothing,
+    a_failed_key_read_on_introspection_is_not_inactive,
 );
