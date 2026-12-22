@@ -13,6 +13,7 @@ pub mod auth;
 pub mod client_validation;
 pub mod clients;
 pub mod groups;
+pub mod keys;
 pub mod sessions;
 pub mod users;
 
@@ -45,6 +46,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/users/{id}/reset", post(users::issue_reset))
         .merge(session_routes())
         .merge(audit_routes())
+        .merge(key_routes())
         .route("/api/v1/clients", get(clients::list).post(clients::create))
         .route(
             "/api/v1/clients/{id}",
@@ -83,6 +85,15 @@ fn session_routes() -> Router<AppState> {
             "/api/v1/users/{id}/sessions/{session}",
             delete(sessions::revoke),
         )
+        .route_layer(axum::middleware::from_fn(sessions::no_store))
+}
+
+/// The signing-key routes. Their responses and refusals are marked `Cache-Control: no-store`, through the same
+/// layer the session routes use, so no cache keeps the key list or a rotation's outcome.
+fn key_routes() -> Router<AppState> {
+    Router::new()
+        .route("/api/v1/keys", get(keys::list))
+        .route("/api/v1/keys/{kid}/rotate", post(keys::rotate))
         .route_layer(axum::middleware::from_fn(sessions::no_store))
 }
 
