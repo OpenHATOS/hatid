@@ -7280,6 +7280,8 @@ fn outcome_kind<T>(outcome: &Result<T, StoreError>) -> &'static str {
         Err(StoreError::Migrate(_)) => "Migrate",
         Err(StoreError::InsecureConnection(_)) => "InsecureConnection",
         Err(StoreError::Forbidden) => "Forbidden",
+        Err(StoreError::IssuerMismatch { .. }) => "IssuerMismatch",
+        Err(StoreError::Lease(_)) => "Lease",
     }
 }
 
@@ -12324,6 +12326,13 @@ const MIGRATION_0015_COLUMNS: [(&str, &str, &str, &str); 3] = [
     ("signing_keys", "sealed_public_jwk", "NULL", "NULL::bytea"),
 ];
 
+/// The columns migration 0017 adds, in the same form as [`MIGRATION_0015_COLUMNS`]. Both are NULL in every row the
+/// upgrade keeps.
+const MIGRATION_0017_COLUMNS: [(&str, &str, &str, &str); 2] = [
+    ("tenants", "issuer_epoch", "NULL", "NULL::uuid"),
+    ("users", "passkeys_retired_at", "NULL", "NULL::timestamptz"),
+];
+
 pub(super) async fn sqlite_table_snapshot(
     conn: &mut sqlx::SqliteConnection,
 ) -> std::collections::BTreeMap<String, Vec<String>> {
@@ -12357,7 +12366,10 @@ pub(super) async fn sqlite_table_snapshot(
             }
         }
         let mut items: Vec<String> = columns.iter().map(|c| format!("\"{c}\"")).collect();
-        for (table, column, sqlite, _) in MIGRATION_0015_COLUMNS {
+        for (table, column, sqlite, _) in MIGRATION_0015_COLUMNS
+            .into_iter()
+            .chain(MIGRATION_0017_COLUMNS)
+        {
             if table == name.as_str() && !columns.iter().any(|c| c == column) {
                 items.push(format!("{sqlite} AS \"{column}\""));
             }
@@ -12421,7 +12433,10 @@ pub(super) async fn postgres_table_snapshot(
             }
         }
         let mut items: Vec<String> = columns.iter().map(|c| format!("\"{c}\"")).collect();
-        for (table, column, _, postgres) in MIGRATION_0015_COLUMNS {
+        for (table, column, _, postgres) in MIGRATION_0015_COLUMNS
+            .into_iter()
+            .chain(MIGRATION_0017_COLUMNS)
+        {
             if table == name.as_str() && !columns.iter().any(|c| c == column) {
                 items.push(format!("{postgres} AS \"{column}\""));
             }
@@ -16283,9 +16298,11 @@ async fn rival_holds_tenant_lock(
         .expect("the rival takes the lifecycle lock");
 }
 
-/// The populated tables of a release before 0009, each row as PostgreSQL renders it, in key order.
+/// The populated tables of a release before 0009, each row as PostgreSQL renders it, in key order. The users row
+/// lists the columns that existed at 0008. Later columns, such as migration 0017's `passkeys_retired_at`, are checked
+/// by their own migration tests and are not part of this snapshot.
 const POPULATED_TABLES: [&str; 5] = [
-    "SELECT row_to_json(t)::text FROM users t ORDER BY id",
+    "SELECT row_to_json(t)::text FROM (SELECT id, tenant_id, username, email, email_verified, display_name, created_at, enabled, access_generation FROM users) t ORDER BY id",
     "SELECT row_to_json(t)::text FROM sessions t ORDER BY id_hash",
     "SELECT row_to_json(t)::text FROM auth_codes t ORDER BY code_hash",
     "SELECT row_to_json(t)::text FROM refresh_tokens t ORDER BY token_hash",
@@ -16432,6 +16449,16 @@ async fn postgres_0009_upgrade_keeps_populated_rows_and_records_version_nine_onc
         populated_images(&observed).await,
         before,
         "migration 0009 leaves every populated row exactly as 0008 wrote it"
+    );
+    let retired: Vec<Option<String>> =
+        sqlx::query_scalar("SELECT passkeys_retired_at::text FROM users ORDER BY id")
+            .fetch_all(&observed)
+            .await
+            .expect("read migration 0017's column on the upgraded users");
+    assert_eq!(
+        retired,
+        vec![None; before[0].len()],
+        "migration 0017 leaves passkeys_retired_at NULL for every upgraded user"
     );
     let recorded: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations WHERE version = 9 AND success")

@@ -9,7 +9,8 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::Response;
 use hatid::admin::{
-    CreateUserRequest, CreateUserResponse, EnrollmentLink, ResetLink, UpdateUserRequest, User,
+    CreateUserRequest, CreateUserResponse, EnrollmentLink, PasskeyEnrollment, ResetLink,
+    UpdateUserRequest, User,
 };
 use hatid::{ADMINS_GROUP, UserId};
 use serde_json::json;
@@ -72,9 +73,10 @@ pub(crate) async fn list(
         .list_users(&state.tenant.id)
         .await
         .map_err(Failure::internal)?;
+    let awaiting = awaiting_passkey(&state).await?;
     let mut users = Vec::with_capacity(rows.len());
     for row in rows {
-        users.push(api_user(&state, row).await?);
+        users.push(api_user(&state, row, &awaiting).await?);
     }
     Ok(Json(users))
 }
@@ -136,8 +138,9 @@ pub(crate) async fn create(
         .await
         .map_err(create_failure)?;
 
+    // A new user never had passkeys retired by an issuer change, so the status is false by construction.
     let response = CreateUserResponse {
-        user: to_api(row, false),
+        user: to_api(row, false, PasskeyEnrollment::Unmarked),
         enrollment_url: Some(enrollment_url.to_string()),
     };
     Ok(no_store_json(StatusCode::CREATED, response))
@@ -245,7 +248,8 @@ pub(crate) async fn show(
         .await
         .map_err(Failure::internal)?
         .ok_or_else(|| Failure::not_found(NO_SUCH_USER))?;
-    Ok(Json(api_user(&state, row).await?))
+    let awaiting = awaiting_passkey(&state).await?;
+    Ok(Json(api_user(&state, row, &awaiting).await?))
 }
 
 /// `PATCH /api/v1/users/{id}`: changes the details the body names. An omitted field is kept, and a null
@@ -268,6 +272,8 @@ pub(crate) async fn update(
     let Json(request) =
         body.map_err(|rejection| Failure::invalid_request(&rejection.body_text()))?;
     let (change, fields) = update_patch(&request)?;
+    // Read before the write: if the read fails, nothing has changed yet, so the error is honest.
+    let awaiting = awaiting_passkey(&state).await?;
     let audit = AuditEvent {
         actor: Some(admin.user_id.clone()),
         action: "user.update".to_owned(),
@@ -279,7 +285,7 @@ pub(crate) async fn update(
         .await
         .map_err(lifecycle_failure)?;
     match outcome {
-        UserWrite::Updated(row) => Ok(Json(api_user(&state, row).await?)),
+        UserWrite::Updated(row) => Ok(Json(api_user(&state, row, &awaiting).await?)),
         UserWrite::NoSuchUser => Err(Failure::not_found(NO_SUCH_USER)),
         UserWrite::VerifiedWithoutEmail => Err(Failure::validation(VERIFIED_WITHOUT_EMAIL)),
         UserWrite::UsernameTaken => Err(Failure::conflict(USERNAME_TAKEN)),
@@ -357,6 +363,8 @@ async fn set_enabled(
     enabled: bool,
 ) -> Result<Json<User>, Failure> {
     let user = user_id_from(path)?;
+    // Read before the write, as in `update`, so a failed read leaves the state as it was.
+    let awaiting = awaiting_passkey(state).await?;
     let action = if enabled {
         "user.enable"
     } else {
@@ -377,7 +385,7 @@ async fn set_enabled(
         UserState::NoSuchUser => return Err(Failure::not_found(NO_SUCH_USER)),
         UserState::LastAdministrator => return Err(Failure::conflict(LAST_ADMINISTRATOR)),
     };
-    Ok(Json(api_user(state, row).await?))
+    Ok(Json(api_user(state, row, &awaiting).await?))
 }
 
 /// The user ID named by a path segment. A segment that is not a UUID is a bad request.
@@ -463,17 +471,33 @@ fn create_failure(err: StoreError) -> Failure {
     }
 }
 
-/// The API view of a user row, with membership of `hatid-admins` read from the store.
-pub(crate) async fn api_user(state: &AppState, row: UserRow) -> Result<User, Failure> {
+/// The IDs of the tenant's users who lost their passkeys to an issuer change and have none since. A response
+/// that names users makes one such read and passes its answer to every user it describes.
+pub(crate) async fn awaiting_passkey(state: &AppState) -> Result<Vec<UserId>, Failure> {
+    state
+        .store
+        .users_awaiting_passkey(&state.tenant.id)
+        .await
+        .map_err(Failure::internal)
+}
+
+/// The API view of a user row, with membership of `hatid-admins` read from the store, and whether the user
+/// is in `awaiting`, the answer of one earlier [`awaiting_passkey`] read.
+pub(crate) async fn api_user(
+    state: &AppState,
+    row: UserRow,
+    awaiting: &[UserId],
+) -> Result<User, Failure> {
     let is_admin = state
         .store
         .is_member(&state.tenant.id, ADMINS_GROUP, &row.id)
         .await
         .map_err(Failure::internal)?;
-    Ok(to_api(row, is_admin))
+    let needs_passkey_enrollment = PasskeyEnrollment::from(awaiting.contains(&row.id));
+    Ok(to_api(row, is_admin, needs_passkey_enrollment))
 }
 
-fn to_api(row: UserRow, is_admin: bool) -> User {
+fn to_api(row: UserRow, is_admin: bool, needs_passkey_enrollment: PasskeyEnrollment) -> User {
     User {
         id: row.id,
         username: row.username,
@@ -483,6 +507,7 @@ fn to_api(row: UserRow, is_admin: bool) -> User {
         is_admin,
         enabled: row.enabled,
         created_at: row.created_at,
+        needs_passkey_enrollment,
     }
 }
 

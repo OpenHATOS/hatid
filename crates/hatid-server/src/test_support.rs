@@ -26,6 +26,7 @@ use reqwest::redirect::Policy;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use sqlx::Connection as _;
+use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use url::Url;
 use uuid::Uuid;
@@ -74,6 +75,8 @@ pub struct TestServer {
     data_dir: Arc<tempfile::TempDir>,
     /// Owned by the original server only: a replica never drops the schema.
     postgres_schema: Option<PostgresSchema>,
+    /// Asks the listener to stop gracefully. Sending it, or dropping it, starts the shutdown.
+    shutdown: Option<oneshot::Sender<()>>,
     task: JoinHandle<()>,
 }
 
@@ -189,6 +192,7 @@ impl TestServer {
                 .expect("bootstrap the test server");
 
         let issuer_url = Url::parse(&format!("{issuer}/")).expect("issuer URL");
+        let (task, shutdown) = spawn_listener(router, listener);
         Some(TestServer {
             base: issuer_url.clone(),
             issuer: issuer_url,
@@ -198,7 +202,8 @@ impl TestServer {
             database_url,
             data_dir: Arc::new(data_dir),
             postgres_schema,
-            task: spawn_listener(router, listener),
+            shutdown: Some(shutdown),
+            task,
         })
     }
 
@@ -234,6 +239,7 @@ impl TestServer {
             build_app_with_state_and_clock(config, master, clock)
                 .await
                 .expect("bootstrap the replica");
+        let (task, shutdown) = spawn_listener(router, listener);
         TestServer {
             base: Url::parse(&format!("http://localhost:{port}/")).expect("replica URL"),
             issuer: self.issuer.clone(),
@@ -243,19 +249,146 @@ impl TestServer {
             database_url: self.database_url.clone(),
             data_dir: Arc::clone(&self.data_dir),
             postgres_schema: None,
-            task: spawn_listener(router, listener),
+            shutdown: Some(shutdown),
+            task,
         }
     }
 }
 
-/// Serves `router` on `listener` until the returned task is aborted.
-fn spawn_listener(router: axum::Router, listener: tokio::net::TcpListener) -> JoinHandle<()> {
-    tokio::spawn(async move {
+/// Serves `router` on `listener` until the returned sender is sent to or dropped. Then the server stops
+/// accepting, closes every open connection, and the task ends. The task ends only after the listener is
+/// released and every connection task has finished.
+fn spawn_listener(
+    router: axum::Router,
+    listener: tokio::net::TcpListener,
+) -> (JoinHandle<()>, oneshot::Sender<()>) {
+    let (shutdown, stop_requested) = oneshot::channel::<()>();
+    let task = tokio::spawn(async move {
         let service = router.into_make_service_with_connect_info::<std::net::SocketAddr>();
-        if let Err(err) = axum::serve(listener, service).await {
+        let served = axum::serve(listener, service).with_graceful_shutdown(async move {
+            // A dropped sender also asks the server to stop.
+            let _ = stop_requested.await;
+        });
+        if let Err(err) = served.await {
             eprintln!("test server stopped: {err}");
         }
-    })
+    });
+    (task, shutdown)
+}
+
+/// How long [`TestServer::stop`] and [`StoppedServer::start`] wait for a listener or pool to close.
+const STOP_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+impl TestServer {
+    /// Stops this server. Its listener stops accepting, every open HTTP connection closes, and the
+    /// database pool closes, so none of them is left when this returns. The database, its PostgreSQL
+    /// schema, the data directory with its master key, the configuration and the rate clock are kept
+    /// for [`StoppedServer::start`]. Drop every replica of this server first: a replica still uses the
+    /// database and the data directory, and this function asserts that none is left.
+    pub async fn stop(mut self) -> StoppedServer {
+        assert!(
+            Arc::strong_count(&self.data_dir) == 1,
+            "drop every replica of the server before stopping it"
+        );
+        if let Some(shutdown) = self.shutdown.take() {
+            let _ = shutdown.send(());
+        }
+        tokio::time::timeout(STOP_LIMIT, &mut self.task)
+            .await
+            .expect("the listener and its connections close in time")
+            .expect("the server task ends without a panic");
+
+        let store = self.app_state.store.clone();
+        store.release_held_connections_for_tests().await;
+        tokio::time::timeout(STOP_LIMIT, store.close_pool_for_tests())
+            .await
+            .expect("the database pool closes in time");
+
+        StoppedServer {
+            backend: self.backend,
+            database_url: self.database_url.clone(),
+            data_dir: Arc::clone(&self.data_dir),
+            postgres_schema: self.postgres_schema.take(),
+            rate_clock: self.app_state.rate_clock.clone(),
+            config: (*self.app_state.config).clone(),
+        }
+    }
+}
+
+/// A stopped test server. It has no listener and no open database pool. It keeps its database, its
+/// PostgreSQL schema, its data directory with the master key, its configuration and its rate clock, and
+/// [`StoppedServer::start`] restarts it. Dropping it drops its PostgreSQL schema, as dropping a
+/// [`TestServer`] does. It is not `Debug`, because it holds a database URL.
+pub struct StoppedServer {
+    backend: Backend,
+    database_url: String,
+    data_dir: Arc<tempfile::TempDir>,
+    postgres_schema: Option<PostgresSchema>,
+    rate_clock: RateClock,
+    config: Config,
+}
+
+impl Drop for StoppedServer {
+    fn drop(&mut self) {
+        if let Some(schema) = self.postgres_schema.take() {
+            schema.drop_best_effort();
+        }
+    }
+}
+
+impl StoppedServer {
+    /// The database URL of the stopped server, for a test that changes the stored state between a
+    /// stop and a start. The URL can carry a password, so a test must not print it.
+    #[must_use]
+    pub fn database_url(&self) -> &str {
+        &self.database_url
+    }
+
+    /// Restarts the server with `issuer` as its public HTTPS issuer, on a fresh loopback listener at
+    /// `http://localhost:PORT/`. The database, its schema, the data directory and its master key, the
+    /// configuration and the rate clock are those of the stopped server. The stored issuer must already be
+    /// `issuer`, or bootstrap refuses to start; a test moves it between the stop and this call. Browser-facing
+    /// checks, the WebAuthn origin and token issuers all use `issuer`, not the listener's address.
+    pub async fn start(mut self, issuer: &str) -> TestServer {
+        let env = HashMap::from([
+            (
+                "HATID_DATA_DIR".to_owned(),
+                self.config.data_dir.display().to_string(),
+            ),
+            ("HATID_ISSUER".to_owned(), issuer.to_owned()),
+            ("HATID_DATABASE_URL".to_owned(), self.database_url.clone()),
+        ]);
+        // The message is fixed: the issuer and the database URL stay out of the failure output.
+        let Ok(mut config) = Config::load(None, &env) else {
+            panic!("the restarted issuer and database settings are valid");
+        };
+        config.rate_limits = self.config.rate_limits;
+        config.trusted_proxies = self.config.trusted_proxies.clone();
+        let master =
+            MasterKey::load_or_create(&config.data_dir, None).expect("load the shared master key");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind a loopback port");
+        let port = listener.local_addr().expect("bound address").port();
+        let issuer_url = config.issuer.clone();
+        let (router, Bootstrap { setup_link, .. }, app_state) =
+            build_app_with_state_and_clock(config, master, self.rate_clock.clone())
+                .await
+                .expect("bootstrap the restarted server");
+        let (task, shutdown) = spawn_listener(router, listener);
+        TestServer {
+            base: Url::parse(&format!("http://localhost:{port}/")).expect("listener URL"),
+            issuer: issuer_url,
+            app_state,
+            setup_link,
+            backend: self.backend,
+            database_url: self.database_url.clone(),
+            data_dir: Arc::clone(&self.data_dir),
+            postgres_schema: self.postgres_schema.take(),
+            shutdown: Some(shutdown),
+            task,
+        }
+    }
 }
 
 /// The timestamp layout the SQLite store writes: UTC, with nanoseconds.
@@ -1906,6 +2039,7 @@ mod tests {
     use hatid::TenantId;
     use std::io::Write as _;
     use time::macros::datetime;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     /// Starts an original server and a replica over its database. Returns `None` only when
     /// PostgreSQL is not configured, which the gates detect from the log.
@@ -2319,5 +2453,214 @@ mod tests {
     #[tokio::test]
     async fn dropping_a_replica_leaves_the_original_running_postgres() {
         dropping_a_replica_leaves_the_original_running(Backend::Postgres).await;
+    }
+
+    /// Starts a server on `backend` with `options`, or says on stderr that PostgreSQL is not configured. The
+    /// gate reads that line, so a skipped PostgreSQL case is visible.
+    async fn start_or_skip(backend: Backend, options: TestOptions) -> Option<TestServer> {
+        let server = TestServer::try_start_with(backend, options).await;
+        if server.is_none() {
+            let _ = writeln!(
+                std::io::stderr(),
+                "skipping {backend:?}: HATID_TEST_POSTGRES_URL is not set"
+            );
+        }
+        server
+    }
+
+    /// The loopback address a listener URL names.
+    fn loopback_address(base: &Url) -> String {
+        format!(
+            "127.0.0.1:{}",
+            base.port().expect("the listener URL has a port")
+        )
+    }
+
+    /// Reads one HTTP response, through the end of its declared body, from a keep-alive connection.
+    async fn read_response(stream: &mut tokio::net::TcpStream) -> Vec<u8> {
+        let mut received = Vec::new();
+        let mut chunk = [0_u8; 1024];
+        loop {
+            if let Some(head_end) = received.windows(4).position(|window| window == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&received[..head_end]).to_ascii_lowercase();
+                let length = head
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:"))
+                    .and_then(|value| value.trim().parse::<usize>().ok())
+                    .expect("the answer declares its length");
+                if received.len() >= head_end + 4 + length {
+                    return received;
+                }
+            }
+            let read =
+                tokio::time::timeout(std::time::Duration::from_secs(5), stream.read(&mut chunk))
+                    .await
+                    .expect("the answer arrives in time")
+                    .expect("read the answer");
+            assert!(read > 0, "the connection closed before the answer ended");
+            received.extend_from_slice(&chunk[..read]);
+        }
+    }
+
+    /// After a stop, the listener is released, the pool is closed, and an idle keep-alive connection is closed.
+    async fn stop_releases_listener_connections_and_pool(backend: Backend) {
+        let Some(server) = start_or_skip(backend, TestOptions::default()).await else {
+            return;
+        };
+        let base = server.base.clone();
+        let store = server.app_state.store.clone();
+        let mut connection = tokio::net::TcpStream::connect(loopback_address(&base))
+            .await
+            .expect("connect to the listener");
+        connection
+            .write_all(b"GET /.well-known/openid-configuration HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .expect("send the request");
+        let answer = read_response(&mut connection).await;
+        assert!(
+            answer.starts_with(b"HTTP/1.1 200"),
+            "the keep-alive connection is answered 200"
+        );
+        assert!(
+            store.ping().await.is_ok(),
+            "the pool answers before the stop"
+        );
+
+        let stopped = server.stop().await;
+
+        assert!(
+            store.ping().await.is_err(),
+            "the pool is closed after the stop"
+        );
+        assert!(
+            tokio::net::TcpStream::connect(loopback_address(&base))
+                .await
+                .is_err(),
+            "the listener is released after the stop"
+        );
+        let mut byte = [0_u8; 1];
+        let end = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            connection.read(&mut byte),
+        )
+        .await
+        .expect("the idle connection ends in time");
+        assert!(
+            matches!(end, Ok(0) | Err(_)),
+            "the stop closes the idle keep-alive connection"
+        );
+        drop(stopped);
+    }
+
+    /// A restart on the same issuer keeps the administrator's session, the master key and the rate clock.
+    async fn same_issuer_restart_keeps_session_key_and_clock(backend: Backend) {
+        let clock = ManualClock::starting_at(datetime!(2026-12-01 10:00:00 UTC));
+        let options = TestOptions {
+            rate_clock: Some(clock.clock()),
+            ..TestOptions::default()
+        };
+        let Some(original) = start_or_skip(backend, options).await else {
+            return;
+        };
+        let (admin_client, _passkey) = register_admin_with_passkey(&original, "alice").await;
+        assert!(
+            signed_in_as(&admin_client, &original.base, "alice").await,
+            "setup signs the administrator in"
+        );
+        let issuer = original.issuer.clone();
+        let issuer_text = issuer.as_str().trim_end_matches('/').to_owned();
+        let database_url = original.database_url.clone();
+        let digest = original
+            .user_code_digest_for_tests("ABCDEFGH")
+            .as_str()
+            .to_owned();
+        clock.advance(time::Duration::hours(1));
+
+        let stopped = original.stop().await;
+        assert!(
+            stopped.database_url() == database_url.as_str(),
+            "the stopped server keeps its database"
+        );
+        let restarted = stopped.start(&issuer_text).await;
+
+        assert!(
+            restarted.issuer == issuer,
+            "the restarted server keeps its issuer"
+        );
+        assert!(
+            signed_in_as(&admin_client, &restarted.base, "alice").await,
+            "the session from before the stop is honoured by the restarted listener"
+        );
+        assert!(
+            restarted.user_code_digest_for_tests("ABCDEFGH").as_str() == digest,
+            "the master key is the same after the restart"
+        );
+        assert!(
+            (restarted.app_state.rate_clock)() == clock.now(),
+            "the rate clock is the same after the restart"
+        );
+    }
+
+    /// The PostgreSQL schema a `postgres:` URL selects through its search path.
+    fn schema_named_by(database_url: &str) -> String {
+        Url::parse(database_url)
+            .expect("a PostgreSQL URL")
+            .query_pairs()
+            .find(|(key, _)| key == "options[search_path]")
+            .map(|(_, value)| value.into_owned())
+            .expect("the URL selects the test schema")
+    }
+
+    /// Whether `schema` exists in the database `database_url` names.
+    async fn schema_exists(database_url: &str, schema: &str) -> bool {
+        let mut conn = sqlx::PgConnection::connect(database_url)
+            .await
+            .expect("open the test database");
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM information_schema.schemata WHERE schema_name = $1)",
+        )
+        .bind(schema)
+        .fetch_one(&mut conn)
+        .await
+        .expect("look up the schema")
+    }
+
+    #[tokio::test]
+    async fn stop_releases_listener_connections_and_pool_sqlite() {
+        stop_releases_listener_connections_and_pool(Backend::Sqlite).await;
+    }
+
+    #[tokio::test]
+    async fn stop_releases_listener_connections_and_pool_postgres() {
+        stop_releases_listener_connections_and_pool(Backend::Postgres).await;
+    }
+
+    #[tokio::test]
+    async fn same_issuer_restart_keeps_session_key_and_clock_sqlite() {
+        same_issuer_restart_keeps_session_key_and_clock(Backend::Sqlite).await;
+    }
+
+    #[tokio::test]
+    async fn same_issuer_restart_keeps_session_key_and_clock_postgres() {
+        same_issuer_restart_keeps_session_key_and_clock(Backend::Postgres).await;
+    }
+
+    #[tokio::test]
+    async fn dropping_a_stopped_server_drops_its_schema_postgres() {
+        let Some(server) = start_or_skip(Backend::Postgres, TestOptions::default()).await else {
+            return;
+        };
+        let stopped = server.stop().await;
+        let url = stopped.database_url().to_owned();
+        let schema = schema_named_by(&url);
+        assert!(
+            schema_exists(&url, &schema).await,
+            "a stopped server keeps its schema"
+        );
+        drop(stopped);
+        assert!(
+            !schema_exists(&url, &schema).await,
+            "dropping the stopped server drops its schema"
+        );
     }
 }

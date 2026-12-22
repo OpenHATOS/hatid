@@ -25,10 +25,12 @@ use time::macros::format_description;
 use time::{Duration, OffsetDateTime, UtcOffset};
 use uuid::Uuid;
 
+use super::fence_refusal;
 use super::introspection::{
     Judged, caller_admitted, human_user_current, refresh_client_allows, service_entitled,
     service_token_holds, settle, unexpired,
 };
+use super::lease::{FileLease, LeaseMode};
 use super::service::{
     service_audit_detail, service_create_caller_guard, service_issue_caller_guard,
     service_issue_scope_valid, service_revoke_guard, service_target_eligible, service_update_guard,
@@ -92,9 +94,26 @@ pub(super) struct SqliteStore {
     /// connection, so a queued write holds none. Purge is autocommit, and not every writer uses
     /// `BEGIN IMMEDIATE`; the database remains the arbiter across processes.
     rate_limit_writes: tokio::sync::Mutex<()>,
+    /// The serving lease, shared, held for the life of the store. The lock is released when the store is
+    /// dropped. `None` for an in-memory database and for stores that were not opened for serving.
+    _lease: Option<FileLease>,
+    /// How this store was opened. Only a store opened for serving may arm the issuer fence.
+    fence: FenceState,
     /// Connections taken by the test seam `hold_every_connection_for_tests`, released on drop.
     #[cfg(feature = "test-support")]
     held: std::sync::Mutex<Vec<sqlx::pool::PoolConnection<sqlx::Sqlite>>>,
+}
+
+/// What a SQLite store was opened as. The three states differ in what protects them from an issuer change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FenceState {
+    /// Opened by `connect` (migrations and tests). It holds no lease, so it has no fence and refuses to arm.
+    Unfenced,
+    /// Opened for serving on a file. It holds the shared lease beside the file, which keeps an issuer change out.
+    SharedLease,
+    /// Opened for serving on an in-memory database. It has no file and so no lease, but it serves its own
+    /// pair and may arm.
+    ServingMemory,
 }
 
 impl SqliteStore {
@@ -102,6 +121,8 @@ impl SqliteStore {
         Self {
             pool,
             rate_limit_writes: tokio::sync::Mutex::new(()),
+            _lease: None,
+            fence: FenceState::Unfenced,
             #[cfg(feature = "test-support")]
             held: std::sync::Mutex::new(Vec::new()),
         }
@@ -120,6 +141,39 @@ impl SqliteStore {
         let options = sqlite_file::create_private(options)?;
         let pool = SqlitePoolOptions::new().connect_with(options).await?;
         Self::migrated(pool).await
+    }
+
+    /// Opens the database for a serving process, or for `setup-link` when `issuer` is `None`. The lease is
+    /// taken on the file SQLite opened, which may be spelled as a plain path or a `file:` URI, so both
+    /// spellings of one database meet one lease. It is taken in shared mode before any issuer read and
+    /// before any migration, so an issuer change cannot run beside it. With an `issuer`, a stored issuer
+    /// that differs is refused before the migrations run, so a refused start writes nothing.
+    pub(super) async fn open_serving(url: &str, issuer: Option<&str>) -> Result<Self, StoreError> {
+        let options = SqliteConnectOptions::from_str(url)?
+            .foreign_keys(true)
+            .disable_statement_logging();
+        #[cfg(unix)]
+        let options = sqlite_file::create_private(options)?;
+        // Opening a pool connection reads and writes nothing: sqlx sets no journal mode unless asked. The
+        // path is read from the open connection, so the lease follows what SQLite actually opened.
+        let pool = SqlitePoolOptions::new().connect_with(options).await?;
+        let file = database_file(&pool).await?;
+        // An empty name is an in-memory database. It has no file, so it has no lease to take.
+        let (lease, fence) = if file.is_empty() {
+            (None, FenceState::ServingMemory)
+        } else {
+            let lease = FileLease::acquire(std::path::Path::new(&file), LeaseMode::Shared).await?;
+            (Some(lease), FenceState::SharedLease)
+        };
+        if let Some(issuer) = issuer {
+            refuse_other_issuer(&pool, issuer).await?;
+        }
+        let store = Self::migrated(pool).await?;
+        Ok(Self {
+            _lease: lease,
+            fence,
+            ..store
+        })
     }
 
     /// The pool, so a contract test can hold its only connection while a call waits for one.
@@ -485,8 +539,38 @@ impl SqliteStore {
 }
 
 /// The SQLite migrations, compiled in.
-fn migrator() -> sqlx::migrate::Migrator {
+pub(super) fn migrator() -> sqlx::migrate::Migrator {
     sqlx::migrate!("migrations/sqlite")
+}
+
+/// Refuses a stored issuer that differs from `issuer`, before any migration. Only the `issuer` column is
+/// read, because the migrations before 0017 do not have the epoch column. A database with no tenants table
+/// has nothing stored, so it passes.
+/// The file SQLite opened for the main database, read from the pool. It is empty for an in-memory database.
+async fn database_file(pool: &SqlitePool) -> Result<String, StoreError> {
+    let file = sqlx::query_scalar("SELECT file FROM pragma_database_list WHERE name = 'main'")
+        .fetch_one(pool)
+        .await?;
+    Ok(file)
+}
+
+async fn refuse_other_issuer(pool: &SqlitePool, issuer: &str) -> Result<(), StoreError> {
+    let has_tenants: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'tenants')",
+    )
+    .fetch_one(pool)
+    .await?;
+    if !has_tenants {
+        return Ok(());
+    }
+    let stored: Option<String> =
+        sqlx::query_scalar("SELECT issuer FROM tenants WHERE slug = 'default'")
+            .fetch_optional(pool)
+            .await?;
+    match stored {
+        Some(stored) if stored != issuer => Err(StoreError::IssuerMismatch { stored }),
+        _ => Ok(()),
+    }
 }
 
 /// Whether the file needs the locked path. It skips the lock only when every row in the migrations
@@ -622,6 +706,7 @@ fn tenant_from_row(row: &SqliteRow) -> Result<TenantRow, sqlx::Error> {
         slug: row.try_get("slug")?,
         issuer: row.try_get("issuer")?,
         issuer_locked: row.try_get("issuer_locked")?,
+        issuer_epoch: col_opt_uuid(row, "issuer_epoch")?,
         created_at: col_ts(row, "created_at")?,
     })
 }
@@ -1483,7 +1568,7 @@ async fn client_in_tx(
 }
 
 /// Appends an audit event inside a transaction.
-async fn audit_tx(
+pub(super) async fn audit_tx(
     tx: &mut SqliteConnection,
     tenant: &str,
     audit: &AuditEvent,
@@ -3162,6 +3247,27 @@ async fn granted_for_approval(
 
 #[async_trait]
 impl Store for SqliteStore {
+    async fn arm_issuer_fence(&self, issuer: &str, epoch: Option<Uuid>) -> Result<(), StoreError> {
+        // Only a store opened for serving has a fence. An unfenced store refuses before it reads, as the
+        // PostgreSQL store does, so it can never look armed.
+        if self.fence == FenceState::Unfenced {
+            return Err(StoreError::Lease("this store takes no serving fence"));
+        }
+        let (stored, stored_epoch) = sqlx::query_as::<_, (String, Option<String>)>(
+            "SELECT issuer, issuer_epoch FROM tenants WHERE slug = 'default'",
+        )
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(StoreError::NotFound)?;
+        let stored_epoch = stored_epoch
+            .map(|text| Uuid::parse_str(&text).map_err(decode_err))
+            .transpose()?;
+        if stored != issuer || stored_epoch != epoch {
+            return Err(fence_refusal(&stored, issuer));
+        }
+        Ok(())
+    }
+
     async fn ping(&self) -> Result<(), StoreError> {
         sqlx::query("SELECT 1").execute(&self.pool).await?;
         Ok(())
@@ -3194,7 +3300,7 @@ impl Store for SqliteStore {
 
     async fn default_tenant(&self) -> Result<Option<TenantRow>, StoreError> {
         let row = sqlx::query(
-            "SELECT id, slug, issuer, issuer_locked, created_at FROM tenants WHERE slug = 'default'",
+            "SELECT id, slug, issuer, issuer_locked, issuer_epoch, created_at FROM tenants WHERE slug = 'default'",
         )
         .fetch_optional(&self.pool)
         .await?;
@@ -3207,6 +3313,7 @@ impl Store for SqliteStore {
             slug: slug.to_owned(),
             issuer: issuer.to_owned(),
             issuer_locked: false,
+            issuer_epoch: None,
             created_at: now(),
         };
         sqlx::query(
@@ -3238,6 +3345,21 @@ impl Store for SqliteStore {
             .execute(&self.pool)
             .await?;
         Ok(())
+    }
+
+    async fn users_awaiting_passkey(&self, tenant: &TenantId) -> Result<Vec<UserId>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT id FROM users WHERE tenant_id = ?1 AND passkeys_retired_at IS NOT NULL \
+             AND NOT EXISTS (SELECT 1 FROM passkeys p WHERE p.tenant_id = users.tenant_id AND p.user_id = users.id) \
+             ORDER BY id",
+        )
+        .bind(tenant.0.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .iter()
+            .map(|row| col_uuid(row, "id").map(UserId))
+            .collect::<Result<_, _>>()?)
     }
 
     async fn create_user(&self, tenant: &TenantId, user: NewUser) -> Result<UserRow, StoreError> {
@@ -6282,6 +6404,19 @@ impl Store for SqliteStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn serving_in_memory_takes_no_lease() {
+        // The filename prefix is sqlx's own for an in-memory database. If sqlx changes it, this fails and
+        // the check in `open_serving` must follow.
+        let SqliteStore { _lease: lease, .. } = SqliteStore::open_serving("sqlite::memory:", None)
+            .await
+            .expect("an in-memory database opens for serving");
+        assert!(
+            lease.is_none(),
+            "an in-memory database has no file to lease"
+        );
+    }
 
     /// The query plan, one line per step, for a static `EXPLAIN QUERY PLAN` statement with three
     /// bound parameters.

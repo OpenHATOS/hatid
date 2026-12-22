@@ -10,7 +10,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use common::*;
-use hatid::admin::{CreateGroupRequest, CreateUserRequest, RenameGroupRequest, UpdateUserRequest};
+use hatid::admin::{
+    CreateGroupRequest, CreateUserRequest, RenameGroupRequest, UpdateUserRequest, User,
+};
 use hatid::client::ClientError;
 use hatid::{ADMIN_SCOPE, ADMINS_GROUP, CLI_CLIENT_ID, GroupId, UserId};
 use hatid_server::store::{
@@ -19,6 +21,7 @@ use hatid_server::store::{
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, LOCATION, WWW_AUTHENTICATE};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
+use sqlx::Connection as _;
 use time::format_description::well_known::Rfc3339;
 use time::{Duration, OffsetDateTime};
 use url::Url;
@@ -2547,6 +2550,275 @@ async fn typed_client_drives_the_group_lifecycle(backend: Backend) {
     );
 }
 
+/// Whether the admin list names `username` as awaiting a passkey.
+fn listed_awaiting(list: &Value, username: &str) -> bool {
+    list.as_array()
+        .expect("the list is a JSON array")
+        .iter()
+        .find(|user| user["username"] == username)
+        .expect("the user is listed")["needs_passkey_enrollment"]
+        .as_bool()
+        .expect("the status is a boolean")
+}
+
+/// Creates carol through the admin API and returns her ID. A new user is never awaiting a passkey.
+async fn create_carol(server: &TestServer, auth: &str) -> UserId {
+    let created = create_user(server, auth, json!({"username": "carol"})).await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    assert_eq!(
+        created.body["user"]["needs_passkey_enrollment"], false,
+        "a new user is not awaiting a passkey"
+    );
+    serde_json::from_value(created.body["user"]["id"].clone()).expect("carol's user ID")
+}
+
+/// Marks `user` as having lost its passkeys to an issuer change. The change command is not built yet and no store
+/// method writes the column, so the test writes it with SQL on the connection the server itself uses. The URL is
+/// never printed.
+async fn retire_passkeys(backend: Backend, server: &TestServer, user: &UserId) {
+    let url = server.app_state.config.database_url.clone();
+    match backend {
+        Backend::Sqlite => {
+            let mut conn = sqlx::SqliteConnection::connect(&url)
+                .await
+                .expect("open the test database");
+            sqlx::query("UPDATE users SET passkeys_retired_at = ?1 WHERE id = ?2")
+                .bind(
+                    OffsetDateTime::now_utc()
+                        .format(&Rfc3339)
+                        .expect("format the time"),
+                )
+                .bind(user.0.to_string())
+                .execute(&mut conn)
+                .await
+                .expect("retire the passkeys");
+        }
+        Backend::Postgres => {
+            let mut conn = sqlx::PgConnection::connect(&url)
+                .await
+                .expect("open the test database");
+            sqlx::query("UPDATE users SET passkeys_retired_at = $1 WHERE id = $2")
+                .bind(OffsetDateTime::now_utc())
+                .bind(user.0)
+                .execute(&mut conn)
+                .await
+                .expect("retire the passkeys");
+        }
+    }
+}
+
+/// Drops the column the status read names. The status read then fails, and every other read still works.
+async fn drop_passkey_status_column(backend: Backend, server: &TestServer) {
+    let url = server.app_state.config.database_url.clone();
+    match backend {
+        Backend::Sqlite => {
+            let mut conn = sqlx::SqliteConnection::connect(&url)
+                .await
+                .expect("open the test database");
+            sqlx::query("ALTER TABLE users DROP COLUMN passkeys_retired_at")
+                .execute(&mut conn)
+                .await
+                .expect("drop the status column");
+        }
+        Backend::Postgres => {
+            let mut conn = sqlx::PgConnection::connect(&url)
+                .await
+                .expect("open the test database");
+            sqlx::query("ALTER TABLE users DROP COLUMN passkeys_retired_at")
+                .execute(&mut conn)
+                .await
+                .expect("drop the status column");
+        }
+    }
+}
+
+/// Checks that every response naming `carol` carries `expected`: the list, the detail, and the three changes that
+/// answer with a user. The list also names the administrator as not awaiting, since nothing retired her passkeys.
+async fn assert_passkey_status(server: &TestServer, auth: &str, carol: &UserId, expected: bool) {
+    let listed = api(server, Method::GET, "/api/v1/users", Some(auth), None).await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
+    assert_eq!(listed_awaiting(&listed.body, "carol"), expected, "the list");
+    assert!(
+        !listed_awaiting(&listed.body, "alice"),
+        "the administrator's passkeys were never retired"
+    );
+
+    let path = format!("/api/v1/users/{carol}");
+    let shown = api(server, Method::GET, &path, Some(auth), None).await;
+    assert_eq!(shown.status, StatusCode::OK, "{}", shown.body);
+    assert_eq!(
+        shown.body["needs_passkey_enrollment"], expected,
+        "the detail"
+    );
+
+    let updated = api(
+        server,
+        Method::PATCH,
+        &path,
+        Some(auth),
+        Some(json!({"display_name": "Carol"})),
+    )
+    .await;
+    assert_eq!(updated.status, StatusCode::OK, "{}", updated.body);
+    assert_eq!(
+        updated.body["needs_passkey_enrollment"], expected,
+        "the update"
+    );
+
+    let disabled = api(
+        server,
+        Method::POST,
+        &format!("{path}/disable"),
+        Some(auth),
+        None,
+    )
+    .await;
+    assert_eq!(disabled.status, StatusCode::OK, "{}", disabled.body);
+    assert_eq!(
+        disabled.body["needs_passkey_enrollment"], expected,
+        "the disable"
+    );
+
+    let enabled = api(
+        server,
+        Method::POST,
+        &format!("{path}/enable"),
+        Some(auth),
+        None,
+    )
+    .await;
+    assert_eq!(enabled.status, StatusCode::OK, "{}", enabled.body);
+    assert_eq!(
+        enabled.body["needs_passkey_enrollment"], expected,
+        "the enable"
+    );
+}
+
+/// A retired user is marked on every response until a passkey is enrolled, and then is not. Her ID never changes.
+async fn the_passkey_status_is_marked_until_a_passkey_is_enrolled(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (_alice, auth) = alice_setup(&server).await;
+    let carol = create_carol(&server, &auth).await;
+    retire_passkeys(backend, &server, &carol).await;
+    assert_passkey_status(&server, &auth, &carol, true).await;
+
+    // A reply from before this field existed carries no status, and it reads as not awaiting.
+    let shown = api(
+        &server,
+        Method::GET,
+        &format!("/api/v1/users/{carol}"),
+        Some(&auth),
+        None,
+    )
+    .await;
+    let mut older = shown.body.clone();
+    older
+        .as_object_mut()
+        .expect("a user object")
+        .remove("needs_passkey_enrollment");
+    let older: User = serde_json::from_value(older).expect("an older reply still reads");
+    assert!(
+        !bool::from(older.needs_passkey_enrollment),
+        "a missing status is false"
+    );
+    let current: User = serde_json::from_value(shown.body).expect("the current reply reads");
+    assert!(
+        bool::from(current.needs_passkey_enrollment),
+        "the marker is read"
+    );
+
+    enroll_user_passkey(&server, carol.clone()).await;
+    assert_passkey_status(&server, &auth, &carol, false).await;
+    let enrolled = api(
+        &server,
+        Method::GET,
+        &format!("/api/v1/users/{carol}"),
+        Some(&auth),
+        None,
+    )
+    .await;
+    assert_eq!(
+        enrolled.body["id"],
+        json!(carol),
+        "enrolling a passkey keeps the user's identifier"
+    );
+}
+
+/// The generic server error, with no store text, which is what a failed status read answers.
+fn assert_failed_status_read(reply: &Reply, what: &str) {
+    assert_eq!(
+        reply.status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "{what} answers a server error"
+    );
+    assert_eq!(reply.body["error"], "server_error", "{what}");
+    assert!(
+        !reply.body.to_string().contains("passkeys_retired_at"),
+        "{what} names no store column"
+    );
+}
+
+/// When the status read fails, every response that would name a user fails before anything changes. The
+/// update and the disable were refused, so the stored name and enabled flag are as they were.
+async fn a_failed_passkey_status_read_answers_an_error_and_changes_nothing(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (_alice, auth) = alice_setup(&server).await;
+    let carol = create_carol(&server, &auth).await;
+    let tenant = server.app_state.tenant.id.clone();
+    let before = server
+        .app_state
+        .store
+        .get_user(&tenant, &carol)
+        .await
+        .expect("read carol")
+        .expect("carol exists");
+    drop_passkey_status_column(backend, &server).await;
+
+    let path = format!("/api/v1/users/{carol}");
+    let listed = api(&server, Method::GET, "/api/v1/users", Some(&auth), None).await;
+    assert_failed_status_read(&listed, "the list");
+    let shown = api(&server, Method::GET, &path, Some(&auth), None).await;
+    assert_failed_status_read(&shown, "the detail");
+    let updated = api(
+        &server,
+        Method::PATCH,
+        &path,
+        Some(&auth),
+        Some(json!({"display_name": "Changed"})),
+    )
+    .await;
+    assert_failed_status_read(&updated, "the update");
+    let disabled = api(
+        &server,
+        Method::POST,
+        &format!("{path}/disable"),
+        Some(&auth),
+        None,
+    )
+    .await;
+    assert_failed_status_read(&disabled, "the disable");
+
+    let after = server
+        .app_state
+        .store
+        .get_user(&tenant, &carol)
+        .await
+        .expect("read carol again")
+        .expect("carol still exists");
+    assert_eq!(
+        after.display_name, before.display_name,
+        "the refused update changed nothing"
+    );
+    assert!(
+        after.enabled && before.enabled,
+        "the refused disable changed nothing"
+    );
+}
+
 macro_rules! on_both_backends {
     ($($case:ident),+ $(,)?) => {
         mod sqlite {
@@ -2573,6 +2845,8 @@ macro_rules! on_both_backends {
 
 on_both_backends!(
     admin_creates_and_lists_users,
+    the_passkey_status_is_marked_until_a_passkey_is_enrolled,
+    a_failed_passkey_status_read_answers_an_error_and_changes_nothing,
     a_revoked_administrator_token_cannot_mutate,
     admin_routes_judge_the_session_a_token_names,
     duplicate_user_conflict,

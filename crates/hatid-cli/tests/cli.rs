@@ -797,6 +797,70 @@ async fn user_add_json_postgres() {
     user_add_json_on(Backend::Postgres).await;
 }
 
+/// The list and the detail views carry the passkey status: as a table column, a `show` line, and a JSON field.
+async fn user_passkey_status_on(backend: Backend) {
+    let Some(server) = start(backend).await else {
+        return;
+    };
+    let (browser, _passkey) = register_admin_with_passkey(&server, "alice").await;
+    let tokens = cli_login(&server, &browser).await;
+    let sandbox = Sandbox::new();
+    sandbox.write_config(server.base.as_str());
+    sandbox
+        .token_store()
+        .save("default", &tokens)
+        .expect("store the sign-in");
+
+    let listed = run(sandbox.command(&["--json", "user", "list"])).await;
+    assert_eq!(listed.status.code(), Some(0), "{}", stderr_text(&listed));
+    let users = stdout_json(&listed);
+    let users = users.as_array().expect("the user list is a JSON array");
+    assert!(
+        users
+            .iter()
+            .all(|user| user["needs_passkey_enrollment"] == false),
+        "no user is awaiting a passkey before an issuer change"
+    );
+
+    let table = run(sandbox.command(&["user", "list"])).await;
+    assert_eq!(table.status.code(), Some(0), "{}", stderr_text(&table));
+    assert!(
+        stdout_text(&table).contains("needs passkey"),
+        "{}",
+        stdout_text(&table)
+    );
+
+    let shown = run(sandbox.command(&["user", "show", "alice"])).await;
+    assert_eq!(shown.status.code(), Some(0), "{}", stderr_text(&shown));
+    assert!(
+        stdout_text(&shown)
+            .lines()
+            .any(|line| line == "Needs passkey: no"),
+        "{}",
+        stdout_text(&shown)
+    );
+    assert_no_secrets(&shown, &tokens);
+
+    let shown_json = run(sandbox.command(&["--json", "user", "show", "alice"])).await;
+    assert_eq!(
+        shown_json.status.code(),
+        Some(0),
+        "{}",
+        stderr_text(&shown_json)
+    );
+    assert_eq!(stdout_json(&shown_json)["needs_passkey_enrollment"], false);
+}
+
+#[tokio::test]
+async fn user_passkey_status() {
+    user_passkey_status_on(Backend::Sqlite).await;
+}
+
+#[tokio::test]
+async fn user_passkey_status_postgres() {
+    user_passkey_status_on(Backend::Postgres).await;
+}
+
 /// The enrollment link on the line the text output prints as `Enrollment link: <url>`.
 fn printed_link(output: &Output) -> String {
     stdout_text(output)

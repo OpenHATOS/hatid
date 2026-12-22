@@ -17,11 +17,15 @@ use super::device::{
 /// violation on this name is the user-code collision; any other violation is an error.
 const DEVICE_USER_CODE_CONSTRAINT: &str = "device_grants_tenant_id_user_code_hash_key";
 use hatid::{ADMINS_GROUP, GroupId, TenantId, UserId};
-use sqlx::ConnectOptions;
-use sqlx::Row;
+use std::sync::{Arc, OnceLock};
+
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions, PgRow};
+use sqlx::{ConnectOptions, PgConnection, Row};
 use time::OffsetDateTime;
 use uuid::Uuid;
+
+use super::fence_refusal;
+use super::lease::{LeaseMode, pg_try_lease};
 
 use super::introspection::{
     Judged, caller_admitted, human_user_current, refresh_client_allows, service_entitled,
@@ -58,15 +62,38 @@ use crate::oidc::{ACCESS_TOKEN_TTL, AUTH_CODE_TTL};
 
 pub(super) struct PgStore {
     pool: PgPool,
+    /// The serving fence: the issuer and epoch this process expects the database to store. It is empty
+    /// until [`Store::arm_issuer_fence`] sets it, and it is `None` for a store with no fence.
+    fence: Option<Arc<OnceLock<Fence>>>,
     /// Connections taken by the test seam `hold_every_connection_for_tests`, released on drop.
     #[cfg(feature = "test-support")]
     held: std::sync::Mutex<Vec<sqlx::pool::PoolConnection<sqlx::Postgres>>>,
 }
 
+/// The issuer and epoch a serving process expects. An epoch of `None` is a tenant whose issuer has never
+/// changed, so its tokens carry no epoch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Fence {
+    issuer: String,
+    epoch: Option<Uuid>,
+}
+
+/// The most connections a serving pool opens. Each one takes the serving lease when it connects.
+const SERVING_CONNECTIONS: u32 = 4;
+
+/// The fixed texts a serving connection fails with. sqlx logs a hook's error, so none of them carries a
+/// database detail, a URL or a stored value.
+const FENCE_HELD: &str =
+    "the serving lease is held by an issuer change, so this process cannot serve";
+const FENCE_STALE: &str = "the stored issuer or epoch changed, so this process cannot serve";
+const FENCE_UNCHECKED: &str =
+    "the serving fence could not be checked, so this process cannot serve";
+
 impl PgStore {
     fn from_pool(pool: PgPool) -> Self {
         Self {
             pool,
+            fence: None,
             #[cfg(feature = "test-support")]
             held: std::sync::Mutex::new(Vec::new()),
         }
@@ -87,6 +114,57 @@ impl PgStore {
     pub(super) async fn open(url: &str) -> Result<Self, StoreError> {
         let options = postgres_tls::prepare(url).await?;
         Self::connect_options(options).await
+    }
+
+    /// Opens the database for a serving process, or for `setup-link` when `issuer` is `None`, after the TLS
+    /// policy has accepted its destination. Every pooled connection takes the serving lease in shared mode
+    /// as it connects. Once the fence is armed, it must also find the stored issuer and epoch. With an
+    /// `issuer`, a stored issuer that differs is refused before the migrations run.
+    pub(super) async fn open_serving(url: &str, issuer: Option<&str>) -> Result<Self, StoreError> {
+        let options = postgres_tls::prepare(url)
+            .await?
+            .disable_statement_logging();
+        let fence: Arc<OnceLock<Fence>> = Arc::new(OnceLock::new());
+        let hooked = Arc::clone(&fence);
+        let pool = PgPoolOptions::new()
+            .max_connections(SERVING_CONNECTIONS)
+            .min_connections(1)
+            .after_connect(move |conn, _meta| {
+                let armed = Arc::clone(&hooked);
+                // The cell is passed, not read: `get` runs only after the shared lease is taken.
+                Box::pin(async move { fence_connection(conn, &armed).await })
+            })
+            .connect_with(options)
+            .await?;
+        let mut store = Self::from_pool(pool);
+        store.fence = Some(fence);
+        if let Some(issuer) = issuer {
+            refuse_other_issuer(&store.pool, issuer).await?;
+        }
+        sqlx::migrate!("migrations/postgres")
+            .run(&store.pool)
+            .await?;
+        if issuer.is_none() {
+            store.arm_stored().await?;
+        }
+        Ok(store)
+    }
+
+    /// Arms the fence on the issuer and epoch the database stores now. `setup-link` has no configured
+    /// issuer to compare with, so it fences its own connections to what it found when it connected.
+    async fn arm_stored(&self) -> Result<(), StoreError> {
+        let (Some(fence), Some(stored)) = (&self.fence, read_fence(&self.pool).await?) else {
+            return Ok(());
+        };
+        fence
+            .set(stored.clone())
+            .map_err(|_| StoreError::Lease("the serving fence is already armed"))?;
+        // A change that landed between the read and the arming is found here, as in `arm_issuer_fence`.
+        let again = read_fence(&self.pool).await?.ok_or(StoreError::NotFound)?;
+        if again != stored {
+            return Err(fence_refusal(&again.issuer, &stored.issuer));
+        }
+        Ok(())
     }
 
     /// Opens the database described by `options` without the TLS policy, and runs the migrations.
@@ -470,6 +548,7 @@ fn tenant_from_row(row: &PgRow) -> Result<TenantRow, sqlx::Error> {
         slug: row.try_get("slug")?,
         issuer: row.try_get("issuer")?,
         issuer_locked: row.try_get("issuer_locked")?,
+        issuer_epoch: row.try_get("issuer_epoch")?,
         created_at: row.try_get("created_at")?,
     })
 }
@@ -1216,8 +1295,69 @@ async fn service_create_guard_tx(
     }
 }
 
+/// Runs on every new pooled connection. The connection takes the serving lease in shared mode, and once the
+/// fence is armed it must also find the stored issuer and epoch the process armed with. A refusal ends the
+/// connection, so a stale process cannot serve. The error text is fixed, because sqlx logs it.
+async fn fence_connection(
+    conn: &mut PgConnection,
+    armed: &OnceLock<Fence>,
+) -> Result<(), sqlx::Error> {
+    let taken = pg_try_lease(&mut *conn, LeaseMode::Shared)
+        .await
+        .map_err(|_| refusal(FENCE_UNCHECKED))?;
+    if !taken {
+        return Err(refusal(FENCE_HELD));
+    }
+    // Read only now, after the lease: a callback that started before arming cannot skip the comparison.
+    let Some(armed) = armed.get() else {
+        return Ok(());
+    };
+    let stored: Option<(String, Option<Uuid>)> =
+        sqlx::query_as("SELECT issuer, issuer_epoch FROM tenants WHERE slug = 'default'")
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(|_| refusal(FENCE_UNCHECKED))?;
+    match stored {
+        Some((issuer, epoch)) if issuer == armed.issuer && epoch == armed.epoch => Ok(()),
+        _ => Err(refusal(FENCE_STALE)),
+    }
+}
+
+fn refusal(text: &'static str) -> sqlx::Error {
+    sqlx::Error::Configuration(text.into())
+}
+
+/// The stored issuer and epoch of the default tenant, or `None` when no tenant exists yet.
+async fn read_fence(pool: &PgPool) -> Result<Option<Fence>, StoreError> {
+    let row: Option<(String, Option<Uuid>)> =
+        sqlx::query_as("SELECT issuer, issuer_epoch FROM tenants WHERE slug = 'default'")
+            .fetch_optional(pool)
+            .await?;
+    Ok(row.map(|(issuer, epoch)| Fence { issuer, epoch }))
+}
+
+/// Refuses a stored issuer that differs from `issuer`, before any migration. Only the `issuer` column is
+/// read, because the migrations before 0017 do not have the epoch column. A database with no `tenants`
+/// table has nothing stored, so it passes.
+async fn refuse_other_issuer(pool: &PgPool, issuer: &str) -> Result<(), StoreError> {
+    let has_tenants: bool = sqlx::query_scalar("SELECT to_regclass('tenants') IS NOT NULL")
+        .fetch_one(pool)
+        .await?;
+    if !has_tenants {
+        return Ok(());
+    }
+    let stored: Option<String> =
+        sqlx::query_scalar("SELECT issuer FROM tenants WHERE slug = 'default'")
+            .fetch_optional(pool)
+            .await?;
+    match stored {
+        Some(stored) if stored != issuer => Err(StoreError::IssuerMismatch { stored }),
+        _ => Ok(()),
+    }
+}
+
 /// Appends an audit event inside a transaction.
-async fn audit_tx(
+pub(super) async fn audit_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     tenant: Uuid,
     audit: &AuditEvent,
@@ -3078,6 +3218,33 @@ async fn charge_locked(
 
 #[async_trait]
 impl Store for PgStore {
+    async fn arm_issuer_fence(&self, issuer: &str, epoch: Option<Uuid>) -> Result<(), StoreError> {
+        let fence = self
+            .fence
+            .as_ref()
+            .ok_or(StoreError::Lease("this store takes no serving fence"))?;
+        // The pair is the one bootstrap read, never a fresh read: a change and a change back since then
+        // would otherwise be armed as the current generation.
+        let armed = Fence {
+            issuer: issuer.to_owned(),
+            epoch,
+        };
+        let stored = read_fence(&self.pool).await?.ok_or(StoreError::NotFound)?;
+        if stored != armed {
+            return Err(fence_refusal(&stored.issuer, issuer));
+        }
+        fence
+            .set(armed.clone())
+            .map_err(|_| StoreError::Lease("the serving fence is already armed"))?;
+        // New connections now compare with `armed`. A change that landed between the first read and the
+        // arming is found by this second read, so it is refused here rather than by a later connection.
+        let again = read_fence(&self.pool).await?.ok_or(StoreError::NotFound)?;
+        if again != armed {
+            return Err(fence_refusal(&again.issuer, issuer));
+        }
+        Ok(())
+    }
+
     async fn ping(&self) -> Result<(), StoreError> {
         sqlx::query("SELECT 1").execute(&self.pool).await?;
         Ok(())
@@ -3110,7 +3277,7 @@ impl Store for PgStore {
 
     async fn default_tenant(&self) -> Result<Option<TenantRow>, StoreError> {
         let row = sqlx::query(
-            "SELECT id, slug, issuer, issuer_locked, created_at FROM tenants WHERE slug = 'default'",
+            "SELECT id, slug, issuer, issuer_locked, issuer_epoch, created_at FROM tenants WHERE slug = 'default'",
         )
         .fetch_optional(&self.pool)
         .await?;
@@ -3123,6 +3290,7 @@ impl Store for PgStore {
             slug: slug.to_owned(),
             issuer: issuer.to_owned(),
             issuer_locked: false,
+            issuer_epoch: None,
             created_at: now(),
         };
         sqlx::query(
@@ -3154,6 +3322,21 @@ impl Store for PgStore {
             .execute(&self.pool)
             .await?;
         Ok(())
+    }
+
+    async fn users_awaiting_passkey(&self, tenant: &TenantId) -> Result<Vec<UserId>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT id FROM users WHERE tenant_id = $1 AND passkeys_retired_at IS NOT NULL \
+             AND NOT EXISTS (SELECT 1 FROM passkeys p WHERE p.tenant_id = users.tenant_id AND p.user_id = users.id) \
+             ORDER BY id",
+        )
+        .bind(tenant.0)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|row| Ok(UserId(row.try_get("id")?)))
+            .collect::<Result<_, sqlx::Error>>()
+            .map_err(StoreError::from)
     }
 
     async fn create_user(&self, tenant: &TenantId, user: NewUser) -> Result<UserRow, StoreError> {

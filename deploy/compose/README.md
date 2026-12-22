@@ -157,8 +157,9 @@ address before the first start.
 
 - **Issuer.** `HATID_ISSUER` is the exact URL users type, for example `https://id.example.org`. It is
   fixed by the first start, which stores it in the database. Later starts must use the same value.
-  There is no issuer migration: changing a stored issuer is pending (issue #27). Choose the public
-  address before the first setup link is used. The examples in this guide use a host with no path.
+  Moving to another address is a separate, stopped-instance operation. See
+  [Moving to a new address](#moving-to-a-new-address). Choose the public address before the first
+  setup link is used. The examples in this guide use a host with no path.
   That is how this guide deploys hatid, not a general statement about issuer paths.
 - **Passkeys and password sign-in** need HTTPS everywhere except `localhost`, so the public address must be `https`.
 - **Trusted proxy.** hatid ignores `X-Forwarded-For` unless the TCP peer is a trusted proxy.
@@ -384,6 +385,315 @@ the old version may not serve it. Verify a real passkey sign-in through the publ
 answers for your configured issuer, before you send users to the old version.
 Point any health-gated load balancer back at the instance only after that sign-in succeeds.
 
+## Moving to a new address
+
+This procedure uses `hatid-server change-issuer --from <CURRENT_ISSUER> --to <NEW_ISSUER>`, which
+ships with issue #27. A release without that command cannot change the stored issuer, so these steps
+do not apply to it. The move is local. It needs every hatid process stopped, it keeps every account,
+user ID and subject, and no option forces it.
+
+### What the move changes
+
+- **Passkeys.** When the host name changes, every passkey is deleted, because a passkey works only on
+  the host that created it. Each affected user is marked. `hatid user list` and `hatid user show`
+  report that mark in text and `--json` output, until that user enrolls a passkey. A user
+  with a password and authenticator pair keeps the pair and signs in with it at the new address. A
+  user whose stored factor cannot be used gets a reset link from an administrator, with
+  `hatid user reset`. Only a user with no stored factor at all gets an enrollment link, with
+  `hatid user enroll`. When only the port or the scheme changes, the
+  passkeys are kept.
+- **Sessions and tokens.** Browser sessions end. Refresh tokens and unused authorization codes are
+  revoked. Access tokens, ID tokens, machine tokens and logout hints issued for the old issuer are
+  refused. That stays true if the instance later returns to the old issuer through this command. A restored
+  copy from before the move does not keep it; see [Rollback](#rollback).
+- **Pending setup and recovery state.** Unused setup tokens are marked used, and unused enrollment and
+  reset links are revoked. Every pending WebAuthn ceremony is deleted, whatever its kind. That covers
+  setup, sign-in, enrollment, reset, account, password, consent, device confirmation and logout
+  ceremonies. Device grants are deleted too, so a device sign-in that is still waiting must start
+  again. Any of these links or ceremonies that is used after the move fails.
+- **Relying parties.** The `sub` claim does not change, but the pair of `iss` and `sub` does. An
+  application that keys accounts on both sees new accounts until its operator relinks them. Point
+  each application at the new issuer, its discovery document and its `/jwks`, then restart it. The
+  [Grafana runbook](rp/README.md) gives one example of these settings.
+- **Offline checks.** An application that verifies tokens without calling hatid keeps accepting
+  old-issuer tokens until they expire. Access and ID tokens last at most 10 minutes, plus the
+  application's own allowance.
+- **Command-line users.** Each profile signs in again with `hatid login --server <NEW_ISSUER>`.
+- **No undo by command.** The command cannot return to an `http://` issuer, and it does not
+  restore deleted passkeys. Go back as [Rollback](#rollback) describes. Do not start the backup from
+  step 2 with its old issuer.
+
+### Before you start
+
+- The new address must be an `https://` origin with a domain name, such as `https://id.example.org`.
+  It has no path, query, fragment, credentials or IP address. Set up its DNS, TLS and reverse proxy
+  first.
+- Keep the proxy's public listener closed until the checks in step 6 pass.
+- Run the command with the same image digest that stopped the instance. An older binary holds no
+  lock and cannot be fenced.
+- Rehearse the move on a copy of the backup, in a new project with a test address and a closed public
+  listener, before the real move.
+
+### Steps
+
+1. **Stop every hatid process.** While the instance still runs, create the backup directory as
+   [Preparing a backup](#preparing-a-backup) describes, and record `/jwks` and the `hatid key list`
+   output in it, as [Keys in a restored backup](#keys-in-a-restored-backup) describes. Then stop the
+   hatid container. Stop any replica, other container or host
+   process that uses the same database, including one from a release before this command. The command
+   refuses while a current process holds the lock, but it cannot see a release that holds no lock, so
+   stop those by hand.
+
+   On the SQLite stack, run the following.
+
+   ```sh
+   docker compose -f deploy/compose/docker-compose.yml stop hatid
+   ```
+
+   On the PostgreSQL stack, run the following.
+
+   ```sh
+   docker compose -f deploy/compose/docker-compose.postgres.yml stop hatid
+   ```
+
+   Confirm with `ps -a` in the same Compose file. The PostgreSQL service may keep running for the
+   command, but stop it too before a physical backup, as the [Backup](#backup) section says.
+
+2. **Back up the data volumes.** Follow [Preparing a backup](#preparing-a-backup). Archive the data
+   volumes of the stack from the same stopped state, and not the `pgsocket` volume, which holds a socket
+   and no data. The SQLite stack has one volume, `hatid_hatid-data`, which
+   holds both the database and the master key. The PostgreSQL stack has `hatid-postgres_pgdata` for the
+   database and `hatid-postgres_hatid-data` for the master key. Record the image
+   digest and the Compose files with the backup. Keep the master key in the backup. The command does
+   not read it and does not create one. A start with no key file creates a new one, and that key
+   cannot open the sealed data.
+
+3. **Run the command.** Both flags are required. `<CURRENT_ISSUER>` must match the stored issuer
+   exactly. Use the same Compose file as in step 1.
+
+   On the SQLite stack, run the following.
+
+   ```sh
+   docker compose -f deploy/compose/docker-compose.yml run --rm hatid change-issuer --from <CURRENT_ISSUER> --to <NEW_ISSUER>
+   ```
+
+   On the PostgreSQL stack, run the following.
+
+   ```sh
+   docker compose -f deploy/compose/docker-compose.postgres.yml run --rm hatid change-issuer --from <CURRENT_ISSUER> --to <NEW_ISSUER>
+   ```
+
+   The command checks both arguments before it opens the database. It applies any pending schema
+   migrations only after that, and only while it holds the exclusive lock. A wrong `--from`, and a
+   repeat that finds `<NEW_ISSUER>` already stored, return before any pending migration runs. Those
+   migrations commit on their own. A later failure of the issuer change does not undo them. The command prints the two
+   issuers and the counts of what it changed, and no usernames. It exits 0 when the change is done. A
+   repeat, when the stored issuer already is `<NEW_ISSUER>`, also exits 0 and changes nothing. It exits
+   1 when it refuses or fails: a missing `--from` or `--to`, a malformed issuer, equal issuers, a
+   `<CURRENT_ISSUER>` that does not match, a held lease, or a failed change. It exits 2 for a
+   command-line usage error, such as an unknown flag.
+
+4. **Set the new issuer and start.** Set `HATID_ISSUER` to `<NEW_ISSUER>` in your shell or in
+   `deploy/compose/.env`. If the variable is unset, Compose uses `http://localhost:8080`. That value
+   differs from the stored `<NEW_ISSUER>`, so a start with it is refused. Keep the proxy's public
+   listener closed. Then start with the following.
+
+   ```sh
+   docker compose -f deploy/compose/docker-compose.yml up -d --no-build
+   ```
+
+   Use the PostgreSQL file for that stack. A start with the old `HATID_ISSUER` is refused, so it
+   cannot serve the new data.
+
+5. **Recover administrators if needed.** If no administrator can sign in, use the local recovery
+   path. It creates a temporary administrator and leaves the original accounts unchanged. Run it on the
+   server host.
+
+   ```sh
+   docker compose -f deploy/compose/docker-compose.yml exec hatid /usr/local/bin/hatid-server setup-link
+   ```
+
+   On the PostgreSQL stack, replace the file name with `deploy/compose/docker-compose.postgres.yml`.
+   Open the printed link through a private route on the new address, and create a temporary
+   administrator with an unused username and a passkey. Then sign in as that administrator with
+   `hatid login --server <NEW_ISSUER>`. Each original account is then handled by what it still stores.
+
+   - **A stored factor it cannot use.** An account that holds a factor but cannot use it, such as an
+     administrator who lost the authenticator app of a pair, gets `hatid user reset <name>` from the
+     temporary administrator. The reset keeps the account, its user ID, its subject and its
+     administrator membership. The user opens the link and sets up a new factor. The account must be
+     enabled, and `hatid user reset` refuses an account with no factor.
+   - **No stored factor.** An account with no passkey and no pair gets `hatid user enroll <name>`.
+     Enrollment is for that case only.
+   - **A usable pair.** An account that still holds a pair it can use signs in with it and adds a
+     passkey on the account page. It needs no link.
+
+   Each original administrator then signs in and checks its username with `hatid whoami`. Only after
+   every original administrator has done so, an original administrator runs
+   `hatid user delete <temporary name>`. The original accounts keep their user IDs and subjects. The
+   temporary administrator is a new account, and it is the only account this step deletes.
+
+6. **Check before traffic.** Each check must pass before the public listener returns.
+   - `hatid-server healthcheck` exits 0 inside the container.
+   - Discovery at `<NEW_ISSUER>` names `<NEW_ISSUER>`. `/jwks` agrees with the values recorded in
+     step 1, by `kid` and public key, and each difference is accounted for as
+     [Keys in a restored backup](#keys-in-a-restored-backup) describes. The command does not change
+     keys, but a key can still leave `/jwks`, or rotate, when the server starts.
+   - A fresh sign-in through the private route, for each method in use, shows the new issuer in its
+     tokens.
+   - Each relying party and each CLI profile is updated and restarted.
+
+   Then restore the public listener to the new address. Check `/jwks` and one fresh sign-in per method
+   through the public URL, as [Upgrades](#upgrades) describes.
+
+### Same host, another host, and two copies
+
+- **Same host.** A change of the port keeps the passkeys. Stop the old stack before a new one binds
+  the same host port.
+- **Another host.** Copy the database and the master key together. The copy on the old host still has
+  the old issuer and runs on its own, so it must stay stopped or be removed. Restoring a copy from before the move is a rollback, not an ordinary restore: see [Rollback](#rollback). Never open one SQLite
+  file from two hosts, and do not put SQLite on a network file system. For PostgreSQL, run the command
+  only against the primary, and never during a failover.
+
+### Limits
+
+1. A release from before this command holds no lock and cannot be fenced. Stop it by hand.
+2. A transaction-pooling proxy such as PgBouncer breaks session locks. Use a direct connection or a
+   session-pooled one.
+3. Advisory locks are not replicated. Run the command only against the primary.
+4. If a hatid host vanished without closing its connection, PostgreSQL may keep that connection, and
+   its lock, until TCP keepalive ends it. The command refuses while the lock is held. This read-only
+   query finds the backend.
+
+   ```sql
+   SELECT l.pid, a.state FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid WHERE l.locktype = 'advisory' AND l.granted AND a.datname = current_database()
+   ```
+
+   Run it with `docker compose -f deploy/compose/docker-compose.postgres.yml exec postgres psql -U hatid -d hatid -c "<query>"`.
+   It shows process IDs and states only. Stop the process that owns the lock, then run the command
+   again.
+5. For SQLite, a network file system, a bind mount of only the database file, a hard link to the
+   database, and a deleted lease file all defeat the lock. The lease file is `<database>-hatid-lease`.
+   On Unix, hatid creates it with mode `0600`. An existing lease file is used as it is, provided only
+   its owner can read or write it, and a link is refused. Never delete it. On Windows, the lock is only as strong as the directory that holds it.
+   Keep the database in a private directory that only the trusted operator and the hatid service can
+   write, and set its ACLs to keep other users out. Windows has no Unix owner, mode or hard-link check,
+   so hatid cannot verify those properties there. Do not replace or delete the lock file or the
+   database while hatid may run, and do not reach either one through another path, such as an alias or
+   a link.
+6. A start that finds the serving lease held exclusively by a running change refuses with fixed text, and
+   it does not wait past the bound. On SQLite the lease wait is 5 seconds. On PostgreSQL, the start
+   retries its lease check until the pool's default 30-second acquire timeout ends, so a refusal there
+   takes about 30 seconds.
+7. Offline checks accept old-issuer tokens until they expire, as the list above says.
+8. Clock skew does not decide which tokens hatid refuses. The check compares the epoch, and it reads no
+   clock. Expiry of an offline token still depends on the application's clock.
+
+### Rollback
+
+A backup taken before a move holds the issuer and the issuer epoch from before the move. Tokens signed with keys that the backup holds still verify, as [Keys in a restored backup](#keys-in-a-restored-backup) describes. Started with its old issuer, the copy would accept those tokens again, including access tokens, machine tokens, ID tokens, logout hints, sessions, grants, pending links and old factors. Do not start such a copy directly.
+
+A backup taken after a move holds the new issuer and its epoch. Restoring it is an ordinary restore, and it keeps refusing tokens from before the move.
+
+Each actual change of the stored issuer gives a fresh epoch, including a change of port or scheme. Use one of the two procedures below.
+
+#### Change back from the new issuer
+
+Use this when the instance still runs on the new issuer with an intact database, and the old issuer is a valid `https://` origin. The command accepts only a valid HTTPS `--to`, so it cannot restore an `http://` issuer. Record the live keys, stop every hatid process and take a new backup as [Preparing a backup](#preparing-a-backup) describes, and run the command with the same image.
+
+```sh
+docker compose -f deploy/compose/docker-compose.yml run --rm hatid change-issuer --from <NEW_ISSUER> --to <OLD_ISSUER>
+```
+
+On the PostgreSQL stack, use `deploy/compose/docker-compose.postgres.yml`. The command must report a change and exit 0. A report that the issuer is already current means nothing changed, so the procedure stops until its cause is found. The change advances the epoch, so tokens and hints from before the move, and from after it, are refused.
+
+Then set `HATID_ISSUER` to `<OLD_ISSUER>`, keep the public listener closed, and follow steps 4 to 6 of [Steps](#steps) with `<OLD_ISSUER>` in place of `<NEW_ISSUER>`. Point each relying party and CLI profile back at the old issuer after its checks pass.
+
+If the host differs between the two issuers, the change deletes every passkey again. The passkeys deleted by the first move do not return. Each user with no usable factor then needs recovery, as step 5 of [Steps](#steps) describes. A change of port or scheme keeps the passkeys.
+
+#### Restore a copy from before the move
+
+Use this only when the change back cannot be used, for example after a committed or uncertain move that left the new host unusable. The copy needs an image of this release or later, the master key from the same backup, and a new isolated project as [Restore](#restore) describes.
+
+Nothing may accept requests from the network while the copy is in this state. The Compose files publish the hatid port on `127.0.0.1` only, and the PostgreSQL service publishes no port. Use the `NEW` of the restored project from [Restore](#restore), and do not choose another name. Set `STACK` to the SQLite or PostgreSQL Compose file. Set `PGIMG` to the pinned image of [Preparing a backup](#preparing-a-backup), and set `EVIDENCE_DIR` to a new directory outside the volumes and distinct from the source backup, made with mode `0700` as that section describes. Run the commands below with `run --rm`, or with `up -d postgres` on the PostgreSQL stack, until step 6. Do not add a port mapping, and do not open a listener at the temporary address.
+
+The steps below read the copy through the two helpers in this block. Both are read-only. On the SQLite stack, the pinned image reads the stopped volume with no network. Only `hatid.db` and any `hatid.db-wal` leave the volume, into a private temporary directory that the shell removes on exit. The master key is not copied. The host needs `sqlite3`.
+
+```sh
+sqlite_ro() {
+  (
+    inspect_dir="$(mktemp -d)" || return 1
+    trap 'rm -rf "$inspect_dir"' EXIT
+    docker run --rm --network none --user 0:0 -v "${NEW}_hatid-data":/data:ro --entrypoint sh "$PGIMG" \
+      -c 'cd /data && if [ -e hatid.db-journal ]; then echo "hatid.db-journal is present; stop and check the copy" >&2; exit 1; fi && f=hatid.db && if [ -e hatid.db-wal ]; then f="$f hatid.db-wal"; fi && exec tar -cf - $f' \
+      > "$inspect_dir/copy.tar" || return 1
+    tar -xf "$inspect_dir/copy.tar" -C "$inspect_dir" && rm -f "$inspect_dir/copy.tar" || return 1
+    sqlite3 -readonly "$inspect_dir/hatid.db" "$1"
+  )
+}
+ro_query() {
+  case "$STACK" in
+    *postgres*) docker compose -p "$NEW" -f "$STACK" exec -T postgres psql -U hatid -d hatid -At -c "$1" ;;
+    *) sqlite_ro "$1" ;;
+  esac
+}
+```
+
+1. **Read the stored issuer.** Confirm the origin that the copy stores. This section calls it `<RESTORED_ORIGIN>`. On the PostgreSQL stack, start the database service first with `docker compose -p "$NEW" -f "$STACK" up -d postgres`. Then run the following.
+
+   ```sh
+   ro_query "SELECT issuer FROM tenants WHERE slug = 'default'"
+   ```
+
+   If it is an `http://` origin, follow [If the old issuer is http](#if-the-old-issuer-is-http).
+2. **Choose a temporary origin.** `<TEMP_ORIGIN>` is an `https://` origin with the same host and another valid port, such as `https://id.example.org:8443` for `https://id.example.org`. Nothing listens at that address at any point in this procedure.
+3. **Record the existing audit events.** Save the IDs of the `issuer.change` events the copy already holds, before any change. They come from earlier moves, and step 5 ignores them. The `ORDER BY` only keeps the file stable, and matching uses IDs only. The PostgreSQL service must be running, as step 1 says.
+
+   ```sh
+   (
+     ro_query "SELECT id FROM audit_events WHERE action = 'issuer.change' ORDER BY id" > "$EVIDENCE_DIR/issuer-change-before.txt" || exit 1
+   ) || { echo "the before query failed; stop" >&2; false; }
+   ```
+
+4. **Change twice, in isolation.** Run each command separately, with `$STACK` set to the Compose file of the stack. Run them in this order. Both must exit 0 and report a change.
+
+   ```sh
+   docker compose -p "$NEW" -f "$STACK" run --rm hatid change-issuer --from <RESTORED_ORIGIN> --to <TEMP_ORIGIN>
+   docker compose -p "$NEW" -f "$STACK" run --rm hatid change-issuer --from <TEMP_ORIGIN> --to <RESTORED_ORIGIN>
+   ```
+
+   On the PostgreSQL stack, `run` also starts the database service, and the secret file that matches `pgdata` must stay in place. Each change advances the epoch, so the copy's epoch from before the move is gone after the second change. A port change keeps the passkeys, because the host is the same.
+5. **Compare only the new audit events.** Sort the IDs of the saved file and of a new query in the same locale, and list the IDs that are not in the saved file. Exactly two new IDs must appear, one for each change of step 4. Then read the details of the `issuer.change` events, and check that the `from` and `to` of each new event match its command. Then read the stored issuer. It must be `<RESTORED_ORIGIN>`.
+
+   ```sh
+   (
+     ro_query "SELECT id FROM audit_events WHERE action = 'issuer.change' ORDER BY id" > "$EVIDENCE_DIR/issuer-change-after.txt" || exit 1
+     LC_ALL=C sort "$EVIDENCE_DIR/issuer-change-before.txt" > "$EVIDENCE_DIR/issuer-change-before.sorted" || exit 1
+     LC_ALL=C sort "$EVIDENCE_DIR/issuer-change-after.txt" > "$EVIDENCE_DIR/issuer-change-after.sorted" || exit 1
+     LC_ALL=C comm -13 "$EVIDENCE_DIR/issuer-change-before.sorted" "$EVIDENCE_DIR/issuer-change-after.sorted" > "$EVIDENCE_DIR/issuer-change-new.txt" || exit 1
+     wc -l < "$EVIDENCE_DIR/issuer-change-new.txt" || exit 1
+     ro_query "SELECT id, detail_json FROM audit_events WHERE action = 'issuer.change' ORDER BY id" || exit 1
+     ro_query "SELECT issuer FROM tenants WHERE slug = 'default'" || exit 1
+   ) || { echo "the comparison failed; stop" >&2; false; }
+   ```
+
+   After the two changes of step 4, the `wc` line must print `2`. After the single HTTPS move of [If the old issuer is http](#if-the-old-issuer-is-http), it must print `1`. In the detail output, the rows whose IDs are listed in `issuer-change-new.txt` are the new events.
+
+6. **Check the private route.** Before starting hatid, inspect the Compose configuration including any overrides. Only the hatid service may publish a port, with host address `127.0.0.1`. Keep the public listener down. Start the project as [Starting the restored project](#starting-the-restored-project) describes. Then run `docker compose -p "$NEW" -f "$STACK" port hatid 8080`. Stop the project if the binding is missing or differs from the expected loopback address and port.
+7. **Reconcile accounts and secrets.** Apply [Users to reset](#users-to-reset) to the restored data before testing sign-in, including the passkeys that the move had deleted. Reconcile applications against an independent record.
+   - An application whose secret changed or was revoked after the backup, as a `client.secret.rotate` event shows, is rotated again at the restored server with `hatid app rotate-secret <client ID>`. A record that is incomplete rotates every confidential application. Update the application with the new secret that the command prints, once. Do not reuse a secret from the snapshot or from before the move.
+   - An application deleted after the backup, as a `client.delete` event shows, is deleted again with `hatid app delete <client ID>`.
+8. **Check old artifacts before reopening.** Follow [Checks before traffic](#checks-before-traffic) in isolation. For each available pre-move artifact, use the same client and request as a successful check with a fresh equivalent. Keep credentials and tokens out of logs, shell history and command arguments.
+   - For human access tokens, authenticate at `POST /introspect` as the owning confidential client. For machine tokens, use the issuing client or the exact target API. The fresh token must return HTTP 200 with `active` true. The old token must return HTTP 200 with exactly `{"active":false}`. An unrelated caller would always get an inactive answer. For a public client's human access token, use the same protected endpoint it could access before the move, such as `/userinfo` with `openid`. Expect 200 for the fresh token and 401 for the old one.
+   - Redeeming an old refresh token at `/token` must return HTTP 400 with `invalid_grant`.
+   - Posting an old ID token as `id_token_hint` with its `client_id` to `/end_session` must return HTTP 400 and leave the current session usable.
+
+   An error authenticating the client, a rate limit or a server failure leaves the result unverified. Record any unavailable controls, including deleted clients. Point each relying party and CLI profile at `<RESTORED_ORIGIN>`, not at `<NEW_ISSUER>`. Reconfiguring an application does not change what it already accepts offline. Those tokens stay valid until they expire, at most 10 minutes plus the application's own allowance, and no setting ends them earlier.
+
+#### If the old issuer is http
+
+The command cannot restore an `http://` issuer, because `--to` must be a valid HTTPS origin. Keep the copy isolated and do not start it with that issuer. In the isolated project, run once `change-issuer --from <RESTORED_ORIGIN> --to <HTTPS_ORIGIN>`, where `<HTTPS_ORIGIN>` is a valid `https://` origin for this instance. Run step 3 before it, and step 5 after it. Exactly one new event must appear, and the stored issuer must be `<HTTPS_ORIGIN>` and not `<RESTORED_ORIGIN>`. A move away from `localhost` deletes its passkeys. Follow steps 6 through 8 with `<HTTPS_ORIGIN>` in place of `<RESTORED_ORIGIN>`. If no valid HTTPS origin is available, do not reopen the copy.
+
 ## Backup
 
 Back up with the stack stopped, so the files are consistent. The project name comes from the
@@ -405,7 +715,7 @@ PGIMG=docker.io/library/postgres:17@sha256:1b1eb5b6a5814539681da4115da7c68dba070
 
 `$HOME/hatid-backup.*` is an example. Use storage you control.
 
-After you stop the stack, in the sections below, record its stop time in UTC with `date -u +%Y-%m-%dT%H:%M:%SZ > "$BACKUP_DIR/stopped-at.txt"`. A restore uses that time as the start of the audit evidence.
+While the stack still runs, record `/jwks` and the `hatid key list` output in `$BACKUP_DIR`, as [Keys in a restored backup](#keys-in-a-restored-backup) describes. After you stop the stack, in the sections below, record its stop time in UTC with `date -u +%Y-%m-%dT%H:%M:%SZ > "$BACKUP_DIR/stopped-at.txt"`. A restore uses that time as the start of the audit evidence.
 
 ### PostgreSQL stack
 
@@ -507,7 +817,7 @@ procedure, and only with a server that runs the same major version as the restor
 ## Restore
 
 Restore into a new Compose project with new volumes, so the old stack is never touched. The issuer
-must be unchanged, the PostgreSQL major version must match, and the master key must be the one that
+must be the one the backup holds, the PostgreSQL major version must match, and the master key must be the one that
 sealed the data.
 
 Before you restore, the source stack must stay stopped. You may restore into a new project while it
@@ -598,7 +908,7 @@ The SQLite volume holds the master key, and it is restored with its owner and mo
 
 ### Starting the restored project
 
-Start the restored project only when the source is stopped. Use the same `HATID_ISSUER`, `HATID_PORT` and image digest as the source, and keep the secret file that matches `pgdata`. The issuer URL does not change. Before you start the project, take the reverse proxy's public listener down, as [Checks before traffic](#checks-before-traffic) describes.
+Start the restored project only when the source is stopped. Use the `HATID_ISSUER` that the backup stores. It equals the source's current issuer unless a move happened after the backup. Keep the `HATID_PORT` and the image digest of the source, and keep the secret file that matches `pgdata`. A backup taken before an issuer move is started only as [Rollback](#rollback) describes. Before you start the project, take the reverse proxy's public listener down, as [Checks before traffic](#checks-before-traffic) describes.
 
 Set `STACK` to the Compose file for your stack. Then start the project with it.
 
@@ -613,11 +923,11 @@ A healthy container is not enough to send users to the restored project. Only af
 
 ### Checks before traffic
 
-Traffic stays closed until every check here passes. The restored project keeps the source's issuer URL, and it is reached only privately, on the host or a private network, never through the public listener.
+Traffic stays closed until every check here passes. The restored project uses the issuer that its backup stores, and it is reached only privately, on the host or a private network, never through the public listener.
 
 1. **Private access.** Stop the reverse proxy's public listener, or bind its server block to `127.0.0.1` only. Reach the restored project through a private route that presents the issuer's scheme, host and port. Do not change DNS, `HATID_ISSUER` or the issuer host.
 2. **Ready.** `hatid-server healthcheck` exits 0 inside the container.
-3. **Keys.** The `/jwks` answer matches the values recorded before the backup, by each `kid` and public key, as [keys in a restored backup](#keys-in-a-restored-backup) describes.
+3. **Keys.** Each difference between the `/jwks` answer and the values recorded before the backup is accounted for by `kid`, public key values, `hatid key list` and the `key.*` audit events, as [Keys in a restored backup](#keys-in-a-restored-backup) describes. A key that the backup published, and that is still within its publication window, must be present with the same values.
 4. **No setup link.** Read the container log without printing any part of it. The check passes only when the log can be read, is not empty, and contains no setup link. A log that cannot be read, or an empty one, fails the check.
 5. **Accounts.** Reconcile every account as [Users to reset](#users-to-reset) describes, before any sign-in check. Finish each controlled reset or enrollment, or disable the account again. Opening does not wait for every user to return.
 6. **Fresh sign-ins.** Each method in use has one fresh sign-in through the private route, made by a person who controls the passkey device or the authenticator app. A method is in use when an enabled account, cleared in step 5, holds a factor of that kind. If only disabled accounts hold a factor, that method has no sign-in check here, and do not enable an account to make the check possible. Use a user whose factor is current, and do not test a retired credential. For each sign-in, the new session must appear under that user's ID in `hatid session list <user ID>`, and the account page must show that user's username. This checks identity and the restored data for that user only. It does not clear any other user for traffic.
@@ -632,6 +942,7 @@ No command or field reports which accounts hold a pair. `hatid user show` prints
 - **Source-disabled accounts.** An account that the source disabled stays disabled. That covers an account disabled at backup time, and an account with a `user.disable` event after the backup. This procedure never enables it. An account that this restore disables may be enabled again, but only for its controlled reset.
 - **Independent record.** Keep a record of every audit event from the backup stop time in `stopped-at.txt` onward. It must be kept outside the backup set and the restored project, and it must cover the whole interval, with every action and no filter. Keep it current as the events happen, by exporting with `hatid --json audit --from <stop time>` and paging with `--cursor` until no next cursor is returned, and store each export off the host at once. Do not depend on the source still being available. A gap in time, an export that failed, or a record that was filtered makes the record incomplete.
 - **Complete record.** Read every event after the backup. Disable each account named by `user.password.set` or `user.password.remove`. Disable each account named by `user.reset.complete` with any method, because a passkey reset also retires a pair. Disable each account named by `user.enrollment.complete` with method `password_totp`. Each of these stays disabled until its controlled reset. A `user.delete` after the backup means the account is deleted again with `hatid user delete`.
+- **Passkeys deleted by a move.** A `user.passkeys.retired` event after the backup means a move deleted that account's passkeys, but the snapshot still holds them. Disable each account it names as the actor, and keep it disabled until its controlled reset. The incomplete-record rule below covers this case too.
 - **Incomplete or absent record.** No field reports pair holders, so treat every account that existed at backup time as a possible pair holder. Disable every account that the source did not already disable, and keep it disabled until its controlled reset.
 - **Entitlement.** If you cannot establish whether an account is entitled to access, keep it disabled.
 - **Administrators first.** Before you disable a restored administrator, confirm independently that another administrator is still authorized and controls a current passkey that has not been retired. A restored passkey may also have been retired, and a pair is not enough until its account has been reset. If no such administrator would remain, first run `docker compose -p "$NEW" -f "$STACK" exec hatid /usr/local/bin/hatid-server setup-link` on the host, with the public listener down. Open the printed link through the private route, and register a passkey for the new administrator. The recovery link works after the issuer is locked. The link is secret, so keep it out of logs and chat. Only then disable the last usable restored administrator, or continue with the resets.
@@ -641,17 +952,24 @@ No command or field reports which accounts hold a pair. `hatid user show` prints
 
 ### When a restore refuses to start
 
-A start with a different `HATID_ISSUER` than the stored one is refused, and the message shows the stored
-issuer. The refusal does not promise that nothing was written. Startup steps such as migrations, and
-the preparation of key material, can run before the issuer check. So after a refused start, treat that
-project's volumes as used. Do not start it again with a corrected issuer as a repair. Restore again
-from the archives into a fresh project with a new name, using the stored issuer.
+A start with a `HATID_ISSUER` that differs from the stored one is refused, and the message shows the
+stored issuer. In a release from before the issuer change command, migrations can run before that
+check. Treat the volumes of that project as used, and restore again from the archives into a fresh
+project with a new name, using the stored issuer.
+
+In a release that ships the command, the refusal runs no migration and writes no signing key, tenant or
+token. The one exception is two first starts racing on an empty database, which can both migrate
+before one of them is refused. Before the refusal, a start can still create the data directory, the
+master key file if it is missing, and the SQLite lease file. Then set `HATID_ISSUER` back to the stored value and start the same project. A move to another
+address is a separate step, described in [Moving to a new address](#moving-to-a-new-address).
 
 ### Keys in a restored backup
 
 A backup holds the signing keys as they were when it was taken. Restoring it brings back keys that a later rotation ended, and it drops keys that were created after the backup. Tokens signed with a key created after the backup fail verification in the restored project, and relying parties that cached the key set may accept them until their cache expires. Keys erased after the backup are present again, with their sealed private bytes. Those bytes open only with the master key from the same backup, so restore both together, as the steps above say.
 
-Compare `/jwks` with a value recorded earlier, by each key's `kid` and public key values, not by the raw response. Record `/jwks` and the `hatid key list` output in the backup directory when you take a backup, so there are values to compare. The set also changes without a rotation, and such changes do not by themselves mean the restore failed. Three kinds are expected:
+A restored key set verifies the same signatures as before. It does not end tokens from before an issuer move, because the issuer epoch does that, as [Rollback](#rollback) describes.
+
+Compare `/jwks` with a value recorded earlier, by each key's `kid` and public key values, not by the raw response. Record `/jwks` and the `hatid key list` output in the backup directory while the instance still runs, before it stops, so there are values to compare. The set also changes without a rotation, and such changes do not by themselves mean the restore failed. Three kinds are expected:
 
 - A key leaves `/jwks` at its `published until` time, 15 minutes after its database `retired_at`. Time alone removes it. The CLI's `signs until` shows the same `retired_at`. The hint window ends 14 days and 5 minutes after `retired_at`, and `hatid key list` does not show that time.
 - Starting the restored server runs the scheduler at once. An overdue key rotates at start, which adds a pending key. The old key keeps signing until the pending key's activation.
@@ -667,7 +985,7 @@ A backup holds each password and authenticator pair with its key sealed under th
 
 - The public `https` issuer is set, and it is the same in every restore.
 - Every replica runs the same version before any pair is set up.
-- The issuer URL is the same as the source's, and the restored project is reached only privately until the checks pass.
+- The issuer URL is the one the backup stores, and the restored project is reached only privately until the checks pass.
 - The image is pinned by digest. The image user is 65532.
 - The source stack is stopped before the restored project starts, and the public listener stays closed until every check in [Checks before traffic](#checks-before-traffic) passes.
 - Both archives exist, mode `0600`, in a `0700` directory, and their key and database come from the
@@ -678,7 +996,8 @@ A backup holds each password and authenticator pair with its key sealed under th
 - Before any restored administrator was disabled, another administrator was independently confirmed as authorized with a current, unretired passkey, or was created by setup-link recovery. A new recovery administrator is not disabled by this procedure.
 - Every controlled reset or enrollment was done with the public listener down. The public listener came back only after each selected account completed it or was disabled again.
 - Each method in use, held by an enabled account cleared in the accounts step, has one fresh, trusted sign-in through the private route, and the identity, the keys and the absence of a setup link were checked. A method held only by disabled accounts has no sign-in check, and no account was enabled to make one possible.
-- Every difference in `/jwks` from the recorded values is accounted for by the `key.*` audit events and `hatid key list`, before traffic is restored.
+- Every difference in `/jwks` from the recorded values is accounted for by `kid`, public key values, `hatid key list` and the `key.*` audit events, before traffic is restored.
+- A copy taken before an issuer move was not started with its old issuer. Its issuer epoch advanced as [Rollback](#rollback) describes, and each new `issuer.change` event matched its command.
 - Nothing from the restored data is printed to logs or chat.
 
 ## Real OIDC relying-party verification

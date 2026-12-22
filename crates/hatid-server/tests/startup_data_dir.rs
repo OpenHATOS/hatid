@@ -202,6 +202,29 @@ fn serve_under_restrictive_umasks_creates_owner_only_data_dir_and_key() {
     }
 }
 
+/// The serving lease file is created owner-only under any umask, and a restart opens it without changing
+/// its mode. Under umask 0777 a lease created with the umask applied would be unopenable by its owner.
+#[test]
+fn serve_under_umask_0777_pins_the_lease_file_owner_only_across_a_restart() {
+    let root = tempfile::tempdir().expect("temp dir");
+    let data_dir = root.path().join("a").join("data");
+    let setup = Setup::default_database(data_dir.clone());
+    let lease = data_dir.join("hatid.db-hatid-lease");
+
+    let mut first = setup.start("0777", &[]);
+    wait_listening(&mut first, setup.addr).expect("first start under umask 0777");
+    assert_eq!(mode_of(&lease), 0o600, "a fresh lease file is owner-only");
+    drop(first);
+
+    let mut second = setup.start("0777", &[]);
+    wait_listening(&mut second, setup.addr).expect("restart under umask 0777 opens the lease");
+    assert_eq!(
+        mode_of(&lease),
+        0o600,
+        "a restart leaves the existing lease file's mode alone"
+    );
+}
+
 #[test]
 fn serve_again_after_a_restart_reads_the_same_key_under_umask_0777() {
     let root = tempfile::tempdir().expect("temp dir");

@@ -11,6 +11,8 @@ mod service;
 pub use service::ServiceIssuance;
 mod introspection;
 pub use introspection::{InspectedToken, Introspection, RefreshFacts};
+pub mod issuer_change;
+mod lease;
 mod postgres;
 mod postgres_tls;
 mod sqlite;
@@ -35,6 +37,8 @@ mod device_migration_tests;
 mod device_tests;
 #[cfg(test)]
 mod introspection_tests;
+#[cfg(test)]
+mod issuer_schema_tests;
 #[cfg(test)]
 mod key_migration_tests;
 #[cfg(test)]
@@ -116,6 +120,9 @@ impl SecretHash {
 ///
 /// `sqlite:` URLs select SQLite. `postgres:` and `postgresql:` URLs select PostgreSQL.
 ///
+/// This takes no serving lease and arms no fence. It is for tests. Production code must use
+/// [`connect_serving`] or [`connect_shared`], which fence the process against an issuer change.
+///
 /// # Errors
 ///
 /// Returns [`StoreError::Db`] for an unsupported URL or a database that cannot be opened, and
@@ -126,11 +133,63 @@ pub async fn connect(database_url: &str) -> Result<DynStore, StoreError> {
     } else if database_url.starts_with("postgres:") || database_url.starts_with("postgresql:") {
         Arc::new(postgres::PgStore::open(database_url).await?)
     } else {
-        return Err(StoreError::Db(sqlx::Error::Configuration(
-            "unsupported database URL scheme; expected sqlite: or postgres:".into(),
-        )));
+        return Err(unsupported_scheme());
     };
     Ok(store)
+}
+
+/// Connects a serving process: takes the serving lease in shared mode before anything else, refuses a
+/// stored issuer that differs from `issuer` before any migration runs, and migrates. The caller must then
+/// bootstrap and call [`Store::arm_issuer_fence`] with the same issuer before it serves.
+///
+/// # Errors
+///
+/// Returns [`StoreError::IssuerMismatch`] for a differing stored issuer, [`StoreError::Lease`] when an
+/// issuer change holds the lease, and [`StoreError::Db`] or [`StoreError::Migrate`] otherwise. None of
+/// them carries the URL.
+pub async fn connect_serving(database_url: &str, issuer: &str) -> Result<DynStore, StoreError> {
+    open_fenced(database_url, Some(issuer)).await
+}
+
+/// Connects the `setup-link` command. It takes the shared serving lease, so an issuer change cannot run
+/// beside it, and it fences its own connections to the issuer the database stores when it connects.
+///
+/// # Errors
+///
+/// Returns the same errors as [`connect_serving`], except [`StoreError::IssuerMismatch`], which needs a
+/// configured issuer to occur.
+pub async fn connect_shared(database_url: &str) -> Result<DynStore, StoreError> {
+    open_fenced(database_url, None).await
+}
+
+async fn open_fenced(database_url: &str, issuer: Option<&str>) -> Result<DynStore, StoreError> {
+    let store: DynStore = if database_url.starts_with("sqlite:") {
+        Arc::new(sqlite::SqliteStore::open_serving(database_url, issuer).await?)
+    } else if database_url.starts_with("postgres:") || database_url.starts_with("postgresql:") {
+        Arc::new(postgres::PgStore::open_serving(database_url, issuer).await?)
+    } else {
+        return Err(unsupported_scheme());
+    };
+    Ok(store)
+}
+
+/// The refusal for a stored issuer generation that is not the one this process armed with. A different issuer
+/// is [`StoreError::IssuerMismatch`]. The same issuer with another epoch means the generation moved during
+/// startup, so the process refuses and must be started again. The text never carries an epoch.
+pub(super) fn fence_refusal(stored_issuer: &str, configured: &str) -> StoreError {
+    if stored_issuer == configured {
+        StoreError::Lease("the issuer generation changed during startup; start again")
+    } else {
+        StoreError::IssuerMismatch {
+            stored: stored_issuer.to_owned(),
+        }
+    }
+}
+
+fn unsupported_scheme() -> StoreError {
+    StoreError::Db(sqlx::Error::Configuration(
+        "unsupported database URL scheme; expected sqlite: or postgres:".into(),
+    ))
 }
 
 /// Hashes a raw secret. Same as [`SecretHash::of`]; later code calls this name.
@@ -170,6 +229,16 @@ pub enum StoreError {
     /// never carries the URL, the host or a credential.
     #[error("insecure database connection refused: {0}")]
     InsecureConnection(&'static str),
+    /// The database stores a different issuer from the one this process serves. `stored` is the issuer the
+    /// database holds. Issuers are public URLs, so it may be shown.
+    #[error("issuer mismatch: the database stores {stored}")]
+    IssuerMismatch {
+        /// The issuer the database holds.
+        stored: String,
+    },
+    /// A lease could not be taken. The text names the rule and never carries a path or a credential.
+    #[error("lease refused: {0}")]
+    Lease(&'static str),
 }
 
 /// A tenant: an isolated namespace with its own issuer, users, clients and keys.
@@ -184,6 +253,9 @@ pub struct TenantRow {
     /// Set by the first passkey. It tells first setup from recovery; it does not decide whether the
     /// issuer may change, because startup never changes a stored issuer (see `bootstrap`).
     pub issuer_locked: bool,
+    /// Random identifier of the tenant's current issuer generation, or `None` if the issuer has never changed.
+    /// The store only reads and writes it; the issuer-change path sets it.
+    pub issuer_epoch: Option<Uuid>,
     /// When the tenant was created, in UTC.
     pub created_at: OffsetDateTime,
 }
@@ -1217,6 +1289,24 @@ pub trait Store: Send + Sync {
     async fn set_issuer(&self, tenant: &TenantId, issuer: &str) -> Result<(), StoreError>;
     /// Marks the tenant's issuer as locked.
     async fn lock_issuer(&self, tenant: &TenantId) -> Result<(), StoreError>;
+
+    /// Lists the users of the tenant whose passkeys were retired by an issuer change and who have no passkey
+    /// now, in ID order. Users are listed only within `tenant`.
+    async fn users_awaiting_passkey(&self, tenant: &TenantId) -> Result<Vec<UserId>, StoreError>;
+
+    /// Arms the serving fence on the issuer and epoch this process serves: the pair bootstrap returned, never
+    /// a fresh read. The stored pair must equal it exactly, `None` included, and a later read must still equal
+    /// it. Each later PostgreSQL connection must then find the same pair, so a process whose issuer or epoch
+    /// moved, even back to the same issuer, cannot reconnect and serve. SQLite checks the same pair here, and
+    /// its serving lease already keeps a change out.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::IssuerMismatch`] when the stored issuer is not `issuer`, a lease refusal when
+    /// the issuer is the same but its epoch is not, and [`StoreError::NotFound`] when no default tenant
+    /// exists. A store that was not opened with [`connect_serving`] or [`connect_shared`] has no fence and
+    /// refuses.
+    async fn arm_issuer_fence(&self, issuer: &str, epoch: Option<Uuid>) -> Result<(), StoreError>;
 
     /// Creates a user and its principal together.
     async fn create_user(&self, tenant: &TenantId, user: NewUser) -> Result<UserRow, StoreError>;
