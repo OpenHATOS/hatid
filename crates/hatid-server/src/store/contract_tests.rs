@@ -12310,6 +12310,20 @@ async fn postgres_rate_limit_purge_skips_a_row_a_charge_holds() {
 
 /// Every existing table's rows as text, sorted per table, for the upgrade tests. `rate_limits` is new
 /// in 0011 and the migration ledger is checked separately, so both are left out.
+/// The columns migration 0015 adds, as (table, column, SQLite expression, PostgreSQL expression). The expression is
+/// the value a row that predates the column reads as. A snapshot of a schema without the column projects it, so the
+/// before and after snapshots list the same columns. A snapshot of a schema that has the column reads the column.
+const MIGRATION_0015_COLUMNS: [(&str, &str, &str, &str); 3] = [
+    (
+        "clients",
+        "id_token_signed_response_alg",
+        "'ES256'",
+        "'ES256'::text",
+    ),
+    ("signing_keys", "activate_at", "NULL", "NULL::timestamptz"),
+    ("signing_keys", "sealed_public_jwk", "NULL", "NULL::bytea"),
+];
+
 pub(super) async fn sqlite_table_snapshot(
     conn: &mut sqlx::SqliteConnection,
 ) -> std::collections::BTreeMap<String, Vec<String>> {
@@ -12323,7 +12337,7 @@ pub(super) async fn sqlite_table_snapshot(
     .expect("list tables");
     let mut snapshot = std::collections::BTreeMap::new();
     for name in names {
-        let columns: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT name FROM pragma_table_info('{name}') WHERE name NOT IN ('target_client_id', 'activate_at', 'sealed_public_jwk', 'id_token_signed_response_alg') ORDER BY cid")))
+        let columns: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT name FROM pragma_table_info('{name}') WHERE name <> 'target_client_id' ORDER BY cid")))
             .fetch_all(&mut *conn).await.expect("list columns");
         if name == "clients" {
             let has_target: i64 = sqlx::query_scalar(
@@ -12342,11 +12356,13 @@ pub(super) async fn sqlite_table_snapshot(
                 assert_eq!(nonnull, 0);
             }
         }
-        let projection = columns
-            .iter()
-            .map(|c| format!("\"{c}\""))
-            .collect::<Vec<_>>()
-            .join(", ");
+        let mut items: Vec<String> = columns.iter().map(|c| format!("\"{c}\"")).collect();
+        for (table, column, sqlite, _) in MIGRATION_0015_COLUMNS {
+            if table == name.as_str() && !columns.iter().any(|c| c == column) {
+                items.push(format!("{sqlite} AS \"{column}\""));
+            }
+        }
+        let projection = items.join(", ");
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {projection} FROM \"{name}\""
         )))
@@ -12390,7 +12406,7 @@ pub(super) async fn postgres_table_snapshot(
     .expect("list tables");
     let mut snapshot = std::collections::BTreeMap::new();
     for name in names {
-        let columns: Vec<String> = sqlx::query_scalar("SELECT column_name::text FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1 AND column_name NOT IN ('target_client_id', 'activate_at', 'sealed_public_jwk', 'id_token_signed_response_alg') ORDER BY ordinal_position")
+        let columns: Vec<String> = sqlx::query_scalar("SELECT column_name::text FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1 AND column_name <> 'target_client_id' ORDER BY ordinal_position")
             .bind(&name).fetch_all(&mut *conn).await.expect("list columns");
         if name == "clients" {
             let has_target: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'clients' AND column_name = 'target_client_id'").fetch_one(&mut *conn).await.expect("inspect clients");
@@ -12404,11 +12420,13 @@ pub(super) async fn postgres_table_snapshot(
                 assert_eq!(nonnull, 0);
             }
         }
-        let projection = columns
-            .iter()
-            .map(|c| format!("\"{c}\""))
-            .collect::<Vec<_>>()
-            .join(", ");
+        let mut items: Vec<String> = columns.iter().map(|c| format!("\"{c}\"")).collect();
+        for (table, column, _, postgres) in MIGRATION_0015_COLUMNS {
+            if table == name.as_str() && !columns.iter().any(|c| c == column) {
+                items.push(format!("{postgres} AS \"{column}\""));
+            }
+        }
+        let projection = items.join(", ");
         let mut rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT row_to_json(t)::text FROM (SELECT {projection} FROM \"{name}\") AS t"
         )))

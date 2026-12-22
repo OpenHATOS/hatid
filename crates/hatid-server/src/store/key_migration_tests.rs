@@ -445,6 +445,21 @@ pub(super) async fn assert_0015_defaults_sqlite(url: &str) {
     .await
     .expect("count client algorithms");
     assert!(not_es256 == 0, "every existing client reads ES256");
+    let builtin_total: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM clients WHERE id = 'hatid-cli'")
+            .fetch_one(&pool)
+            .await
+            .expect("count the built-in registration");
+    let builtin_es256: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM clients WHERE id = 'hatid-cli' AND id_token_signed_response_alg = 'ES256'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("count the built-in registration at ES256");
+    assert!(
+        builtin_total > 0 && builtin_es256 == builtin_total,
+        "the built-in registration reads ES256"
+    );
     pool.close().await;
 }
 
@@ -474,6 +489,21 @@ pub(super) async fn assert_0015_defaults_postgres(options: &PgConnectOptions) {
     .await
     .expect("count client algorithms");
     assert!(not_es256 == 0, "every existing client reads ES256");
+    let builtin_total: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM clients WHERE id = 'hatid-cli'")
+            .fetch_one(&mut conn)
+            .await
+            .expect("count the built-in registration");
+    let builtin_es256: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM clients WHERE id = 'hatid-cli' AND id_token_signed_response_alg = 'ES256'",
+    )
+    .fetch_one(&mut conn)
+    .await
+    .expect("count the built-in registration at ES256");
+    assert!(
+        builtin_total > 0 && builtin_es256 == builtin_total,
+        "the built-in registration reads ES256"
+    );
 }
 
 /// A key stored before migration 0015 has no activation time. The store reads it as its creation time, and it has
