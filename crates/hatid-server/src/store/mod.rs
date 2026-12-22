@@ -1298,12 +1298,15 @@ pub trait Store: Send + Sync {
         new: NewPasswordTotp,
         audit: AuditEvent,
     ) -> Result<AccountChange, StoreError>;
-    /// Deletes the session user's password and TOTP pair, if `session` is a recent sign-in of that user and
-    /// the pair is not the user's last usable factor. The checks run under the user's lock.
+    /// Deletes the session user's password and TOTP pair, if `session` is a recent sign-in of that user, the
+    /// pair's ID is `expected`, and the pair is not the user's last usable factor. The checks run under the
+    /// user's lock. A pair with another ID, such as one replaced since the page was shown, or another user's,
+    /// answers [`FactorRemoval::NotFound`] with nothing deleted and nothing audited.
     async fn remove_password_recent(
         &self,
         tenant: &TenantId,
         session: &RecentSession<'_>,
+        expected: Uuid,
         audit: AuditEvent,
     ) -> Result<FactorRemoval, StoreError>;
     /// Returns the user with this ID in this tenant.

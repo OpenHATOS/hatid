@@ -1,7 +1,9 @@
-//! `POST /account/password/remove` over HTTP, on both stores. The removal form has no fields, so an empty
-//! same-origin POST is the whole request. A recent sign-in with a passkey and a password pair can drop the pair
-//! and keep the passkey. Every refusal (another origin, a body over 8 KiB, any non-empty body) keeps the pair,
-//! answers with `no-store`, and echoes none of the body.
+//! `POST /account/password/remove` over HTTP, on both stores. The removal form has one hidden field,
+//! `password_id`, which holds the ID of the pair the account page showed. A recent sign-in with a passkey and a
+//! password pair can drop that pair and keep the passkey. An ID that is no longer the user's pair, such as one
+//! from before a replacement or another user's, is missing and removes nothing. Every refusal (another origin, a
+//! body over 8 KiB, a body that is not exactly the one-field form) keeps the pair, answers with `no-store`, and
+//! echoes none of the body.
 //!
 //! Every case runs on SQLite, and on PostgreSQL when `HATID_TEST_POSTGRES_URL` is set. Each test raises the
 //! limits and moves time by hand with a [`ManualClock`], so no case meets a throttle or a replayed code.
@@ -26,7 +28,7 @@ const BODY_LIMIT: usize = 8 * 1024;
 const REFUSED: &str =
     "Those details did not sign you in. Check them, wait for a new code, and try again.";
 /// The text a refused removal shows. It names no field and echoes nothing from the request.
-const NO_FIELDS: &str = "The removal form takes no fields, so this request was refused.";
+const NOT_THE_FORM: &str = "The removal request was not the expected form, so it was refused.";
 /// A marker that appears only in refused bodies, so a test can see whether one was echoed back.
 const ECHO_MARKER: &str = "echo-marker-9f2c";
 
@@ -208,18 +210,101 @@ struct MixedAccount {
 /// Enrolls `pat` with a password pair through the enrollment link, adds a passkey, and signs in with the pair.
 async fn mixed_account(server: &TestServer, clock: &ManualClock) -> MixedAccount {
     let admin = admin_bearer(server).await;
-    let (user, enrollment) = create_user(server, &admin, "pat").await;
+    mixed_account_named(server, clock, &admin, "pat").await
+}
+
+/// [`mixed_account`] for the user `name`, created through the admin bearer `admin`. The bearer comes from one
+/// [`admin_bearer`] call, so a test with two accounts does not register the administrator twice.
+async fn mixed_account_named(
+    server: &TestServer,
+    clock: &ManualClock,
+    admin: &str,
+    name: &str,
+) -> MixedAccount {
+    let (user, enrollment) = create_user(server, admin, name).await;
     let password = fresh_password("first");
     let pair = enroll_user_password(server, &enrollment, &password).await;
     let passkey = enroll_user_passkey(server, user).await;
     clock.advance(step());
-    let browser = signin_password(server, "pat", &password, &pair).await;
+    let browser = signin_password(server, name, &password, &pair).await;
     MixedAccount {
         password,
         pair,
         passkey,
         browser,
     }
+}
+
+/// The pair ID the account page shows to `browser`. The removal form posts this ID back.
+async fn shown_id(browser: &reqwest::Client, server: &TestServer) -> String {
+    let page = browser
+        .get(server.base.join("/account").expect("account path"))
+        .send()
+        .await
+        .expect("send the account request");
+    assert_eq!(
+        page.status(),
+        StatusCode::OK,
+        "the account page answers 200"
+    );
+    shown_password_id(&page.text().await.expect("read the account page"))
+}
+
+/// The removal body that names the pair `id`, as the account page's form sends it.
+fn removal_body(id: &str) -> String {
+    format!("password_id={id}")
+}
+
+/// Replaces the pair of a signed-in account from the account page, with `password` and a new authenticator.
+/// Returns the new authenticator. Asserts that the replacement applies.
+async fn replace_pair_from_account(
+    server: &TestServer,
+    browser: &reqwest::Client,
+    password: &str,
+) -> TestAuthenticator {
+    let started = post_password(browser, server, "/account/password/start", &json!({})).await;
+    assert_eq!(started.status, StatusCode::OK, "the account setup starts");
+    let started = started.json();
+    let auth = TestAuthenticator::from_start(&started);
+    let finished = post_password(
+        browser,
+        server,
+        "/account/password/finish",
+        &json!({
+            "ceremony_id": started["ceremony_id"],
+            "password": password,
+            "code": auth.code_at(server_time(server)),
+        }),
+    )
+    .await;
+    assert_eq!(
+        finished.json()["redirect"],
+        "/account?notice=password-set",
+        "the replacement names the account page"
+    );
+    auth
+}
+
+/// Asserts that `username` signs in with `password` and the code `auth` shows on a new step, and sets a session.
+async fn assert_signs_in_as(
+    server: &TestServer,
+    clock: &ManualClock,
+    username: &str,
+    password: &str,
+    auth: &TestAuthenticator,
+    why: &str,
+) {
+    clock.advance(step());
+    let (_, answer) = signin_password_attempt(
+        server,
+        username,
+        password,
+        &auth.code_at(server_time(server)),
+        "/",
+    )
+    .await;
+    assert_eq!(answer.status, StatusCode::OK, "{why}");
+    assert!(answer.sets_cookie(), "{why}");
 }
 
 /// Reads a raw response into a [`PasswordAnswer`], so a test can check its status, headers and body.
@@ -283,11 +368,12 @@ async fn a_recent_mixed_account_removes_only_the_pair(backend: Backend) {
     };
     let mut account = mixed_account(&server, &clock).await;
 
+    let id = shown_id(&account.browser, &server).await;
     let removed = post_remove(
         &account.browser,
         &server,
         Some(&origin_of(&server)),
-        String::new(),
+        removal_body(&id),
     )
     .await;
     assert_eq!(
@@ -383,7 +469,10 @@ async fn an_oversized_body_is_refused_and_keeps_the_pair(backend: Backend) {
         answer.header("cache-control") == Some("no-store"),
         "the 413 answer is not cached"
     );
-    assert!(answer.text.contains(NO_FIELDS), "the 413 names the refusal");
+    assert!(
+        answer.text.contains(NOT_THE_FORM),
+        "the 413 names the refusal"
+    );
     assert!(
         !answer.text.contains(ECHO_MARKER),
         "the 413 does not echo the body"
@@ -399,15 +488,16 @@ async fn an_oversized_body_is_refused_and_keeps_the_pair(backend: Backend) {
     .await;
 }
 
-async fn a_nonempty_form_is_refused_and_keeps_the_pair(backend: Backend) {
+async fn a_malformed_removal_form_is_refused_and_keeps_the_pair(backend: Backend) {
     let Some((server, clock)) = start(backend).await else {
         return;
     };
     let account = mixed_account(&server, &clock).await;
     let origin = origin_of(&server);
+    let id = shown_id(&account.browser, &server).await;
 
-    // A short field, and a body exactly at the limit: both are non-empty, so both are refused.
-    let short = format!("{ECHO_MARKER}=1");
+    // Each body is not exactly one canonical `password_id` field: missing, unknown, duplicated, extra,
+    // malformed, or in another encoding. A body exactly at the limit is refused too.
     let at_limit = format!(
         "{ECHO_MARKER}={}",
         "y".repeat(BODY_LIMIT - ECHO_MARKER.len() - 1)
@@ -417,31 +507,173 @@ async fn a_nonempty_form_is_refused_and_keeps_the_pair(backend: Backend) {
         BODY_LIMIT,
         "the body is exactly at the limit"
     );
-    for body in [short, at_limit] {
+    let bodies = [
+        String::new(),
+        format!("{ECHO_MARKER}=1"),
+        format!("password_id={id}&password_id={id}"),
+        format!("password_id={id}&{ECHO_MARKER}=1"),
+        format!("{ECHO_MARKER}=1&password_id={id}"),
+        format!("password_id={id}&"),
+        format!("password_id=not-an-id-{ECHO_MARKER}"),
+        format!("password_id={}", id.to_uppercase()),
+        format!("password_id={}", id.replace('-', "%2D")),
+        format!("password_id={{{id}}}"),
+        format!("password_id=urn:uuid:{id}"),
+        format!("password_id={id}\n"),
+        at_limit,
+    ];
+    for body in bodies {
         let answer = post_remove(&account.browser, &server, Some(&origin), body).await;
         assert_eq!(
             answer.status,
             StatusCode::BAD_REQUEST,
-            "a non-empty removal form is refused with 400"
+            "a malformed removal form is refused with 400"
         );
         assert!(
             answer.header("cache-control") == Some("no-store"),
             "the 400 answer is not cached"
         );
-        assert!(answer.text.contains(NO_FIELDS), "the 400 names the refusal");
         assert!(
-            !answer.text.contains(ECHO_MARKER),
-            "the 400 does not echo the body"
+            answer.text.contains(NOT_THE_FORM),
+            "the 400 names the refusal"
+        );
+        assert!(
+            !answer.text.contains(ECHO_MARKER) && !answer.text.contains(&id),
+            "the 400 does not echo the body or the pair ID"
         );
         assert_pair_still_signs_in(
             &server,
             &clock,
             &account.password,
             &account.pair,
-            "a non-empty form keeps the pair",
+            "a malformed form keeps the pair",
         )
         .await;
     }
+}
+
+/// A stale ID, from before a replacement, is missing: the replacement pair stays, and nothing is audited as a
+/// removal. The replacement's current ID then removes it.
+async fn a_stale_pair_id_after_replacement_is_missing_and_removes_nothing(backend: Backend) {
+    let Some((server, clock)) = start(backend).await else {
+        return;
+    };
+    let mut account = mixed_account(&server, &clock).await;
+    let origin = origin_of(&server);
+    let stale = shown_id(&account.browser, &server).await;
+
+    let replacement = fresh_password("second");
+    clock.advance(step());
+    let new_pair = replace_pair_from_account(&server, &account.browser, &replacement).await;
+    let current = shown_id(&account.browser, &server).await;
+    assert!(stale != current, "the replacement has a new pair ID");
+
+    let answer = post_remove(
+        &account.browser,
+        &server,
+        Some(&origin),
+        removal_body(&stale),
+    )
+    .await;
+    assert_eq!(
+        answer.status,
+        StatusCode::SEE_OTHER,
+        "a stale ID is answered with a redirect"
+    );
+    assert!(
+        answer.header("location") == Some("/account?notice=missing"),
+        "a stale ID is missing and the account page says so"
+    );
+    assert_signs_in_as(
+        &server,
+        &clock,
+        "pat",
+        &replacement,
+        &new_pair,
+        "the replacement pair stays after a stale ID",
+    )
+    .await;
+
+    let removed = post_remove(
+        &account.browser,
+        &server,
+        Some(&origin),
+        removal_body(&current),
+    )
+    .await;
+    assert!(
+        removed.header("location") == Some("/account?notice=password-removed"),
+        "the current ID removes the replacement"
+    );
+    clock.advance(step());
+    let (_, gone) = signin_password_attempt(
+        &server,
+        "pat",
+        &replacement,
+        &new_pair.code_at(server_time(&server)),
+        "/",
+    )
+    .await;
+    assert_refused(&gone);
+    let _passkey_browser = signin(&server, &mut account.passkey).await;
+}
+
+/// A recent sign-in of one user with another user's pair ID is missing. Neither pair changes, and the session's
+/// own ID then removes its own pair only.
+async fn another_accounts_pair_id_is_missing_and_removes_nothing(backend: Backend) {
+    let Some((server, clock)) = start(backend).await else {
+        return;
+    };
+    let admin = admin_bearer(&server).await;
+    let pat = mixed_account_named(&server, &clock, &admin, "pat").await;
+    let mut sam = mixed_account_named(&server, &clock, &admin, "sam").await;
+    let origin = origin_of(&server);
+    let pat_id = shown_id(&pat.browser, &server).await;
+    assert!(
+        pat_id != shown_id(&sam.browser, &server).await,
+        "each account shows its own pair ID"
+    );
+
+    let answer = post_remove(&sam.browser, &server, Some(&origin), removal_body(&pat_id)).await;
+    assert!(
+        answer.header("location") == Some("/account?notice=missing"),
+        "another account's ID is missing"
+    );
+    assert_signs_in_as(
+        &server,
+        &clock,
+        "pat",
+        &pat.password,
+        &pat.pair,
+        "pat's pair stays",
+    )
+    .await;
+    assert_signs_in_as(
+        &server,
+        &clock,
+        "sam",
+        &sam.password,
+        &sam.pair,
+        "sam's pair stays",
+    )
+    .await;
+
+    let own = shown_id(&sam.browser, &server).await;
+    let removed = post_remove(&sam.browser, &server, Some(&origin), removal_body(&own)).await;
+    assert!(
+        removed.header("location") == Some("/account?notice=password-removed"),
+        "the session's own ID removes its own pair"
+    );
+    assert_signs_in_as(
+        &server,
+        &clock,
+        "pat",
+        &pat.password,
+        &pat.pair,
+        "pat's pair stays after sam's own removal",
+    )
+    .await;
+    let _passkey_browser = signin(&server, &mut sam.passkey).await;
 }
 
 macro_rules! on_both_backends {
@@ -472,5 +704,7 @@ on_both_backends!(
     a_recent_mixed_account_removes_only_the_pair,
     a_bad_origin_is_refused_no_store_and_keeps_the_pair,
     an_oversized_body_is_refused_and_keeps_the_pair,
-    a_nonempty_form_is_refused_and_keeps_the_pair,
+    a_malformed_removal_form_is_refused_and_keeps_the_pair,
+    a_stale_pair_id_after_replacement_is_missing_and_removes_nothing,
+    another_accounts_pair_id_is_missing_and_removes_nothing,
 );

@@ -1776,6 +1776,7 @@ async fn remove_password_recent_locked(
     conn: &mut SqliteConnection,
     tenant: &str,
     session: &super::RecentSession<'_>,
+    expected: Uuid,
     audit: &AuditEvent,
 ) -> Result<super::FactorRemoval, StoreError> {
     let user_text = session.user.0.to_string();
@@ -1792,11 +1793,14 @@ async fn remove_password_recent_locked(
     {
         return Ok(super::FactorRemoval::ReauthRequired);
     }
+    let expected_text = expected.to_string();
     let has_pair: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM password_credentials WHERE tenant_id = ?1 AND user_id = ?2)",
+        "SELECT EXISTS (SELECT 1 FROM password_credentials \
+         WHERE tenant_id = ?1 AND user_id = ?2 AND id = ?3)",
     )
     .bind(tenant)
     .bind(&user_text)
+    .bind(&expected_text)
     .fetch_one(&mut *conn)
     .await?;
     if !has_pair {
@@ -1812,11 +1816,14 @@ async fn remove_password_recent_locked(
     if count <= 1 {
         return Ok(super::FactorRemoval::LastFactor);
     }
-    sqlx::query("DELETE FROM password_credentials WHERE tenant_id = ?1 AND user_id = ?2")
-        .bind(tenant)
-        .bind(&user_text)
-        .execute(&mut *conn)
-        .await?;
+    sqlx::query(
+        "DELETE FROM password_credentials WHERE tenant_id = ?1 AND user_id = ?2 AND id = ?3",
+    )
+    .bind(tenant)
+    .bind(&user_text)
+    .bind(&expected_text)
+    .execute(&mut *conn)
+    .await?;
     audit_tx(conn, tenant, audit, &encode_ts(at)).await?;
     Ok(super::FactorRemoval::Removed)
 }
@@ -3487,11 +3494,18 @@ impl Store for SqliteStore {
         &self,
         tenant: &TenantId,
         session: &super::RecentSession<'_>,
+        expected: Uuid,
         audit: AuditEvent,
     ) -> Result<super::FactorRemoval, StoreError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let outcome =
-            remove_password_recent_locked(&mut tx, &tenant.0.to_string(), session, &audit).await?;
+        let outcome = remove_password_recent_locked(
+            &mut tx,
+            &tenant.0.to_string(),
+            session,
+            expected,
+            &audit,
+        )
+        .await?;
         if outcome == super::FactorRemoval::Removed {
             tx.commit().await?;
         }

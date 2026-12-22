@@ -50,7 +50,7 @@
   {% if recent %}
     {% if password.has_password %}
       {% if password.removable %}
-      <form method="post" action="/account/password/remove"><button type="submit">Remove the password and authenticator app</button></form>
+      <form method="post" action="/account/password/remove"><input type="hidden" name="password_id" value="{{ password.id }}"><button type="submit">Remove the password and authenticator app</button></form>
       {% else %}
       <p class="hint">This is your only sign-in method. Add a passkey before you remove the password and authenticator app.</p>
       {% endif %}
