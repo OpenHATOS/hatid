@@ -250,6 +250,86 @@ async fn arming_refuses_the_same_issuer_with_another_epoch() {
     }
 }
 
+/// A store from `connect` has no serving lease and no fence, so it must refuse to arm on either backend.
+/// SQLite used to compare the stored pair and return `Ok`, which let an unleased store look armed.
+#[tokio::test]
+async fn an_unfenced_store_refuses_to_arm_on_either_backend() {
+    for backend in [Backend::Sqlite, Backend::Postgres] {
+        let dir = tempfile::tempdir().expect("a temporary data directory");
+        let Some(db) = database(backend, dir.path()).await else {
+            continue;
+        };
+        let store = connect(&db.url).await.expect("a migrated database");
+        let tenant = store
+            .create_tenant("default", ISSUER)
+            .await
+            .expect("the tenant");
+        let armed = store.arm_issuer_fence(ISSUER, tenant.issuer_epoch).await;
+        assert!(
+            matches!(armed, Err(StoreError::Lease(_))),
+            "{backend:?}: a store opened without the serving lease must refuse to arm, got {armed:?}"
+        );
+    }
+}
+
+/// `connect_shared` takes the shared lease and serves. PostgreSQL fences its connections to the stored pair
+/// as it connects, so its store is armed already. SQLite relies on the held lease, so its store arms
+/// explicitly on the stored pair, and refuses any other pair.
+#[tokio::test]
+async fn connect_shared_fences_as_each_backend_does() {
+    for backend in [Backend::Sqlite, Backend::Postgres] {
+        let dir = tempfile::tempdir().expect("a temporary data directory");
+        let Some(db) = database(backend, dir.path()).await else {
+            continue;
+        };
+        let (store, tenant) = seeded(&db.url).await;
+        drop(store);
+        let shared = connect_shared(&db.url).await.expect("the shared start");
+        shared
+            .ping()
+            .await
+            .expect("the shared store answers on its connections");
+        match backend {
+            Backend::Postgres => {
+                let again = shared.arm_issuer_fence(ISSUER, tenant.issuer_epoch).await;
+                assert!(
+                    matches!(again, Err(StoreError::Lease(_))),
+                    "{backend:?}: connect_shared armed the stored pair already, got {again:?}"
+                );
+            }
+            Backend::Sqlite => {
+                shared
+                    .arm_issuer_fence(ISSUER, tenant.issuer_epoch)
+                    .await
+                    .expect("the shared store arms on the stored pair");
+                match shared.arm_issuer_fence(MOVED, None).await {
+                    Err(err) => assert!(
+                        is_issuer_mismatch(&err, ISSUER),
+                        "{backend:?}: the stored issuer is named: {err}"
+                    ),
+                    Ok(()) => panic!("{backend:?}: a pair that is not stored must be refused"),
+                }
+            }
+        }
+    }
+}
+
+/// An in-memory serving store has no file and so no lease, but it still arms on its own pair.
+#[tokio::test]
+async fn an_in_memory_serving_store_still_arms() {
+    let store = connect_serving("sqlite::memory:", ISSUER)
+        .await
+        .expect("an in-memory serving start");
+    let tenant = store
+        .create_tenant("default", ISSUER)
+        .await
+        .expect("the tenant");
+    store
+        .arm_issuer_fence(ISSUER, tenant.issuer_epoch)
+        .await
+        .expect("an in-memory serving store arms");
+}
+
 #[tokio::test]
 async fn postgres_a_stale_process_refuses_after_the_epoch_moves_away_and_back() {
     let dir = tempfile::tempdir().expect("a temporary data directory");
@@ -465,11 +545,109 @@ async fn sqlite_a_different_data_dir_shares_the_lease() {
     assert!(
         matches!(
             connect_serving(&alias_url, ISSUER).await,
-            Err(StoreError::Lease(_))
+            Err(StoreError::Lease("another process holds the serving lease"))
         ),
         "the linked path meets the live exclusive holder"
     );
     drop(holder);
+}
+
+/// A `file:` URI names the same database as its plain path, so it must meet the same lease. The lease is
+/// taken on the path SQLite opened, not on the spelling in the URL.
+#[cfg(unix)]
+#[tokio::test]
+async fn sqlite_a_file_uri_and_a_plain_path_share_one_lease() {
+    use std::os::unix::fs::OpenOptionsExt;
+    let dir = tempfile::tempdir().expect("a temporary data directory");
+    let Some(db) = database(Backend::Sqlite, dir.path()).await else {
+        return;
+    };
+    let (store, _) = seeded(&db.url).await;
+    drop(store);
+    let real = std::fs::canonicalize(dir.path().join("hatid.db")).expect("the database file");
+    let mut lease_name = real.as_os_str().to_owned();
+    lease_name.push("-hatid-lease");
+    let holder = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .open(std::path::PathBuf::from(lease_name))
+        .expect("open the lease file");
+    holder.try_lock().expect("hold the lease exclusively");
+
+    let uri = format!("sqlite://file:{}?mode=rw", real.display());
+    assert!(
+        matches!(
+            connect_serving(&uri, ISSUER).await,
+            Err(StoreError::Lease("another process holds the serving lease"))
+        ),
+        "a file: URI for the held database meets the exclusive holder, not an unresolved path"
+    );
+    drop(holder);
+}
+
+/// A store opened through a `file:` URI takes its shared lease beside the real database, and makes no
+/// file named after the URI.
+#[cfg(unix)]
+#[tokio::test]
+async fn sqlite_a_file_uri_takes_the_lease_beside_the_real_file() {
+    let dir = tempfile::tempdir().expect("a temporary data directory");
+    let Some(db) = database(Backend::Sqlite, dir.path()).await else {
+        return;
+    };
+    let (store, _) = seeded(&db.url).await;
+    drop(store);
+    let real = std::fs::canonicalize(dir.path().join("hatid.db")).expect("the database file");
+    let uri = format!("sqlite://file:{}?mode=rw", real.display());
+    let store = connect_serving(&uri, ISSUER)
+        .await
+        .expect("a file: URI serving start");
+    let mut lease_name = real.as_os_str().to_owned();
+    lease_name.push("-hatid-lease");
+    assert!(
+        std::fs::symlink_metadata(std::path::PathBuf::from(lease_name)).is_ok_and(|m| m.is_file()),
+        "the lease is the regular file beside the real database"
+    );
+    let names: Vec<String> = std::fs::read_dir(dir.path())
+        .expect("list the data directory")
+        .map(|e| {
+            e.expect("an entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    assert!(
+        names.iter().all(|name| !name.contains("file:")),
+        "no file is named after the URI spelling"
+    );
+    drop(store);
+}
+
+/// A named in-memory database through a `file:` URI has no file and no lease, so it creates nothing in
+/// the data directory.
+#[cfg(unix)]
+#[tokio::test]
+async fn sqlite_named_memory_creates_no_file_and_no_lease() {
+    let dir = tempfile::tempdir().expect("a temporary data directory");
+    let name = dir.path().join("named");
+    let uri = format!("sqlite://file:{}?mode=memory&cache=shared", name.display());
+    let store = connect_serving(&uri, ISSUER)
+        .await
+        .expect("a named in-memory serving start");
+    let tenant = store
+        .create_tenant("default", ISSUER)
+        .await
+        .expect("the tenant");
+    store
+        .arm_issuer_fence(ISSUER, tenant.issuer_epoch)
+        .await
+        .expect("a named in-memory store arms");
+    let entries = std::fs::read_dir(dir.path())
+        .expect("list the data directory")
+        .count();
+    assert_eq!(entries, 0, "a named in-memory database creates no file");
+    drop(store);
 }
 
 #[cfg(unix)]
