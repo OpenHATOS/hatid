@@ -38,8 +38,8 @@ fn step() -> Duration {
 }
 
 /// A password that is new for each call, so no test relies on a fixed secret. It is at least 12 characters.
-fn fresh_password(tag: &str) -> String {
-    format!("{tag}-{}", Uuid::new_v4().simple())
+fn fresh_password() -> String {
+    Uuid::new_v4().simple().to_string()
 }
 
 /// The origin the browser reports for the server, such as `http://localhost:8080`.
@@ -382,7 +382,7 @@ async fn a_user_without_a_passkey_enrolls_signs_in_and_recovers(backend: Backend
     };
     let admin = admin_bearer(&server).await;
     let (user, enrollment) = create_user(&server, &admin, "pat").await;
-    let first = fresh_password("first");
+    let first = fresh_password();
     let first_pair = enroll_user_password(&server, &enrollment, &first).await;
 
     clock.advance(step());
@@ -391,7 +391,7 @@ async fn a_user_without_a_passkey_enrolls_signs_in_and_recovers(backend: Backend
     // Issuing a reset changes nothing; the replacement pair replaces every factor when its setup finishes.
     let reset = issue_reset(&server, &admin, &user).await;
     clock.advance(step());
-    let second = fresh_password("second");
+    let second = fresh_password();
     let replacement = reset_user_password(&server, &reset, &second).await;
 
     clock.advance(step());
@@ -420,7 +420,7 @@ async fn no_session_without_both_factors(backend: Backend) {
     };
     let admin = admin_bearer(&server).await;
     let (_user, enrollment) = create_user(&server, &admin, "pat").await;
-    let password = fresh_password("both");
+    let password = fresh_password();
     let pair = enroll_user_password(&server, &enrollment, &password).await;
     clock.advance(step());
     let now = server_time(&server);
@@ -446,14 +446,8 @@ async fn no_session_without_both_factors(backend: Backend) {
     );
     assert!(!missing.sets_cookie(), "a malformed sign-in sets no cookie");
 
-    let (_, wrong_password) = signin_password_attempt(
-        &server,
-        "pat",
-        "not-the-password-at-all",
-        &pair.code_at(now),
-        "/",
-    )
-    .await;
+    let (_, wrong_password) =
+        signin_password_attempt(&server, "pat", &fresh_password(), &pair.code_at(now), "/").await;
     assert_refused(&wrong_password);
 
     // None of the refusals spent the step, so the right pair still signs in.
@@ -466,11 +460,11 @@ async fn every_refusal_looks_the_same(backend: Backend) {
     };
     let admin = admin_bearer(&server).await;
     let (_pat, enrollment) = create_user(&server, &admin, "pat").await;
-    let password = fresh_password("pat");
+    let password = fresh_password();
     let pair = enroll_user_password(&server, &enrollment, &password).await;
     let (_nopair, _unused) = create_user(&server, &admin, "nopair").await;
     let (gone, enrollment_gone) = create_user(&server, &admin, "gone").await;
-    let gone_password = fresh_password("gone");
+    let gone_password = fresh_password();
     let gone_pair = enroll_user_password(&server, &enrollment_gone, &gone_password).await;
     clock.advance(step());
     let now = server_time(&server);
@@ -481,16 +475,10 @@ async fn every_refusal_looks_the_same(backend: Backend) {
         signin_password_attempt(&server, "nobody", &password, &pair.code_at(now), "/").await;
     refusals.push(("an unknown user", unknown));
     let (_, no_pair) =
-        signin_password_attempt(&server, "nopair", &fresh_password("nopair"), "123456", "/").await;
+        signin_password_attempt(&server, "nopair", &fresh_password(), "123456", "/").await;
     refusals.push(("a user without a pair", no_pair));
-    let (_, wrong_password) = signin_password_attempt(
-        &server,
-        "pat",
-        &fresh_password("wrong"),
-        &pair.code_at(now),
-        "/",
-    )
-    .await;
+    let (_, wrong_password) =
+        signin_password_attempt(&server, "pat", &fresh_password(), &pair.code_at(now), "/").await;
     refusals.push(("a wrong password", wrong_password));
     let (_, wrong_code) =
         signin_password_attempt(&server, "pat", &password, &pair.wrong_code_at(now), "/").await;
@@ -542,7 +530,7 @@ async fn the_setup_code_cannot_sign_in(backend: Backend) {
     };
     let admin = admin_bearer(&server).await;
     let (_user, enrollment) = create_user(&server, &admin, "pat").await;
-    let password = fresh_password("setup");
+    let password = fresh_password();
     let pair = enroll_user_password(&server, &enrollment, &password).await;
 
     let (_, same_code) = signin_password_attempt(
@@ -565,7 +553,7 @@ async fn a_wrong_code_keeps_the_setup(backend: Backend) {
     };
     let admin = admin_bearer(&server).await;
     let (_user, enrollment) = create_user(&server, &admin, "pat").await;
-    let password = fresh_password("keep");
+    let password = fresh_password();
     let (started, pair) = start_link(&server, "enroll", &enrollment).await;
     let now = server_time(&server);
 
@@ -606,12 +594,12 @@ async fn a_setup_allows_five_wrong_codes(backend: Backend) {
     };
     let admin = admin_bearer(&server).await;
     let (user, enrollment) = create_user(&server, &admin, "pat").await;
-    let old_password = fresh_password("old");
+    let old_password = fresh_password();
     let old_pair = enroll_user_password(&server, &enrollment, &old_password).await;
 
     let reset = issue_reset(&server, &admin, &user).await;
     let (started, pair) = start_link(&server, "reset", &reset).await;
-    let new_password = fresh_password("new");
+    let new_password = fresh_password();
     let now = server_time(&server);
     for _ in 0..5 {
         let wrong = finish_link(
@@ -679,7 +667,7 @@ async fn password_policy_is_applied_as_typed(backend: Backend) {
         "enroll",
         &enrollment,
         &started,
-        "abcdefghijk",
+        &fresh_password()[..11],
         &pair.code_at(now),
     )
     .await;
@@ -721,13 +709,13 @@ async fn password_policy_is_applied_as_typed(backend: Backend) {
     // Spaces at either end are part of the password, so a trimmed copy does not sign in.
     let (_spaced, spaced_token) = create_user(&server, &admin, "spaced").await;
     let (spaced_started, spaced_pair) = start_link(&server, "enroll", &spaced_token).await;
-    let padded = "  spaced out pass  ";
+    let padded = format!("  {}  ", fresh_password());
     let spaced = finish_link(
         &server,
         "enroll",
         &spaced_token,
         &spaced_started,
-        padded,
+        &padded,
         &spaced_pair.code_at(server_time(&server)),
     )
     .await;
@@ -743,7 +731,7 @@ async fn password_policy_is_applied_as_typed(backend: Backend) {
     )
     .await;
     assert_refused(&trimmed);
-    signin_password(&server, "spaced", padded, &spaced_pair).await;
+    signin_password(&server, "spaced", &padded, &spaced_pair).await;
 }
 
 async fn abandoned_and_expired_setup_leaves_the_account_unchanged(backend: Backend) {
@@ -755,7 +743,7 @@ async fn abandoned_and_expired_setup_leaves_the_account_unchanged(backend: Backe
 
     // An enrollment started and never finished: the link still starts a new one.
     let (_abandoned_setup, _authenticator) = start_link(&server, "enroll", &enrollment).await;
-    let password = fresh_password("kept");
+    let password = fresh_password();
     let (started, pair) = start_link(&server, "enroll", &enrollment).await;
     let finished = finish_link(
         &server,
@@ -777,7 +765,7 @@ async fn abandoned_and_expired_setup_leaves_the_account_unchanged(backend: Backe
 
     // An expired setup is refused, and the link still works after it.
     let (_late, late_token) = create_user(&server, &admin, "late").await;
-    let late_password = fresh_password("late");
+    let late_password = fresh_password();
     let (late_started, late_pair) = start_link(&server, "enroll", &late_token).await;
     server
         .set_ceremony_expiry_for_tests(
@@ -819,7 +807,7 @@ async fn a_setup_is_bound_to_its_link_session_and_kind(backend: Backend) {
     let admin = admin_bearer(&server).await;
     let (ann, ann_link) = create_user(&server, &admin, "ann").await;
     let (_ben, ben_link) = create_user(&server, &admin, "ben").await;
-    let password = fresh_password("bound");
+    let password = fresh_password();
 
     // A setup started on one link does not finish on another.
     let (started, pair) = start_link(&server, "enroll", &ann_link).await;
@@ -963,7 +951,7 @@ async fn password_routes_need_this_origin(backend: Backend) {
     };
     let admin = admin_bearer(&server).await;
     let (user, enrollment) = create_user(&server, &admin, "pat").await;
-    let password = fresh_password("origin");
+    let password = fresh_password();
     let pair = enroll_user_password(&server, &enrollment, &password).await;
     clock.advance(step());
     let browser = signin_password(&server, "pat", &password, &pair).await;
@@ -1123,7 +1111,7 @@ async fn password_sign_in_completes_an_authorization(backend: Backend) {
     };
     let admin = admin_bearer(&server).await;
     let (_user, enrollment) = create_user(&server, &admin, "pat").await;
-    let password = fresh_password("authz");
+    let password = fresh_password();
     let pair = enroll_user_password(&server, &enrollment, &password).await;
     clock.advance(step());
 
@@ -1209,7 +1197,7 @@ async fn account_page_manages_the_pair(backend: Backend) {
     };
     let admin = admin_bearer(&server).await;
     let (user, enrollment) = create_user(&server, &admin, "pat").await;
-    let first = fresh_password("first");
+    let first = fresh_password();
     let first_pair = enroll_user_password(&server, &enrollment, &first).await;
     clock.advance(step());
     let browser = signin_password(&server, "pat", &first, &first_pair).await;
@@ -1236,7 +1224,7 @@ async fn account_page_manages_the_pair(backend: Backend) {
         .expect("the setup names a key")
         .to_owned();
     clock.advance(step());
-    let second = fresh_password("second");
+    let second = fresh_password();
     let replaced = post_password(
         &browser,
         &server,
