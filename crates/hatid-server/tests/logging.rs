@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use hatid_server::test_support::*;
 use reqwest::StatusCode;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 const BIN: &str = env!("CARGO_BIN_EXE_hatid-server");
 const DEADLINE: Duration = Duration::from_secs(30);
@@ -247,6 +247,186 @@ async fn trace_level_never_logs_sql_or_the_setup_token() {
             !stderr.contains(&token),
             "{backend:?}: the setup token was logged"
         );
+    }
+}
+
+/// Whether a JSON log value holds `needle` as a whole string, number or object key. A digit run inside a longer
+/// string does not count, so a six-digit code is matched only as a complete value.
+fn event_holds_whole(value: &Value, needle: &str) -> bool {
+    match value {
+        Value::String(text) => text == needle,
+        Value::Number(number) => number.to_string() == needle,
+        Value::Array(items) => items.iter().any(|item| event_holds_whole(item, needle)),
+        Value::Object(fields) => fields
+            .iter()
+            .any(|(key, item)| key == needle || event_holds_whole(item, needle)),
+        Value::Null | Value::Bool(_) => false,
+    }
+}
+
+/// Whether `text` holds `needle` with no digit on either side, so a six-digit code does not match inside a longer
+/// number such as a timestamp or a byte count.
+fn holds_digits_whole(text: &str, needle: &str) -> bool {
+    text.match_indices(needle).any(|(at, _)| {
+        let before = text[..at].chars().next_back();
+        let after = text[at + needle.len()..].chars().next();
+        !before.is_some_and(|c| c.is_ascii_digit()) && !after.is_some_and(|c| c.is_ascii_digit())
+    })
+}
+
+/// Markers for the trace case: a username, a password and a six-digit code, each unlike anything the server writes.
+struct Markers {
+    user: String,
+    password: String,
+    code: String,
+}
+
+impl Markers {
+    fn new() -> Self {
+        let id = uuid::Uuid::new_v4();
+        let bytes = id.as_bytes();
+        Self {
+            user: format!("user-{}", id.simple()),
+            password: format!("password-{}", id.simple()),
+            code: format!(
+                "{:06}",
+                u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) % 1_000_000
+            ),
+        }
+    }
+}
+
+/// Waits until the server answers its readiness probe, and returns the answer.
+async fn wait_ready(port: u16) {
+    let client = plain_client();
+    let readyz = format!("http://localhost:{port}/readyz");
+    let ready = wait_for_async(|| {
+        let client = client.clone();
+        let readyz = readyz.clone();
+        async move {
+            client
+                .get(&readyz)
+                .send()
+                .await
+                .ok()
+                .filter(|response| response.status() == StatusCode::OK)
+        }
+    })
+    .await;
+    assert_eq!(ready.status(), StatusCode::OK);
+}
+
+/// Sends a well-formed sign-in and three malformed bodies, all carrying the markers. Each is answered with its
+/// fixed status.
+async fn send_marked_requests(port: u16, markers: &Markers) {
+    let client = plain_client();
+    let origin = format!("http://localhost:{port}");
+    let (user, password, code) = (&markers.user, &markers.password, &markers.code);
+    // A well-formed sign-in for a user that does not exist, refused with the fixed answer.
+    let valid = json!({
+        "username": user,
+        "password": password,
+        "code": code,
+        "return_to": "/",
+    })
+    .to_string();
+    // Malformed: a wrong-typed field, truncated JSON, and a setup body with a wrong-typed password.
+    let wrong_type = json!({ "username": [user], "password": password, "code": code }).to_string();
+    let truncated =
+        format!("{{\"username\": \"{user}\", \"password\": \"{password}\", \"code\": \"{code}");
+    let setup = json!({
+        "token": "marker-token-not-real",
+        "ceremony_id": uuid::Uuid::new_v4(),
+        "password": [password],
+        "code": code,
+    })
+    .to_string();
+    let sent = [
+        ("/signin/password", valid, StatusCode::UNAUTHORIZED),
+        ("/signin/password", wrong_type, StatusCode::BAD_REQUEST),
+        ("/signin/password", truncated, StatusCode::BAD_REQUEST),
+        ("/enroll/password/finish", setup, StatusCode::BAD_REQUEST),
+    ];
+    for (path, body, expected) in sent {
+        let response = client
+            .post(format!("{origin}{path}"))
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .header(reqwest::header::ORIGIN, &origin)
+            .body(body)
+            .send()
+            .await
+            .expect("send the request");
+        assert_eq!(
+            response.status(),
+            expected,
+            "a request is answered with its fixed status"
+        );
+    }
+}
+
+/// Asserts that no marker is in the process output, that every stderr line is a JSON event, and that the setup
+/// token is not logged. The matchers are checked first, so a pass cannot come from a matcher that never matches.
+fn assert_no_marker_logged(backend: Backend, serving: &Serving, token: &str, markers: &Markers) {
+    let code = markers.code.as_str();
+    assert!(
+        event_holds_whole(&json!({ "fields": { "code": code } }), code),
+        "a whole code in a field is matched"
+    );
+    assert!(
+        holds_digits_whole(&format!("a {code} b"), code)
+            && !holds_digits_whole(&format!("1{code}2"), code),
+        "a code is matched only as a whole digit run"
+    );
+    let stdout = serving.stdout();
+    let stderr = serving.stderr();
+    let events = json_events(&stderr);
+    // The server logs no TRACE-level events of its own, so the run is shown to be at trace by its INFO events
+    // (the existing trace case checks the same line). The statuses in `send_marked_requests` show the requests
+    // were handled.
+    assert!(
+        stderr.contains("serving HTTP"),
+        "{backend:?}: the trace setting is in effect, so info events are logged"
+    );
+    for (what, marker) in [("username", &markers.user), ("password", &markers.password)] {
+        assert!(
+            !stdout.contains(marker) && !stderr.contains(marker),
+            "{backend:?}: the {what} marker reached process output"
+        );
+    }
+    assert!(
+        !events.iter().any(|event| event_holds_whole(event, code)),
+        "{backend:?}: a code is logged as a whole field"
+    );
+    assert!(
+        !holds_digits_whole(&stdout, code) && !holds_digits_whole(&stderr, code),
+        "{backend:?}: the code marker reached process output"
+    );
+    assert!(
+        !stderr.contains(token),
+        "{backend:?}: the setup token was logged"
+    );
+}
+
+#[tokio::test]
+async fn trace_logs_hold_no_password_or_code() {
+    for backend in [Backend::Sqlite, Backend::Postgres] {
+        if test_database_present(backend).is_none() {
+            eprintln!("skipping {backend:?}: HATID_TEST_POSTGRES_URL is not set");
+            continue;
+        }
+        let dir = tempfile::tempdir().expect("data directory");
+        let (url, _db) = database_for(backend, dir.path()).await;
+        // JSON, so every trace line is a structured event whose values can be matched whole.
+        let serving = serve(
+            dir.path(),
+            &url,
+            &[("HATID_LOG_LEVEL", "trace"), ("HATID_LOG_FORMAT", "json")],
+        );
+        let token = serving.banner_token().await;
+        wait_ready(serving.port).await;
+        let markers = Markers::new();
+        send_marked_requests(serving.port, &markers).await;
+        assert_no_marker_logged(backend, &serving, &token, &markers);
     }
 }
 

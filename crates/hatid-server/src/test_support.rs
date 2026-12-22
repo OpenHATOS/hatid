@@ -827,6 +827,97 @@ impl TestServer {
             .collect()
     }
 
+    /// Every non-NULL value of every table and view in this server's database, read over a fresh connection. A
+    /// binary column gives its raw bytes; any other column gives its text form. Used to check that a secret is
+    /// never stored.
+    pub async fn stored_values_for_tests(&self) -> Vec<StoredValue> {
+        match self.backend {
+            Backend::Sqlite => {
+                let mut conn = sqlx::SqliteConnection::connect(&self.database_url)
+                    .await
+                    .expect("open the test database");
+                let tables: Vec<String> = sqlx::query_scalar(
+                    "SELECT name FROM sqlite_master WHERE type IN ('table', 'view') \
+                     AND name NOT GLOB 'sqlite_*' ORDER BY name",
+                )
+                .fetch_all(&mut conn)
+                .await
+                .expect("list the tables");
+                let mut values = Vec::new();
+                for table in tables {
+                    let columns: Vec<String> =
+                        sqlx::query_scalar("SELECT name FROM pragma_table_info(?)")
+                            .bind(&table)
+                            .fetch_all(&mut conn)
+                            .await
+                            .expect("list the columns");
+                    for column in columns {
+                        // `CAST` gives the bytes of a text or blob value, and the text of a number.
+                        let select = format!(
+                            "SELECT CAST({} AS BLOB) FROM {}",
+                            quote_identifier(&column),
+                            quote_identifier(&table)
+                        );
+                        let bytes: Vec<Option<Vec<u8>>> =
+                            sqlx::query_scalar(sqlx::AssertSqlSafe(select))
+                                .fetch_all(&mut conn)
+                                .await
+                                .expect("read a column");
+                        values.extend(bytes.into_iter().flatten().map(|bytes| StoredValue {
+                            table: table.clone(),
+                            column: column.clone(),
+                            bytes,
+                        }));
+                    }
+                }
+                values
+            }
+            Backend::Postgres => {
+                let mut conn = sqlx::PgConnection::connect(&self.database_url)
+                    .await
+                    .expect("open the test database");
+                let columns: Vec<(String, String, String)> = sqlx::query_as(
+                    "SELECT table_name::text, column_name::text, data_type::text \
+                     FROM information_schema.columns WHERE table_schema = current_schema() \
+                     ORDER BY table_name, ordinal_position",
+                )
+                .fetch_all(&mut conn)
+                .await
+                .expect("list the columns");
+                let mut values = Vec::new();
+                for (table, column, data_type) in columns {
+                    let from = format!("FROM {} ", quote_identifier(&table));
+                    let bytes: Vec<Option<Vec<u8>>> = if data_type == "bytea" {
+                        sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                            "SELECT {} {from}",
+                            quote_identifier(&column)
+                        )))
+                        .fetch_all(&mut conn)
+                        .await
+                        .expect("read a column")
+                    } else {
+                        let texts: Vec<Option<String>> = sqlx::query_scalar(sqlx::AssertSqlSafe(
+                            format!("SELECT ({})::text {from}", quote_identifier(&column)),
+                        ))
+                        .fetch_all(&mut conn)
+                        .await
+                        .expect("read a column");
+                        texts
+                            .into_iter()
+                            .map(|text| text.map(String::into_bytes))
+                            .collect()
+                    };
+                    values.extend(bytes.into_iter().flatten().map(|bytes| StoredValue {
+                        table: table.clone(),
+                        column: column.clone(),
+                        bytes,
+                    }));
+                }
+                values
+            }
+        }
+    }
+
     /// Runs `statements` one at a time, each on a fresh connection to this server's database.
     async fn run_statements(&self, statements: &[String]) {
         match self.backend {
@@ -936,6 +1027,23 @@ impl Drop for TestDatabase {
             schema.drop_best_effort();
         }
     }
+}
+
+/// One non-NULL value of one column, as the database holds it. It is not `Debug`, so a failure message cannot print
+/// a secret by accident.
+#[derive(Clone)]
+pub struct StoredValue {
+    /// The table or view the column belongs to.
+    pub table: String,
+    /// The column the value is in.
+    pub column: String,
+    /// The value's bytes.
+    pub bytes: Vec<u8>,
+}
+
+/// A SQL identifier in double quotes, with any embedded quote doubled. Names come from the database's own catalog.
+fn quote_identifier(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
 }
 
 /// One stored device grant, as the database holds it. The codes appear only as hashes.
