@@ -22,6 +22,7 @@ use axum::response::{IntoResponse, Response};
 use hatid::UserId;
 use sha2::{Digest as _, Sha256};
 use time::{Duration, OffsetDateTime};
+use uuid::Uuid;
 
 use crate::AppState;
 use crate::client_ip::{bucket_key, client_ip_of};
@@ -34,6 +35,10 @@ pub const RATE_WINDOW: Duration = Duration::minutes(15);
 /// The fixed text of every refusal. It names neither the account nor the limit that was reached.
 pub const THROTTLED_MESSAGE: &str = "Too many attempts. Wait before trying again.";
 
+/// The window for password-code attempts. A pair's wrong codes are counted for a day, so a
+/// fifteen-minute window cannot be reset by waiting.
+pub const CODE_WINDOW: Duration = Duration::hours(24);
+
 /// How many expired windows one protected request removes at most, so cleanup cost stays bounded.
 const CLEANUP_BATCH: u32 = 100;
 
@@ -42,6 +47,9 @@ const UNKNOWN_DOMAIN: &[u8] = b"hatid:rate-unknown:v1:";
 
 /// Domain separation for the digest that names a registered OAuth client in a bucket key.
 const CLIENT_DOMAIN: &[u8] = b"hatid:rate-client:v1:";
+
+/// Domain separation for the digest that names a password pair's code budget in a bucket key.
+const CODE_DOMAIN: &[u8] = b"hatid:rate-totp:v1:";
 
 /// The number of unknown-account shards. Each shard is one bucket with the account threshold.
 const UNKNOWN_SHARDS: u16 = 256;
@@ -176,17 +184,28 @@ pub async fn charge_unknown_client(state: &AppState, presented: &str) -> Result<
 /// `id.` prefix. The raw ID never enters the table. The prefix keeps every such key apart from the
 /// `unknown.NNN` shards, even when a registered ID is spelled like one.
 fn known_client_bucket(client_id: &str) -> Result<RateBucket, Refusal> {
+    bucket("client", &hashed_key(CLIENT_DOMAIN, client_id.as_bytes()))
+}
+
+/// The bucket of one password pair's wrong-code budget. Its key is a domain-separated digest of the
+/// credential ID under an `id.` prefix, so the raw ID never enters the table.
+fn code_bucket(credential: Uuid) -> Result<RateBucket, Refusal> {
+    bucket("totp", &hashed_key(CODE_DOMAIN, credential.as_bytes()))
+}
+
+/// `id.` and the first [`CLIENT_DIGEST_BYTES`] bytes of a domain-separated SHA-256, in hex.
+fn hashed_key(domain: &[u8], input: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut hash = Sha256::new();
-    hash.update(CLIENT_DOMAIN);
-    hash.update(client_id.as_bytes());
+    hash.update(domain);
+    hash.update(input);
     let digest = hash.finalize();
     let mut key = String::from("id.");
     for byte in &digest[..CLIENT_DIGEST_BYTES] {
         key.push(char::from(HEX[usize::from(byte >> 4)]));
         key.push(char::from(HEX[usize::from(byte & 0x0f)]));
     }
-    bucket("client", &key)
+    key
 }
 
 /// The unknown bucket for a presented value, in `scope`. The shard index comes from a
@@ -212,27 +231,86 @@ fn bucket(scope: &'static str, key: &str) -> Result<RateBucket, Refusal> {
     })
 }
 
-/// Charges one attempt. A count over `limit` is refused with the time to the window end.
+/// Charges one attempt in the window of `RATE_WINDOW`. A count over `limit` is refused with the time to
+/// the window end.
 async fn charge(state: &AppState, bucket: RateBucket, limit: u32) -> Result<(), Refusal> {
-    let cap = limit.saturating_add(1);
-    let charge = state
-        .store
-        .charge_rate_limit(
-            &state.tenant.id,
-            &bucket,
-            RATE_WINDOW,
-            cap,
-            &state.rate_clock,
-        )
-        .await
-        .map_err(|err| {
-            tracing::error!(error = %err, "rate-limit charge failed");
-            Refusal::Failed
-        })?;
+    let charge = charge_within(state, &bucket, RATE_WINDOW, limit).await?;
     if charge.count <= limit {
         return Ok(());
     }
     Err(refusal(&state.rate_clock, charge))
+}
+
+/// Charges one attempt in a window of `window`, and returns the charge as the store counted it. The
+/// caller compares the count with its own limit, so a code budget can answer "spent" instead of 429.
+async fn charge_within(
+    state: &AppState,
+    bucket: &RateBucket,
+    window: Duration,
+    limit: u32,
+) -> Result<RateCharge, Refusal> {
+    let cap = limit.saturating_add(1);
+    state
+        .store
+        .charge_rate_limit(&state.tenant.id, bucket, window, cap, &state.rate_clock)
+        .await
+        .map_err(|err| {
+            tracing::error!(error = %err, "rate-limit charge failed");
+            Refusal::Failed
+        })
+}
+
+/// Charges one password attempt, before the password is checked. A known user takes the `password`
+/// bucket of that user, and an unknown name takes a bounded shard under the same threshold. The
+/// `account` limit applies, and a password attempt over it is refused. This bucket is separate from
+/// `account`, so a password guess cannot block passkey sign-in.
+///
+/// # Errors
+///
+/// Returns a refusal when the bucket is over its limit, and `Failed` when the store fails.
+pub async fn charge_password(
+    state: &AppState,
+    owner: Option<&UserId>,
+    username: &str,
+) -> Result<(), Refusal> {
+    let bucket = match owner {
+        Some(user) => bucket("password", &user.0.to_string())?,
+        None => unknown_bucket("password", "signin-password", username)?,
+    };
+    charge(state, bucket, state.config.rate_limits.account).await
+}
+
+/// Charges one attempt against a password pair's code budget, in a window of [`CODE_WINDOW`], and
+/// returns the store's count. The caller decides whether the count is over `limit`. The credential ID
+/// is hashed into the key, never stored raw.
+///
+/// # Errors
+///
+/// Returns `Failed` when the store fails. Nothing is counted then, and the caller fails closed.
+pub async fn charge_code(
+    state: &AppState,
+    credential: Uuid,
+    limit: u32,
+) -> Result<RateCharge, Refusal> {
+    let bucket = code_bucket(credential)?;
+    charge_within(state, &bucket, CODE_WINDOW, limit).await
+}
+
+/// Gives back one code attempt that matched, by lowering the count of the window it was charged in.
+/// A failure is logged with a fixed line and otherwise ignored: the attempt then costs one unit, which
+/// is the safe direction.
+pub async fn refund_code(state: &AppState, credential: Uuid, window_end: OffsetDateTime) {
+    let refunded = match code_bucket(credential) {
+        Ok(bucket) => state
+            .store
+            .refund_rate_limit(&state.tenant.id, &bucket, window_end, &state.rate_clock)
+            .await
+            .is_ok(),
+        Err(_) => false,
+    };
+    if !refunded {
+        tracing::warn!("a matched code could not be refunded; the attempt stays counted");
+    }
 }
 
 /// The refusal for a charge over its limit. `Retry-After` is the whole seconds to the window end,
@@ -255,7 +333,7 @@ fn seconds_until(now: OffsetDateTime, end: OffsetDateTime) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{known_client_bucket, seconds_until, unknown_bucket};
+    use super::{code_bucket, known_client_bucket, seconds_until, unknown_bucket};
     use time::{Duration, OffsetDateTime};
 
     #[test]
@@ -269,6 +347,20 @@ mod tests {
         );
         assert_eq!(seconds_until(now, now), 1, "the minimum is one second");
         assert_eq!(seconds_until(now, now - Duration::seconds(5)), 1);
+    }
+
+    #[test]
+    fn code_budgets_are_per_credential_and_never_raw() {
+        let credential = uuid::Uuid::from_u128(0x0123_4567_89ab_cdef_0123_4567_89ab_cdef);
+        let key = code_bucket(credential).expect("a bucket");
+        assert_eq!(key.scope(), "totp");
+        assert!(key.key().starts_with("id."), "{}", key.key());
+        assert!(!key.key().contains("0123"), "the raw ID stays out");
+        assert_eq!(key, code_bucket(credential).expect("a bucket"));
+        assert_ne!(
+            key,
+            code_bucket(uuid::Uuid::from_u128(1)).expect("a bucket")
+        );
     }
 
     #[test]

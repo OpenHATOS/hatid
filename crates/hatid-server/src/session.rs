@@ -12,7 +12,10 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::config::Config;
-use crate::store::{AuditEvent, SecretHash, SessionRow, StoreError, VerifiedPasskey, now};
+use crate::store::{
+    AuditEvent, PasswordSession, SecretHash, SessionRow, StoreError, VerifiedPasskey,
+    VerifiedPassword, now,
+};
 use crate::web::internal_error;
 
 /// How long a session stays valid after sign-in.
@@ -120,6 +123,48 @@ pub async fn start_with_passkey(
         )
         .await?;
     Ok(stored.then(|| new_session(state, &raw, created_at)))
+}
+
+/// The outcome of a password and code sign-in at the store.
+pub enum PasswordStart {
+    /// The session is stored and the pair's step is recorded.
+    Started(NewSession),
+    /// The code's step was already used, so nothing was stored.
+    Replayed,
+    /// The pair, the user or the step no longer qualifies, so nothing was stored.
+    Rejected,
+}
+
+/// Starts a session for a password and code sign-in, in one store transaction that records the pair's
+/// step and `audit`. The store checks the pair against the user under the user's lock and checks the
+/// step against the wall clock in `state.rate_clock`. Nothing is stored unless the outcome is
+/// [`PasswordStart::Started`].
+///
+/// # Errors
+///
+/// Returns [`StoreError`] if the store fails. Nothing is stored then.
+pub async fn start_with_password(
+    state: &AppState,
+    user_id: UserId,
+    verified: &VerifiedPassword,
+    audit: AuditEvent,
+) -> Result<PasswordStart, StoreError> {
+    let raw = random_value();
+    let created_at = now();
+    let outcome = state
+        .store
+        .create_session_with_password(
+            session_row(state, &raw, user_id, created_at),
+            verified,
+            audit,
+            &state.rate_clock,
+        )
+        .await?;
+    Ok(match outcome {
+        PasswordSession::Started => PasswordStart::Started(new_session(state, &raw, created_at)),
+        PasswordSession::Replayed => PasswordStart::Replayed,
+        PasswordSession::Rejected => PasswordStart::Rejected,
+    })
 }
 
 /// Starts a session for the passkey setup has just registered, identified by its row `passkey_id`. The

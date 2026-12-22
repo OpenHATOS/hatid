@@ -9,6 +9,7 @@ pub mod assets;
 pub mod csp;
 pub mod device;
 pub mod enroll;
+pub mod password;
 pub mod reset;
 pub mod setup;
 pub mod signin;
@@ -37,6 +38,7 @@ use axum::http::{HeaderMap, HeaderValue, header};
 use crate::AppState;
 use crate::session::SessionUser;
 use crate::store::CeremonyRow;
+use hatid::UserId;
 
 /// Asks the authenticator for a resident (discoverable) credential, and for the `credProps` output
 /// so the server can tell whether one was kept. Sign-in finds a passkey without a username, so a
@@ -84,6 +86,9 @@ pub(crate) const CEREMONY_EXPIRED: &str =
     "That step took too long or was already used. Start again.";
 
 const INTERNAL_MESSAGE: &str = "The server could not finish this request. Try again.";
+
+/// Shown when every password-hashing slot is busy. The request did nothing, so the browser may retry.
+const BUSY_MESSAGE: &str = "The server is busy with other sign-ins. Wait a moment and try again.";
 
 /// The complete router for the browser surface, with the CSP and header layer on every response.
 pub fn router(state: AppState) -> Router {
@@ -148,7 +153,39 @@ pub fn router(state: AppState) -> Router {
                     device::gate_posts,
                 )),
         )
+        .route(
+            "/signin/password",
+            post(password::signin::finish).route_layer(gate()),
+        )
+        .route(
+            "/enroll/password/start",
+            post(password::link::enroll_start).route_layer(gate()),
+        )
+        .route(
+            "/enroll/password/finish",
+            post(password::link::enroll_finish).route_layer(gate()),
+        )
+        .route(
+            "/reset/password/start",
+            post(password::link::reset_start).route_layer(gate()),
+        )
+        .route(
+            "/reset/password/finish",
+            post(password::link::reset_finish).route_layer(gate()),
+        )
         .route("/account", get(account::page))
+        .route(
+            "/account/password/start",
+            post(password::account::start).route_layer(gate()),
+        )
+        .route(
+            "/account/password/finish",
+            post(password::account::finish).route_layer(gate()),
+        )
+        .route(
+            "/account/password/remove",
+            post(password::account::remove).route_layer(gate()),
+        )
         .route(
             "/account/passkeys/start",
             post(account::add_start).route_layer(gate()),
@@ -319,6 +356,24 @@ impl ApiError {
         }
     }
 
+    /// A busy refusal: 503 with the fixed message and a `Retry-After` of two seconds. Hashing slots are
+    /// full, so the request did nothing and may be sent again.
+    #[must_use]
+    pub fn busy() -> Self {
+        Self {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            message: BUSY_MESSAGE.to_owned(),
+            retry_after: Some(2),
+        }
+    }
+
+    /// A generic 500 whose log line is only `label`, a fixed description chosen by the caller. Use it
+    /// where the raw error could carry input, stored state or database detail.
+    pub fn internal_labeled(label: &'static str) -> Self {
+        tracing::error!(failure = label, "request failed");
+        Self::new(StatusCode::INTERNAL_SERVER_ERROR, INTERNAL_MESSAGE)
+    }
+
     /// Logs the cause and returns a generic 500. The cause never reaches the response.
     pub fn internal(err: impl Display) -> Self {
         tracing::error!(error = %err, "request failed");
@@ -359,7 +414,22 @@ pub(crate) async fn put_ceremony(
     value: &impl Serialize,
 ) -> Result<Uuid, ApiError> {
     let id = Uuid::new_v4();
-    let state_json = serde_json::to_string(value).map_err(ApiError::internal)?;
+    store_ceremony(state, id, kind, value, None).await?;
+    Ok(id)
+}
+
+/// Stores a ceremony under `id` with the same lifetime and reaping as [`put_ceremony`]. A ceremony
+/// with a `user` is removed with that user's other ceremonies when the user is reset, disabled or
+/// deleted.
+pub(crate) async fn store_ceremony(
+    state: &AppState,
+    id: Uuid,
+    kind: &str,
+    value: &impl Serialize,
+    user: Option<UserId>,
+) -> Result<(), ApiError> {
+    let state_json = serde_json::to_string(value)
+        .map_err(|_| ApiError::internal_labeled("ceremony state could not be encoded"))?;
     // Abandoned ceremonies are never taken, so each start reaps a bounded batch of expired ones.
     // A cleanup failure is logged and does not stop the new ceremony.
     if let Err(err) = state
@@ -380,11 +450,12 @@ pub(crate) async fn put_ceremony(
             tenant_id: state.tenant.id.clone(),
             kind: kind.to_owned(),
             state_json,
-            user_id: None,
+            user_id: user,
             expires_at: crate::store::now() + CEREMONY_TTL,
         })
-        .await?;
-    Ok(id)
+        .await
+        .map_err(|_| ApiError::internal_labeled("ceremony could not be stored"))?;
+    Ok(())
 }
 
 /// Takes a ceremony exactly once. A ceremony that is missing, expired, or of another kind is
