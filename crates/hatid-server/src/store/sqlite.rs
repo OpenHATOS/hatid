@@ -116,10 +116,6 @@ enum FenceState {
     ServingMemory,
 }
 
-/// The prefix sqlx gives the name of an in-memory database. Such a database is private to its connection,
-/// so it has no file to lease.
-const MEMORY_PREFIX: &str = "file:sqlx-in-memory-";
-
 impl SqliteStore {
     fn from_pool(pool: SqlitePool) -> Self {
         Self {
@@ -147,35 +143,32 @@ impl SqliteStore {
         Self::migrated(pool).await
     }
 
-    /// Opens the database for a serving process, or for `setup-link` when `issuer` is `None`. A file
-    /// database takes the serving lease in shared mode before its pool opens and before any migration, so
-    /// an issuer change cannot run beside it. With an `issuer`, a stored issuer that differs is refused
-    /// before the migrations run, so a refused start writes nothing.
+    /// Opens the database for a serving process, or for `setup-link` when `issuer` is `None`. The lease is
+    /// taken on the file SQLite opened, which may be spelled as a plain path or a `file:` URI, so both
+    /// spellings of one database meet one lease. It is taken in shared mode before any issuer read and
+    /// before any migration, so an issuer change cannot run beside it. With an `issuer`, a stored issuer
+    /// that differs is refused before the migrations run, so a refused start writes nothing.
     pub(super) async fn open_serving(url: &str, issuer: Option<&str>) -> Result<Self, StoreError> {
         let options = SqliteConnectOptions::from_str(url)?
             .foreign_keys(true)
             .disable_statement_logging();
         #[cfg(unix)]
         let options = sqlite_file::create_private(options)?;
-        let lease = if options
-            .get_filename()
-            .to_string_lossy()
-            .starts_with(MEMORY_PREFIX)
-        {
-            None
-        } else {
-            Some(FileLease::acquire(options.get_filename(), LeaseMode::Shared).await?)
-        };
+        // Opening a pool connection reads and writes nothing: sqlx sets no journal mode unless asked. The
+        // path is read from the open connection, so the lease follows what SQLite actually opened.
         let pool = SqlitePoolOptions::new().connect_with(options).await?;
+        let file = database_file(&pool).await?;
+        // An empty name is an in-memory database. It has no file, so it has no lease to take.
+        let (lease, fence) = if file.is_empty() {
+            (None, FenceState::ServingMemory)
+        } else {
+            let lease = FileLease::acquire(std::path::Path::new(&file), LeaseMode::Shared).await?;
+            (Some(lease), FenceState::SharedLease)
+        };
         if let Some(issuer) = issuer {
             refuse_other_issuer(&pool, issuer).await?;
         }
         let store = Self::migrated(pool).await?;
-        let fence = if lease.is_some() {
-            FenceState::SharedLease
-        } else {
-            FenceState::ServingMemory
-        };
         Ok(Self {
             _lease: lease,
             fence,
@@ -553,6 +546,14 @@ pub(super) fn migrator() -> sqlx::migrate::Migrator {
 /// Refuses a stored issuer that differs from `issuer`, before any migration. Only the `issuer` column is
 /// read, because the migrations before 0017 do not have the epoch column. A database with no tenants table
 /// has nothing stored, so it passes.
+/// The file SQLite opened for the main database, read from the pool. It is empty for an in-memory database.
+async fn database_file(pool: &SqlitePool) -> Result<String, StoreError> {
+    let file = sqlx::query_scalar("SELECT file FROM pragma_database_list WHERE name = 'main'")
+        .fetch_one(pool)
+        .await?;
+    Ok(file)
+}
+
 async fn refuse_other_issuer(pool: &SqlitePool, issuer: &str) -> Result<(), StoreError> {
     let has_tenants: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'tenants')",
