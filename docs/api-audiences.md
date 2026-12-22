@@ -16,18 +16,24 @@ A requests `api:read`. The issuer signs a 600-second access token with `sub=clie
 
 | Token | Subject and audience | Shape and use |
 | --- | --- | --- |
-| Human access | User UUID, `aud=client_id` | Signed access token. Native admin requires an enabled user, current membership and `hatid:admin` scope. |
-| Human ID | User UUID, `aud=client_id` | Signed ID token. It lacks `client_id`, `scope` and `jti` and cannot be used as an access token. |
+| Human access | User UUID, `aud=client_id` | Signed ES256 access token. Native admin requires an enabled user, current membership and `hatid:admin` scope. |
+| Human ID | User UUID, `aud=client_id` | Signed ID token, with the application's ID token algorithm. It lacks `client_id`, `scope` and `jti` and cannot be used as an access token. |
 | Human refresh | Owned by its issuing client | Opaque token for refresh, with a 30-day lifetime. It is not a bearer access token. |
-| Machine access | `sub=client:<A UUID>`, `client_id=A`, `aud=B` | Signed access token, valid for 600 seconds. It has no human `access_generation`, `sid` or `grant`. It cannot use UserInfo or human administration. |
+| Machine access | `sub=client:<A UUID>`, `client_id=A`, `aud=B` | Signed ES256 access token, valid for 600 seconds. It has no human `access_generation`, `sid` or `grant`. It cannot use UserInfo or human administration. |
 
 Machine issuance provides no ID or refresh token. The `client:` namespace cannot collide with a human UUID subject. An admin-looking machine token has no human administrative authority.
 
-Access validation requires `iss`, `sub`, `aud`, `exp`, `iat`, `scope`, `client_id` and `jti`, along with the correct subject namespace. For legacy human access tokens, `access_generation` defaults to zero. Human `sid` and `grant` are optional. Consumers also validate signature, issuer, time and audience. Fixture labels alone do not establish token kind.
+Access validation requires `iss`, `sub`, `aud`, `exp`, `iat`, `scope`, `client_id` and `jti`, along with the correct subject namespace. For legacy human access tokens, `access_generation` defaults to zero. Human `sid` and `grant` are optional. Consumers also validate the ES256 signature, issuer, time and audience. Fixture labels alone do not establish token kind.
+
+## Signing algorithms and key rotation
+
+Access tokens, human and machine, are signed with ES256 only. hatid refuses an RS256 access token even when its signature is valid, and a consumer that verifies an access token offline accepts only ES256. An ID token is signed with its application's ID token algorithm, which is ES256 unless the application selects RS256. See the [ID token algorithm](../README.md#id-token-algorithm) section of the README.
+
+A consumer selects the verification key by `kid` from `/jwks`. The key set carries `Cache-Control: public, max-age=300`. A consumer that caches it for longer must fetch it again when it meets an unknown `kid`. A key leaves `/jwks` 15 minutes after it stops signing, which is longer than the 10-minute life of any access or ID token that it signed. Keys rotate on a schedule of 90 days by default, and an administrator can rotate a key by hand at any time. The [logout after a key retires](../README.md#logout-after-a-key-retires) section covers the hints that outlive a key's place in `/jwks`.
 
 ## Machine registration and scopes
 
-A is confidential and machine-only, has no redirects and has exactly the `client_credentials` grant. Public registrations and combined human and machine registrations are ineligible. A has a nonempty explicit allowlist of application scopes. A scope contains 1–64 ASCII characters, starts with a lowercase letter and otherwise uses lowercase letters, digits, `:`, `.`, `_` or `-`. An allowlist contains at most 32 distinct scopes. `api:read` is an example.
+A is confidential and machine-only, has no redirects and has exactly the `client_credentials` grant. Public registrations and combined human and machine registrations are ineligible. A has a nonempty explicit allowlist of application scopes. A scope contains 1–64 ASCII characters, starts with a lowercase letter and otherwise uses lowercase letters, digits, `:`, `.`, `_` or `-`. An allowlist contains at most 32 distinct scopes. `api:read` is an example. A machine or resource registration has no ID token algorithm to choose. The field is refused on it, as the [ID token algorithm](../README.md#id-token-algorithm) section explains.
 
 Wildcards, `openid`, `profile`, `email`, `offline_access`, `groups` and `hatid:*` are forbidden at registration and request. Every request explicitly names a nonempty subset of the allowlist, separated by exactly one ASCII space with no duplicates. An omitted or out-of-policy scope yields `invalid_scope`. This decision grants no new human permissions.
 
@@ -106,7 +112,7 @@ The authenticated issuing client may revoke its own access token or refresh fami
 
 The discovery document advertises `introspection_endpoint` as `{issuer}/introspect`. Its `introspection_endpoint_auth_methods_supported` are `client_secret_basic` and `client_secret_post`. It does not advertise `none`.
 
-**Consumer rule.** Accept a token only when `active` is `true`, `token_type` is `Bearer`, `aud` is the API's own identifier and `scope` contains what the call needs. A refresh answer lacks `token_type` and `aud`, so it fails both checks, and a refresh token is never accepted as an API bearer token. Treat any HTTP error, including 401, 429 and 500, as not verified, and never as inactive. Caching an active answer delays revocation for as long as the cache holds it, so keep the cache short.
+**Consumer rule.** Accept a token only when `active` is `true`, `token_type` is `Bearer`, `aud` is the API's own identifier and `scope` contains what the call needs. A refresh answer lacks `token_type` and `aud`, so it fails both checks, and a refresh token is never accepted as an API bearer token. Treat any HTTP error, including 401, 429 and 500, as not verified, and never as inactive. A consumer that verifies an access token offline accepts only ES256, and selects its key by `kid`. Caching an active answer delays revocation for as long as the cache holds it, so keep the cache short.
 
 ## Alternatives and sources
 
@@ -125,6 +131,6 @@ The [shared synthetic fixture](../crates/hatid/tests/fixtures/api-audiences-v1.j
 | [#31](https://github.com/OpenHATOS/hatid/issues/31) | External live follow-up for access and ID validation, signature, JWKS rotation and cache behavior, wrong audience, web login and external consumers. |
 | [#29](https://github.com/OpenHATOS/hatid/issues/29) | Human admin authorization and API contract coverage. |
 | [#67](https://github.com/OpenHATOS/hatid/issues/67) | Human scope and claim matrix, refresh and membership changes. |
-| [#25](https://github.com/OpenHATOS/hatid/issues/25) and [#63](https://github.com/OpenHATOS/hatid/issues/63) | Signing-key rollover and external feature combinations, respectively. |
+| [#25](https://github.com/OpenHATOS/hatid/issues/25) and [#63](https://github.com/OpenHATOS/hatid/issues/63) | Signing-key rollover, including RS256 ID tokens, and external feature combinations, respectively. |
 
 The #31 live follow-up remains future work under its owner.

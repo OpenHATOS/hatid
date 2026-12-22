@@ -297,6 +297,18 @@ See [V1 API audiences](docs/api-audiences.md) for the machine-to-API contract. S
 
 When `update` names a list flag, the list replaces the whole list. For example, `hatid app update <client ID> --redirect https://a.example.test/cb` leaves the application with that one redirect. Give every URI you want to keep.
 
+### ID token algorithm
+
+Each human application has an ID token algorithm, `ES256` or `RS256`. It signs the ID tokens that the authorization code, refresh and device grants issue to that application. Access tokens are always ES256, whatever the application selects. Discovery lists both values in `id_token_signing_alg_values_supported`.
+
+- The value is case-sensitive. Any other value is refused with 422, as other invalid application fields are.
+- `hatid app add <name> --redirect <URI> --id-token-alg RS256` sets the algorithm when the application is created, and `hatid app update <client ID> --id-token-alg RS256` changes it. An application that does not name it gets `ES256`, and so does every application that existed before this version.
+- `hatid app show` and `hatid app list` print the value.
+- A change applies to the next ID token, and tokens issued earlier keep their algorithm. Change the relying party at the same time. The next sign-in produces an ID token with the new algorithm, and a relying party that accepts only the old one refuses it.
+- Machine-only and resource-only applications have no choice. The field is refused on them with 422, including the value `ES256` and an update that repeats the current value.
+- On `hatid app add`, `--id-token-alg` cannot be combined with `--target` or `--resource-only`. The command refuses the combination.
+- The built-in `hatid-cli` application stays `ES256`. Every change to it is refused with 409, as the [built-in client](#updating-deleting-and-the-built-in-client) rules describe.
+
 ### Consent
 
 For human applications, `skip_consent` is `true` by default, because a registered application is first-party (design §5.4), and such an application skips the consent page. `--require-consent` stores `false`. An application that requires consent shows the signed-in user a consent page on each authorization. The page names the application and lists the permissions it would get. The user chooses:
@@ -339,7 +351,7 @@ A client secret appears in exactly two places: the output of `hatid app add` for
 
 ### Lifetimes of tokens
 
-An authorization code lasts 60 seconds and works once. An access token and an ID token last 10 minutes. A refresh token lasts 30 days, and each refresh issues a new one.
+An authorization code lasts 60 seconds and works once. An access token and an ID token last 10 minutes. A refresh token lasts 30 days, and each refresh issues a new one. Access tokens are always signed with ES256. An ID token uses its application's [ID token algorithm](#id-token-algorithm).
 
 Authorization codes and refresh tokens are opaque, and the server checks them against the database. A change made in the admin takes effect at the next use. A deleted application ends its codes and refresh tokens. A grant type removed from an application is refused at the next code exchange or refresh, and a scope removed from it is refused at the next refresh. At `/introspect`, such a refresh token is inactive, and it becomes active again when the grant or scope is restored. A disabled or deleted user's codes and refresh tokens end at once. A rotated secret does not end a refresh token that was issued before the rotation, as the application section explains.
 
@@ -460,9 +472,91 @@ Run `hatid-server setup-link` only where you control the server's data. Anyone w
 
 ## Signing keys
 
-The first start creates one ES256 signing key for the default tenant, and writes its `key.create` audit event in the same transaction. The event has no actor, because the system made it, and its detail holds only the key's public ID and algorithm: `{"kid": ..., "alg": "ES256"}`. It never holds the key or any other key material. A start that finds an active key creates no key and writes no event. If the event cannot be stored, the key is not stored either, and the start fails. Fix the cause and start again.
+Access tokens are signed with ES256. An ID token is signed with its application's [ID token algorithm](#id-token-algorithm). Keys are stored in the database. Each sign, verify and `/jwks` request reads the current keys, so a rotation applies to every running replica at once, with no restart.
 
-The server does not rotate or retire signing keys yet. Rotation and retirement are issue #25, so the key that the first start created is the only one the server uses.
+Replace every replica before anyone selects RS256 for an application or rotates a key. The [operator guide](deploy/compose/README.md#upgrading-to-the-signing-key-lifecycle) gives the upgrade steps, and its [restore section](deploy/compose/README.md#keys-in-a-restored-backup) covers a backup taken before a rotation.
+
+### Keys and statuses
+
+Each algorithm has its own keys. The first start creates one ES256 key and one RS256 key for the default tenant, and both sign at once. A database from the previous version gains its RS256 key at the first start of this version. Each new key has a `key.create` audit event in the same transaction as the key. The event holds only the key's public ID and algorithm, never key material. A start that finds a key without an end time for an algorithm creates no key and writes no event for it. If the event cannot be stored, the key is not stored either, and the start fails. Fix the cause and start again.
+
+Run `hatid key list` to see every key. Each key has one status.
+
+| Status | Signs | In `/jwks` | Verifies `id_token_hint` values | Meaning |
+| --- | --- | --- | --- | --- |
+| `pending` | no | yes | yes | Waits to sign. It is published before its signing starts. |
+| `signing` | yes | yes | yes | The one key of its algorithm that signs new tokens. |
+| `published` | no | yes | yes | Has stopped signing. It still verifies the tokens it signed. |
+| `logout_only` | no | no | yes | Verifies logout hints only, until its hint window ends. |
+| `retired` | no | no | no | Verifies nothing. |
+
+The list shows `created`, `signs from`, `signs until` and `published until`. `signs until` is empty while a key has no end time. `published until` is when the key leaves `/jwks`. The list does not show when the hint window ends. With `--json`, times are RFC 3339, and the fields are `kid`, `alg`, `status`, `created_at`, `activates_at`, `signing_ends_at` and `published_until`.
+
+The admin API gives the same keys. `GET /api/v1/keys` returns every key, newest first. `POST /api/v1/keys/{kid}/rotate` rotates the key that signs now, and returns the new key and the replaced key. Both need an administrator, and both answer with `Cache-Control: no-store`.
+
+```sh
+hatid key list
+hatid key rotate <kid>
+```
+
+### Rotating keys
+
+**By hand.** `hatid key rotate <kid>` replaces the key that signs now, so `<kid>` must name that key. Any other key is refused with 409, and an unknown `kid` gets 404. The new key signs from the moment of the rotation. The replaced key stops signing in the same transaction, and its private bytes are erased in that transaction too. A pending key of the same algorithm is closed without signing. The command prints the new `kid`, and one line saying that apps which cached the key set may refuse sign-ins until they fetch it again.
+
+**On schedule.** Each algorithm rotates on its own period, set by `key_rotation_days`. The server checks every algorithm once at start and then every hour. When a key has 24 hours or less left in its period, the check adds its successor as a pending key. The successor signs at the end of the period, or 24 hours after the check if the period has already ended. A pending key is published at least 24 hours before it signs, so relying parties with cached key sets can fetch it first.
+
+| TOML key | Environment variable | Default | Allowed |
+| --- | --- | --- | --- |
+| `key_rotation_days` | `HATID_KEY_ROTATION_DAYS` | 90 | 7 to 365 |
+
+Rotation cannot be switched off. A changed period applies at the next check, and a key that is already past a shorter period rotates at that check. The Compose files do not forward the variable, so set it in an override file, as [Images and settings](#images-and-settings) describes.
+
+**Concurrent rotations.** Replicas that share a database settle races in the database.
+
+| Situation | Outcome |
+| --- | --- |
+| Two manual rotations of the same key | One succeeds. The other gets 409. |
+| Two scheduled runs | One rotates. The other changes nothing. |
+| A manual rotation, then a scheduled run | The scheduled run changes nothing. |
+| A scheduled run, then a manual rotation | The manual rotation succeeds and closes the pending key without signing. |
+
+Every outcome leaves exactly one key without an end time for each algorithm.
+
+**Failure.** A rotation that fails at any step is rolled back completely. The current key keeps signing with no end time, and sign-in keeps working. A scheduled run tries again at its next check.
+
+**Timing.** A replica that read its keys just before a rotation committed may sign with the replaced key for a short time afterwards. The replaced key stays in `/jwks` for 15 minutes after it stops signing. That covers the 10-minute life of its tokens, with a 5-minute margin for clock skew and relying-party leeway. Replicas that share a database need clocks within 5 minutes of each other. hatid does not detect a larger difference.
+
+### Logout after a key retires
+
+A key stays in `/jwks` for 15 minutes after it stops signing, which covers the 10-minute life of its tokens. Then it leaves `/jwks`. Its public copy keeps verifying `id_token_hint` values until 14 days and 5 minutes after it stopped signing. After that the key is retired, and its hints are refused.
+
+A `GET` ends the browser session at once only when the hint names that live session by `sid`, subject and sign-in time. Sessions last 14 days from sign-in and never slide. A hint is issued after its session began, so a hint from a key that stopped signing can name a session only during the 14 days after that stop. The 5 minutes cover clock skew.
+
+An expired hint ends the session only when it names the live session. A `GET` with an expired hint that does not name the live session gets the sign-out page with status 400, and the session stays.
+
+### Erasing private keys
+
+When a key stops signing, its private bytes are erased. A manual rotation erases them in its transaction. The hourly check erases a scheduled key's bytes 5 minutes after it stopped signing, so erasure happens 5 to 65 minutes later, or later when no server runs. The sealed public copy stays, so an erased key still verifies its tokens and hints.
+
+Erasure has these limits.
+
+- **Earlier copies.** A backup, archive or replica taken before erasure still holds the sealed private bytes. Those bytes open only with the master key, so protect the master key as the [operator guide](deploy/compose/README.md#secrets-and-files) describes. hatid cannot reach these copies.
+- **Database storage.** Write-ahead logs, replication streams and storage snapshots can keep old values until the database or the storage removes them.
+- **Process memory.** Each replica caches unsealed key material by `kid`. The next key read drops the private material of a key whose row no longer holds it. A replica that reads no keys keeps that material until it reads again or stops. Every sign, verify and `/jwks` request reads keys, so on a busy replica the copy is short-lived. hatid does not control swap, core dumps or other operating system copies of process memory.
+- **Database administrators.** Whoever administers the database can read or change rows directly, as the [audit log](#audit-log) section also notes.
+
+### Suspected compromise
+
+hatid has no command that revokes a key. Manual rotation stops a key from signing at once. Tokens it already signed stay valid for their normal life, which is 10 minutes for access and ID tokens, and relying parties that check signatures alone accept them until they expire. Online checks, in the admin API, UserInfo and `/introspect`, still apply the revocation rules in this README. Offline checks do not see those rules.
+
+Private keys are sealed with the master key, so a leaked private key means that the database and the master key both leaked. hatid does not yet provide a way to change the master key or to revoke a key for compromise. Treat a suspected leak of both as a wider incident.
+
+### Limits
+
+- **Availability.** Every key read is a database read. When it fails, each endpoint that uses keys answers 500, and never 401, `invalid_token` or `active:false`. `/jwks` needs the database too, so a relying party that starts during an outage cannot fetch keys. hatid keeps no last-known-good copy.
+- **Relying parties.** A relying party that caches the key set for more than 24 hours and ignores unknown `kid` values fails at a scheduled rotation too. A manual rotation gives relying parties no warning. One that ignores unknown `kid` values fails until its cache expires, which is at most 5 minutes if it honors the 300-second `max-age`.
+- **Hint size.** An RS256 signature adds about 256 characters to a hint. The 4 KiB limit on a logout hint is unchanged, so users in many groups reach it sooner.
+- **Repeated rotations.** Each manual rotation adds a key. The key set grows until each key's windows end, and no cap limits it.
 
 ## PostgreSQL connections
 
@@ -602,7 +696,9 @@ Each recorded mutation in the table below writes its audit event in the same dat
 | Action | When | Actor | Detail |
 |---|---|---|---|
 | `admin.bootstrap` | the first administrator is created during setup | the new administrator | `{"username"}` for the setup flow |
-| `key.create` | the first signing key is stored at start | none (`-` in the table) | `{"kid", "alg"}` only, never key material |
+| `key.create` | a signing key is stored at start for an algorithm that has no key without an end time, including the first start | none (`-` in the table) | `{"kid", "alg"}` only, never key material |
+| `key.rotate` | a signing key is rotated, by hand or on schedule | the administrator for a manual rotation, none for a scheduled one | `{"kid", "alg", "previous_kid", "trigger"}`, where `trigger` is `manual` or `scheduled` |
+| `key.retire` | the private bytes of a key that stopped signing are erased | the administrator for a manual rotation, none for a scheduled erasure | `{"kid", "alg"}` |
 | `user.create`, `user.update`, `user.enable`, `user.disable`, `user.delete` | an administrator changes a user | the administrator | `user.create`: `{"user_id", "username"}`; `user.update`: `{"user_id", "fields"}`, where `fields` names the changed fields and never holds their values; the others: `{"user_id"}`. A deletion keeps the user's principal row, so earlier events still name the user |
 | `user.enrollment.reissue`, `user.enrollment.complete` | an enrollment link is issued, or a passkey is enrolled through it | the administrator, or the user | `{"user_id"}` |
 | `user.reset.issue`, `user.reset.complete` | a recovery link is issued, or a reset completes | the administrator, or the user | `{"user_id"}` |
@@ -616,7 +712,7 @@ Each recorded mutation in the table below writes its audit event in the same dat
 | `user.signin` | a passkey sign-in succeeds | the signed-in user | `{"method": "passkey"}`, written with the new session |
 | `user.signin.failure` | an admitted sign-in attempt is refused | the owner of the presented passkey, or none if it matches no passkey | `{"reason": ...}` (see below) |
 
-Signing-key rotation and retirement are not implemented yet (issue #25), so no event records them.
+Key events hold the key's public ID and algorithm, and never key material. Each one is written in the same transaction as the change it records. A scheduled run that finds nothing to rotate writes no event.
 
 ### Sign-in failures
 
