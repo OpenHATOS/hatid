@@ -74,6 +74,38 @@ pub struct User {
     pub enabled: bool,
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
+    /// Whether the user must enroll a passkey again. It is sent as a boolean; a reply from a server that predates
+    /// this field has none, and it reads as [`PasskeyEnrollment::Unmarked`].
+    #[serde(default)]
+    pub needs_passkey_enrollment: PasskeyEnrollment,
+}
+
+/// Whether a user lost passkeys to an issuer change and has none since. On the wire it is the boolean
+/// `needs_passkey_enrollment`: `true` is `Required` and `false` is `Unmarked`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "bool", into = "bool")]
+pub enum PasskeyEnrollment {
+    /// The user lost passkeys to an issuer change and has none since, so must enroll a new one.
+    Required,
+    /// No passkey re-enrollment is pending for the user.
+    #[default]
+    Unmarked,
+}
+
+impl From<bool> for PasskeyEnrollment {
+    fn from(required: bool) -> Self {
+        if required {
+            Self::Required
+        } else {
+            Self::Unmarked
+        }
+    }
+}
+
+impl From<PasskeyEnrollment> for bool {
+    fn from(status: PasskeyEnrollment) -> Self {
+        status == PasskeyEnrollment::Required
+    }
 }
 
 /// The legacy default for `enabled`: an account that predates the flag may sign in.
@@ -601,6 +633,7 @@ mod tests {
             is_admin: true,
             enabled: true,
             created_at: datetime!(2026-12-16 0:00 UTC),
+            needs_passkey_enrollment: PasskeyEnrollment::Unmarked,
         };
 
         let json = serde_json::to_value(&user).unwrap();
@@ -609,6 +642,44 @@ mod tests {
 
         let back: User = serde_json::from_value(json).unwrap();
         assert_eq!(back, user);
+    }
+
+    #[test]
+    fn a_user_document_without_the_passkey_status_reads_as_not_awaiting() {
+        // The document an older server sends: it has no status field at all.
+        let user: User = serde_json::from_value(serde_json::json!({
+            "id": "8f3c2a1e-6b4d-4e2a-9c1f-0d5e7a9b2c3d",
+            "username": "kerry",
+            "email": null,
+            "email_verified": false,
+            "display_name": null,
+            "is_admin": false,
+            "created_at": "2026-12-16T00:00:00Z"
+        }))
+        .unwrap();
+        assert_eq!(
+            user.needs_passkey_enrollment,
+            PasskeyEnrollment::Unmarked,
+            "a missing status reads as not awaiting a passkey"
+        );
+    }
+
+    #[test]
+    fn a_user_document_carries_the_passkey_status_both_ways() {
+        let user: User = serde_json::from_value(serde_json::json!({
+            "id": "8f3c2a1e-6b4d-4e2a-9c1f-0d5e7a9b2c3d",
+            "username": "kerry",
+            "email": null,
+            "email_verified": false,
+            "display_name": null,
+            "is_admin": false,
+            "created_at": "2026-12-16T00:00:00Z",
+            "needs_passkey_enrollment": true
+        }))
+        .unwrap();
+        assert_eq!(user.needs_passkey_enrollment, PasskeyEnrollment::Required);
+        let json = serde_json::to_value(&user).unwrap();
+        assert_eq!(json["needs_passkey_enrollment"], true);
     }
 
     fn sample_client() -> Client {

@@ -15,7 +15,9 @@ use uuid::Uuid;
 
 use super::Failure;
 use super::auth::AdminPrincipal;
-use super::users::{LAST_ADMINISTRATOR, NO_SUCH_USER, api_user, lifecycle_failure};
+use super::users::{
+    LAST_ADMINISTRATOR, NO_SUCH_USER, api_user, awaiting_passkey, lifecycle_failure,
+};
 use crate::AppState;
 use crate::store::{AuditEvent, GroupDelete, GroupRow, GroupWrite, Membership};
 
@@ -196,9 +198,10 @@ pub(crate) async fn members(
         .group_members(&state.tenant.id, &group)
         .await
         .map_err(Failure::internal)?;
+    let awaiting = awaiting_passkey(&state).await?;
     let mut users = Vec::with_capacity(rows.len());
     for row in rows {
-        users.push(api_user(&state, row).await?);
+        users.push(api_user(&state, row, &awaiting).await?);
     }
     Ok(Json(users))
 }

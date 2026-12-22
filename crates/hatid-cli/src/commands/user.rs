@@ -38,6 +38,7 @@ pub fn render_users(users: &[User]) -> String {
         "display name",
         "admin",
         "enabled",
+        "needs passkey",
         "created",
     ]);
     for user in users {
@@ -47,6 +48,7 @@ pub fn render_users(users: &[User]) -> String {
         let display_name = escape_control(user.display_name.as_deref().unwrap_or("-"));
         let admin = yes_no(user.is_admin);
         let enabled = yes_no(user.enabled);
+        let needs_passkey = yes_no(bool::from(user.needs_passkey_enrollment));
         let created = user
             .created_at
             .format(&Rfc3339)
@@ -58,6 +60,7 @@ pub fn render_users(users: &[User]) -> String {
             display_name.as_str(),
             admin,
             enabled,
+            needs_passkey,
             created.as_str(),
         ]);
     }
@@ -90,6 +93,10 @@ pub fn render_user(user: &User) -> String {
         format!("Email verified: {}", yes_no(user.email_verified)),
         format!("Enabled: {}", yes_no(user.enabled)),
         format!("Admin: {}", yes_no(user.is_admin)),
+        format!(
+            "Needs passkey: {}",
+            yes_no(bool::from(user.needs_passkey_enrollment))
+        ),
         format!("Created: {}", escape_control(&created)),
     ]
     .join("\n")
@@ -414,6 +421,7 @@ fn no_user(text: &str) -> Failure {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hatid::admin::PasskeyEnrollment;
 
     #[test]
     fn a_display_name_with_newline_and_escape_is_escaped_in_the_table() {
@@ -434,6 +442,60 @@ mod tests {
         assert!(
             table.chars().filter(|c| c.is_control()).all(|c| c == '\n'),
             "only the table's own line breaks are control characters: {table:?}"
+        );
+    }
+
+    /// The cells of each row of a rendered table, header first. Border lines hold no letters or digits, so they
+    /// are skipped.
+    fn table_rows(table: &str) -> Vec<Vec<String>> {
+        table
+            .lines()
+            .filter(|line| line.chars().any(char::is_alphanumeric))
+            .map(|line| {
+                line.split(['│', '|'])
+                    .map(str::trim)
+                    .filter(|cell| !cell.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_table_shows_which_users_must_enroll_a_passkey() {
+        let mut awaiting = user(ALICE_ID, "alice");
+        awaiting.needs_passkey_enrollment = PasskeyEnrollment::Required;
+        let table = render_users(&[awaiting, user(BOB_ID, "bob")]);
+
+        let rows = table_rows(&table);
+        let column = rows[0]
+            .iter()
+            .position(|cell| cell == "needs passkey")
+            .expect("the table names the column");
+        let status = |name: &str| {
+            rows.iter()
+                .find(|row| row[0] == name)
+                .expect("the user's row")[column]
+                .clone()
+        };
+        assert_eq!(status("alice"), "yes", "{table}");
+        assert_eq!(status("bob"), "no", "{table}");
+    }
+
+    #[test]
+    fn show_names_the_passkey_status_and_an_older_reply_reads_as_no() {
+        let mut awaiting = user(ALICE_ID, "alice");
+        awaiting.needs_passkey_enrollment = PasskeyEnrollment::Required;
+        let text = render_user(&awaiting);
+        assert!(
+            text.lines().any(|line| line == "Needs passkey: yes"),
+            "{text}"
+        );
+
+        let older = render_user(&user(BOB_ID, "bob"));
+        assert!(
+            older.lines().any(|line| line == "Needs passkey: no"),
+            "an older reply carries no status: {older}"
         );
     }
 
