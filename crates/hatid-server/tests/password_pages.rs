@@ -433,10 +433,9 @@ fn assert_password_forms_post(html: &str, expected: usize) {
     let tags = password_form_tags(html);
     assert_eq!(tags.len(), expected, "the password forms on the page");
     for tag in tags {
-        assert_eq!(
-            attribute_of(tag, "method"),
-            Some("post"),
-            "a password form posts, so its fields are never sent in a URL: {tag}"
+        assert!(
+            attribute_of(tag, "method") == Some("post"),
+            "a password form posts, so its fields are never sent in a URL"
         );
         let action = attribute_of(tag, "action").expect("a password form names its action");
         assert_eq!(
