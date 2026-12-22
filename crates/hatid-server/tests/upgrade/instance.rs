@@ -316,11 +316,13 @@ impl Site {
 
     /// Runs `setup-link` for `release`. Returns true when it exits with 0.
     pub async fn setup_link(&self, release: Release) -> bool {
-        let mut proc = Proc::spawn(
-            self.binary(release),
-            &["setup-link"],
-            &self.env(&Start::default()),
-        );
+        self.setup_link_with(release, Start::default()).await
+    }
+
+    /// Runs `setup-link` for `release` with the issuer and key source of `start`. Returns true when it
+    /// exits with 0.
+    pub async fn setup_link_with(&self, release: Release, start: Start) -> bool {
+        let mut proc = Proc::spawn(self.binary(release), &["setup-link"], &self.env(&start));
         let outcome = proc.finish().await;
         outcome.code == Some(0)
     }
