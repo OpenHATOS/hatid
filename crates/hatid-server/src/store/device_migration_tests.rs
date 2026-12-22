@@ -394,6 +394,7 @@ async fn sqlite_0014_preserves_populated_0013_and_legacy_writer() {
     assert!(
         matches!(after.tables.remove("service_token_revocations"), Some(rows) if rows.is_empty())
     );
+    expect_new_password_credentials(&mut after.tables);
     assert!(before == after, "all existing rows are preserved");
     sqlx::query("INSERT INTO clients (tenant_id, id, name, client_type, secret_hash, redirect_uris_json, grant_types_json, scopes_json, skip_consent) VALUES (?1, 'legacy-writer', 'Legacy', 'public', NULL, '[]', '[]', '[]', FALSE)")
         .bind(TENANT_EXACT).execute(&pool).await.expect("legacy writer");
@@ -445,6 +446,7 @@ async fn postgres_0014_preserves_populated_0013_and_legacy_writer() {
     assert!(
         matches!(after.tables.remove("service_token_revocations"), Some(rows) if rows.is_empty())
     );
+    expect_new_password_credentials(&mut after.tables);
     assert!(before == after, "all existing rows are preserved");
     sqlx::query("INSERT INTO clients (tenant_id, id, name, client_type, secret_hash, redirect_uris_json, grant_types_json, scopes_json, skip_consent) VALUES ($1, 'legacy-writer', 'Legacy', 'public', NULL, '[]', '[]', '[]', FALSE)")
         .bind(Uuid::parse_str(TENANT_EXACT).expect("tenant fixture")).execute(&pool).await.expect("legacy writer");
