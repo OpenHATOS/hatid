@@ -124,10 +124,19 @@ pub async fn build_state_with_clock(
     rate_clock: RateClock,
 ) -> Result<(AppState, Bootstrap), BuildError> {
     let webauthn = passkey_relying_party(&config)?;
-    let store = store::connect(&config.database_url).await?;
+    let configured = config.issuer_str().to_owned();
+    // The serving lease is taken before any migration, and a differing stored issuer is refused before one.
+    let store = store::connect_serving(&config.database_url, &configured)
+        .await
+        .map_err(|err| fenced_error(err, &configured))?;
     // Shared by the key service and the user-code key, so the master key is never copied.
     let master = Arc::new(master);
     let boot = bootstrap::run(&store, &master, &config).await?;
+    // Bootstrap has agreed on this issuer and epoch. From here every new connection must still find both.
+    store
+        .arm_issuer_fence(&configured, boot.tenant.issuer_epoch)
+        .await
+        .map_err(|err| fenced_error(err, &configured))?;
     let keyring = KeyService::new(store.clone(), Arc::clone(&master), boot.tenant.id.clone());
     warm_signer(&keyring).await?;
     let state = AppState {
@@ -142,6 +151,19 @@ pub async fn build_state_with_clock(
         passwords: Arc::new(crypto::password::PasswordHasher::for_this_host()),
     };
     Ok((state, boot))
+}
+
+/// Maps a fence refusal to the error startup reports for a differing issuer, so callers see one error type.
+fn fenced_error(err: StoreError, configured: &str) -> BuildError {
+    match err {
+        StoreError::IssuerMismatch { stored } => {
+            BuildError::Bootstrap(BootstrapError::IssuerFixed {
+                stored,
+                configured: configured.to_owned(),
+            })
+        }
+        other => BuildError::Store(other),
+    }
 }
 
 /// Reads the usable stored keys once: `current` reads only rows not yet ended beyond the hint window, so a usable
