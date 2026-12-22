@@ -48,10 +48,19 @@ pub enum Backend {
     Postgres,
 }
 
-/// A running server on `127.0.0.1`, with its issuer set to `http://localhost:{port}`.
+/// A running server whose listener binds `127.0.0.1`, with its issuer set to `http://localhost:{port}`.
+///
+/// The listener and the issuer are separate. [`TestServer::base`] is the URL this server's listener
+/// answers on, where requests go. [`TestServer::issuer`] is the issuer the server was configured
+/// with, which tokens, discovery, the passkey origin and the browser `Origin` check all use. For a
+/// server from [`TestServer::try_start`] the two are equal; a replica from [`TestServer::replica`]
+/// answers on its own `localhost` port and keeps the original issuer.
 pub struct TestServer {
-    /// The issuer URL, with a trailing `/`.
+    /// The URL this server's listener answers on, with a trailing `/`. Requests are sent here.
     pub base: Url,
+    /// The issuer URL the server was configured with, with a trailing `/`. Browser-facing checks
+    /// and the WebAuthn origin use this, not [`TestServer::base`]. Pass it to passkey helpers.
+    pub issuer: Url,
     /// The state the server runs with, for reading the store directly.
     pub app_state: AppState,
     /// The one-hour setup link, present while no administrator exists.
@@ -59,7 +68,9 @@ pub struct TestServer {
     backend: Backend,
     /// The database this server uses, for the test-only fault and read helpers below.
     database_url: String,
-    _data_dir: tempfile::TempDir,
+    /// Shared with any replica, so the directory outlives the first server to drop while a replica still runs.
+    data_dir: Arc<tempfile::TempDir>,
+    /// Owned by the original server only: a replica never drops the schema.
     postgres_schema: Option<PostgresSchema>,
     task: JoinHandle<()>,
 }
@@ -169,22 +180,244 @@ impl TestServer {
                 .await
                 .expect("bootstrap the test server");
 
-        let task = tokio::spawn(async move {
-            let service = router.into_make_service_with_connect_info::<std::net::SocketAddr>();
-            if let Err(err) = axum::serve(listener, service).await {
-                eprintln!("test server stopped: {err}");
-            }
-        });
+        let issuer_url = Url::parse(&format!("{issuer}/")).expect("issuer URL");
         Some(TestServer {
-            base: Url::parse(&format!("{issuer}/")).expect("issuer URL"),
+            base: issuer_url.clone(),
+            issuer: issuer_url,
             app_state,
             setup_link,
             backend,
             database_url,
-            _data_dir: data_dir,
+            data_dir: Arc::new(data_dir),
             postgres_schema,
-            task,
+            task: spawn_listener(router, listener),
         })
+    }
+
+    /// Starts a replica over this server's database, data directory, master key and issuer. It
+    /// listens on its own loopback port, and answers on `http://localhost:{port}/`: the same host
+    /// as the issuer, so a browser cookie set through one listener is sent to the other. Ports do
+    /// not separate cookies. Requests go to the replica's own listener, while the WebAuthn origin
+    /// and the browser `Origin` check still use the issuer. The replica bootstraps against the
+    /// shared database, as a second process would, and loads its keys from there. Its
+    /// configuration and rate-limit clock are this server's, so the [`TestOptions`] given to
+    /// [`TestServer::try_start_with`] carry over.
+    ///
+    /// The original keeps the schema and the data directory. The replica holds the directory only
+    /// so the path stays valid, and it never drops the schema. Dropping the replica therefore leaves
+    /// this server running. Dropping this server before the replica is the caller's error.
+    pub async fn replica(&self) -> TestServer {
+        let config = (*self.app_state.config).clone();
+        let master =
+            MasterKey::load_or_create(&config.data_dir, None).expect("load the shared master key");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind a loopback port");
+        let port = listener.local_addr().expect("bound address").port();
+        let (router, Bootstrap { setup_link, .. }, app_state) =
+            build_app_with_state_and_clock(config, master, self.app_state.rate_clock.clone())
+                .await
+                .expect("bootstrap the replica");
+        TestServer {
+            base: Url::parse(&format!("http://localhost:{port}/")).expect("replica URL"),
+            issuer: self.issuer.clone(),
+            app_state,
+            setup_link,
+            backend: self.backend,
+            database_url: self.database_url.clone(),
+            data_dir: Arc::clone(&self.data_dir),
+            postgres_schema: None,
+            task: spawn_listener(router, listener),
+        }
+    }
+}
+
+/// Serves `router` on `listener` until the returned task is aborted.
+fn spawn_listener(router: axum::Router, listener: tokio::net::TcpListener) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let service = router.into_make_service_with_connect_info::<std::net::SocketAddr>();
+        if let Err(err) = axum::serve(listener, service).await {
+            eprintln!("test server stopped: {err}");
+        }
+    })
+}
+
+/// The timestamp layout the SQLite store writes: UTC, with nanoseconds.
+const SQLITE_TIMESTAMP: &[time::format_description::FormatItem<'static>] = time::macros::format_description!(
+    "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:9]Z"
+);
+
+/// `at` in UTC, the form every stored timestamp is compared in.
+fn utc(at: OffsetDateTime) -> OffsetDateTime {
+    at.to_offset(time::UtcOffset::UTC)
+}
+
+/// A SQLite text timestamp, written as the store writes it.
+fn stored_text(at: OffsetDateTime) -> String {
+    utc(at)
+        .format(SQLITE_TIMESTAMP)
+        .expect("a UTC timestamp always formats")
+}
+
+/// A SQLite text timestamp, read as the store reads it.
+fn stored_time(text: &str) -> OffsetDateTime {
+    utc(
+        OffsetDateTime::parse(text, &time::format_description::well_known::Rfc3339)
+            .expect("a stored timestamp is RFC 3339"),
+    )
+}
+
+/// One signing-key row's timestamps as the database holds them. Unlike the store's read, a missing
+/// `activate_at` stays `None`, so a test can see a legacy `NULL`.
+#[derive(Clone, PartialEq, Eq)]
+struct KeyTimes {
+    kid: String,
+    tenant: Uuid,
+    created_at: OffsetDateTime,
+    activate_at: Option<OffsetDateTime>,
+    retired_at: Option<OffsetDateTime>,
+}
+
+impl KeyTimes {
+    /// The row with every timestamp moved back by `by`. A missing `activate_at` stays missing.
+    fn moved_back(&self, by: time::Duration) -> Self {
+        Self {
+            kid: self.kid.clone(),
+            tenant: self.tenant,
+            created_at: self.created_at - by,
+            activate_at: self.activate_at.map(|at| at - by),
+            retired_at: self.retired_at.map(|at| at - by),
+        }
+    }
+}
+
+impl TestServer {
+    /// Moves every signing-key timestamp of this server's tenant back by `by`, in the shared
+    /// database: `created_at`, `activate_at` and `retired_at`. A stored `NULL` stays `NULL`, and
+    /// other tenants keep their rows. `by` must be a positive whole number of microseconds, the
+    /// finest precision PostgreSQL keeps, so both backends move the same instant. SQLite keeps
+    /// nanoseconds, so its values keep their full precision. Running servers read the database, so a
+    /// replica sees the shift at its next read. The rows are read before the transaction opens, so
+    /// call this only while no other writer runs against the tenant's keys.
+    pub async fn shift_signing_keys_for_tests(&self, by: time::Duration) {
+        assert!(
+            by.is_positive(),
+            "a signing-key shift moves timestamps back by a positive span"
+        );
+        assert!(
+            by.subsec_nanoseconds() % 1_000 == 0,
+            "a signing-key shift is a whole number of microseconds"
+        );
+        let tenant = self.app_state.tenant.id.0;
+        let rows: Vec<KeyTimes> = self
+            .key_times()
+            .await
+            .into_iter()
+            .filter(|row| row.tenant == tenant)
+            .collect();
+        match self.backend {
+            Backend::Sqlite => {
+                let mut conn = sqlx::SqliteConnection::connect(&self.database_url)
+                    .await
+                    .expect("open the test database");
+                let mut tx = conn.begin().await.expect("begin the shift");
+                for row in &rows {
+                    let moved = row.moved_back(by);
+                    sqlx::query(
+                        "UPDATE signing_keys SET created_at = ?1, activate_at = ?2, retired_at = ?3 \
+                         WHERE kid = ?4",
+                    )
+                    .bind(stored_text(moved.created_at))
+                    .bind(moved.activate_at.map(stored_text))
+                    .bind(moved.retired_at.map(stored_text))
+                    .bind(moved.kid.as_str())
+                    .execute(&mut *tx)
+                    .await
+                    .expect("shift a signing key");
+                }
+                tx.commit().await.expect("commit the shift");
+            }
+            Backend::Postgres => {
+                let mut conn = sqlx::PgConnection::connect(&self.database_url)
+                    .await
+                    .expect("open the test database");
+                let mut tx = conn.begin().await.expect("begin the shift");
+                for row in &rows {
+                    let moved = row.moved_back(by);
+                    sqlx::query(
+                        "UPDATE signing_keys SET created_at = $1, activate_at = $2, retired_at = $3 \
+                         WHERE kid = $4",
+                    )
+                    .bind(moved.created_at)
+                    .bind(moved.activate_at)
+                    .bind(moved.retired_at)
+                    .bind(moved.kid.as_str())
+                    .execute(&mut *tx)
+                    .await
+                    .expect("shift a signing key");
+                }
+                tx.commit().await.expect("commit the shift");
+            }
+        }
+    }
+
+    /// Every signing-key row's timestamps, in `kid` order, read straight from the database.
+    async fn key_times(&self) -> Vec<KeyTimes> {
+        match self.backend {
+            Backend::Sqlite => {
+                let mut conn = sqlx::SqliteConnection::connect(&self.database_url)
+                    .await
+                    .expect("open the test database");
+                let rows = sqlx::query_as::<_, (String, String, String, Option<String>, Option<String>)>(
+                    "SELECT kid, tenant_id, created_at, activate_at, retired_at FROM signing_keys ORDER BY kid",
+                )
+                .fetch_all(&mut conn)
+                .await
+                .expect("read the signing keys");
+                rows.into_iter()
+                    .map(
+                        |(kid, tenant, created_at, activate_at, retired_at)| KeyTimes {
+                            kid,
+                            tenant: Uuid::parse_str(&tenant).expect("a stored tenant ID is a UUID"),
+                            created_at: stored_time(&created_at),
+                            activate_at: activate_at.as_deref().map(stored_time),
+                            retired_at: retired_at.as_deref().map(stored_time),
+                        },
+                    )
+                    .collect()
+            }
+            Backend::Postgres => {
+                let mut conn = sqlx::PgConnection::connect(&self.database_url)
+                    .await
+                    .expect("open the test database");
+                let rows = sqlx::query_as::<
+                    _,
+                    (
+                        String,
+                        Uuid,
+                        OffsetDateTime,
+                        Option<OffsetDateTime>,
+                        Option<OffsetDateTime>,
+                    ),
+                >(
+                    "SELECT kid, tenant_id, created_at, activate_at, retired_at FROM signing_keys ORDER BY kid",
+                )
+                .fetch_all(&mut conn)
+                .await
+                .expect("read the signing keys");
+                rows.into_iter()
+                    .map(
+                        |(kid, tenant, created_at, activate_at, retired_at)| KeyTimes {
+                            kid,
+                            tenant,
+                            created_at: utc(created_at),
+                            activate_at: activate_at.map(utc),
+                            retired_at: retired_at.map(utc),
+                        },
+                    )
+                    .collect()
+            }
+        }
     }
 }
 
@@ -805,15 +1038,17 @@ impl TestPasskey {
     }
 
     /// Answers a registration challenge. `options` is the server's creation options, with its
-    /// `publicKey` member. Returns the credential the browser would post.
-    pub fn register(&mut self, base: &Url, options: &Value) -> Value {
+    /// `publicKey` member. `issuer` is the server's issuer, whose origin the browser reports: the
+    /// relying party checks the issuer's origin, not the address a listener answers on. Returns the
+    /// credential the browser would post.
+    pub fn register(&mut self, issuer: &Url, options: &Value) -> Value {
         let key = &options["publicKey"];
         self.user_handle = decode(key["user"]["id"].as_str().expect("user handle"));
         let rp_id = key["rp"]["id"].as_str().expect("relying party ID");
         let client_data = json!({
             "type": "webauthn.create",
             "challenge": key["challenge"],
-            "origin": origin(base),
+            "origin": origin(issuer),
             "crossOrigin": false,
         })
         .to_string();
@@ -849,7 +1084,8 @@ impl TestPasskey {
 
     /// Answers a sign-in challenge. `options` is the server's request options, with its `publicKey`
     /// member. With an empty allow-list, the authenticator signs with its resident credential.
-    pub fn sign_in(&self, base: &Url, options: &Value, handle: UserHandle) -> Value {
+    /// `issuer` is the server's issuer, as in [`TestPasskey::register`].
+    pub fn sign_in(&self, issuer: &Url, options: &Value, handle: UserHandle) -> Value {
         let key = &options["publicKey"];
         let listed = key["allowCredentials"]
             .as_array()
@@ -867,7 +1103,7 @@ impl TestPasskey {
         let client_data = json!({
             "type": "webauthn.get",
             "challenge": key["challenge"],
-            "origin": origin(base),
+            "origin": origin(issuer),
             "crossOrigin": false,
         })
         .to_string();
@@ -918,10 +1154,10 @@ pub async fn register_admin_with_passkey(
         json!({"token": token, "username": username, "display_name": username}),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "setup start: {started}");
+    assert_eq!(status, StatusCode::OK, "setup start answers 200");
 
     let mut passkey = TestPasskey::resident();
-    let credential = passkey.register(&server.base, &started["options"]);
+    let credential = passkey.register(&server.issuer, &started["options"]);
     let (status, finished) = post_json(
         &client,
         server,
@@ -933,7 +1169,7 @@ pub async fn register_admin_with_passkey(
         }),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "setup finish: {finished}");
+    assert_eq!(status, StatusCode::OK, "setup finish answers 200");
     assert_eq!(finished["redirect"], "/");
     (client, passkey)
 }
@@ -949,7 +1185,7 @@ pub async fn enroll_user_passkey(server: &TestServer, user: UserId) -> TestPassk
     web::require_resident_key(&mut options);
     let options = serde_json::to_value(&options).expect("creation options as JSON");
     let mut passkey = TestPasskey::resident();
-    let credential = passkey.register(&server.base, &options);
+    let credential = passkey.register(&server.issuer, &options);
     let credential: RegisterPublicKeyCredential =
         serde_json::from_value(credential).expect("the credential parses");
     let stored = webauthn
@@ -987,7 +1223,7 @@ pub async fn signin_with_return_to(
 ) -> (reqwest::Client, String) {
     let (client, status, finished) =
         signin_attempt(server, passkey, return_to, UserHandle::Owner).await;
-    assert_eq!(status, StatusCode::OK, "sign-in finish: {finished}");
+    assert_eq!(status, StatusCode::OK, "sign-in finish answers 200");
     let redirect = finished["redirect"]
         .as_str()
         .expect("the finish response names a redirect")
@@ -1011,7 +1247,7 @@ pub async fn signin_attempt(
         json!({"return_to": return_to}),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "sign-in start: {started}");
+    assert_eq!(status, StatusCode::OK, "sign-in start answers 200");
 
     // A discoverable sign-in sends no allow-list, so the authenticator picks its resident credential.
     let allow_list = &started["options"]["publicKey"]["allowCredentials"];
@@ -1020,7 +1256,7 @@ pub async fn signin_attempt(
         "the discoverable sign-in sends no allow-list: {allow_list}"
     );
 
-    let credential = passkey.sign_in(&server.base, &started["options"], handle);
+    let credential = passkey.sign_in(&server.issuer, &started["options"], handle);
     let (status, finished) = post_json(
         &client,
         server,
@@ -1140,5 +1376,430 @@ impl TestServer {
             .store
             .release_held_connections_for_tests()
             .await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::{NewUser, SigningKeyRow};
+    use axum::http::header::ORIGIN;
+    use axum::http::{HeaderMap, HeaderValue};
+    use hatid::TenantId;
+    use std::io::Write as _;
+    use time::macros::datetime;
+
+    /// Starts an original server and a replica over its database. Returns `None` only when
+    /// PostgreSQL is not configured, which the gates detect from the log.
+    async fn pair(backend: Backend) -> Option<(TestServer, TestServer)> {
+        let Some(original) = TestServer::try_start(backend).await else {
+            // Written to stderr directly: libtest captures `eprintln!` from passing tests, and the
+            // gate reads the log to see that PostgreSQL cases were skipped rather than run.
+            let _ = writeln!(
+                std::io::stderr(),
+                "skipping {backend:?}: HATID_TEST_POSTGRES_URL is not set"
+            );
+            return None;
+        };
+        let replica = original.replica().await;
+        Some((original, replica))
+    }
+
+    async fn get_json(base: &Url, path: &str) -> Value {
+        let response = plain_client()
+            .get(base.join(path).expect("a fixed path"))
+            .send()
+            .await
+            .expect("send the request");
+        assert!(
+            response.status() == StatusCode::OK,
+            "a discovery or key request answers 200"
+        );
+        response
+            .json::<Value>()
+            .await
+            .expect("the response is JSON")
+    }
+
+    /// Waits, for a bounded time, until nothing accepts connections at `base`'s port.
+    async fn wait_until_refused(base: &Url) -> bool {
+        let address = format!(
+            "127.0.0.1:{}",
+            base.port().expect("the replica URL has a port")
+        );
+        for _ in 0..200 {
+            if tokio::net::TcpStream::connect(&address).await.is_err() {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        false
+    }
+
+    /// A signing-key row for fixtures. Its bytes are empty, so it is never loaded as a usable key.
+    fn fixture_key(
+        kid: &str,
+        tenant: &TenantId,
+        created_at: OffsetDateTime,
+        activate_at: OffsetDateTime,
+        retired_at: Option<OffsetDateTime>,
+    ) -> SigningKeyRow {
+        SigningKeyRow {
+            kid: kid.to_owned(),
+            tenant_id: tenant.clone(),
+            alg: "ES256".to_owned(),
+            sealed_private_key: Vec::new(),
+            public_jwk_json: "{}".to_owned(),
+            created_at,
+            activate_at,
+            retired_at,
+            sealed_public_jwk: None,
+        }
+    }
+
+    /// Makes `kid`'s activation a stored `NULL`, the shape a row has before migration 0015 fills it.
+    async fn clear_activation(server: &TestServer, kid: &str) {
+        match server.backend {
+            Backend::Sqlite => {
+                let mut conn = sqlx::SqliteConnection::connect(&server.database_url)
+                    .await
+                    .expect("open the test database");
+                sqlx::query("UPDATE signing_keys SET activate_at = NULL WHERE kid = ?1")
+                    .bind(kid)
+                    .execute(&mut conn)
+                    .await
+                    .expect("clear an activation");
+            }
+            Backend::Postgres => {
+                let mut conn = sqlx::PgConnection::connect(&server.database_url)
+                    .await
+                    .expect("open the test database");
+                sqlx::query("UPDATE signing_keys SET activate_at = NULL WHERE kid = $1")
+                    .bind(kid)
+                    .execute(&mut conn)
+                    .await
+                    .expect("clear an activation");
+            }
+        }
+    }
+
+    async fn discovery_and_keys_match_across_listeners(backend: Backend) {
+        let Some((original, replica)) = pair(backend).await else {
+            return;
+        };
+        assert!(
+            original.base != replica.base,
+            "the replica listens on its own address"
+        );
+        assert!(
+            replica.base.host_str() == original.base.host_str()
+                && replica.base.host_str() == Some("localhost"),
+            "the replica answers on the issuer's localhost host"
+        );
+        assert!(
+            replica.base.port() != original.base.port(),
+            "the replica answers on its own port"
+        );
+        assert!(
+            original.issuer == replica.issuer,
+            "the replica keeps the original issuer"
+        );
+
+        let discovery = get_json(&original.base, ".well-known/openid-configuration").await;
+        let discovery_replica = get_json(&replica.base, ".well-known/openid-configuration").await;
+        assert!(
+            discovery == discovery_replica,
+            "discovery is identical on both listeners"
+        );
+        assert!(
+            discovery["issuer"].as_str() == Some(original.app_state.config.issuer_str()),
+            "discovery names the original issuer"
+        );
+
+        let jwks = get_json(&original.base, "jwks").await;
+        let jwks_replica = get_json(&replica.base, "jwks").await;
+        assert!(
+            jwks == jwks_replica,
+            "the key set is identical on both listeners"
+        );
+        assert!(
+            jwks["keys"].as_array().is_some_and(|keys| !keys.is_empty()),
+            "the key set publishes a signing key"
+        );
+    }
+
+    async fn browser_origin_checks_use_the_issuer(backend: Backend) {
+        let Some((original, replica)) = pair(backend).await else {
+            return;
+        };
+        let mut from_issuer = HeaderMap::new();
+        from_issuer.insert(
+            ORIGIN,
+            HeaderValue::from_str(&original.issuer.origin().ascii_serialization())
+                .expect("an origin is a header value"),
+        );
+        assert!(
+            crate::web::same_origin(&replica.app_state, &from_issuer),
+            "the replica accepts the original issuer's origin"
+        );
+
+        let mut from_listener = HeaderMap::new();
+        from_listener.insert(
+            ORIGIN,
+            HeaderValue::from_str(&replica.base.origin().ascii_serialization())
+                .expect("an origin is a header value"),
+        );
+        assert!(
+            !crate::web::same_origin(&replica.app_state, &from_listener),
+            "the replica's own address is not the issuer origin"
+        );
+    }
+
+    async fn shift_moves_every_timestamp_of_the_tenant(backend: Backend) {
+        let Some((original, replica)) = pair(backend).await else {
+            return;
+        };
+        let store = &original.app_state.store;
+        let tenant = original.app_state.tenant.id.clone();
+        let other = store
+            .create_tenant("shift-other", "https://other.example.test")
+            .await
+            .expect("create a second tenant");
+
+        let keys = store
+            .signing_keys(&tenant, None)
+            .await
+            .expect("list the keys");
+        assert!(!keys.is_empty(), "the tenant has a signing key");
+        let kid = keys[0].kid.clone();
+        clear_activation(&original, &kid).await;
+
+        // Each backend stores what it can keep: SQLite nanoseconds, PostgreSQL microseconds.
+        let fraction = match backend {
+            Backend::Sqlite => 123_456_789,
+            Backend::Postgres => 123_456_000,
+        };
+        let ended_at = datetime!(2026-12-01 10:00:00 UTC) + time::Duration::nanoseconds(fraction);
+        store
+            .add_signing_key(fixture_key(
+                "shift-ended",
+                &tenant,
+                ended_at - time::Duration::hours(2),
+                ended_at - time::Duration::hours(1),
+                Some(ended_at),
+            ))
+            .await
+            .expect("store an ended key");
+        store
+            .add_signing_key(fixture_key(
+                "shift-other-tenant",
+                &other.id,
+                ended_at,
+                ended_at,
+                None,
+            ))
+            .await
+            .expect("store a key of another tenant");
+
+        let before = original.key_times().await;
+        assert!(
+            before.iter().any(|row| row.tenant == other.id.0),
+            "the other tenant's key is stored before the shift"
+        );
+        let by = time::Duration::days(90) + time::Duration::microseconds(123);
+        original.shift_signing_keys_for_tests(by).await;
+        let after = original.key_times().await;
+
+        let expected: Vec<KeyTimes> = before
+            .iter()
+            .map(|row| {
+                if row.tenant == tenant.0 {
+                    row.moved_back(by)
+                } else {
+                    row.clone()
+                }
+            })
+            .collect();
+        assert!(
+            after == expected,
+            "the shift moves each timestamp of this tenant back by the span and leaves other tenants and NULLs alone"
+        );
+        assert!(
+            after
+                .iter()
+                .any(|row| row.kid == kid && row.activate_at.is_none()),
+            "a stored NULL activation stays NULL"
+        );
+        let ended = after
+            .iter()
+            .find(|row| row.kid == "shift-ended")
+            .expect("the ended key is stored");
+        assert!(
+            ended.retired_at == Some(ended_at - by),
+            "the end moves back to the exact instant"
+        );
+        assert!(
+            replica.key_times().await == after,
+            "a replica reads the shifted timestamps from the shared database"
+        );
+    }
+
+    async fn dropping_a_replica_leaves_the_original_running(backend: Backend) {
+        let Some((original, replica)) = pair(backend).await else {
+            return;
+        };
+        let replica_base = replica.base.clone();
+        drop(replica);
+        assert!(
+            wait_until_refused(&replica_base).await,
+            "the dropped replica stops listening"
+        );
+
+        let jwks = get_json(&original.base, "jwks").await;
+        assert!(
+            jwks["keys"].as_array().is_some_and(|keys| !keys.is_empty()),
+            "the original still publishes its keys"
+        );
+        let tenant = original.app_state.tenant.id.clone();
+        let keys = original
+            .app_state
+            .store
+            .signing_keys(&tenant, None)
+            .await
+            .expect("the original still reads the database");
+        assert!(!keys.is_empty(), "the original still reads its keys");
+    }
+
+    /// Whether `client` is signed in as `name` when it asks `base` for the home page. The page
+    /// body is never printed: it names the user.
+    async fn signed_in_as(client: &reqwest::Client, base: &Url, name: &str) -> bool {
+        let response = client
+            .get(base.join("/").expect("home path"))
+            .send()
+            .await
+            .expect("request the home page");
+        let body = response.text().await.expect("read the home page");
+        body.contains(&format!("Signed in as {name}"))
+    }
+
+    /// Setup, then sign-in, both run through a replica's listener. The session each one creates
+    /// must be honoured by the original listener, which shares the database and the issuer.
+    async fn setup_and_signin_on_a_replica(backend: Backend) {
+        let Some((original, replica)) = pair(backend).await else {
+            return;
+        };
+        let (setup_client, mut passkey) = register_admin_with_passkey(&replica, "alice").await;
+        assert!(
+            signed_in_as(&setup_client, &replica.base, "alice").await,
+            "setup through the replica signs the administrator in on the replica"
+        );
+        assert!(
+            signed_in_as(&setup_client, &original.base, "alice").await,
+            "the session from setup on the replica is honoured by the original"
+        );
+
+        let client = signin(&replica, &mut passkey).await;
+        assert!(
+            signed_in_as(&client, &original.base, "alice").await,
+            "the session from sign-in on the replica is honoured by the original"
+        );
+        drop(replica);
+    }
+
+    /// A user enrolled through a replica's listener signs in there, and that session is honoured by
+    /// the original listener.
+    async fn enrollment_and_signin_on_a_replica(backend: Backend) {
+        let Some((original, replica)) = pair(backend).await else {
+            return;
+        };
+        let (_admin_client, _admin_passkey) = register_admin_with_passkey(&original, "alice").await;
+        let tenant = original.app_state.tenant.id.clone();
+        let bob = original
+            .app_state
+            .store
+            .create_user(
+                &tenant,
+                NewUser {
+                    username: "bob".to_owned(),
+                    email: None,
+                    email_verified: false,
+                    display_name: Some("bob".to_owned()),
+                },
+            )
+            .await
+            .expect("create bob")
+            .id;
+
+        let mut passkey = enroll_user_passkey(&replica, bob).await;
+        let client = signin(&replica, &mut passkey).await;
+        assert!(
+            signed_in_as(&client, &replica.base, "bob").await,
+            "the enrolled user signs in through the replica"
+        );
+        assert!(
+            signed_in_as(&client, &original.base, "bob").await,
+            "the replica's session for the enrolled user is honoured by the original"
+        );
+        drop(replica);
+    }
+
+    #[tokio::test]
+    async fn setup_and_signin_on_a_replica_sqlite() {
+        setup_and_signin_on_a_replica(Backend::Sqlite).await;
+    }
+
+    #[tokio::test]
+    async fn setup_and_signin_on_a_replica_postgres() {
+        setup_and_signin_on_a_replica(Backend::Postgres).await;
+    }
+
+    #[tokio::test]
+    async fn enrollment_and_signin_on_a_replica_sqlite() {
+        enrollment_and_signin_on_a_replica(Backend::Sqlite).await;
+    }
+
+    #[tokio::test]
+    async fn enrollment_and_signin_on_a_replica_postgres() {
+        enrollment_and_signin_on_a_replica(Backend::Postgres).await;
+    }
+
+    #[tokio::test]
+    async fn discovery_and_keys_match_across_listeners_sqlite() {
+        discovery_and_keys_match_across_listeners(Backend::Sqlite).await;
+    }
+
+    #[tokio::test]
+    async fn discovery_and_keys_match_across_listeners_postgres() {
+        discovery_and_keys_match_across_listeners(Backend::Postgres).await;
+    }
+
+    #[tokio::test]
+    async fn browser_origin_checks_use_the_issuer_sqlite() {
+        browser_origin_checks_use_the_issuer(Backend::Sqlite).await;
+    }
+
+    #[tokio::test]
+    async fn browser_origin_checks_use_the_issuer_postgres() {
+        browser_origin_checks_use_the_issuer(Backend::Postgres).await;
+    }
+
+    #[tokio::test]
+    async fn shift_moves_every_timestamp_of_the_tenant_sqlite() {
+        shift_moves_every_timestamp_of_the_tenant(Backend::Sqlite).await;
+    }
+
+    #[tokio::test]
+    async fn shift_moves_every_timestamp_of_the_tenant_postgres() {
+        shift_moves_every_timestamp_of_the_tenant(Backend::Postgres).await;
+    }
+
+    #[tokio::test]
+    async fn dropping_a_replica_leaves_the_original_running_sqlite() {
+        dropping_a_replica_leaves_the_original_running(Backend::Sqlite).await;
+    }
+
+    #[tokio::test]
+    async fn dropping_a_replica_leaves_the_original_running_postgres() {
+        dropping_a_replica_leaves_the_original_running(Backend::Postgres).await;
     }
 }
