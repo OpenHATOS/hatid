@@ -733,7 +733,7 @@ async fn password_policy_is_applied_as_typed(backend: Backend) {
     .await;
     assert_password_ready(&spaced);
     clock.advance(step());
-    signin_password(&server, "spaced", padded, &spaced_pair).await;
+    // Try the trimmed value first so a spent code cannot explain the refusal.
     let (_, trimmed) = signin_password_attempt(
         &server,
         "spaced",
@@ -743,6 +743,7 @@ async fn password_policy_is_applied_as_typed(backend: Backend) {
     )
     .await;
     assert_refused(&trimmed);
+    signin_password(&server, "spaced", padded, &spaced_pair).await;
 }
 
 async fn abandoned_and_expired_setup_leaves_the_account_unchanged(backend: Backend) {
@@ -1291,7 +1292,7 @@ async fn remove_the_pair(
     replacement: &TestAuthenticator,
 ) {
     // The last usable factor cannot be removed.
-    let last = post_empty_form(browser, server, "/account/password/remove").await;
+    let last = remove_current_password(browser, server).await;
     assert_eq!(
         last.status,
         StatusCode::SEE_OTHER,
@@ -1304,7 +1305,7 @@ async fn remove_the_pair(
 
     // With a passkey enrolled as well, the pair can go.
     let _passkey = enroll_user_passkey(server, user.clone()).await;
-    let removed = post_empty_form(browser, server, "/account/password/remove").await;
+    let removed = remove_current_password(browser, server).await;
     assert_eq!(
         removed.status,
         StatusCode::SEE_OTHER,
