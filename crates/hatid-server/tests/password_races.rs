@@ -226,12 +226,11 @@ async fn try_code(
     signin_password_attempt(server, pair.username, &pair.password, code, "/").await
 }
 
-/// Asserts that `answer` has the status `expected`. `step` names the check, and the status is shown when it is wrong.
-fn expect_status(answer: &PasswordAnswer, expected: StatusCode, step: &str) {
+/// Asserts that `answer` has the status `expected`. The message is fixed, so no status or label is printed.
+fn expect_status(answer: &PasswordAnswer, expected: StatusCode) {
     assert!(
         answer.status == expected,
-        "{step}: expected {expected}, got {}",
-        answer.status
+        "the password answer has the expected status"
     );
 }
 
@@ -320,13 +319,9 @@ async fn replicas_with_different_clocks_do_not_replay(backend: Backend) {
     clock_a.advance(STEP);
     let first = pair.auth.code_at(clock_a.now());
     let (_, answer) = try_code(&pair, a, &first).await;
-    expect_status(&answer, StatusCode::OK, "behind: A accepts the code");
+    expect_status(&answer, StatusCode::OK);
     let (_, answer) = try_code(&pair, &b, &first).await;
-    expect_status(
-        &answer,
-        StatusCode::UNAUTHORIZED,
-        "behind: B refuses the code A accepted",
-    );
+    expect_status(&answer, StatusCode::UNAUTHORIZED);
 
     // Both clocks read the same instant. A then takes its next code, and B takes the one after.
     clock_b.advance(STEP);
@@ -334,25 +329,21 @@ async fn replicas_with_different_clocks_do_not_replay(backend: Backend) {
     clock_b.advance(STEP);
     let second = pair.auth.code_at(clock_a.now());
     let (_, answer) = try_code(&pair, a, &second).await;
-    expect_status(&answer, StatusCode::OK, "aligned: A takes the next code");
+    expect_status(&answer, StatusCode::OK);
     clock_a.advance(STEP);
     clock_b.advance(STEP);
     let third = pair.auth.code_at(clock_b.now());
     let (_, answer) = try_code(&pair, &b, &third).await;
-    expect_status(&answer, StatusCode::OK, "aligned: B takes the next code");
+    expect_status(&answer, StatusCode::OK);
 
     // B is now 30 seconds ahead of A. B accepts the code of its own step. A's window reaches that step, so A
     // refuses the same code as a replay.
     clock_b.advance(STEP);
     let fourth = pair.auth.code_at(clock_b.now());
     let (_, answer) = try_code(&pair, &b, &fourth).await;
-    expect_status(&answer, StatusCode::OK, "ahead: B accepts the code");
+    expect_status(&answer, StatusCode::OK);
     let (_, answer) = try_code(&pair, a, &fourth).await;
-    expect_status(
-        &answer,
-        StatusCode::UNAUTHORIZED,
-        "ahead: A refuses the code B accepted",
-    );
+    expect_status(&answer, StatusCode::UNAUTHORIZED);
 
     // Realign, then the next code works on each replica.
     clock_a.advance(STEP);
@@ -360,12 +351,12 @@ async fn replicas_with_different_clocks_do_not_replay(backend: Backend) {
     clock_b.advance(STEP);
     let fifth = pair.auth.code_at(clock_a.now());
     let (_, answer) = try_code(&pair, a, &fifth).await;
-    expect_status(&answer, StatusCode::OK, "realigned: A takes the next code");
+    expect_status(&answer, StatusCode::OK);
     clock_a.advance(STEP);
     clock_b.advance(STEP);
     let sixth = pair.auth.code_at(clock_b.now());
     let (_, answer) = try_code(&pair, &b, &sixth).await;
-    expect_status(&answer, StatusCode::OK, "realigned: B takes the next code");
+    expect_status(&answer, StatusCode::OK);
 
     assert_eq!(
         audit_count(a, "user.signin", None).await,
@@ -400,7 +391,7 @@ async fn sign_in_and_reset_race_leaves_no_session(backend: Backend) {
         &json!({ "token": reset_token }),
     )
     .await;
-    expect_status(&started, StatusCode::OK, "the reset starts on B");
+    expect_status(&started, StatusCode::OK);
     let started = started.json();
     let replacement = TestAuthenticator::from_start(&started);
     let replacement_password = new_password();
@@ -417,11 +408,7 @@ async fn sign_in_and_reset_race_leaves_no_session(backend: Backend) {
         signin_password_attempt(&pair.server, pair.username, &pair.password, &old_code, "/"),
         post_password(&client, &b, "/reset/password/finish", &finish),
     );
-    expect_status(
-        &finished,
-        StatusCode::OK,
-        "the reset finish completes, as nothing else spends its link",
-    );
+    expect_status(&finished, StatusCode::OK);
     let (browser, answer) = signed_in;
     assert!(
         answer.status == StatusCode::OK || answer.status == StatusCode::UNAUTHORIZED,
@@ -471,11 +458,7 @@ async fn two_reset_finishes_with_different_kinds_have_one_winner(backend: Backen
         &json!({ "token": token }),
     )
     .await;
-    expect_status(
-        &pair_start,
-        StatusCode::OK,
-        "the password reset starts on B",
-    );
+    expect_status(&pair_start, StatusCode::OK);
     let pair_start = pair_start.json();
     let authenticator = TestAuthenticator::from_start(&pair_start);
     let password = new_password();

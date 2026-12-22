@@ -162,19 +162,21 @@ fn has_value(values: &[StoredValue], table: &str, column: &str) -> bool {
         .any(|value| value.table == table && value.column == column && !value.bytes.is_empty())
 }
 
-/// Reads every stored value and asserts that no secret and no code is among them. A failure names the place, never
-/// the value. Returns the values, so a caller can check that the rows it expects are there.
-async fn assert_nothing_stored(case: &Case, when: &str) -> Vec<StoredValue> {
+/// Reads every stored value and asserts that no secret and no code is among them. A failure prints a fixed message
+/// that names neither the place nor the value. Returns the values, so a caller can check that the rows it expects are there.
+async fn assert_nothing_stored(case: &Case) -> Vec<StoredValue> {
     let values = case.server.stored_values_for_tests().await;
-    for (what, secret) in &case.secrets {
-        if let Some(place) = stored_in(&values, secret) {
-            panic!("{what} is stored in {place} {when}");
-        }
+    for (_, secret) in &case.secrets {
+        assert!(
+            stored_in(&values, secret).is_none(),
+            "a password secret is not stored in the database"
+        );
     }
     for code in &case.codes {
-        if let Some(place) = code_stored_in(&values, code) {
-            panic!("a code is stored in {place} {when}");
-        }
+        assert!(
+            code_stored_in(&values, code).is_none(),
+            "a code is not stored in the database"
+        );
     }
     values
 }
@@ -252,7 +254,7 @@ async fn start_case(backend: Backend) -> Option<Case> {
         codes: Vec::new(),
     };
     // While the setup is open: the start has stored the link's hash and the key's sealed form, nothing else.
-    assert_nothing_stored(&case, "while the setup is open").await;
+    assert_nothing_stored(&case).await;
     Some(case)
 }
 
@@ -278,7 +280,7 @@ async fn finish_setup(case: &mut Case) {
         StatusCode::OK,
         "a wrong code does not finish the setup"
     );
-    assert_nothing_stored(case, "after a refused setup").await;
+    assert_nothing_stored(case).await;
 
     // The right code finishes the setup. The password is stored only as an Argon2id hash, and the key only sealed.
     let code = case.authenticator.code_at(server_time(&case.server));
@@ -296,7 +298,7 @@ async fn finish_setup(case: &mut Case) {
     )
     .await;
     assert_eq!(finished.status, StatusCode::OK, "the setup finishes");
-    let values = assert_nothing_stored(case, "after the setup finishes").await;
+    let values = assert_nothing_stored(case).await;
     assert!(
         values
             .iter()
@@ -330,7 +332,7 @@ async fn sign_in(case: &mut Case) {
         StatusCode::UNAUTHORIZED,
         "a wrong password is refused"
     );
-    assert_nothing_stored(case, "after a refused sign-in").await;
+    assert_nothing_stored(case).await;
 
     // The right password and a fresh code sign in. The session cookie's value is a secret the store must hash.
     case.clock.advance(step());
@@ -351,7 +353,7 @@ async fn sign_in(case: &mut Case) {
         .to_owned();
     case.secrets
         .push(("the session cookie value", session.into_bytes()));
-    let values = assert_nothing_stored(case, "after a sign-in").await;
+    let values = assert_nothing_stored(case).await;
     assert!(
         values.iter().any(|value| value.table == "sessions"),
         "the session row is stored, so the scan covered it"
