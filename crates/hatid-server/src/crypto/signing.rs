@@ -577,6 +577,13 @@ impl KeyService {
 
     /// Opens what `rows` need, reusing cached material only for an identical row, and builds the snapshot. The
     /// cache is replaced only when every row opened; any failure clears it.
+    ///
+    /// This is a deliberate trade-off. The snapshot covers the whole tenant and fails closed: every row in `rows` is
+    /// opened, whatever algorithm the request uses, and one row that cannot be opened fails the whole snapshot. So an
+    /// unreadable RS256 key can stop ES256 issuance, verification and `/jwks`, and admin authorization, before any
+    /// client selects RS256. Skipping the failing row was rejected: a replica with the wrong master key must fail,
+    /// not sign with an older key. Recovery is to restore database access, or a matching backup and master key. The
+    /// admin API cannot repair it, because it reads keys too.
     fn assemble(
         &self,
         rows: &[SigningKeyRow],
