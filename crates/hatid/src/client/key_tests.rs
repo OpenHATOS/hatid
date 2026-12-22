@@ -93,7 +93,9 @@ async fn list_keys_gets_every_key_from_the_prefixed_path() {
     assert_eq!(keys[0].alg, "RS256");
     assert_eq!(keys[1].status, "published");
     assert_eq!(
-        keys[1].published_until.map(time::OffsetDateTime::unix_timestamp),
+        keys[1]
+            .published_until
+            .map(time::OffsetDateTime::unix_timestamp),
         Some(1_797_898_500),
         "the end of publication is read as RFC 3339"
     );
