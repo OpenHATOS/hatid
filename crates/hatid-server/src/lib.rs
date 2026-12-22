@@ -137,7 +137,8 @@ pub async fn build_state_with_clock(
         .arm_issuer_fence(&configured, boot.tenant.issuer_epoch)
         .await
         .map_err(|err| fenced_error(err, &configured))?;
-    let keyring = KeyService::new(store.clone(), Arc::clone(&master), boot.tenant.id.clone());
+    let keyring = KeyService::new(store.clone(), Arc::clone(&master), boot.tenant.id.clone())
+        .with_issuer_epoch(boot.tenant.issuer_epoch);
     warm_signer(&keyring).await?;
     let state = AppState {
         store,
