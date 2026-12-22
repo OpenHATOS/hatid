@@ -782,7 +782,7 @@ mod tests {
             })
             .collect();
         samples.sort_by(f64::total_cmp);
-        (samples[runs / 2 - 1] + samples[runs / 2]) / 2.0
+        samples[runs / 2 - 1].midpoint(samples[runs / 2])
     }
 
     /// Prints the median of 20 runs of RSA-2048 generation and of one RS256 signature. It asserts nothing,
