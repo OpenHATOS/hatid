@@ -756,6 +756,7 @@ mod sqlite_cases {
         erase_refuses_a_key_without_a_public_copy,
         rotation_refuses_an_invalid_successor,
         id_token_alg_is_exact_under_the_lock,
+        a_lagging_clock_signs_with_the_successor_of_an_erased_bootstrap,
     );
 }
 
@@ -776,6 +777,7 @@ mod postgres_cases {
         erase_refuses_a_key_without_a_public_copy,
         rotation_refuses_an_invalid_successor,
         id_token_alg_is_exact_under_the_lock,
+        a_lagging_clock_signs_with_the_successor_of_an_erased_bootstrap,
     );
 }
 
@@ -1316,5 +1318,142 @@ fn a_scheduled_successor_never_signs_early_beside_an_earlier_signer() {
         kid_at(&rows, ES256, start - Duration::minutes(4)),
         Some("kid-signer".to_owned()),
         "the earlier signer keeps signing; the successor is not used early"
+    );
+}
+
+/// A manual rotation erases a bootstrap key that activates four minutes ahead of a lagging clock, and opens its
+/// successor at the same instant. The lagging clock signs with that committed successor.
+#[test]
+fn an_erased_bootstrap_key_hands_a_lagging_clock_to_its_successor() {
+    let lagging = window_base();
+    let first_at = lagging + Duration::minutes(4);
+    let next_at = first_at + Duration::microseconds(1);
+    let rows = [
+        window_row("kid-first", ES256, first_at, Some(next_at), false),
+        window_row("kid-next", ES256, next_at, None, true),
+    ];
+    assert_eq!(
+        kid_at(&rows, ES256, lagging),
+        Some("kid-next".to_owned()),
+        "the committed successor signs for a clock that lags the erased bootstrap key"
+    );
+}
+
+/// Several immediate manual rotations chain: each erased key ends where the next one starts, and the last open
+/// key signs for a lagging clock.
+#[test]
+fn an_erased_chain_of_manual_rotations_hands_over_to_the_last_key() {
+    let lagging = window_base();
+    let first_at = lagging + Duration::minutes(4);
+    let second_at = first_at + Duration::microseconds(1);
+    let third_at = second_at + Duration::microseconds(1);
+    let rows = [
+        window_row("kid-first", ES256, first_at, Some(second_at), false),
+        window_row("kid-second", ES256, second_at, Some(third_at), false),
+        window_row("kid-third", ES256, third_at, None, true),
+    ];
+    assert_eq!(
+        kid_at(&rows, ES256, lagging),
+        Some("kid-third".to_owned()),
+        "the last key of an erased chain signs for a lagging clock"
+    );
+}
+
+/// A pending key that a later manual rotation cancelled never joins the handover chain, so the open successor
+/// still signs for a lagging clock.
+#[test]
+fn a_cancelled_pending_key_does_not_break_the_handover() {
+    let lagging = window_base();
+    let first_at = lagging + Duration::minutes(4);
+    let next_at = first_at + Duration::microseconds(1);
+    let rows = [
+        window_row("kid-first", ES256, first_at, Some(next_at), false),
+        window_row("kid-next", ES256, next_at, None, true),
+        window_row(
+            "kid-cancelled",
+            ES256,
+            next_at + Duration::hours(24),
+            Some(next_at),
+            false,
+        ),
+    ];
+    assert_eq!(
+        kid_at(&rows, ES256, lagging),
+        Some("kid-next".to_owned()),
+        "the cancelled pending key is ignored and the open successor signs"
+    );
+}
+
+/// The handover needs the predecessor to be erased, and the successor to be within the five-minute skew of the
+/// lagging clock. Without either, nothing signs early.
+#[test]
+fn the_handover_needs_an_erased_predecessor_and_a_skewed_successor() {
+    let lagging = window_base();
+    let first_at = lagging + Duration::minutes(4);
+    let next_at = first_at + Duration::microseconds(1);
+    let kept = [
+        window_row("kid-first", ES256, first_at, Some(next_at), true),
+        window_row("kid-next", ES256, next_at, None, true),
+    ];
+    assert_eq!(
+        kid_at(&kept, ES256, lagging),
+        None,
+        "a predecessor that still holds private bytes does not hand over early"
+    );
+    let far = lagging + Duration::minutes(5) + Duration::nanoseconds(1);
+    let distant = [
+        window_row(
+            "kid-first",
+            ES256,
+            lagging + Duration::minutes(1),
+            Some(far),
+            false,
+        ),
+        window_row("kid-next", ES256, far, None, true),
+    ];
+    assert_eq!(
+        kid_at(&distant, ES256, lagging),
+        None,
+        "a successor more than five minutes ahead of the lagging clock does not sign"
+    );
+}
+
+/// After a manual rotation erases a bootstrap key that activates four minutes ahead of a lagging clock, that
+/// clock signs with the committed successor, on both backends. Five minutes and one nanosecond of lag does not.
+async fn a_lagging_clock_signs_with_the_successor_of_an_erased_bootstrap(store: DynStore) {
+    let (tenant, root, _) = two_administrators(&store).await;
+    store
+        .add_signing_key(key(&tenant, "kid-boot", ES256, now()))
+        .await
+        .expect("the bootstrap key");
+    let (successor, _) = rotated(
+        manual_attempt(
+            &store,
+            &tenant,
+            "kid-boot",
+            "kid-next",
+            &admin_authority(&root),
+        )
+        .await
+        .expect("the bootstrap key rotates"),
+    );
+    assert_eq!(successor.kid, "kid-next");
+    let rows = snapshot(&store, &tenant).await;
+    let boot = row_of(&rows, "kid-boot");
+    assert!(
+        boot.sealed_private_key.is_empty(),
+        "the bootstrap key's private bytes are erased"
+    );
+    let lagging = boot.activate_at - Duration::minutes(4);
+    assert_eq!(
+        kid_at(&rows, ES256, lagging),
+        Some("kid-next".to_owned()),
+        "a lagging clock signs with the committed successor"
+    );
+    let too_far = boot.activate_at - Duration::minutes(5) - Duration::nanoseconds(1);
+    assert_eq!(
+        kid_at(&rows, ES256, too_far),
+        None,
+        "a lag beyond the five-minute skew signs with nothing"
     );
 }

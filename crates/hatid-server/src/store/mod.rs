@@ -820,26 +820,70 @@ pub(crate) fn signing_row<'a>(
 /// its first key. Matches the 5-minute skew the key windows allow.
 const FIRST_START_SKEW: time::Duration = time::Duration::minutes(5);
 
-/// The bootstrap signer of `alg` when it is the algorithm's only row. A bootstrap key is unretired, activates
-/// at its creation, and still holds private bytes. A replica whose clock lags that activation by at most
-/// [`FIRST_START_SKEW`] signs with it, so a slower clock cannot fail all issuance on first start. Any other
-/// row of the algorithm, such as a scheduled successor beside an earlier signer, disables this rule, so a
-/// pending key never signs early.
+/// The first-start signer of `alg`, used when no key's window holds `at`. A lagging replica may sign with the
+/// key that activated first, or with the key that took over from it, but only while that first key is ahead of
+/// `at` by at most [`FIRST_START_SKEW`]. Two shapes qualify:
+///
+/// - A lone bootstrap key: unretired, created at its activation, and holding private bytes.
+/// - A handover: see [`handover_signer`].
+///
+/// A pending scheduled key beside a key that still holds its private bytes signs nothing.
 fn first_start_signer<'a>(
     rows: &'a [SigningKeyRow],
     alg: &str,
     at: OffsetDateTime,
 ) -> Option<&'a SigningKeyRow> {
-    let mut of_alg = rows.iter().filter(|row| row.alg == alg);
-    let only = of_alg.next()?;
-    if of_alg.next().is_some() {
+    let of_alg: Vec<&'a SigningKeyRow> = rows.iter().filter(|row| row.alg == alg).collect();
+    match of_alg.as_slice() {
+        [only] => {
+            let lag = only.activate_at - at;
+            let bootstrap = only.retired_at.is_none()
+                && only.activate_at == only.created_at
+                && !only.sealed_private_key.is_empty();
+            (bootstrap && lag > time::Duration::ZERO && lag <= FIRST_START_SKEW).then_some(*only)
+        }
+        _ => handover_signer(&of_alg, at),
+    }
+}
+
+/// The open key that a chain of manual rotations handed over to, for a replica whose clock lags the first key's
+/// activation by at most [`FIRST_START_SKEW`]. Every earlier key in the chain was erased by a manual rotation and
+/// ended exactly where the next one began, and the first key was a bootstrap key that activated at its creation.
+/// The last key is unretired, holds its private bytes, and starts within the skew after `at`.
+///
+/// A cancelled pending key ended no later than it started, so it never signed and is not part of the chain. A
+/// scheduled successor that has not yet activated is not the last key, because its predecessor still holds its
+/// private bytes, so it never signs early.
+fn handover_signer<'a>(
+    of_alg: &[&'a SigningKeyRow],
+    at: OffsetDateTime,
+) -> Option<&'a SigningKeyRow> {
+    let mut chain: Vec<&'a SigningKeyRow> = of_alg
+        .iter()
+        .copied()
+        .filter(|row| row.retired_at.is_none_or(|end| end > row.activate_at))
+        .collect();
+    chain
+        .sort_by(|left, right| (left.activate_at, &left.kid).cmp(&(right.activate_at, &right.kid)));
+    if chain.len() < 2 {
         return None;
     }
-    let lag = only.activate_at - at;
-    let bootstrap = only.retired_at.is_none()
-        && only.activate_at == only.created_at
-        && !only.sealed_private_key.is_empty();
-    (bootstrap && lag > time::Duration::ZERO && lag <= FIRST_START_SKEW).then_some(only)
+    let first = chain[0];
+    let last = chain[chain.len() - 1];
+    let first_lag = first.activate_at - at;
+    let first_ready = first.activate_at == first.created_at
+        && first.sealed_private_key.is_empty()
+        && first_lag > time::Duration::ZERO
+        && first_lag <= FIRST_START_SKEW;
+    let linked = chain.windows(2).all(|pair| {
+        pair[0].sealed_private_key.is_empty() && pair[0].retired_at == Some(pair[1].activate_at)
+    });
+    let last_lag = last.activate_at - at;
+    let last_ready = last.retired_at.is_none()
+        && !last.sealed_private_key.is_empty()
+        && last_lag > time::Duration::ZERO
+        && last_lag <= FIRST_START_SKEW;
+    (first_ready && linked && last_ready).then_some(last)
 }
 
 /// `at` cut to whole microseconds. PostgreSQL stores microseconds and SQLite keeps nanoseconds, so a rotation
