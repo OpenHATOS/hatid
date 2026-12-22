@@ -97,44 +97,54 @@ pub(crate) async fn apply(database_url: &str, request: &Request) -> Result<(), C
 }
 
 fn print_report(request: &Request, report: &IssuerChangeReport) {
-    println!(
+    for line in report_lines(request, report) {
+        println!("{line}");
+    }
+}
+
+/// The lines printed after a change, in order. Every line is fixed text with only the two issuers and the
+/// counts filled in.
+fn report_lines(request: &Request, report: &IssuerChangeReport) -> Vec<String> {
+    let mut lines = vec![format!(
         "Issuer changed from {} to {}.",
         request.from,
         request.to.as_str()
-    );
+    )];
     if report.host_changed {
-        println!(
+        lines.push(format!(
             "Retired {} passkeys. {} users need to enroll.",
             report.passkeys, report.users_to_enroll
-        );
+        ));
     } else {
-        println!("Kept passkeys because only the scheme or port changed.");
+        lines.push("Kept passkeys because only the scheme or port changed.".to_owned());
     }
-    println!(
-        "Ended {} sessions, {} refresh tokens, {} authorization codes, {} setup and enrollment links, {} device grants, and {} sign-in ceremonies.",
+    lines.push(format!(
+        "Ended {} sessions, {} refresh tokens, {} authorization codes, {} setup, enrollment and reset links, {} device grants, and {} pending ceremonies.",
         report.sessions,
         report.refresh_tokens,
         report.auth_codes,
         report.links,
         report.device_grants,
         report.ceremonies
-    );
-    println!("Next steps");
-    println!(
+    ));
+    lines.push("Next steps".to_owned());
+    lines.push(format!(
         "  1. Keep the public listener closed. Set HATID_ISSUER to {} and start the server.",
         request.to.as_str()
+    ));
+    lines.push(
+        "  2. If needed, use setup-link to create a temporary administrator. Run hatid user reset NAME for each user whose stored factors cannot be used. Run hatid user enroll NAME for each user with no stored factor. Verify an original administrator can sign in before deleting the temporary account.".to_owned(),
     );
-    println!(
-        "  2. If needed, use setup-link to create a temporary administrator. Enroll users who lost access. Verify an original administrator can sign in before deleting the temporary account."
-    );
-    println!(
+    lines.push(
         "  3. Update each application's issuer, discovery and JWKS settings, then restart it."
+            .to_owned(),
     );
-    println!(
+    lines.push(format!(
         "  4. Each CLI profile signs in again with hatid login --server {}.",
         request.to.as_str()
-    );
-    println!("  5. Open public traffic only after steps 1 to 4 pass.");
+    ));
+    lines.push("  5. Open public traffic only after steps 1 to 4 pass.".to_owned());
+    lines
 }
 
 #[cfg(test)]
@@ -206,6 +216,69 @@ mod tests {
                 "the refusal echoes the target: {text}"
             );
         }
+    }
+
+    fn printed_lines() -> Vec<String> {
+        let request = Request {
+            from: "https://old.example.org".to_owned(),
+            to: NewIssuer::parse("https://id.example.org").expect("a new https issuer is valid"),
+        };
+        let report = IssuerChangeReport {
+            host_changed: true,
+            sessions: 1,
+            refresh_tokens: 2,
+            auth_codes: 3,
+            links: 4,
+            device_grants: 5,
+            ceremonies: 6,
+            passkeys: 7,
+            users_to_enroll: 8,
+        };
+        report_lines(&request, &report)
+    }
+
+    #[test]
+    fn step_two_separates_reset_from_enroll() {
+        let lines = printed_lines();
+        let step = lines
+            .iter()
+            .find(|line| line.starts_with("  2. "))
+            .expect("step 2 is printed");
+        assert!(step.contains("hatid user reset NAME"), "{step}");
+        assert!(step.contains("stored factors"), "{step}");
+        assert!(step.contains("hatid user enroll NAME"), "{step}");
+        assert!(step.contains("no stored factor"), "{step}");
+        assert!(!step.contains("Enroll users who lost access"), "{step}");
+    }
+
+    #[test]
+    fn step_two_keeps_the_temporary_administrator_and_its_check() {
+        let lines = printed_lines();
+        let step = lines
+            .iter()
+            .find(|line| line.starts_with("  2. "))
+            .expect("step 2 is printed");
+        assert!(step.contains("setup-link"), "{step}");
+        assert!(step.contains("temporary administrator"), "{step}");
+        assert!(
+            step.contains("Verify an original administrator can sign in before deleting the temporary account."),
+            "{step}"
+        );
+    }
+
+    #[test]
+    fn ended_line_names_reset_links_and_pending_ceremonies() {
+        let lines = printed_lines();
+        let ended = lines
+            .iter()
+            .find(|line| line.starts_with("Ended "))
+            .expect("the ended line is printed");
+        assert!(
+            ended.contains("setup, enrollment and reset links"),
+            "{ended}"
+        );
+        assert!(ended.contains("6 pending ceremonies."), "{ended}");
+        assert!(!ended.contains("sign-in ceremonies"), "{ended}");
     }
 
     #[test]
