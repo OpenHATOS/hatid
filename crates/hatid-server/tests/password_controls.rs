@@ -96,11 +96,17 @@ async fn new_user_with_link(server: &TestServer, name: &str) -> (UserId, String)
     (user.id, token)
 }
 
+/// A password from runtime UUID randomness alone, well over the twelve-character minimum. It is never printed.
+fn fresh_password() -> String {
+    Uuid::new_v4().simple().to_string()
+}
+
 /// A pair-only account: a user who set up a password and authenticator app through the enrollment link, and
-/// no passkey. Returns the username, the password and the authenticator.
+/// no passkey. Returns the username, the password and the authenticator. The name names the user only; the
+/// password comes from `fresh_password`.
 async fn pair_only_user(server: &TestServer, name: &str) -> (String, String, TestAuthenticator) {
     let (_user, token) = new_user_with_link(server, name).await;
-    let password = format!("{name}-{}", Uuid::new_v4().simple());
+    let password = fresh_password();
     let auth = enroll_user_password(server, &token, &password).await;
     (name.to_owned(), password, auth)
 }
@@ -284,7 +290,7 @@ async fn mixed_account_offers_each_removal_until_one_is_last(backend: Backend) {
     };
     let (_user, mut passkey) = passkey_only_user(&server, "mia").await;
     let browser = signin(&server, &mut passkey).await;
-    add_pair_from_account(&server, &browser, "mia-password-set-from-account").await;
+    add_pair_from_account(&server, &browser, &fresh_password()).await;
 
     let html = page(&server, &browser, "/account").await;
     assert!(
@@ -370,7 +376,7 @@ async fn repeated_pair_removal_gets_a_notice_that_names_no_passkey(backend: Back
     };
     let (_user, mut passkey) = passkey_only_user(&server, "nia").await;
     let browser = signin(&server, &mut passkey).await;
-    add_pair_from_account(&server, &browser, "nia-password-set-from-account").await;
+    add_pair_from_account(&server, &browser, &fresh_password()).await;
 
     let id = pair_id_in_store(&server, "nia").await;
     let first = remove_pair(&server, &browser, &id).await;
