@@ -622,12 +622,12 @@ The steps below read the copy through the two helpers in this block. Both are re
 ```sh
 sqlite_ro() {
   (
-    inspect_dir="$(mktemp -d)" || exit 1
+    inspect_dir="$(mktemp -d)" || return 1
     trap 'rm -rf "$inspect_dir"' EXIT
     docker run --rm --network none --user 0:0 -v "${NEW}_hatid-data":/data:ro --entrypoint sh "$PGIMG" \
       -c 'cd /data && if [ -e hatid.db-journal ]; then echo "hatid.db-journal is present; stop and check the copy" >&2; exit 1; fi && f=hatid.db && if [ -e hatid.db-wal ]; then f="$f hatid.db-wal"; fi && exec tar -cf - $f' \
-      > "$inspect_dir/copy.tar" || exit 1
-    tar -xf "$inspect_dir/copy.tar" -C "$inspect_dir" && rm -f "$inspect_dir/copy.tar" || exit 1
+      > "$inspect_dir/copy.tar" || return 1
+    tar -xf "$inspect_dir/copy.tar" -C "$inspect_dir" && rm -f "$inspect_dir/copy.tar" || return 1
     sqlite3 -readonly "$inspect_dir/hatid.db" "$1"
   )
 }
