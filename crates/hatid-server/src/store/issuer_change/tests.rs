@@ -1166,67 +1166,155 @@ async fn bootstrapped_sqlite(dir: &std::path::Path) -> Db {
     db
 }
 
-/// The default tenant's stored issuer, read on the plain path, not through any alias.
+/// The default tenant's stored issuer, read on the plain path, not through any alias. The connection is
+/// closed before the caller removes the directory, so no handle to the file outlives this call.
 async fn stored_issuer(dir: &std::path::Path) -> String {
     let url = format!("sqlite://{}", dir.join("hatid.db").display());
     let mut conn = SqliteConnection::connect(&url)
         .await
         .expect("connect to the test file");
-    sqlx::query_scalar("SELECT issuer FROM tenants WHERE slug = 'default'")
+    let issuer: String = sqlx::query_scalar("SELECT issuer FROM tenants WHERE slug = 'default'")
         .fetch_one(&mut conn)
         .await
-        .expect("read the stored issuer")
+        .expect("read the stored issuer");
+    conn.close().await.expect("close the test file");
+    issuer
 }
 
-/// Every URL form that names an existing database file changes its issuer. Each alias runs on a fresh
-/// database, so each one starts from [`FROM`].
+/// A fresh temporary directory for one URL form. A spaced directory has a space in its name, so the path a
+/// form names has one too.
+fn alias_dir(spaced: bool) -> tempfile::TempDir {
+    if spaced {
+        tempfile::Builder::new()
+            .prefix("a b ")
+            .tempdir()
+            .expect("temp dir with a space in its name")
+    } else {
+        tempfile::tempdir().expect("temp dir")
+    }
+}
+
+/// The plain path to `dir/hatid.db`, and the same path with its spaces percent-encoded.
+fn paths_of(dir: &std::path::Path) -> (String, String) {
+    let plain = dir.join("hatid.db").display().to_string();
+    let encoded = plain.replace(' ', "%20");
+    (plain, encoded)
+}
+
+/// Builds one URL form from the plain path and the percent-encoded path.
+type AliasForm = fn(&str, &str) -> String;
+
+/// The five `file:` URI forms of an existing database. SQLite reads a `file:` name as a URI, and only the
+/// Unix planner reads that URI, so each form is a positive on Unix and a refusal elsewhere. Each entry
+/// says whether its form needs a spaced directory. Plain and percent-encoded `sqlite://` paths are not
+/// here: sqlx decodes them on every platform, so they are portable (see the plain-path test).
+fn file_alias_forms() -> [(&'static str, bool, AliasForm); 5] {
+    [
+        ("file: URL with a plain path", false, |plain, _| {
+            format!("sqlite:file://{plain}")
+        }),
+        ("file: URL with mode=rw", false, |plain, _| {
+            format!("sqlite:file:{plain}?mode=rw")
+        }),
+        ("file: host form with mode=rw", false, |plain, _| {
+            format!("sqlite://file:{plain}?mode=rw")
+        }),
+        ("file: host form with mode=rwc", false, |plain, _| {
+            format!("sqlite://file:{plain}?mode=rwc")
+        }),
+        (
+            "file: URL with percent-encoded spaces",
+            true,
+            |_, encoded| format!("sqlite:file://{encoded}"),
+        ),
+    ]
+}
+
+/// Changes the issuer through `alias` on the fresh database in `dir`, then checks the stored issuer on the
+/// plain path. `label` names the URL form in any failure.
+async fn change_through_alias(label: &str, dir: &std::path::Path, alias: &str) {
+    let _ = bootstrapped_sqlite(dir).await;
+    let to = NewIssuer::parse(NEW_HOST).expect("valid");
+    let outcome = change_issuer(
+        alias,
+        &IssuerChange {
+            from: FROM,
+            to: &to,
+        },
+    )
+    .await;
+    assert!(
+        matches!(outcome, Ok(IssuerChangeOutcome::Changed(_))),
+        "{label} changes the existing database"
+    );
+    assert_eq!(
+        stored_issuer(dir).await,
+        NEW_HOST,
+        "{label} stores the new issuer"
+    );
+}
+
+/// A plain `sqlite://` path changes the issuer on every platform. This includes a path whose directory
+/// has a space, given literally or percent-encoded: sqlx percent-decodes the database name on every
+/// platform, so the encoded form names the same file as the literal one. Each form gets a fresh directory,
+/// so no form meets another form's database.
+#[tokio::test]
+async fn sqlite_plain_path_aliases_change_the_issuer_on_every_platform() {
+    let forms: [(&str, bool, AliasForm); 3] = [
+        ("plain path", false, |plain, _| {
+            format!("sqlite://{plain}?mode=rw")
+        }),
+        ("plain path in a spaced directory", true, |plain, _| {
+            format!("sqlite://{plain}?mode=rw")
+        }),
+        ("percent-encoded spaces with mode=rw", true, |_, encoded| {
+            format!("sqlite://{encoded}?mode=rw")
+        }),
+    ];
+    for (label, spaced, form) in forms {
+        let dir = alias_dir(spaced);
+        let (plain, encoded) = paths_of(dir.path());
+        change_through_alias(label, dir.path(), &form(&plain, &encoded)).await;
+    }
+}
+
+/// Each `file:` URI form of an existing database changes its issuer. Only the Unix planner reads these
+/// forms, so this test runs on Unix; the non-Unix test below covers the other platforms.
+#[cfg(unix)]
 #[tokio::test]
 async fn sqlite_uri_aliases_of_an_existing_database_change_its_issuer() {
-    let root = tempfile::tempdir().expect("temp dir");
-    let spaced = root.path().join("a b");
-    std::fs::create_dir(&spaced).expect("a directory with a space in its name");
-    let plain = root.path().join("hatid.db").display().to_string();
-    let encoded = spaced
-        .join("hatid.db")
-        .display()
-        .to_string()
-        .replace(' ', "%20");
-    let aliases = [
-        format!("sqlite://{plain}?mode=rw"),
-        format!("sqlite:file://{plain}"),
-        format!("sqlite:file:{plain}?mode=rw"),
-        format!("sqlite://file:{plain}?mode=rw"),
-        format!("sqlite://file:{plain}?mode=rwc"),
-        format!("sqlite:file://{encoded}"),
-        format!("sqlite://{encoded}?mode=rw"),
-    ];
-    for (index, alias) in aliases.iter().enumerate() {
-        let dir = if index < 5 {
-            root.path()
-        } else {
-            spaced.as_path()
-        };
-        let db = bootstrapped_sqlite(dir).await;
+    for (label, spaced, form) in file_alias_forms() {
+        let dir = alias_dir(spaced);
+        let (plain, encoded) = paths_of(dir.path());
+        change_through_alias(label, dir.path(), &form(&plain, &encoded)).await;
+    }
+}
+
+/// Without the Unix planner, each `file:` URI form is refused, and the database keeps its issuer. The
+/// refusal covers every form, so no `file:` form can change the database on this platform.
+#[cfg(not(unix))]
+#[tokio::test]
+async fn sqlite_file_aliases_are_refused_without_the_unix_planner() {
+    for (label, spaced, form) in file_alias_forms() {
+        let dir = alias_dir(spaced);
+        let (plain, encoded) = paths_of(dir.path());
+        let alias = form(&plain, &encoded);
+        let _ = bootstrapped_sqlite(dir.path()).await;
         let to = NewIssuer::parse(NEW_HOST).expect("valid");
         let outcome = change_issuer(
-            alias,
+            &alias,
             &IssuerChange {
                 from: FROM,
                 to: &to,
             },
         )
         .await;
-        assert!(
-            matches!(outcome, Ok(IssuerChangeOutcome::Changed(_))),
-            "alias {index} changes the existing database"
-        );
+        assert!(outcome.is_err(), "{label} is refused on this platform");
         assert_eq!(
-            stored_issuer(dir).await,
-            NEW_HOST,
-            "alias {index} stores the new issuer"
+            stored_issuer(dir.path()).await,
+            FROM,
+            "{label} leaves the issuer unchanged"
         );
-        drop(db);
-        std::fs::remove_file(dir.join("hatid.db")).expect("remove the test database");
     }
 }
 
