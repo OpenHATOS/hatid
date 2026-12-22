@@ -99,6 +99,19 @@ const DANGLING: &str =
 const QUERY_REFUSED: &str = "a file: URI with query options cannot create a new database privately; use a plain path, or create the file first";
 const VFS_REFUSED: &str = "a vfs option cannot create a new database privately; use the default VFS, or create the file first";
 const URI_REFUSED: &str = "this file: URI cannot be checked for a private create; use a plain path";
+const READ_ONLY_REFUSED: &str =
+    "a read-only database URL cannot change the issuer; use a read-write URL";
+const EXISTING_URI_REFUSED: &str =
+    "this database name cannot be read for the issuer change; use a plain path";
+const EXISTING_URI_OPTION_REFUSED: &str = "a file: URI with options other than mode=rw or mode=rwc cannot change the issuer; use a plain path";
+const EXISTING_IMMUTABLE_REFUSED: &str =
+    "an immutable database cannot change the issuer; use a read-write database";
+const EXISTING_VFS_REFUSED: &str = "a vfs option cannot change the issuer; use the default VFS";
+const EXISTING_FILE_PREFIX_REFUSED: &str = "a database path that begins with file: is ambiguous for the issuer change; use a path that does not";
+const EXISTING_NOT_A_FILE: &str =
+    "the database path is not a regular file, so the issuer was not changed";
+const EXISTING_UNCHECKED: &str =
+    "the database path cannot be checked, so the issuer was not changed";
 const MODE_REFUSED: &str = "this file: URI's mode options cannot be checked for a private create (an unknown value, mode=rwc with a memory or read-only outer mode, or a repeated mode); use a plain path with mode=rwc";
 
 /// What the open does about the file, before `SQLx` opens it.
@@ -161,6 +174,78 @@ pub(super) fn create_private(
             Ok(reopen(options, filename))
         }
     }
+}
+
+/// Plans an open of a database that must already exist, for the issuer change. The name is read as SQLite
+/// reads it, and the returned options open that same file under its literal path, with no URI option and
+/// no creation. So SQLite cannot create a file through them, whatever the inner or outer options say.
+///
+/// Returns `Ok(None)` when the name names no file: memory, SQLite's temporary database, or a path that is
+/// missing or is a dangling link. Nothing is created in that case. A form this planner cannot prove opens
+/// the file it names is refused with an error, whether or not the file exists.
+///
+/// # Errors
+///
+/// Returns [`sqlx::Error::Configuration`] with fixed text for a refused form, and for a path that cannot be
+/// checked. No error names the path or the URL.
+pub(super) fn existing_only(
+    options: SqliteConnectOptions,
+) -> Result<Option<SqliteConnectOptions>, sqlx::Error> {
+    // SQLx writes its flags back out as a URL, so the flags are read the same way `plan` reads them.
+    let flags = options.clone().filename(FLAGS_ONLY_NAME).to_url_lossy();
+    match query(&flags, "mode").as_deref() {
+        Some("memory") => return Ok(None),
+        Some("ro") => return Err(refused(READ_ONLY_REFUSED)),
+        _ => {}
+    }
+    if query_has_key(&flags, "immutable") {
+        return Err(refused(EXISTING_IMMUTABLE_REFUSED));
+    }
+    if query_has_key(&flags, "vfs") {
+        return Err(refused(EXISTING_VFS_REFUSED));
+    }
+    let Some(text) = options.get_filename().to_str() else {
+        return Err(refused(EXISTING_URI_REFUSED));
+    };
+    match sqlite_target(text) {
+        // SQLite opens no file for this name.
+        Target::Leave => Ok(None),
+        Target::Refuse(reason) => Err(refused(reason)),
+        Target::Path { path, query } => {
+            // SQLite reads a file: URI's options. Only `mode=rw` and `mode=rwc` are accepted, and they
+            // change nothing once the literal path is opened, so no other option can name another file.
+            if query && !uri_options_are_mode_only(text) {
+                return Err(refused(EXISTING_URI_OPTION_REFUSED));
+            }
+            let Some(literal) = path.to_str() else {
+                return Err(refused(EXISTING_URI_REFUSED));
+            };
+            // With SQLITE_OPEN_URI set, a name that begins with `file:` is read as a URI again.
+            if literal.starts_with("file:") {
+                return Err(refused(EXISTING_FILE_PREFIX_REFUSED));
+            }
+            match fs::metadata(&path) {
+                Ok(meta) if meta.is_file() => {
+                    Ok(Some(options.filename(&path).create_if_missing(false)))
+                }
+                Ok(_) => Err(refused(EXISTING_NOT_A_FILE)),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(_) => Err(refused(EXISTING_UNCHECKED)),
+            }
+        }
+    }
+}
+
+/// Whether every option of a `file:` URI is `mode` with the value `rw` or `rwc`.
+fn uri_options_are_mode_only(text: &str) -> bool {
+    uri_options(text).iter().all(|opt| {
+        opt.name.as_deref() == Some("mode") && matches!(opt.value.as_deref(), Some("rw" | "rwc"))
+    })
+}
+
+/// A fixed storage refusal. The text names the rule and carries no data.
+fn refused(reason: &'static str) -> sqlx::Error {
+    sqlx::Error::Configuration(reason.into())
 }
 
 /// The options that open `filename` (or the name already in `options`), without creating a file.
@@ -743,7 +828,8 @@ mod tests {
     use sqlx::sqlite::SqliteConnectOptions;
 
     use super::{
-        Plan, SEAM, Seam, create_empty_private_at, create_private, ensure, plan, publish_new_at,
+        Plan, SEAM, Seam, create_empty_private_at, create_private, ensure, existing_only, plan,
+        publish_new_at,
     };
 
     const CHILD_TEST: &str = "HATID_SQLITE_FILE_UNIT_CHILD";
@@ -1483,6 +1569,114 @@ mod tests {
             fs::read(&parent).expect("the file is still readable"),
             b"keep",
             "the file is unchanged"
+        );
+    }
+
+    /// The URL forms that name an existing file, as SQLite reads them. Each opens the same file, under its
+    /// literal path, and the returned options cannot create one.
+    #[test]
+    fn existing_only_opens_the_file_each_alias_names_and_cannot_create() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let spaced = dir.path().join("a b");
+        make_dir(&spaced);
+        let db = spaced.join("hatid.db");
+        fs::write(&db, b"").expect("an existing file");
+        let path = db.display().to_string();
+        let encoded = path.replace(' ', "%20");
+        let urls = [
+            format!("sqlite://{encoded}"),
+            format!("sqlite://{encoded}?mode=rw"),
+            format!("sqlite://{encoded}?mode=rwc"),
+            format!("sqlite:file://{encoded}"),
+            format!("sqlite:file:{encoded}?mode=rw"),
+            format!("sqlite://file:{encoded}?mode=rwc"),
+            format!("sqlite://file:{encoded}%3Fmode=rwc?mode=rwc"),
+            format!("sqlite://file:{encoded}#fragment"),
+        ];
+        for (index, url) in urls.iter().enumerate() {
+            let opened = existing_only(options(url))
+                .unwrap_or_else(|_| panic!("alias {index} is refused"))
+                .unwrap_or_else(|| panic!("alias {index} names no file"));
+            assert_eq!(
+                opened.get_filename(),
+                db.as_path(),
+                "alias {index} opens the file under its literal path"
+            );
+            let flags = opened.to_url_lossy();
+            assert!(
+                !flags.query().unwrap_or_default().contains("mode=rwc"),
+                "alias {index} cannot create"
+            );
+            open(&opened).expect("the existing file opens");
+        }
+        assert_eq!(
+            entries(&spaced),
+            vec!["hatid.db".to_owned()],
+            "no file is created beside the database"
+        );
+    }
+
+    /// Memory, the temporary database, and a missing file name no file: the result is `None`, and nothing
+    /// is created, even under an inner or outer `mode=rwc`.
+    #[test]
+    fn existing_only_names_no_file_for_memory_and_missing_names() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let absent = dir.path().join("absent.db");
+        let absent_path = absent.display().to_string();
+        let encoded = absent_path.replace(' ', "%20");
+        let urls = [
+            "sqlite::memory:".to_owned(),
+            "sqlite://?mode=memory".to_owned(),
+            "sqlite://?mode=rwc".to_owned(),
+            "sqlite://file::memory:?mode=rwc".to_owned(),
+            format!("sqlite://{encoded}?mode=rwc"),
+            format!("sqlite://file:{encoded}?mode=rwc"),
+            format!("sqlite://file:{encoded}%3Fmode=rwc?mode=rwc"),
+            format!("sqlite://file:{encoded}%3Fmode=rwc?mode=memory"),
+            format!("sqlite://file:{encoded}?mode=memory&mode=rwc"),
+        ];
+        for (index, url) in urls.iter().enumerate() {
+            let named = existing_only(options(url))
+                .unwrap_or_else(|_| panic!("case {index} is refused, not named as no file"));
+            assert!(named.is_none(), "case {index} names no existing file");
+        }
+        assert!(
+            entries(dir.path()).is_empty(),
+            "nothing is created in the directory"
+        );
+    }
+
+    /// Forms that are not proven to open the file they name are refused, whether or not the file exists.
+    /// None of them is opened, and no file is created.
+    #[test]
+    fn existing_only_refuses_ambiguous_and_read_only_forms() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db = dir.path().join("hatid.db");
+        fs::write(&db, b"").expect("an existing file");
+        let path = db.display().to_string();
+        let urls = [
+            format!("sqlite://{path}?mode=ro"),
+            format!("sqlite://{path}?mode=rwc&vfs=unix"),
+            format!("sqlite://{path}?immutable=true"),
+            format!("sqlite://file:{path}?immutable=1"),
+            format!("sqlite://file:{path}%3Fmode=memory?mode=rwc"),
+            format!("sqlite://file:{path}%3Fmode=ro?mode=rwc"),
+            format!("sqlite://file:{path}%3Fmode=memory%26mode=rwc?mode=rwc"),
+            format!("sqlite://file:{path}%3Fcache=shared?mode=rwc"),
+            format!("sqlite://file:{path}%3Fimmutable=1?mode=rwc"),
+            format!("sqlite://file:{path}?vfs=unix"),
+            format!("sqlite://{}", dir.path().display()),
+        ];
+        for (index, url) in urls.iter().enumerate() {
+            assert!(
+                existing_only(options(url)).is_err(),
+                "form {index} is refused"
+            );
+        }
+        assert_eq!(
+            entries(dir.path()),
+            vec!["hatid.db".to_owned()],
+            "nothing else is created"
         );
     }
 }
