@@ -8,16 +8,22 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+#[cfg(test)]
 use base64::Engine as _;
+#[cfg(test)]
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use hatid::TenantId;
 use jsonwebtoken::{Header, Validation};
+#[cfg(test)]
 use p256::ecdsa::{SigningKey, VerifyingKey};
+#[cfg(test)]
 use p256::elliptic_curve::Generate as _;
+#[cfg(test)]
 use p256::pkcs8::EncodePrivateKey as _;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+#[cfg(test)]
 use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 use time::{Duration, OffsetDateTime};
@@ -26,7 +32,9 @@ use crate::crypto::key_material::{self, PrivateMaterial, PublicMaterial, Signing
 use crate::crypto::master_key::{MasterKey, MasterKeyError};
 use crate::store::{DynStore, SigningKeyRow, StoreError, signing_row};
 
+#[cfg(test)]
 const ALG: &str = "ES256";
+#[cfg(test)]
 const KID_LEN: usize = 16;
 
 /// Clock skew a replica may show against another, and the margin each key window keeps past a token's life.
@@ -240,6 +248,8 @@ impl Keyring {
     /// Returns [`SigningError::NoActiveKey`] if the tenant has none, [`SigningError::Seal`] if
     /// `master` cannot open a stored key, and [`SigningError::CorruptKey`] if a stored key is
     /// unusable.
+    /// Test fixture only: a legacy ES256 snapshot with no windows, which production never builds.
+    #[cfg(test)]
     pub async fn load(
         store: &DynStore,
         master: &MasterKey,
@@ -669,12 +679,14 @@ fn audiences(aud: Option<&Value>) -> Result<Vec<&str>, SigningError> {
 }
 
 /// The public coordinates of a P-256 key, its `kid`, and the JWK built from them.
+#[cfg(test)]
 struct KeyIdentity {
     x: String,
     y: String,
     kid: String,
 }
 
+#[cfg(test)]
 impl KeyIdentity {
     /// The public JWK. Only these members are ever published, whatever the stored JSON holds.
     fn public_jwk(&self) -> Value {
@@ -692,6 +704,7 @@ impl KeyIdentity {
 
 /// Derives the coordinates and `kid` from a public key. The `kid` is the RFC 7638 thumbprint:
 /// required members only, in lexicographic order, with no whitespace.
+#[cfg(test)]
 fn key_identity(verifying: &VerifyingKey) -> KeyIdentity {
     let point = verifying.to_sec1_point(false);
     let x = URL_SAFE_NO_PAD.encode(point.x().expect("uncompressed point has x"));
@@ -710,6 +723,7 @@ fn key_identity(verifying: &VerifyingKey) -> KeyIdentity {
 /// Panics only if the system random source fails, or if a P-256 key cannot be encoded, which
 /// neither happens on a supported system.
 #[must_use]
+#[cfg(test)]
 pub fn generate_es256(master: &MasterKey, tenant: TenantId) -> SigningKeyRow {
     let signing = SigningKey::generate();
     let identity = key_identity(signing.verifying_key());
