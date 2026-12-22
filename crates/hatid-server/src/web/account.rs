@@ -1,7 +1,9 @@
-//! The account page. A signed-in user lists their own passkeys, adds one and removes another. Adding
-//! and removing need a sign-in from the last five minutes (see [`session::RECENT_SIGN_IN`]). The add
-//! ceremony checks that again when it finishes, and the store checks it under the user's lock when the
-//! change is committed, so a sign-in that ages out between the steps cannot make a change.
+//! The account page. A signed-in user lists their own passkeys, adds one and removes another, and sees the
+//! status of their password and authenticator-app pair, which they can set up, replace or remove. The page
+//! shows the pair's times and never its hash or key. Adding and removing need a sign-in from the last five
+//! minutes (see [`session::RECENT_SIGN_IN`]). The add ceremony checks that again when it finishes, and
+//! the store checks it under the user's lock when the change is committed, so a sign-in that ages out
+//! between the steps cannot make a change.
 //!
 //! Every state-changing request must name this server's origin (see [`super::same_origin`]). The
 //! listing never includes passkey state or credential IDs: each row shows only a name and two times.
@@ -56,8 +58,11 @@ const MAX_NAME_CHARS: usize = 64;
 struct AccountPage {
     username: String,
     passkeys: Vec<PasskeyView>,
+    password: PasswordView,
     sessions: Vec<SessionView>,
     recent: bool,
+    /// The only passkey is the last factor, because no pair exists. The page shows no removal for it.
+    passkey_is_last: bool,
     notice: &'static str,
 }
 
@@ -67,6 +72,18 @@ struct PasskeyView {
     name: String,
     created: String,
     last_used: String,
+}
+
+/// The password and authenticator-app pair as the account page shows it. It has the pair's status and times,
+/// never its hash or key.
+struct PasswordView {
+    /// `set` or `unset`, the status the page states.
+    state: &'static str,
+    has_password: bool,
+    created: String,
+    last_used: String,
+    /// The pair may be removed: it is not the last factor, because a passkey remains.
+    removable: bool,
 }
 
 /// One row of the session list. `id` is the session's public ID, the only handle the page names. The page
@@ -150,6 +167,26 @@ pub async fn page(
         Ok(rows) => rows,
         Err(err) => return internal_error(err),
     };
+    // The pair is read for its status only. Its hash and sealed key are never copied into the page.
+    let pair = match state
+        .store
+        .password_credential(&state.tenant.id, &user.user_id)
+        .await
+    {
+        Ok(pair) => pair,
+        Err(err) => return internal_error(err),
+    };
+    let passkey_count = rows.len();
+    let has_password = pair.is_some();
+    let (password_created, password_last_used) = pair.map_or_else(
+        || (String::new(), String::new()),
+        |pair| {
+            (
+                format_time(pair.created_at),
+                pair.last_used_at.map_or_else(String::new, format_time),
+            )
+        },
+    );
     let passkeys = rows
         .into_iter()
         .map(|row| PasskeyView {
@@ -172,8 +209,16 @@ pub async fn page(
         &AccountPage {
             username: user.username.clone(),
             passkeys,
+            password: PasswordView {
+                state: if has_password { "set" } else { "unset" },
+                has_password,
+                created: password_created,
+                last_used: password_last_used,
+                removable: has_password && passkey_count > 0,
+            },
             sessions,
             recent: is_recent(user.auth_time, now()),
+            passkey_is_last: passkey_count == 1 && !has_password,
             notice: notice_text(query.notice.as_deref()),
         },
     ))
@@ -576,8 +621,12 @@ fn notice_text(code: Option<&str>) -> &'static str {
         Some("added") => "Passkey added.",
         Some("removed") => "Passkey removed.",
         Some("last") => {
-            "You cannot remove your last passkey. Add another passkey first, then remove this one."
+            "You cannot remove your last sign-in method. Add a passkey or set up a password and authenticator app first, then remove this one."
         }
+        Some("password-set") => {
+            "Password and authenticator app saved. Wait for the next code in your app before you sign in with them."
+        }
+        Some("password-removed") => "Password and authenticator app removed.",
         Some("missing") => "That passkey is no longer on this account.",
         Some("session-ended") => "Session ended.",
         Some("session-already-ended") => "That session had already ended.",

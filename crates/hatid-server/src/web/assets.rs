@@ -19,6 +19,10 @@ fn asset(name: &str) -> Option<(&'static str, &'static [u8])> {
             "text/javascript; charset=utf-8",
             include_bytes!("../../assets/passkey.js"),
         )),
+        "password.js" => Some((
+            "text/javascript; charset=utf-8",
+            include_bytes!("../../assets/password.js"),
+        )),
         "hatid.css" => Some((
             "text/css; charset=utf-8",
             include_bytes!("../../assets/hatid.css"),

@@ -70,6 +70,9 @@ pub async fn page(Query(query): Query<PageQuery>) -> Response {
 fn notice_text(code: Option<&str>) -> &'static str {
     match code {
         Some("recovered") => "Your passkey was replaced. Sign in with the new passkey.",
+        Some("password-ready") => {
+            "Your password and authenticator app are set up. Wait for the next code in your app, then sign in with them."
+        }
         _ => "",
     }
 }
