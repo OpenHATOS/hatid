@@ -3478,12 +3478,16 @@ impl Store for PgStore {
         {
             return Ok(super::AccountChange::CeremonyGone);
         }
-        sqlx::query("DELETE FROM password_credentials WHERE tenant_id = $1 AND user_id = $2")
-            .bind(tenant.0)
-            .bind(session.user.0)
-            .execute(&mut *tx)
-            .await?;
+        let replaced =
+            sqlx::query("DELETE FROM password_credentials WHERE tenant_id = $1 AND user_id = $2")
+                .bind(tenant.0)
+                .bind(session.user.0)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected()
+                > 0;
         insert_password_tx(&mut tx, tenant.0, &new).await?;
+        let audit = super::password_set_audit(&audit, replaced);
         audit_tx(&mut tx, tenant.0, &audit, at).await?;
         tx.commit().await?;
         Ok(super::AccountChange::Applied)
