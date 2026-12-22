@@ -29,6 +29,8 @@ Access validation requires `iss`, `sub`, `aud`, `exp`, `iat`, `scope`, `client_i
 
 Access tokens, human and machine, are signed with ES256 only. hatid refuses an RS256 access token even when its signature is valid, and a consumer that verifies an access token offline accepts only ES256. An ID token is signed with its application's ID token algorithm, which is ES256 unless the application selects RS256. See the [ID token algorithm](../README.md#id-token-algorithm) section of the README.
 
+The client JSON gains the additive field `id_token_signed_response_alg`, whose value is `ES256` or `RS256`. A create request that omits it gets `ES256`, and an update that omits it keeps the current value. A consumer that reads a client from an older server, which omits the field, should treat it as `ES256`. Rust callers constructing `Client` or `CreateClientRequest` with struct literals must supply the field, using `"ES256"` for `Client` and `None` for `CreateClientRequest`.
+
 A consumer selects the verification key by `kid` from `/jwks`. The key set carries `Cache-Control: public, max-age=300`. A consumer that caches it for longer must fetch it again when it meets an unknown `kid`. A key leaves `/jwks` 15 minutes after it stops signing, which is longer than the 10-minute life of any access or ID token that it signed. Keys rotate on a schedule of 90 days by default, and an administrator can rotate a key by hand at any time. The [logout after a key retires](../README.md#logout-after-a-key-retires) section covers the hints that outlive a key's place in `/jwks`.
 
 ## Machine registration and scopes

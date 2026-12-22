@@ -239,12 +239,12 @@ A client that requires consent shows its users a consent page on each authorizat
 An administrator registers the OAuth applications that sign in through hatid with `hatid app`. hatid generates each application's client ID, and the ID is the only way to name an application. The name is a label, so two applications may share one.
 
 ```sh
-hatid app add <name> [--type confidential|public] --redirect <URI> [--redirect <URI>]... [--grant <GRANT>]... [--scope <SCOPE>]... [--require-consent] [--post-logout-redirect <URI>]...
+hatid app add <name> [--type confidential|public] --redirect <URI> [--redirect <URI>]... [--grant <GRANT>]... [--scope <SCOPE>]... [--require-consent] [--id-token-alg ES256|RS256] [--post-logout-redirect <URI>]...
 hatid app add <name> --resource-only
 hatid app add <name> --target <ID> --scope <SCOPE>
 hatid app list
 hatid app show <client ID>
-hatid app update <client ID> [--name <NAME>] [--redirect <URI>]... [--grant <GRANT>]... [--scope <SCOPE>]... [--skip-consent | --require-consent] ([--post-logout-redirect <URI>]... | [--clear-post-logout-redirects])
+hatid app update <client ID> [--name <NAME>] [--redirect <URI>]... [--grant <GRANT>]... [--scope <SCOPE>]... [--skip-consent | --require-consent] [--id-token-alg ES256|RS256] ([--post-logout-redirect <URI>]... | [--clear-post-logout-redirects])
 hatid app delete <client ID>
 hatid app rotate-secret <client ID>
 ```
@@ -492,7 +492,7 @@ Run `hatid key list` to see every key. Each key has one status.
 
 The list shows `created`, `signs from`, `signs until` and `published until`. `signs until` is empty while a key has no end time. `published until` is when the key leaves `/jwks`. The list does not show when the hint window ends. With `--json`, times are RFC 3339, and the fields are `kid`, `alg`, `status`, `created_at`, `activates_at`, `signing_ends_at` and `published_until`.
 
-The admin API gives the same keys. `GET /api/v1/keys` returns every key, newest first. `POST /api/v1/keys/{kid}/rotate` rotates the key that signs now, and returns the new key and the replaced key. Both need an administrator, and both answer with `Cache-Control: no-store`.
+The admin API gives the same keys. `GET /api/v1/keys` returns every key, newest first. `POST /api/v1/keys/{kid}/rotate` rotates the key that signs now, and returns the new key and the replaced key. Both need an administrator, and both answer with `Cache-Control: no-store`. An administrator whose authority goes stale while the rotation waits for its lock, for example after being demoted or disabled, gets 403, and nothing rotates.
 
 ```sh
 hatid key list
@@ -501,7 +501,7 @@ hatid key rotate <kid>
 
 ### Rotating keys
 
-**By hand.** `hatid key rotate <kid>` replaces the key that signs now, so `<kid>` must name that key. Any other key is refused with 409, and an unknown `kid` gets 404. The new key signs from the moment of the rotation. The replaced key stops signing in the same transaction, and its private bytes are erased in that transaction too. A pending key of the same algorithm is closed without signing. The command prints the new `kid`, and one line saying that apps which cached the key set may refuse sign-ins until they fetch it again.
+**By hand.** `hatid key rotate <kid>` replaces the key that signs now, so `<kid>` must name that key. Any other key is refused with 409, an unknown `kid` gets 404, and an administrator whose authority has gone stale gets 403. The new key signs from the moment of the rotation. The replaced key stops signing in the same transaction, and its private bytes are erased in that transaction too. A pending key of the same algorithm is closed without signing. The command prints the new `kid`, and one line saying that apps which cached the key set may refuse sign-ins until they fetch it again.
 
 **On schedule.** Each algorithm rotates on its own period, set by `key_rotation_days`. The server checks every algorithm once at start and then every hour. When a key has 24 hours or less left in its period, the check adds its successor as a pending key. The successor signs at the end of the period, or 24 hours after the check if the period has already ended. A pending key is published at least 24 hours before it signs, so relying parties with cached key sets can fetch it first.
 
@@ -542,7 +542,7 @@ Erasure has these limits.
 
 - **Earlier copies.** A backup, archive or replica taken before erasure still holds the sealed private bytes. Those bytes open only with the master key, so protect the master key as the [operator guide](deploy/compose/README.md#secrets-and-files) describes. hatid cannot reach these copies.
 - **Database storage.** Write-ahead logs, replication streams and storage snapshots can keep old values until the database or the storage removes them.
-- **Process memory.** Each replica caches unsealed key material by `kid`. The next key read drops the private material of a key whose row no longer holds it. A replica that reads no keys keeps that material until it reads again or stops. Every sign, verify and `/jwks` request reads keys, so on a busy replica the copy is short-lived. hatid does not control swap, core dumps or other operating system copies of process memory.
+- **Process memory.** Each replica caches unsealed key material, and each cache entry is validated against its stored row. A reused entry must match the row's sealed bytes, algorithm, public material, timestamps and tenant. The next key read drops the private material of a key whose row no longer holds it. A replica that reads no keys keeps that material until it reads again or stops. Every sign, verify and `/jwks` request reads keys, so on a busy replica the copy is short-lived. hatid does not control swap, core dumps or other operating system copies of process memory.
 - **Database administrators.** Whoever administers the database can read or change rows directly, as the [audit log](#audit-log) section also notes.
 
 ### Suspected compromise
