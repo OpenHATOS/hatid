@@ -41,10 +41,11 @@ const SUFFIX: &str = "-hatid-lease";
 const PG_TRY_LEASE: &str = concat!(
     "SELECT CASE WHEN $1 THEN pg_try_advisory_lock_shared(key) ELSE pg_try_advisory_lock(key) END ",
     "FROM (SELECT hashtextextended('hatid-serving:' || coalesce(",
-    "(SELECT relnamespace::regnamespace::text FROM pg_class WHERE oid = to_regclass('tenants')), ",
-    "(SELECT s::text FROM unnest(current_schemas(true)) WITH ORDINALITY AS u(s, n) ",
-    "WHERE s NOT IN ('pg_catalog', 'information_schema') AND s NOT LIKE 'pg_toast%' ",
-    "AND s NOT LIKE 'pg_temp%' ORDER BY n LIMIT 1), ",
+    "(SELECT relnamespace::text FROM pg_class WHERE oid = to_regclass('tenants')), ",
+    "(SELECT n.oid::text FROM unnest(current_schemas(true)) WITH ORDINALITY AS u(s, i) ",
+    "JOIN pg_namespace n ON n.nspname = u.s ",
+    "WHERE u.s NOT IN ('pg_catalog', 'information_schema') AND u.s NOT LIKE 'pg_toast%' ",
+    "AND u.s NOT LIKE 'pg_temp%' ORDER BY u.i LIMIT 1), ",
     "''), 0) AS key) AS k"
 );
 
@@ -240,6 +241,7 @@ mod tests {
 
     use super::super::contract_tests::create_postgres_schema;
     use super::*;
+    use uuid::Uuid;
 
     /// A refusal that should come quickly, so the tests do not wait the full bound.
     const SHORT_WAIT: Duration = Duration::from_millis(250);
@@ -558,6 +560,19 @@ mod tests {
             name
         }
 
+        /// A new schema whose name needs quoting (mixed case), which the scratch drops at the end.
+        async fn mixed_case_schema(&mut self) -> String {
+            let name = format!("Hatid_{}", Uuid::new_v4().simple());
+            let mut admin = self.connect("pg_catalog").await;
+            // `name` is `Hatid_` plus a UUID generated just above, so it cannot carry SQL; it is quoted.
+            sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA \"{name}\"")))
+                .execute(&mut admin)
+                .await
+                .expect("create the mixed-case test schema");
+            self.schemas.push(name.clone());
+            name
+        }
+
         /// A session whose search path is `search_path`.
         async fn connect(&self, search_path: &str) -> PgConnection {
             let options = PgConnectOptions::from_str(&self.base)
@@ -571,9 +586,9 @@ mod tests {
         /// A `tenants` table in `schema`, which decides the lease key for sessions that reach it.
         async fn tenants_table(&self, schema: &str) {
             let mut admin = self.connect("pg_catalog").await;
-            // `schema` came from `create_postgres_schema`, so it is `t_` plus a UUID and cannot carry SQL.
+            // `schema` is a name this scratch created, so it cannot carry SQL; it is always quoted.
             sqlx::query(sqlx::AssertSqlSafe(format!(
-                "CREATE TABLE {schema}.tenants (id integer)"
+                "CREATE TABLE \"{schema}\".tenants (id integer)"
             )))
             .execute(&mut admin)
             .await
@@ -596,9 +611,9 @@ mod tests {
                 runtime.block_on(async {
                     if let Ok(mut admin) = PgConnection::connect(&base).await {
                         for name in names {
-                            // Every name came from `create_postgres_schema`, so it cannot carry SQL.
+                            // Every name is one this scratch created, so it cannot carry SQL; it is quoted.
                             let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
-                                "DROP SCHEMA IF EXISTS {name} CASCADE"
+                                "DROP SCHEMA IF EXISTS \"{name}\" CASCADE"
                             )))
                             .execute(&mut admin)
                             .await;
@@ -767,6 +782,33 @@ mod tests {
                 .await
                 .expect("the same schema with a system schema first"),
             "a system schema listed first does not change the key"
+        );
+    }
+
+    #[tokio::test]
+    async fn pg_key_is_unchanged_when_tenants_is_created_in_a_mixed_case_schema() {
+        let Some(mut scratch) = PgScratch::new() else {
+            return;
+        };
+        let schema = scratch.mixed_case_schema().await;
+        let search_path = format!("\"{schema}\"");
+        // Before `tenants` exists the key comes from the schema name on the search path.
+        let mut before = scratch.connect(&search_path).await;
+        assert!(
+            pg_try_lease(&mut before, LeaseMode::Exclusive)
+                .await
+                .expect("the lease before tenants exists"),
+            "the lease is taken before tenants exists"
+        );
+        scratch.tenants_table(&schema).await;
+        // After `tenants` exists the key comes from the catalog. It must be the same key, so the
+        // session that holds the lease still excludes a new holder.
+        let mut after = scratch.connect(&search_path).await;
+        assert!(
+            !pg_try_lease(&mut after, LeaseMode::Exclusive)
+                .await
+                .expect("the lease after tenants exists"),
+            "the key is unchanged when tenants is created in a mixed-case schema"
         );
     }
 }
