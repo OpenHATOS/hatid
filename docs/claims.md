@@ -27,8 +27,8 @@ New ID tokens carry `preferred_username` only with `profile`. Relying parties th
 
 The CLI requests `profile` and treats claims as opaque. The checked-in [Grafana example](../deploy/compose/rp/README.md) requests `profile` for `preferred_username`.
 
-## Future introspection
+## Introspection
 
-Introspection is future work in [#24](https://github.com/OpenHATOS/hatid/issues/24), governed by the [V1 audience decision](api-audiences.md#v1-introspection-and-lifecycle) and informed by [RFC 7662](https://www.rfc-editor.org/rfc/rfc7662.html#section-2.2). The target exposes active human token metadata only, with no additional user attributes. ID tokens are not accepted. Inactive responses contain only `active: false`. #24 will define the wire details.
+`POST /introspect` follows [RFC 7662](https://www.rfc-editor.org/rfc/rfc7662.html#section-2.2) and is governed by the [V1 audience decision](api-audiences.md#v1-introspection-and-lifecycle). An active answer carries token metadata only: the issuer, the `sub` identifier, the audience, the client, the scope and the times. It adds no user attribute, and it omits `jti`, `username`, `sid`, `grant`, `access_generation`, and all profile, email and group data. ID tokens are never active. Every other answer is exactly `{"active":false}`. The exact fields are listed in the [introspection response](api-audiences.md#introspection-response).
 
 Keep diagnostics free of credentials, token values and user claims.
