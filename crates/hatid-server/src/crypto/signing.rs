@@ -227,6 +227,9 @@ pub enum SigningError {
     /// The token could not be encoded, or failed validation.
     #[error("JWT error: {0}")]
     Jwt(#[from] jsonwebtoken::errors::Error),
+    /// A signing key could not be generated, because its blocking task did not finish.
+    #[error("signing key generation did not finish")]
+    Generation,
 }
 
 impl Keyring {
@@ -494,6 +497,36 @@ impl KeyService {
     /// is unusable. A failure purges the cache.
     pub async fn current(&self) -> Result<Keyring, SigningError> {
         self.read_at(OffsetDateTime::now_utc()).await
+    }
+
+    /// A fresh key of `alg` for this tenant, active from its creation and sealed with the master key. It is not
+    /// stored: the caller adds it with `add_signing_key_if_none`. RSA generation runs on a blocking thread, so
+    /// it never stalls the async runtime. The row is opened again before it is returned, so a row that
+    /// could not be used is never handed out.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SigningError::Generation`] if the blocking task does not finish, [`SigningError::CorruptKey`] if
+    /// the key cannot be generated or encoded, and the open errors of [`SigningError`] for the new row.
+    pub async fn generate_row(&self, alg: SigningAlg) -> Result<SigningKeyRow, SigningError> {
+        let master = Arc::clone(&self.master);
+        let material = tokio::task::spawn_blocking(move || key_material::generate(alg, &master))
+            .await
+            .map_err(|_| SigningError::Generation)??;
+        let created_at = crate::store::now();
+        let row = SigningKeyRow {
+            kid: material.kid,
+            tenant_id: self.tenant.clone(),
+            alg: alg.as_str().to_owned(),
+            sealed_private_key: material.sealed_private_key,
+            public_jwk_json: material.public_jwk_json,
+            created_at,
+            activate_at: created_at,
+            retired_at: None,
+            sealed_public_jwk: Some(material.sealed_public_jwk),
+        };
+        open_row(&row, &self.master)?;
+        Ok(row)
     }
 
     async fn read_at(&self, at: OffsetDateTime) -> Result<Keyring, SigningError> {

@@ -136,8 +136,9 @@ pub async fn build_state_with_clock(
     Ok((state, boot))
 }
 
-/// Reads every stored key once, so a key that will not open with `master` stops startup, and checks that the
-/// ES256 signer every access token uses is present. The snapshot is dropped at once: requests read their own.
+/// Reads the usable stored keys once: `current` reads only rows not yet ended beyond the hint window, so a usable
+/// key that will not open with `master` stops startup. Bootstrap has already checked every stored row. This also
+/// checks that the ES256 signer every access token uses is present. The snapshot is dropped at once: requests read their own.
 async fn warm_signer(keys: &KeyService) -> Result<(), SigningError> {
     let current = keys.current().await?;
     if current.signing_kid(SigningAlg::Es256).is_none() {

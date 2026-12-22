@@ -8,6 +8,7 @@
 //! converge on one tenant and one initial key, and a racing start with another issuer is refused.
 
 use std::fmt;
+use std::sync::Arc;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -18,8 +19,9 @@ use time::Duration;
 use url::Url;
 
 use crate::config::Config;
+use crate::crypto::key_material::SigningAlg;
 use crate::crypto::master_key::MasterKey;
-use crate::crypto::signing::{Keyring, SigningError, generate_es256};
+use crate::crypto::signing::{KeyService, SigningError, stored_public_copies};
 use crate::store::{
     AuditEvent, ClientRow, DEVICE_CODE_GRANT, DynStore, SecretHash, StoreError, TenantRow,
 };
@@ -103,7 +105,7 @@ pub enum BootstrapError {
 /// `master`, and [`BootstrapError::Store`] or [`BootstrapError::Link`] for other failures.
 pub async fn run(
     store: &DynStore,
-    master: &MasterKey,
+    master: &Arc<MasterKey>,
     cfg: &Config,
 ) -> Result<Bootstrap, BootstrapError> {
     let issuer = cfg.issuer_str();
@@ -114,19 +116,7 @@ pub async fn run(
 
     // A differing issuer is refused before any write: no key, setup token or issuer change.
     refuse_issuer_change(&tenant, issuer)?;
-    if store.active_signing_keys(&tenant.id).await?.is_empty() {
-        // Atomic in the store, so a racing bootstrap cannot add a second initial key. Whichever
-        // key ends up stored, the load below checks it.
-        let key = generate_es256(master, tenant.id.clone());
-        let audit = AuditEvent {
-            actor: None,
-            action: "key.create".to_owned(),
-            detail: json!({ "kid": key.kid, "alg": key.alg }),
-        };
-        store.add_signing_key_if_none(key, audit).await?;
-    }
-    // Loading proves every active key opens with this master key and matches its public half.
-    Keyring::load(store, master, tenant.id.clone()).await?;
+    ensure_signing_keys(store, master, &tenant.id).await?;
 
     store.ensure_group(&tenant.id, ADMINS_GROUP).await?;
     ensure_cli_client(store, &tenant.id).await?;
@@ -137,6 +127,69 @@ pub async fn run(
         Some(issue_setup_link(store, &tenant.id, issuer, true).await?)
     };
     Ok(Bootstrap { tenant, setup_link })
+}
+
+/// Brings the tenant to one open key per algorithm, proving the stored keys before any write.
+///
+/// Every stored row is opened with `master` before anything is added, and a missing sealed public copy is sealed
+/// only after that proof. Each missing algorithm is then added with a conditional insert, after the stored keys
+/// are proven again. A racing start that lost the insert re-reads the winner, so a start with another master key
+/// stops before it adds a key. The final check opens the usable keys and requires a signer for each algorithm.
+async fn ensure_signing_keys(
+    store: &DynStore,
+    master: &Arc<MasterKey>,
+    tenant: &TenantId,
+) -> Result<(), BootstrapError> {
+    let keys = KeyService::new(store.clone(), Arc::clone(master), tenant.clone());
+    for alg in SigningAlg::ALL {
+        seal_proven_public_copies(store, master, tenant).await?;
+        if has_open_key(store, tenant, alg).await? {
+            continue;
+        }
+        let row = keys.generate_row(alg).await?;
+        let audit = AuditEvent {
+            actor: None,
+            action: "key.create".to_owned(),
+            detail: json!({ "kid": row.kid, "alg": row.alg }),
+        };
+        // A lost race stores nothing and reports false; the next pass proves the winner before it writes.
+        store.add_signing_key_if_none(row, audit).await?;
+    }
+    seal_proven_public_copies(store, master, tenant).await?;
+    let ring = keys.current().await?;
+    for alg in SigningAlg::ALL {
+        if ring.signing_kid(alg).is_none() {
+            return Err(SigningError::NoActiveKey.into());
+        }
+    }
+    Ok(())
+}
+
+/// Opens every stored key with `master`, then seals the public copy of each row that lacks one. Nothing is written
+/// unless every row opens.
+async fn seal_proven_public_copies(
+    store: &DynStore,
+    master: &MasterKey,
+    tenant: &TenantId,
+) -> Result<(), BootstrapError> {
+    for copy in stored_public_copies(store, master, tenant).await? {
+        store
+            .seal_signing_key_public(tenant, &copy.kid, &copy.sealed)
+            .await?;
+    }
+    Ok(())
+}
+
+async fn has_open_key(
+    store: &DynStore,
+    tenant: &TenantId,
+    alg: SigningAlg,
+) -> Result<bool, StoreError> {
+    Ok(store
+        .active_signing_keys(tenant)
+        .await?
+        .iter()
+        .any(|row| row.alg == alg.as_str()))
 }
 
 /// Mints a fresh one-hour setup link on the default tenant's stored issuer, the same issuer its
@@ -246,6 +299,7 @@ mod tests {
     use std::collections::HashMap;
     use std::fmt::Write as _;
     use std::path::Path;
+    use std::sync::Arc;
 
     use base64::Engine as _;
     use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
@@ -257,8 +311,9 @@ mod tests {
     use hatid::ADMINS_GROUP;
 
     use crate::config::Config;
+    use crate::crypto::key_material::{self, SigningAlg};
     use crate::crypto::master_key::MasterKey;
-    use crate::crypto::signing::{Keyring, generate_es256};
+    use crate::crypto::signing::{KeyService, generate_es256, stored_public_copies};
     use crate::store::{DynStore, NewUser, SecretHash, SigningKeyRow, connect};
 
     use super::{Bootstrap, BootstrapError, mint_setup_link, run};
@@ -281,9 +336,9 @@ mod tests {
         Config::load(None, &env).expect("test config")
     }
 
-    async fn open(cfg: &Config) -> (DynStore, MasterKey) {
+    async fn open(cfg: &Config) -> (DynStore, Arc<MasterKey>) {
         let store = connect(&cfg.database_url).await.expect("open store");
-        let master = MasterKey::load_or_create(&cfg.data_dir, None).expect("master key");
+        let master = Arc::new(MasterKey::load_or_create(&cfg.data_dir, None).expect("master key"));
         (store, master)
     }
 
@@ -349,13 +404,18 @@ mod tests {
             client.scopes_json,
             r#"["openid","profile","email","groups","offline_access","hatid:admin"]"#
         );
-        assert_eq!(
-            store
-                .active_signing_keys(&tenant.id)
-                .await
-                .expect("keys")
-                .len(),
-            1
+        let keys = store.active_signing_keys(&tenant.id).await.expect("keys");
+        assert_eq!(keys.len(), 2, "one ES256 and one RS256 key");
+        for alg in ["ES256", "RS256"] {
+            assert_eq!(
+                keys.iter().filter(|key| key.alg == alg).count(),
+                1,
+                "one open {alg} key"
+            );
+        }
+        assert!(
+            keys.iter().all(|key| key.sealed_public_jwk.is_some()),
+            "every bootstrapped key holds its sealed public copy"
         );
 
         let pool = SqlitePool::connect(&cfg.database_url)
@@ -418,7 +478,7 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_bootstraps_create_one_tenant_and_one_key() {
+    fn concurrent_bootstraps_create_one_tenant_and_one_key_per_algorithm() {
         let dir = tempdir().expect("temp dir");
         let cfg = config(dir.path(), None);
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -447,8 +507,10 @@ mod tests {
                             .expect("runtime")
                             .block_on(async {
                                 start.wait();
-                                let master = MasterKey::load_or_create(&cfg.data_dir, None)
-                                    .expect("master key");
+                                let master = Arc::new(
+                                    MasterKey::load_or_create(&cfg.data_dir, None)
+                                        .expect("master key"),
+                                );
                                 run(store, &master, cfg).await
                             })
                     })
@@ -484,8 +546,8 @@ mod tests {
                     .expect("count key events");
             (tenants, keys, key_events)
         });
-        // The loser stores no key and so writes no event.
-        assert_eq!((tenants, keys, key_events), (1, 1, 1));
+        // The loser stores no key and so writes no event: one ES256 and one RS256 key, one event each.
+        assert_eq!((tenants, keys, key_events), (1, 2, 2));
     }
 
     #[tokio::test]
@@ -498,9 +560,9 @@ mod tests {
         let tenant_id = first.tenant.id.clone();
         let key_file = cfg.data_dir.join("master.key");
         let key_bytes = std::fs::read(&key_file).expect("master key file");
-        let ring1 = Keyring::load(&store1, &master1, tenant_id.clone())
-            .await
-            .expect("keyring after run 1");
+        let keys1 = KeyService::new(store1.clone(), Arc::clone(&master1), tenant_id.clone());
+        let ring1 = keys1.current().await.expect("keyring after run 1");
+        let jwks1 = ring1.jwks();
         let sent = Claims {
             iss: "http://localhost:8080".to_owned(),
             aud: "hatid-cli".to_owned(),
@@ -519,11 +581,11 @@ mod tests {
                 .await
                 .expect("keys")
                 .len(),
-            1
+            2
         );
-        let ring2 = Keyring::load(&store2, &master2, tenant_id.clone())
-            .await
-            .expect("keyring after run 2");
+        let keys2 = KeyService::new(store2.clone(), Arc::clone(&master2), tenant_id.clone());
+        let ring2 = keys2.current().await.expect("keyring after run 2");
+        assert_eq!(ring2.jwks(), jwks1, "a restart publishes the same key set");
         let back: Claims = ring2
             .verify(&token, "http://localhost:8080", Some("hatid-cli"))
             .expect("token signed before the restart verifies after it");
@@ -634,7 +696,7 @@ mod tests {
                 config(dir.path(), None),
                 config(dir.path(), Some("https://other.example")),
             ];
-            let master = MasterKey::load_or_create(dir.path(), None).expect("master key");
+            let master = Arc::new(MasterKey::load_or_create(dir.path(), None).expect("master key"));
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -712,8 +774,8 @@ mod tests {
             assert_eq!(rt.block_on(count_rows(&configs[0], "tenants")), 1);
             assert_eq!(
                 rt.block_on(count_rows(&configs[0], "signing_keys")),
-                1,
-                "round {round}"
+                2,
+                "round {round}: one ES256 and one RS256 key"
             );
             assert_eq!(
                 rt.block_on(count_rows(&configs[0], "setup_tokens")),
@@ -779,19 +841,361 @@ mod tests {
             .active_signing_keys(&first.tenant.id)
             .await
             .expect("keys");
-        assert_eq!(keys.len(), 1);
+        assert_eq!(keys.len(), 2, "one ES256 and one RS256 key");
         let events = key_create_events(&cfg).await;
-        assert_eq!(events.len(), 1, "one event for the one stored key");
-        assert_eq!(events[0].0, None, "system actor");
-        let detail: serde_json::Value = serde_json::from_str(&events[0].1).expect("detail is JSON");
-        assert_eq!(detail, json!({ "kid": keys[0].kid, "alg": "ES256" }));
+        assert_eq!(events.len(), 2, "one event for each stored key");
+        let es = keys
+            .iter()
+            .find(|key| key.alg == "ES256")
+            .expect("ES256 key");
+        let rs = keys
+            .iter()
+            .find(|key| key.alg == "RS256")
+            .expect("RS256 key");
+        for (alg, row) in [("ES256", es), ("RS256", rs)] {
+            assert!(
+                events.iter().any(|(actor, detail)| {
+                    actor.is_none()
+                        && serde_json::from_str::<serde_json::Value>(detail)
+                            .is_ok_and(|detail| detail == json!({ "kid": row.kid, "alg": alg }))
+                }),
+                "each stored key has its own system-actor event"
+            );
+        }
 
         run(&store, &master, &cfg).await.expect("a later start");
         assert_eq!(
             key_create_events(&cfg).await.len(),
-            1,
+            2,
             "no event without a new key"
         );
+    }
+
+    /// Stores one ES256 row the way the ES256-only server did: its sealed private key and JWK, with no sealed
+    /// public copy and no RS256 key. `private` keeps the sealed private key, and `copy` sets the sealed public copy.
+    async fn legacy_es256_row(
+        store: &DynStore,
+        master: &MasterKey,
+        tenant: &crate::store::TenantRow,
+        private: bool,
+        copy: Option<Vec<u8>>,
+    ) -> SigningKeyRow {
+        let material =
+            key_material::generate(SigningAlg::Es256, master).expect("ES256 key material");
+        let created_at = crate::store::now();
+        let row = SigningKeyRow {
+            kid: material.kid,
+            tenant_id: tenant.id.clone(),
+            alg: "ES256".to_owned(),
+            sealed_private_key: if private {
+                material.sealed_private_key
+            } else {
+                Vec::new()
+            },
+            public_jwk_json: material.public_jwk_json,
+            created_at,
+            activate_at: created_at,
+            retired_at: None,
+            sealed_public_jwk: copy,
+        };
+        store
+            .add_signing_key(row.clone())
+            .await
+            .expect("store the legacy ES256 row");
+        row
+    }
+
+    /// An ES256-only database from before this change: the first start after the upgrade adds RS256 and seals
+    /// the public copy of the ES256 key, and a token signed before the upgrade still verifies after it.
+    #[tokio::test]
+    async fn es256_only_database_gains_rs256_and_keeps_the_original_token() {
+        let dir = tempdir().expect("temp dir");
+        let cfg = config(dir.path(), None);
+        let (store, master) = open(&cfg).await;
+        let tenant = store
+            .create_tenant("default", "http://localhost:8080")
+            .await
+            .expect("tenant from the earlier start");
+        let legacy = legacy_es256_row(&store, &master, &tenant, true, None).await;
+
+        let before = KeyService::new(store.clone(), Arc::clone(&master), tenant.id.clone());
+        let claims = Claims {
+            iss: "http://localhost:8080".to_owned(),
+            aud: "hatid-cli".to_owned(),
+            sub: "user-1".to_owned(),
+            exp: time::OffsetDateTime::now_utc().unix_timestamp() + 600,
+        };
+        let token = before
+            .current()
+            .await
+            .expect("legacy keyring")
+            .sign(&claims)
+            .expect("sign before the upgrade");
+
+        let boot = run(&store, &master, &cfg).await.expect("upgrade start");
+        let rows = store
+            .signing_keys(&boot.tenant.id, None)
+            .await
+            .expect("rows");
+        let es = rows
+            .iter()
+            .find(|row| row.kid == legacy.kid)
+            .expect("the legacy key keeps its kid");
+        assert_eq!(es.alg, "ES256");
+        assert!(es.sealed_public_jwk.is_some(), "its public copy is sealed");
+        assert_eq!(
+            rows.iter().filter(|row| row.alg == "RS256").count(),
+            1,
+            "one RS256 key is added"
+        );
+        let events = key_create_events(&cfg).await;
+        assert_eq!(events.len(), 1, "only the new key is audited");
+        let detail: serde_json::Value = serde_json::from_str(&events[0].1).expect("detail is JSON");
+        assert_eq!(detail["alg"], "RS256", "the audit names the new key");
+
+        let after = KeyService::new(store.clone(), Arc::clone(&master), boot.tenant.id.clone());
+        let back: Claims = after
+            .current()
+            .await
+            .expect("keyring after the upgrade")
+            .verify(&token, "http://localhost:8080", Some("hatid-cli"))
+            .expect("the token signed before the upgrade still verifies");
+        assert_eq!(back, claims);
+
+        run(&store, &master, &cfg).await.expect("a second start");
+        assert_eq!(
+            key_create_events(&cfg).await.len(),
+            1,
+            "a second start adds nothing"
+        );
+    }
+
+    /// A wrong master key stops the upgrade before any write: the ES256 key gets no sealed copy, no RS256 key
+    /// is added, and no event is written.
+    #[tokio::test]
+    async fn wrong_master_on_an_es256_only_database_writes_nothing() {
+        let dir = tempdir().expect("temp dir");
+        let cfg = config(dir.path(), None);
+        let (store, master) = open(&cfg).await;
+        let tenant = store
+            .create_tenant("default", "http://localhost:8080")
+            .await
+            .expect("tenant");
+        let legacy = legacy_es256_row(&store, &master, &tenant, true, None).await;
+
+        let wrong = Arc::new(
+            MasterKey::load_or_create(dir.path(), Some(STANDARD.encode([1u8; 32]).as_str()))
+                .expect("a well-formed env key"),
+        );
+        let err = run(&store, &wrong, &cfg)
+            .await
+            .expect_err("a wrong master key must fail the upgrade");
+        assert!(matches!(err, BootstrapError::Signing(_)), "{err:?}");
+        let rows = store.signing_keys(&tenant.id, None).await.expect("rows");
+        assert_eq!(rows.len(), 1, "no RS256 key is added");
+        assert_eq!(rows[0].kid, legacy.kid);
+        assert!(
+            rows[0].sealed_public_jwk.is_none(),
+            "no public copy is sealed"
+        );
+        assert!(key_create_events(&cfg).await.is_empty(), "no event");
+    }
+
+    /// A stored key whose sealed public copy does not open is damaged. Startup stops before any write, and the
+    /// copy and the key set are left as they were.
+    #[tokio::test]
+    async fn damaged_public_copy_stops_startup_before_any_write() {
+        let dir = tempdir().expect("temp dir");
+        let cfg = config(dir.path(), None);
+        let (store, master) = open(&cfg).await;
+        let tenant = store
+            .create_tenant("default", "http://localhost:8080")
+            .await
+            .expect("tenant");
+        let damaged = vec![7u8; 48];
+        legacy_es256_row(&store, &master, &tenant, true, Some(damaged.clone())).await;
+
+        let err = run(&store, &master, &cfg)
+            .await
+            .expect_err("a damaged copy must fail startup");
+        assert!(matches!(err, BootstrapError::Signing(_)), "{err:?}");
+        let rows = store.signing_keys(&tenant.id, None).await.expect("rows");
+        assert_eq!(rows.len(), 1, "no RS256 key is added");
+        assert_eq!(
+            rows[0].sealed_public_jwk.as_deref(),
+            Some(damaged.as_slice())
+        );
+        assert!(key_create_events(&cfg).await.is_empty(), "no event");
+    }
+
+    /// A key with neither private bytes nor a sealed public copy cannot be used or verified. Startup refuses it
+    /// rather than falling back to an empty key, and writes nothing.
+    #[tokio::test]
+    async fn key_with_neither_private_bytes_nor_copy_stops_startup() {
+        let dir = tempdir().expect("temp dir");
+        let cfg = config(dir.path(), None);
+        let (store, master) = open(&cfg).await;
+        let tenant = store
+            .create_tenant("default", "http://localhost:8080")
+            .await
+            .expect("tenant");
+        legacy_es256_row(&store, &master, &tenant, false, None).await;
+
+        let err = run(&store, &master, &cfg)
+            .await
+            .expect_err("an unusable key must fail startup");
+        assert!(matches!(err, BootstrapError::Signing(_)), "{err:?}");
+        assert_eq!(count_rows(&cfg, "signing_keys").await, 1, "no key is added");
+        assert!(key_create_events(&cfg).await.is_empty(), "no event");
+    }
+
+    /// The RS256 audit fails after the ES256 key is stored. The partial start keeps ES256 and adds no RS256 key.
+    /// The next start, once the fault is gone, adds RS256 with its own event.
+    #[tokio::test]
+    async fn a_failed_rs256_audit_keeps_es256_and_the_next_start_finishes() {
+        let dir = tempdir().expect("temp dir");
+        let cfg = config(dir.path(), None);
+        let (store, master) = open(&cfg).await;
+        let pool = SqlitePool::connect(&cfg.database_url)
+            .await
+            .expect("fault connection");
+        sqlx::query(
+            "CREATE TRIGGER fail_rs256_audit BEFORE INSERT ON audit_events \
+             WHEN NEW.action = 'key.create' AND NEW.detail_json LIKE '%\"alg\":\"RS256\"%' \
+             BEGIN SELECT RAISE(ABORT, 'test fault'); END",
+        )
+        .execute(&pool)
+        .await
+        .expect("install the RS256 audit fault");
+
+        let refused = run(&store, &master, &cfg).await;
+        assert!(
+            matches!(refused, Err(BootstrapError::Store(_))),
+            "an RS256 key whose audit cannot be stored fails the start"
+        );
+        let rows = store
+            .signing_keys(
+                &store
+                    .default_tenant()
+                    .await
+                    .expect("query")
+                    .expect("tenant")
+                    .id,
+                None,
+            )
+            .await
+            .expect("rows");
+        assert_eq!(rows.len(), 1, "only the ES256 key is stored");
+        assert_eq!(rows[0].alg, "ES256");
+        assert_eq!(key_create_events(&cfg).await.len(), 1, "one event: ES256");
+
+        sqlx::query("DROP TRIGGER fail_rs256_audit")
+            .execute(&pool)
+            .await
+            .expect("remove the RS256 audit fault");
+        run(&store, &master, &cfg)
+            .await
+            .expect("the next start finishes the set");
+        assert_eq!(count_rows(&cfg, "signing_keys").await, 2);
+        assert_eq!(key_create_events(&cfg).await.len(), 2, "one event per key");
+    }
+
+    /// Two different master keys start against one empty database at once. Exactly one start succeeds. The other
+    /// is refused, and the stored keys open with the winner's master key only: the loser adds nothing.
+    #[test]
+    fn competing_masters_on_an_empty_database_store_one_key_per_algorithm() {
+        for round in 0..4 {
+            let dir = tempdir().expect("temp dir");
+            let cfg = config(dir.path(), None);
+            let masters = [
+                Arc::new(MasterKey::load_or_create(dir.path(), None).expect("master key")),
+                Arc::new(
+                    MasterKey::load_or_create(
+                        dir.path(),
+                        Some(STANDARD.encode([9u8; 32]).as_str()),
+                    )
+                    .expect("another master key"),
+                ),
+            ];
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
+            let stores: Vec<DynStore> = rt.block_on(async {
+                let mut stores = Vec::new();
+                for _ in 0..2 {
+                    stores.push(connect(&cfg.database_url).await.expect("open store"));
+                }
+                stores
+            });
+
+            let start = std::sync::Barrier::new(stores.len());
+            let results: Vec<Result<Bootstrap, BootstrapError>> = std::thread::scope(|scope| {
+                let handles: Vec<_> = stores
+                    .iter()
+                    .zip(&masters)
+                    .map(|(store, master)| {
+                        let (cfg, start) = (&cfg, &start);
+                        scope.spawn(move || {
+                            tokio::runtime::Builder::new_current_thread()
+                                .enable_all()
+                                .build()
+                                .expect("runtime")
+                                .block_on(async {
+                                    start.wait();
+                                    run(store, master, cfg).await
+                                })
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|handle| handle.join().expect("bootstrap thread"))
+                    .collect()
+            });
+
+            let winners: Vec<usize> = results
+                .iter()
+                .enumerate()
+                .filter_map(|(index, result)| result.is_ok().then_some(index))
+                .collect();
+            assert_eq!(
+                winners.len(),
+                1,
+                "round {round}: exactly one start succeeds"
+            );
+            let loser = 1 - winners[0];
+            assert!(
+                matches!(&results[loser], Err(BootstrapError::Signing(_))),
+                "round {round}: the other master is refused as a key failure"
+            );
+            let tenant = results[winners[0]]
+                .as_ref()
+                .expect("winner")
+                .tenant
+                .id
+                .clone();
+            let (keys, events) = rt.block_on(async {
+                let rows = stores[0].signing_keys(&tenant, None).await.expect("rows");
+                let events = key_create_events(&cfg).await;
+                (rows, events)
+            });
+            assert_eq!(keys.len(), 2, "round {round}: one ES256 and one RS256 key");
+            assert_eq!(events.len(), 2, "round {round}: one event per key");
+            // Every stored key opens with the winner's master key, and none with the loser's.
+            rt.block_on(async {
+                let copies = stored_public_copies(&stores[0], &masters[winners[0]], &tenant)
+                    .await
+                    .expect("the winner's master opens every key");
+                assert!(copies.is_empty(), "round {round}: every copy is sealed");
+                assert!(
+                    stored_public_copies(&stores[0], &masters[loser], &tenant)
+                        .await
+                        .is_err(),
+                    "round {round}: the loser's master opens nothing"
+                );
+            });
+        }
     }
 
     /// Makes every insert into `signing_keys` first store `rival` and then skip the insert itself,
@@ -863,8 +1267,10 @@ mod tests {
         run(&store, &master, &cfg).await.expect("first run");
 
         let encoded = STANDARD.encode([1u8; 32]);
-        let wrong = MasterKey::load_or_create(dir.path(), Some(encoded.as_str()))
-            .expect("a well-formed env key");
+        let wrong = Arc::new(
+            MasterKey::load_or_create(dir.path(), Some(encoded.as_str()))
+                .expect("a well-formed env key"),
+        );
         // The key failure must come before any write, so the stored issuer stays as it was.
         let err = run(&store, &wrong, &cfg)
             .await
