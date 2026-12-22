@@ -33,6 +33,12 @@ pub struct Discovery {
     /// published before device sign-in existed, and then the device grant is not offered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_authorization_endpoint: Option<String>,
+    /// The RFC 7662 introspection endpoint. Absent from a document a server published before it existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub introspection_endpoint: Option<String>,
+    /// The client authentication methods the introspection endpoint accepts. Absent from an older document.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub introspection_endpoint_auth_methods_supported: Vec<String>,
 }
 
 /// Successful response from the token endpoint.

@@ -43,6 +43,11 @@ pub async fn configuration(State(state): State<AppState>) -> Json<Discovery> {
         ],
         end_session_endpoint: Some(format!("{issuer}/end_session")),
         device_authorization_endpoint: Some(format!("{issuer}/device_authorization")),
+        introspection_endpoint: Some(format!("{issuer}/introspect")),
+        introspection_endpoint_auth_methods_supported: vec![
+            "client_secret_basic".to_owned(),
+            "client_secret_post".to_owned(),
+        ],
     })
 }
 

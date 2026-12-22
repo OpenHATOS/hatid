@@ -278,6 +278,8 @@ async fn discovery_adds_only_the_device_metadata(backend: Backend) {
             "end_session_endpoint",
             "grant_types_supported",
             "id_token_signing_alg_values_supported",
+            "introspection_endpoint",
+            "introspection_endpoint_auth_methods_supported",
             "issuer",
             "jwks_uri",
             "response_types_supported",

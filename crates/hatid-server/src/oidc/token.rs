@@ -88,8 +88,8 @@ pub(super) struct Failure {
     retry_after: Option<u64>,
 }
 
-/// The IP gate for `POST /token` and `POST /revoke`. It runs before the form is read, so a malformed
-/// request counts like any other, and a refusal is the OAuth-shaped 429.
+/// The IP gate for `POST /token`, `POST /revoke`, `POST /device_authorization` and `POST /introspect`. It runs
+/// before the form is read, so a malformed request counts like any other, and a refusal is the OAuth-shaped 429.
 pub(super) async fn token_ip_gate(
     State(state): State<AppState>,
     request: Request,

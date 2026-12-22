@@ -107,7 +107,8 @@ pub async fn charge_ip(state: &AppState, ip: IpAddr) -> Result<(), Refusal> {
 }
 
 /// Charges one attempt to a client address, against the token-endpoint `token_ip` limit. The
-/// `POST /token` and `POST /revoke` gate calls this for every request, successful or not.
+/// The `POST /token`, `POST /revoke`, `POST /device_authorization` and `POST /introspect` gate calls this for every
+/// request, successful or not.
 ///
 /// # Errors
 ///
