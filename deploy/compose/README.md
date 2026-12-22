@@ -452,8 +452,9 @@ user ID and subject, and no option forces it.
    Confirm with `ps -a` in the same Compose file. The PostgreSQL service may keep running for the
    command, but stop it too before a physical backup, as the [Backup](#backup) section says.
 
-2. **Back up the data volumes.** Follow [Preparing a backup](#preparing-a-backup). Archive every volume
-   of the stack from the same stopped state. The SQLite stack has one volume, `hatid_hatid-data`, which
+2. **Back up the data volumes.** Follow [Preparing a backup](#preparing-a-backup). Archive the data
+   volumes of the stack from the same stopped state, and not the `pgsocket` volume, which holds a socket
+   and no data. The SQLite stack has one volume, `hatid_hatid-data`, which
    holds both the database and the master key. The PostgreSQL stack has `hatid-postgres_pgdata` for the
    database and `hatid-postgres_hatid-data` for the master key. Record the image
    digest and the Compose files with the backup. Keep the master key in the backup. The command does
@@ -479,13 +480,15 @@ user ID and subject, and no option forces it.
    migrations only after that, and only while it holds the exclusive lock. A wrong `--from`, and a
    repeat that finds `<NEW_ISSUER>` already stored, return before any pending migration runs. Those
    migrations commit on their own. A later failure of the issuer change does not undo them. The command prints the two
-   issuers and the counts of what it changed, and no usernames. It exits 0 when the change is done or
-   when the stored issuer already is `<NEW_ISSUER>`. A repeat changes nothing. It exits 1 when the
-   issuer did not change.
+   issuers and the counts of what it changed, and no usernames. It exits 0 when the change is done. A
+   repeat, when the stored issuer already is `<NEW_ISSUER>`, also exits 0 and changes nothing. It exits
+   1 when it refuses or fails: a missing `--from` or `--to`, a malformed issuer, equal issuers, a
+   `<CURRENT_ISSUER>` that does not match, a held lease, or a failed change. It exits 2 for a
+   command-line usage error, such as an unknown flag.
 
 4. **Set the new issuer and start.** Set `HATID_ISSUER` to `<NEW_ISSUER>` in your shell or in
-   `deploy/compose/.env`. If the variable is unset, Compose uses `http://localhost:8080`, and a start
-   with that value is refused unless `<NEW_ISSUER>` is that same address. Keep the proxy's public
+   `deploy/compose/.env`. If the variable is unset, Compose uses `http://localhost:8080`. That value
+   differs from the stored `<NEW_ISSUER>`, so a start with it is refused. Keep the proxy's public
    listener closed. Then start with the following.
 
    ```sh
@@ -556,15 +559,20 @@ user ID and subject, and no option forces it.
    It shows process IDs and states only. Stop the process that owns the lock, then run the command
    again.
 5. For SQLite, a network file system, a bind mount of only the database file, a hard link to the
-   database, and a deleted lease file all defeat the lock. The lease file is `<database>-hatid-lease`,
-   mode `0600`. Never delete it. On Windows, the lock is only as strong as the directory that holds it.
+   database, and a deleted lease file all defeat the lock. The lease file is `<database>-hatid-lease`.
+   On Unix, hatid creates it with mode `0600`. An existing lease file is used as it is, provided only
+   its owner can read or write it, and a link is refused. Never delete it. On Windows, the lock is only as strong as the directory that holds it.
    Keep the database in a private directory that only the trusted operator and the hatid service can
    write, and set its ACLs to keep other users out. Windows has no Unix owner, mode or hard-link check,
    so hatid cannot verify those properties there. Do not replace or delete the lock file or the
    database while hatid may run, and do not reach either one through another path, such as an alias or
    a link.
-6. Offline checks accept old-issuer tokens until they expire, as the list above says.
-7. Clock skew does not decide which tokens hatid refuses. The check compares the epoch, and it reads no
+6. A start that finds the serving lease held exclusively by a running change refuses with fixed text, and
+   it does not wait past the bound. On SQLite the lease wait is 5 seconds. On PostgreSQL, the start
+   retries its lease check until the pool's default 30-second acquire timeout ends, so a refusal there
+   takes about 30 seconds.
+7. Offline checks accept old-issuer tokens until they expire, as the list above says.
+8. Clock skew does not decide which tokens hatid refuses. The check compares the epoch, and it reads no
    clock. Expiry of an offline token still depends on the application's clock.
 
 ### Rollback
