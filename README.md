@@ -128,7 +128,7 @@ hatid --json user reset <username or user ID>
 The selectors work as they do for `hatid user enroll`, including the refusal of an ambiguous positional argument. The command prints a `Reset link:` line. With `--json` it prints the same link as `reset_url`, with its expiry as `expires_at`.
 
 - **Who can reset.** Only an administrator can issue a reset link. The user must already have a passkey or a password and authenticator pair. A user with neither gets an enrollment link instead, and the command reports a conflict and issues nothing.
-- **How long it lasts.** A reset link works once and expires one hour after it is issued. Reissuing revokes every earlier reset link for that user. Issuing a link removes no factor and ends no session, so the user keeps access until the link is used.
+- **How long it lasts.** A reset link works once and expires one hour after it is issued. Reissuing revokes every earlier reset link for that user. Issuing a link removes no factor and ends no session, so the user keeps access until the link is used. Issuing a link alone does not revoke existing passkeys, pairs, sessions or tokens. They end only when the reset completes.
 - **What opening it does.** The recovery page asks for a new passkey, or for a new password and authenticator pair. When the new factor is stored, every passkey and any pair the user had is deleted, the new factor is the only one, every browser session of the user ends, every refresh token and unused authorization code of the user is revoked, set-ups that the user began before the reset can no longer finish, and the user is sent to the sign-in page. If the set-up fails, for example because the passkey is already registered to another account, nothing changes and the link still works.
 - **Audit.** Each issued link is recorded as `user.reset.issue` with the user's ID, and the completed reset is recorded in the audit log. No audit event holds a token.
 
@@ -181,6 +181,8 @@ When the 20 are used up, password sign-in is refused until the 24-hour window en
 
 Setting, replacing and removing a pair need a sign-in from the last 5 minutes, as adding a passkey does. Setting a pair sets the password and the key together, so changing the password also means adding the new key to the app. These changes do not end other sessions. The account page shows whether a pair is set, and it never shows the key, the password or the hash.
 
+The removal form carries one hidden field, `password_id`, with the ID of the pair the account page showed. The removal runs only if that ID is still the user's current pair. The check and the delete run under the same lock. A page that is stale, because the pair was replaced, removed or reset after it was shown, gets the notice `missing` and changes nothing. A removal body with any other field, or a repeated or differently written ID, is refused with status 400.
+
 A user cannot remove the last usable factor. Either kind may be the last one. A user with only a pair can be made an administrator, and then counts as a usable administrator if the account is enabled, is in `hatid-admins`, and holds that pair.
 
 A pair is removed when its user is deleted. Disabling a user keeps the pair and refuses password sign-in until the user is enabled again.
@@ -202,7 +204,7 @@ Replace every replica before anyone sets up a pair. An older replica treats a us
 
 Replicas that share the database share the wrong-code counts and the codes already used. Keep their clocks synchronized, for example with NTP. A replica whose clock is a whole step (30 seconds) away from another can refuse, at the edge of its window, a code that the other accepts, until the next code.
 
-A backup holds each pair with its key sealed by the master key. A pair opens only with the master key from the same backup. A restore also brings back passwords and pairs that were replaced or removed after the backup, so reset those users. See [Passwords in a restored backup](deploy/compose/README.md#passwords-in-a-restored-backup).
+A backup holds each pair with its key sealed by the master key. A pair opens only with the master key from the same backup. A restore can bring back a pair that was replaced or removed after the backup, and the snapshot cannot tell which pairs were retired. Disable the affected users until a controlled reset, as the operator guide describes. See [Passwords in a restored backup](deploy/compose/README.md#passwords-in-a-restored-backup) and [Users to reset](deploy/compose/README.md#users-to-reset).
 
 ### Stored data and secrets
 
