@@ -199,12 +199,48 @@ Server-only logic (storage, crypto key management, flows, templates) stays in
   page shows the issuer prominently and warns when it is `localhost` but the
   page was opened from another host. The first start fixes the issuer that
   the default tenant stores in the database. Every later start must configure
-  the same issuer: a differing one is refused before any write, so no key,
-  setup token or issuer change happens. The first passkey still sets
-  `issuer_locked`, which marks first setup apart from recovery. Changing the
-  issuer of an existing database is a pending explicit migration (issue #27),
-  not part of ordinary startup.
+  the same issuer. A differing one is refused before migrations and before any
+  write of a tenant, key, group, client, setup token or issuer. A refused start
+  can still create the data directory, the master key file if it is absent, and
+  the SQLite lease file. One exception applies: two first starts racing on an
+  empty database can both migrate before one is refused. The first passkey still sets
+  `issuer_locked`, which marks first setup apart from recovery.
   *(Builder's call.)*
+- **Moving to a new issuer (issue #27).** Only the local command
+  `hatid-server change-issuer --from <current> --to <new>` changes a stored
+  issuer. It has no prompt and no force option, and it runs only while no hatid
+  process holds the database lease. Both flags are required, and both are
+  checked before the database is opened. The new issuer is an HTTPS origin with
+  a domain name, and it has no path, query, fragment, credentials, IP address or
+  port 0. The command takes the exclusive lease and applies pending migrations,
+  which commit on their own. It then makes the following changes in one
+  transaction.
+  - It sets `tenants.issuer` to the new issuer, and sets a fresh
+    `tenants.issuer_epoch` (UUID v4) on each actual change, including a change of
+    scheme or port. A repeat that finds the new issuer stored changes nothing.
+  - It keeps users, groups, memberships, clients, secrets, subjects, password and
+    authenticator pairs, user IDs, rate limits, revocation records and audit
+    history.
+  - It deletes every passkey when the host changes, sets
+    `users.passkeys_retired_at`, and writes one `user.passkeys.retired` audit
+    event per user. A change of port or scheme keeps the passkeys.
+  - It ends sessions, refresh tokens and unused authorization codes. It marks
+    unused setup tokens used, and unused enrollment and reset links revoked. It
+    deletes pending WebAuthn ceremonies and device grants.
+  - It writes one `issuer.change` audit event.
+
+  The command never reads or creates the master key or a signing key. A tenant
+  with an epoch stamps each signed token with the noncritical private header
+  `hatid_issuer_epoch`. After signature verification, the header must match the
+  tenant's epoch exactly, so tokens from an earlier issuer period are refused,
+  even after a return to that issuer. A tenant with a null epoch adds no header.
+  Offline verifiers keep accepting old-issuer tokens until they expire.
+- **Recovery after a move.** A temporary administrator, created by
+  `hatid-server setup-link` on the new issuer, enrolls each original
+  administrator and each user with no factor left. Users with a password and
+  authenticator pair sign in with it and add a passkey. The original accounts
+  keep their user IDs and subjects. The temporary administrator is deleted once
+  the original administrators can sign in.
 - This removes the chicken-and-egg problem: the CLI can only sign in once an
   admin exists, and the setup link is how the first admin comes to exist.
 
