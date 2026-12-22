@@ -165,22 +165,43 @@ fn try_take(file: &File, mode: LeaseMode) -> Result<bool, StoreError> {
     }
 }
 
-/// Opens the lease file, creating it owner-only when it is missing. It is never followed through a link,
-/// never truncated, and must pass [`check_private`] before any lock is tried.
+/// Opens the lease file. A missing file is created exclusively, then set to owner read and write through its
+/// own descriptor, so the umask cannot leave it unopenable by its owner. An existing file is only opened: it is
+/// never created, changed or truncated, and its permissions are whatever they were. Links are never followed,
+/// and the result must pass [`check_private`] before any lock is tried.
 #[cfg(unix)]
 fn open_lease_file(path: &Path) -> Result<File, StoreError> {
     use rustix::fs::{Mode, OFlags};
-    let flags =
-        OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-    let fd = rustix::fs::open(path, flags, Mode::RUSR | Mode::WUSR).map_err(|err| match err {
+    let open_flags = OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let fd = match rustix::fs::open(
+        path,
+        open_flags | OFlags::CREATE | OFlags::EXCL,
+        Mode::RUSR | Mode::WUSR,
+    ) {
+        Ok(fresh) => {
+            rustix::fs::fchmod(&fresh, Mode::RUSR | Mode::WUSR)
+                .map_err(|_| StoreError::Lease("the lease file could not be opened"))?;
+            fresh
+        }
+        // EEXIST also covers a link at the path: EXCL never follows one, and the open below refuses it.
+        Err(rustix::io::Errno::EXIST) => {
+            rustix::fs::open(path, open_flags, Mode::empty()).map_err(lease_open_error)?
+        }
+        Err(err) => return Err(lease_open_error(err)),
+    };
+    let file = File::from(fd);
+    check_private(&file)?;
+    Ok(file)
+}
+
+#[cfg(unix)]
+fn lease_open_error(err: rustix::io::Errno) -> StoreError {
+    match err {
         rustix::io::Errno::LOOP => {
             StoreError::Lease("the lease file is a link, which is never followed")
         }
         _ => StoreError::Lease("the lease file could not be opened"),
-    })?;
-    let file = File::from(fd);
-    check_private(&file)?;
-    Ok(file)
+    }
 }
 
 /// Checks an opened lease file: a regular file with one name, owned by the effective user, with no group

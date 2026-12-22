@@ -73,7 +73,7 @@ pub enum BootstrapError {
     /// The default tenant already exists in the database with another issuer. The first start fixed
     /// that issuer, and ordinary startup never moves it. Nothing was written.
     #[error(
-        "the default tenant's issuer in the database is fixed to `{stored}` by the first start, but this server is configured for `{configured}`. Set `HATID_ISSUER` to `{stored}` (or the matching configuration value) and restart. Changing the issuer of an existing database is not supported yet; that migration is pending."
+        "the default tenant's issuer in the database is fixed to `{stored}` by the first start, but this server is configured for `{configured}`. Set `HATID_ISSUER` to `{stored}` (or the matching configuration value) and restart. To move this instance to a new address, stop every hatid process and run `hatid-server change-issuer`."
     )]
     IssuerFixed {
         /// The issuer stored for the tenant.
@@ -624,8 +624,8 @@ mod tests {
         assert!(text.contains("HATID_ISSUER"), "names the setting: {text}");
         assert!(text.contains("restart"), "says how to recover: {text}");
         assert!(
-            !err.to_string().contains("change-issuer"),
-            "no command for the issuer change exists yet: {err}"
+            err.to_string().contains("change-issuer"),
+            "the refusal names the command that moves the issuer: {err}"
         );
         assert!(matches!(err, BootstrapError::IssuerFixed { .. }), "{err:?}");
         assert_eq!(
@@ -670,7 +670,7 @@ mod tests {
         let text = err.to_string();
         assert!(text.contains("http://localhost:8080"), "{text}");
         assert!(text.contains("https://other.example"), "{text}");
-        assert!(!text.contains("change-issuer"), "{text}");
+        assert!(text.contains("change-issuer"), "{text}");
 
         assert_eq!(
             store
