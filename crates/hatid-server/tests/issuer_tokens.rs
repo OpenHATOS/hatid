@@ -883,3 +883,213 @@ async fn sqlite_tokens_and_pending_state_follow_the_issuer() {
 async fn postgres_tokens_and_pending_state_follow_the_issuer() {
     rehearse(Backend::Postgres).await;
 }
+
+/// The port that the round trip moves through. It has the same host as `FIRST`, so the passkeys stay.
+const SAME_HOST_PORT: &str = "https://id.example.test:9443";
+
+/// Positive controls in the quiescent state: the first-period human tokens verify and the machine token is active.
+async fn assert_quiescent_controls(world: &World, period: &Period, epoch: &str) {
+    let published = jwks(&world.server.base).await;
+    let id = issued_by(
+        &period.ids[0],
+        &published,
+        FIRST,
+        CLI_CLIENT_ID,
+        Some(epoch),
+        "the quiescent ID token",
+    );
+    assert!(
+        id["sub"].as_str() == Some(period.sub.as_str()),
+        "the quiescent ID token names the subject"
+    );
+    let access = issued_by(
+        &period.access[0],
+        &published,
+        FIRST,
+        CLI_CLIENT_ID,
+        Some(epoch),
+        "the quiescent access token",
+    );
+    assert!(
+        access["sub"].as_str() == Some(period.sub.as_str()),
+        "the quiescent access token names the subject"
+    );
+    let info = get(
+        &world.server.base,
+        "/userinfo",
+        Some(period.access[0].as_str()),
+    )
+    .await;
+    assert!(
+        info.status == StatusCode::OK,
+        "userinfo accepts the quiescent human token"
+    );
+    issued_by(
+        &period.machine[0],
+        &published,
+        FIRST,
+        &world.resource.id,
+        Some(epoch),
+        "the quiescent machine token",
+    );
+    let inspected = introspect(&world.server.base, &world.resource, &period.machine[0]).await;
+    assert!(
+        inspected.status == StatusCode::OK && inspected.body["active"] == json!(true),
+        "machine introspection is active in the quiescent state"
+    );
+}
+
+/// Checks one same-host step: the host stays, no passkey is deleted, and the marked set is unchanged.
+fn assert_same_host_step(report: &IssuerChangeReport) {
+    assert!(!report.host_changed, "the host stays on the same-host step");
+    assert!(
+        report.passkeys == 0,
+        "no passkey is deleted on the same-host step"
+    );
+    assert!(
+        report.users_to_enroll == 1,
+        "the marked set is unchanged on the same-host step"
+    );
+}
+
+/// Runs the two same-host changes on a stopped database at `url`, with no startup in between. Returns the epoch
+/// stored after the return to `FIRST`.
+async fn same_host_round_trip(backend: Backend, url: &str, epoch_one: &str) -> String {
+    let port = NewIssuer::parse(SAME_HOST_PORT).expect("the same-host port issuer is valid HTTPS");
+    let out = change_issuer(
+        url,
+        &IssuerChange {
+            from: FIRST,
+            to: &port,
+        },
+    )
+    .await
+    .unwrap_or_else(|_| panic!("the change to the same-host port completes"));
+    let out_report = changed_report(&out);
+    assert_same_host_step(&out_report);
+    assert!(
+        out_report.sessions == 2 && out_report.refresh_tokens == 1,
+        "the port change ends the two sessions from after the first move and the one live refresh token"
+    );
+    let epoch_port = stored_epoch(backend, url)
+        .await
+        .expect("the port change stores an epoch");
+    assert_canonical_v4(&epoch_port);
+    assert!(
+        epoch_port != epoch_one,
+        "the port change stores a fresh epoch"
+    );
+
+    let home = NewIssuer::parse(FIRST).expect("the first issuer is valid HTTPS");
+    let back = change_issuer(
+        url,
+        &IssuerChange {
+            from: SAME_HOST_PORT,
+            to: &home,
+        },
+    )
+    .await
+    .unwrap_or_else(|_| panic!("the change back to the first issuer completes"));
+    let back_report = changed_report(&back);
+    assert_same_host_step(&back_report);
+    assert!(
+        back_report.sessions == 0 && back_report.refresh_tokens == 0,
+        "nothing live is left to end after the port change"
+    );
+    let epoch_back = stored_epoch(backend, url)
+        .await
+        .expect("the return stores an epoch");
+    assert_canonical_v4(&epoch_back);
+    assert!(
+        epoch_back != epoch_port && epoch_back != epoch_one,
+        "the return to the first issuer stores a fresh epoch"
+    );
+    epoch_back
+}
+
+/// After the restart on `FIRST`: discovery, keys, every pre-move token refused, and new tokens usable.
+async fn assert_restored_tokens(
+    world: &World,
+    before: &Period,
+    period_one: &Period,
+    epoch_back: &str,
+) {
+    world.assert_discovery_names(FIRST).await;
+    assert!(
+        key_ids(&jwks(&world.server.base).await) == world.key_ids,
+        "the signing keys are unchanged by the round trip"
+    );
+    world
+        .assert_period_refused(period_one, "the first-move period after the round trip")
+        .await;
+    world
+        .assert_period_refused(before, "the pre-move period after the round trip")
+        .await;
+
+    let sub = period_one.sub.clone();
+    let (_session, new_user) = world
+        .assert_new_sign_in(FIRST, epoch_back, &sub, "the restored period user grant")
+        .await;
+    let new_refresh = new_user
+        .refresh
+        .clone()
+        .expect("the code grant issues a refresh token");
+    let renewed = tokens_of(
+        &refresh(&world.server.base, &new_refresh).await,
+        "the refresh after the round trip",
+    );
+    issued_by(
+        &renewed.access,
+        &jwks(&world.server.base).await,
+        FIRST,
+        CLI_CLIENT_ID,
+        Some(epoch_back),
+        "the refreshed token after the round trip",
+    );
+    let renewed_info = get(&world.server.base, "/userinfo", Some(&renewed.access)).await;
+    assert!(
+        renewed_info.status == StatusCode::OK,
+        "userinfo accepts the refreshed token after the round trip"
+    );
+    world.assert_new_machine(FIRST, epoch_back).await;
+}
+
+/// The rollback round trip from a quiescent state on one backend. The state is the instance after the first move
+/// to `FIRST`, stopped with nothing in flight. It stands in for a restored pre-move snapshot. No backup is taken
+/// here; that is #61. The stopped database then moves to `SAME_HOST_PORT` and back to `FIRST` with no startup
+/// in between.
+async fn rollback_round_trip(backend: Backend) {
+    let Some(world) = World::setup(backend).await else {
+        return;
+    };
+    let loopback = world
+        .server
+        .issuer
+        .as_str()
+        .trim_end_matches('/')
+        .to_owned();
+    let before = world.pre_move_controls().await;
+    let (mut world, epoch_one, period_one) = move_to_first(world, &loopback, &before).await;
+    assert_quiescent_controls(&world, &period_one, &epoch_one).await;
+
+    let stopped = world.server.stop().await;
+    let url = stopped.database_url().to_owned();
+    assert!(
+        stored_epoch(backend, &url).await.as_deref() == Some(epoch_one.as_str()),
+        "the quiescent state stores the first epoch"
+    );
+    let epoch_back = same_host_round_trip(backend, &url, &epoch_one).await;
+
+    world.server = stopped.start(FIRST).await;
+    assert_restored_tokens(&world, &before, &period_one, &epoch_back).await;
+}
+
+#[tokio::test]
+async fn sqlite_rollback_round_trip_refuses_pre_move_tokens() {
+    rollback_round_trip(Backend::Sqlite).await;
+}
+
+#[tokio::test]
+async fn postgres_rollback_round_trip_refuses_pre_move_tokens() {
+    rollback_round_trip(Backend::Postgres).await;
+}
