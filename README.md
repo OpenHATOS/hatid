@@ -419,9 +419,11 @@ The answer omits `jti`, `username`, `sid`, `grant`, `access_generation` and all 
 
 `/introspect` shares the token-address bucket and the caller's client bucket with `/token`, `/revoke` and `/device_authorization`. With the defaults, that is 120 requests per client and 300 per client address in each 15-minute window. A busy API that introspects through one client can use up its 120, and then that client's requests to `/token`, `/revoke`, `/device_authorization` and `/introspect` are refused until the window ends.
 
+Clients behind the same IP address share its limit. Size `rate_limit_token_ip` for their combined traffic and leave room for revocation. If introspection uses up that budget, another client’s `/revoke` can return `429` and leave the remote refresh family unchanged. `hatid logout` still removes the local sign-in and reports that revocation was unconfirmed (`remote_revocation` is `unconfirmed` in JSON). An administrator can [end the affected session](#ending-browser-sessions) separately.
+
 The discovery document advertises `introspection_endpoint` as `{issuer}/introspect`. Its `introspection_endpoint_auth_methods_supported` are `client_secret_basic` and `client_secret_post`. It does not advertise `none`, so a public client cannot introspect.
 
-**Upgrade.** Advertise and use `/introspect` only once every replica serves it. A reverse proxy in front of hatid must forward `/introspect` as it forwards `/token`. Rust code that builds the `Discovery` type of the `hatid` crate with a struct literal, behind its `client` feature, must supply the two new fields. A client that reads discovery must treat a document without `introspection_endpoint` as having no introspection endpoint.
+**Upgrade.** Advertise and use `/introspect` only once every replica serves it. A reverse proxy in front of hatid must forward `/introspect` as it forwards `/token`. Rust code that builds the `Discovery` type of the `hatid` crate with a struct literal must supply the two new fields. A client that reads discovery must treat a document without `introspection_endpoint` as having no introspection endpoint.
 
 ### Ending the browser session (`/end_session`)
 

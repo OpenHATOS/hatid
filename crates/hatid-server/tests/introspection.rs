@@ -1386,8 +1386,9 @@ async fn shared_client_bucket_spans_token_and_introspection(backend: Backend) {
 }
 
 async fn throttled_and_failed_requests_never_look_inactive(backend: Backend) {
-    // Three token-IP charges: the admin's token, the caller's machine token, and one introspection. The fourth
-    // request in the window is throttled.
+    // Three token-IP charges cover the admin's token, the caller's machine token, and one
+    // introspection by the target, which is the last available charge in the window. The fourth request is throttled, and so is any
+    // request from the same address, whichever client sends it.
     let limits = RateLimits {
         token_ip: 3,
         ..RateLimits::default()
@@ -1425,6 +1426,30 @@ async fn throttled_and_failed_requests_never_look_inactive(backend: Backend) {
             .and_then(|value| value.parse::<u64>().ok())
             .is_some_and(|seconds| seconds > 0),
         "the 429 carries a positive whole-second Retry-After"
+    );
+
+    // The owner's own revocation from the same address is charged to the spent window too. It is refused before
+    // its token is read, with the same fixed refusal, so no active field can appear.
+    let revoke = post_form(
+        &env.server,
+        "/revoke",
+        Some(&basic(&caller.id, &caller.secret)),
+        &[("token", token.as_str())],
+    )
+    .await;
+    assert_refusal(
+        &revoke,
+        StatusCode::TOO_MANY_REQUESTS,
+        "temporarily_unavailable",
+        "the owner's revoke from the spent address window",
+    );
+    assert!(
+        revoke
+            .retry_after
+            .as_deref()
+            .and_then(|value| value.parse::<u64>().ok())
+            .is_some_and(|seconds| seconds > 0),
+        "the revoke refusal carries a positive whole-second Retry-After"
     );
 
     let Some(failing) = start_or_skip(backend).await else {

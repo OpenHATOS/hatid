@@ -1555,7 +1555,12 @@ pub trait Store: Send + Sync {
     /// and tombstones and session revocation are judged at the snapshot time. The transaction then ends and
     /// a fresh clock settles the expiry: a token whose expiry is at or before that clock is
     /// [`Introspection::Inactive`]. Any read or end-of-transaction failure is a [`StoreError`], never an
-    /// inactive answer. Takes no lock, so it does not wait for a concurrent writer.
+    /// inactive answer. It requests no write lock and no row lock, and it reads one committed snapshot, so a
+    /// write another connection has not committed is not seen. On SQLite the snapshot is a deferred read
+    /// transaction. With SQLite in rollback-journal mode, a writer's exclusive lock can make the first read
+    /// wait under the connection's busy timeout. If the writer still holds the lock when the timeout expires,
+    /// the read fails with a busy error, which is a [`StoreError`]. On PostgreSQL, an ordinary pending UPDATE
+    /// of a row the snapshot reads does not block it.
     async fn introspect_token(
         &self,
         tenant: &TenantId,

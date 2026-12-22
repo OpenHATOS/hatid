@@ -5437,9 +5437,11 @@ impl Store for SqliteStore {
         caller: ClientCredentialCheck<'_>,
         token: InspectedToken<'_>,
     ) -> Result<Introspection, StoreError> {
-        // A deferred transaction takes no write lock. Every read below uses this one connection, so the
-        // judgment sees one committed state and never waits on a writer. No read uses the pool, which would
-        // wait for the connection this transaction holds.
+        // A deferred transaction requests no write lock. Every read below uses this one connection, so the
+        // judgment comes from one committed snapshot. With SQLite in rollback-journal mode, a read that meets a
+        // writer's exclusive lock waits under the connection's busy timeout. If the writer still holds the lock
+        // when the timeout expires, the read fails as a store error, never as an inactive answer. No read uses
+        // the pool, which would wait for the connection this transaction holds.
         let mut tx = self.pool.begin().await?;
         let judged =
             judge_introspection_tx(&mut tx, &tenant.0.to_string(), caller, token, now()).await?;
