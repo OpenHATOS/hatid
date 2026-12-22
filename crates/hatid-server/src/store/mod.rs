@@ -9,6 +9,8 @@ mod device;
 pub use device::*;
 mod service;
 pub use service::ServiceIssuance;
+mod introspection;
+pub use introspection::{InspectedToken, Introspection, RefreshFacts};
 mod postgres;
 mod postgres_tls;
 mod sqlite;
@@ -29,6 +31,8 @@ mod device_confirm_tests;
 mod device_migration_tests;
 #[cfg(test)]
 mod device_tests;
+#[cfg(test)]
+mod introspection_tests;
 #[cfg(test)]
 mod service_tests;
 
@@ -1544,6 +1548,20 @@ pub trait Store: Send + Sync {
         at: OffsetDateTime,
     ) -> Result<bool, StoreError>;
 
+    /// Judges a token for an RFC 7662 introspection without writing anything. The caller row is read first,
+    /// in one read-only snapshot on one connection, and must be a confidential client that still holds its
+    /// presented secret; otherwise [`Introspection::ClientRefused`]. An unrelated caller gets
+    /// [`Introspection::Inactive`] before any token state is read. Every other read uses the same snapshot,
+    /// and tombstones and session revocation are judged at the snapshot time. The transaction then ends and
+    /// a fresh clock settles the expiry: a token whose expiry is at or before that clock is
+    /// [`Introspection::Inactive`]. Any read or end-of-transaction failure is a [`StoreError`], never an
+    /// inactive answer. Takes no lock, so it does not wait for a concurrent writer.
+    async fn introspect_token(
+        &self,
+        tenant: &TenantId,
+        caller: ClientCredentialCheck<'_>,
+        token: InspectedToken<'_>,
+    ) -> Result<Introspection, StoreError>;
     /// Deletes expired tombstones: at most `limit` rows from each of the three tables, oldest first, by the
     /// indexed expiry. The three cleanup statements commit independently and all are attempted. On any
     /// failure the first error is returned after possible partial success. The total is returned only
