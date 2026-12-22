@@ -6,11 +6,13 @@
 mod common;
 
 use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use common::*;
 use hatid_server::store::{ClientRow, SecretHash};
 use reqwest::StatusCode;
-use reqwest::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, HeaderName, WWW_AUTHENTICATE};
+use reqwest::header::{
+    AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, HeaderName, LOCATION, WWW_AUTHENTICATE,
+};
 use serde_json::{Value, json};
 use url::Url;
 
@@ -450,6 +452,217 @@ async fn a_failed_key_read_on_introspection_is_not_inactive(backend: Backend) {
     );
 }
 
+/// The loopback redirect and the RFC 7636 verifier the built-in CLI client signs in with, as the admin tests use.
+const CLI_REDIRECT: &str = "http://127.0.0.1:53817/callback";
+const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+const CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+/// Asks for a refresh token as well as an access token.
+const SESSION_SCOPE: &str = "openid profile groups offline_access";
+
+/// Form-encodes `pairs` and posts them to `path`.
+async fn post_form(server: &TestServer, path: &str, pairs: &[(&str, &str)]) -> reqwest::Response {
+    let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+    serializer.extend_pairs(pairs);
+    plain_client()
+        .post(server.base.join(path).expect("endpoint path"))
+        .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(serializer.finish())
+        .send()
+        .await
+        .expect("send the form")
+}
+
+/// Revokes `token` as `client`, with `secret` in the form when one is given.
+async fn revoke_as(
+    server: &TestServer,
+    client: &str,
+    secret: Option<&str>,
+    token: &str,
+) -> reqwest::Response {
+    let mut pairs = vec![("token", token), ("client_id", client)];
+    if let Some(secret) = secret {
+        pairs.push(("client_secret", secret));
+    }
+    post_form(server, "/revoke", &pairs).await
+}
+
+/// Exchanges `token` for a new token pair as `client`.
+async fn refresh_as(server: &TestServer, client: &str, token: &str) -> reqwest::Response {
+    post_form(
+        server,
+        "/token",
+        &[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", token),
+            ("client_id", client),
+        ],
+    )
+    .await
+}
+
+/// Signs `session` in through the built-in CLI client, asking for a refresh token, and returns the token response.
+async fn cli_tokens(server: &TestServer, session: &reqwest::Client) -> Value {
+    let mut url = server.base.join("/authorize").expect("authorize path");
+    url.query_pairs_mut().extend_pairs([
+        ("response_type", "code"),
+        ("client_id", CLI_CLIENT),
+        ("redirect_uri", CLI_REDIRECT),
+        ("scope", SESSION_SCOPE),
+        ("state", "xyz"),
+        ("code_challenge", CHALLENGE),
+        ("code_challenge_method", "S256"),
+    ]);
+    let granted = session.get(url).send().await.expect("send /authorize");
+    assert_eq!(
+        granted.status(),
+        StatusCode::FOUND,
+        "the sign-in is granted a code"
+    );
+    let code = header(&granted, LOCATION)
+        .and_then(|location| server.base.join(&location).ok())
+        .and_then(|target| {
+            target
+                .query_pairs()
+                .find_map(|(key, value)| (key == "code").then(|| value.into_owned()))
+        })
+        .expect("the redirect carries a code");
+    let issued = post_form(
+        server,
+        "/token",
+        &[
+            ("grant_type", "authorization_code"),
+            ("code", code.as_str()),
+            ("redirect_uri", CLI_REDIRECT),
+            ("code_verifier", VERIFIER),
+            ("client_id", CLI_CLIENT),
+        ],
+    )
+    .await;
+    assert_eq!(
+        issued.status(),
+        StatusCode::OK,
+        "the code is redeemed for tokens"
+    );
+    issued
+        .json::<Value>()
+        .await
+        .expect("the token response is JSON")
+}
+
+/// A string field of a token response, as text.
+fn token_field(body: &Value, name: &str) -> String {
+    body[name]
+        .as_str()
+        .unwrap_or_else(|| panic!("the token response carries {name}"))
+        .to_owned()
+}
+
+/// A real refresh token ends its family while the signing keys are unreadable, because revoking it reads no key.
+/// The same keys-unreadable state still fails a signed access token with a 500, and a different client changes nothing.
+async fn a_real_refresh_revocation_does_not_read_the_keys(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (session, _passkey) = register_admin_with_passkey(&server, "alice").await;
+    register_machine(&server).await;
+    let issued = cli_tokens(&server, &session).await;
+    let access = token_field(&issued, "access_token");
+    let refresh_token = token_field(&issued, "refresh_token");
+
+    server.inject_signing_key_read_fault().await;
+
+    // A signed access token can only be judged with the keys, so the read failure is a server error.
+    let jwt = revoke_as(&server, CLI_CLIENT, None, &access).await;
+    assert_eq!(
+        jwt.status(),
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "a signed access token is not revoked without the keys"
+    );
+    assert_eq!(
+        header(&jwt, CACHE_CONTROL).as_deref(),
+        Some("no-store"),
+        "the failure is never cached"
+    );
+    let jwt_text = jwt.text().await.expect("read the failure body");
+    assert!(
+        !jwt_text.contains(&access),
+        "the failure body does not echo the token"
+    );
+
+    // Another client's credentials name the refresh token but cannot end the family, so nothing changes.
+    let other = revoke_as(
+        &server,
+        MACHINE_CLIENT,
+        Some(MACHINE_SECRET),
+        &refresh_token,
+    )
+    .await;
+    assert_eq!(
+        other.status(),
+        StatusCode::OK,
+        "a different client's revocation is answered 200 without changing the family"
+    );
+
+    // The client that owns the family ends it, though the keys are still unreadable.
+    let own = revoke_as(&server, CLI_CLIENT, None, &refresh_token).await;
+    assert_eq!(
+        own.status(),
+        StatusCode::OK,
+        "a real refresh token is revoked with the keys unreadable"
+    );
+    server.clear_signing_key_read_fault().await;
+
+    // The family really ended: its refresh token no longer rotates, and its access token no longer works.
+    let rotated = refresh_as(&server, CLI_CLIENT, &refresh_token).await;
+    assert_eq!(
+        rotated.status(),
+        StatusCode::BAD_REQUEST,
+        "the revoked refresh token is refused"
+    );
+    let rotated_body: Value = rotated.json().await.expect("the refusal is JSON");
+    assert!(
+        rotated_body["error"] == "invalid_grant",
+        "the revoked refresh token is refused as invalid_grant"
+    );
+    assert_eq!(
+        get_userinfo(&server, &access).await.status(),
+        StatusCode::UNAUTHORIZED,
+        "the family's access token ended with the family"
+    );
+
+    // Recovery: the signed access token is now revoked with 200.
+    assert_eq!(
+        revoke_as(&server, CLI_CLIENT, None, &access).await.status(),
+        StatusCode::OK,
+        "a signed access token is revoked once the keys are readable"
+    );
+}
+
+/// A value shaped like an issued refresh token but naming no token is answered 200 with the keys unreadable,
+/// as it is with them readable: its shape alone decides that no key is read.
+async fn an_unknown_refresh_shaped_token_is_answered_without_the_keys(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let unknown = URL_SAFE_NO_PAD.encode([7u8; 32]);
+    assert_eq!(
+        revoke_as(&server, CLI_CLIENT, None, &unknown)
+            .await
+            .status(),
+        StatusCode::OK,
+        "an unknown refresh-shaped token is answered 200 with the keys readable"
+    );
+    server.inject_signing_key_read_fault().await;
+    assert_eq!(
+        revoke_as(&server, CLI_CLIENT, None, &unknown)
+            .await
+            .status(),
+        StatusCode::OK,
+        "an unknown refresh-shaped token is answered 200 with the keys unreadable"
+    );
+    server.clear_signing_key_read_fault().await;
+}
+
 macro_rules! on_both_backends {
     ($($case:ident),+ $(,)?) => {
         mod sqlite {
@@ -483,4 +696,6 @@ on_both_backends!(
     a_failed_key_read_on_the_logout_hint_is_a_server_error,
     a_failed_key_read_on_token_signing_issues_nothing,
     a_failed_key_read_on_introspection_is_not_inactive,
+    a_real_refresh_revocation_does_not_read_the_keys,
+    an_unknown_refresh_shaped_token_is_answered_without_the_keys,
 );

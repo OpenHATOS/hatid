@@ -407,7 +407,8 @@ pub struct CreateClientRequest {
     /// sign-in redirects.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub post_logout_redirect_uris: Option<Vec<String>>,
-    /// The ID token algorithm, `ES256` or `RS256`. Omitted means `ES256`. Machine and resource clients accept only `ES256`.
+    /// The ID token algorithm, `ES256` or `RS256`. Omitted means `ES256`. A machine or resource client refuses the field,
+    /// even `ES256`, so it is omitted for those.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id_token_signed_response_alg: Option<String>,
 }
@@ -438,7 +439,8 @@ pub struct UpdateClientRequest {
     /// A new list of post-logout redirect URIs. An omitted list is kept. An explicit empty list clears it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub post_logout_redirect_uris: Option<Vec<String>>,
-    /// The ID token algorithm, `ES256` or `RS256`. Omitted means `ES256`, so an update names nothing it does not change.
+    /// The ID token algorithm, `ES256` or `RS256`. Omitted keeps the client's current algorithm. A machine or resource
+    /// client refuses the field, even `ES256`, so it is omitted for those.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id_token_signed_response_alg: Option<String>,
 }
@@ -466,7 +468,8 @@ pub struct Client {
     pub id_token_signed_response_alg: String,
 }
 
-/// The algorithm every client starts with, and the only one a machine or resource client may keep.
+/// The algorithm every client starts with. A machine or resource client stores this value and never names one, and it
+/// never signs an ID token.
 fn es256() -> String {
     "ES256".to_owned()
 }

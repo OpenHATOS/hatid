@@ -509,6 +509,28 @@ impl KeyService {
         self.read_at(OffsetDateTime::now_utc()).await
     }
 
+    /// The keys to issue a token with. The rows are read only after the tenant's signing key lock is held, so a
+    /// rotation that is still uncommitted is never the snapshot. The clock is read before the read, so a snapshot
+    /// judged after a long wait is refused as stale once it is more than [`KEY_SKEW`] old.
+    ///
+    /// # Errors
+    ///
+    /// The same as [`KeyService::current`].
+    pub async fn for_signing(&self) -> Result<Keyring, SigningError> {
+        let at = OffsetDateTime::now_utc();
+        match self
+            .store
+            .signing_keys_after_lock(&self.tenant, Some(at - KEY_HINT_AFTER))
+            .await
+        {
+            Ok(rows) => self.assemble(&rows, at),
+            Err(err) => {
+                self.cache_guard().clear();
+                Err(SigningError::Store(err))
+            }
+        }
+    }
+
     /// A fresh key of `alg` for this tenant, active from its creation and sealed with the master key. It is not
     /// stored: the caller adds it with `add_signing_key_if_none`. RSA generation runs on a blocking thread, so
     /// it never stalls the async runtime. The row is opened again before it is returned, so a row that
@@ -1448,8 +1470,9 @@ mod snapshot_tests {
             .await
             .expect("store ES256 key");
         let ring = service(&w).read_at(at(1)).await.expect("snapshot");
+        // The snapshot's own time is used, so the test does not depend on the wall clock.
         let token = ring
-            .sign_id_token(SigningAlg::Rs256, &claims(at(10)))
+            .sign_at(&claims(at(10)), at(1), SigningAlg::Rs256)
             .expect("RS256 token");
 
         let refused = ring.verify_at::<Value>(&token, ISSUER, Some(AUDIENCE), secs(at(1)));
@@ -1494,7 +1517,9 @@ mod snapshot_tests {
             .expect("an ES256 signer")
             .to_owned();
         let payload = claims(at(10));
-        let genuine = ring.sign(&payload).expect("ES256 token");
+        let genuine = ring
+            .sign_at(&payload, at(1), SigningAlg::Es256)
+            .expect("ES256 token");
         assert!(
             ring.verify_at::<Value>(&genuine, ISSUER, Some(AUDIENCE), secs(at(1)))
                 .is_ok(),

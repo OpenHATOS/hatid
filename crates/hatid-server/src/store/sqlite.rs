@@ -741,12 +741,15 @@ fn signing_key_from_row(row: &SqliteRow) -> Result<SigningKeyRow, sqlx::Error> {
 async fn signing_keys_in_tx(
     conn: &mut SqliteConnection,
     tenant: &str,
+    usable_after: Option<String>,
 ) -> Result<Vec<SigningKeyRow>, StoreError> {
     let rows = sqlx::query(
         "SELECT kid, tenant_id, alg, sealed_private_key, public_jwk_json, created_at, activate_at, retired_at, \
-         sealed_public_jwk FROM signing_keys WHERE tenant_id = ?1 ORDER BY created_at, kid",
+         sealed_public_jwk FROM signing_keys WHERE tenant_id = ?1 \
+         AND (?2 IS NULL OR retired_at IS NULL OR retired_at > ?2) ORDER BY created_at, kid",
     )
     .bind(tenant)
+    .bind(usable_after)
     .fetch_all(&mut *conn)
     .await?;
     Ok(rows
@@ -5632,7 +5635,7 @@ impl Store for SqliteStore {
         if let RotationMode::Now(admin) = mode {
             require_administrator_tx(&mut tx, &tenant_text, admin, &audit).await?;
         }
-        let rows = signing_keys_in_tx(&mut tx, &tenant_text).await?;
+        let rows = signing_keys_in_tx(&mut tx, &tenant_text, None).await?;
         let at = cut_micros(now());
         let scheduled = matches!(mode, RotationMode::Scheduled);
         let Some(plan) = plan_rotation(&rows, expected_kid, &successor, scheduled, at)? else {
@@ -5708,7 +5711,7 @@ impl Store for SqliteStore {
     ) -> Result<Vec<String>, StoreError> {
         let tenant_text = tenant.0.to_string();
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let rows = signing_keys_in_tx(&mut tx, &tenant_text).await?;
+        let rows = signing_keys_in_tx(&mut tx, &tenant_text, None).await?;
         let erased = plan_erasure(&rows, cut_micros(ended_by))?;
         let at = encode_ts(cut_micros(now()));
         for (kid, alg) in &erased {
@@ -5735,6 +5738,20 @@ impl Store for SqliteStore {
             .iter()
             .map(signing_key_from_row)
             .collect::<Result<_, _>>()?)
+    }
+
+    async fn signing_keys_after_lock(
+        &self,
+        tenant: &TenantId,
+        usable_after: Option<OffsetDateTime>,
+    ) -> Result<Vec<SigningKeyRow>, StoreError> {
+        // BEGIN IMMEDIATE takes the write lock, which every rotation holds until it commits, so the read below sees
+        // each rotation that committed before this call and none that is still open.
+        let tenant_text = tenant.0.to_string();
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let rows = signing_keys_in_tx(&mut tx, &tenant_text, usable_after.map(encode_ts)).await?;
+        tx.commit().await?;
+        Ok(rows)
     }
 
     async fn signing_keys(
