@@ -147,8 +147,9 @@ enum GroupCommand {
     /// Add a user to a group. Adding a member who already belongs changes nothing, and the reply says so. Name
     /// the group as `show` does, and the user as `hatid user show` does, for example
     /// `hatid group add-member Engineering carol`. With `--group-name` or `--group-id`, the first positional
-    /// argument is the user, so name the user with `--username` or `--id`. A user with no passkey does not
-    /// count as a usable administrator of the built-in group.
+    /// argument is the user, so name the user with `--username` or `--id`. A user with no usable sign-in
+    /// factor, which is no passkey and no password and authenticator pair, does not count as a usable
+    /// administrator of the built-in group.
     AddMember {
         #[command(flatten)]
         group: GroupTarget,
@@ -368,8 +369,9 @@ enum UserCommand {
         #[arg(long)]
         name: Option<String>,
     },
-    /// Issue a new passkey enrollment link for a user who has no passkey yet. Any earlier link for
-    /// that user stops working. Name the user by username or user ID, for example
+    /// Issue a new enrollment link for a user who has no usable sign-in factor, which is no passkey and no
+    /// password and authenticator pair. The link sets up a passkey or a password and authenticator pair.
+    /// Any earlier link for that user stops working. Name the user by username or user ID, for example
     /// `hatid user enroll carol`, or use `--username` or `--id` to say which one is meant.
     Enroll {
         /// A username, or a user ID when no username has that text.
@@ -381,9 +383,9 @@ enum UserCommand {
         #[arg(long, value_name = "USER_ID", conflicts_with_all = ["target", "username"])]
         id: Option<String>,
     },
-    /// Issue a one-hour account-recovery link for a user who has a passkey. Opening it and registering
-    /// a new passkey replaces every passkey of that user and ends their sessions. Any earlier reset link
-    /// for that user stops working. Name the user the same way as `enroll`: by username or user ID, for
+    /// Issue a one-hour account-recovery link for a user who has a passkey or a password and authenticator
+    /// pair. Opening it and completing a new passkey or pair replaces every passkey and pair of that user
+    /// and ends their sessions. Any earlier reset link for that user stops working. Name the user the same way as `enroll`: by username or user ID, for
     /// example `hatid user reset carol`, or with `--username` or `--id`.
     Reset {
         /// A username, or a user ID when no username has that text.
@@ -473,8 +475,8 @@ enum UserCommand {
         #[arg(long, value_name = "USER_ID", conflicts_with_all = ["target", "username"])]
         id: Option<String>,
     },
-    /// Delete a user, with the passkeys, sessions, codes, refresh tokens, links and group memberships that
-    /// depend on it. The audit trail is kept. The last usable administrator cannot be deleted. Name the
+    /// Delete a user, with the passkeys, the password and authenticator pair, sessions, codes, refresh
+    /// tokens, links and group memberships that depend on it. The audit trail is kept. The last usable administrator cannot be deleted. Name the
     /// user as `show` does.
     Delete {
         /// A username, or a user ID when no username has that text.

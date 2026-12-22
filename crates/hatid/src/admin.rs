@@ -172,8 +172,9 @@ mod double_option {
     }
 }
 
-/// Response body after a user is created. `enrollment_url` is the one-time passkey enrollment link
-/// for the new user. It is always present for a created user.
+/// Response body after a user is created. `enrollment_url` is the one-time enrollment link for the new
+/// user, which sets up a passkey or a password and authenticator pair. It is always present for a
+/// created user.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateUserResponse {
     pub user: User,
@@ -189,9 +190,10 @@ pub struct EnrollmentLink {
     pub expires_at: OffsetDateTime,
 }
 
-/// A fresh one-time account-recovery link for an enrolled user, as the reset endpoint returns it. It
-/// works once before `expires_at`, and reissuing it revokes the earlier one. Opening it and registering
-/// a new passkey replaces every passkey of the user and ends the user's sessions.
+/// A fresh one-time account-recovery link for a user with a usable factor, as the reset endpoint returns
+/// it. It works once before `expires_at`, and reissuing it revokes the earlier one. Opening it and
+/// completing a new passkey or password and authenticator pair replaces every factor of the user and
+/// ends the user's sessions.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResetLink {
     pub reset_url: String,

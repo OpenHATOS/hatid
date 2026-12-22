@@ -1412,7 +1412,7 @@ async fn user_reset_links_on(backend: Backend) {
     assert!(first.starts_with(&on_reset), "reset link off issuer");
     assert!(stdout_text(&first_run).contains("It works once"));
     assert!(stdout_text(&first_run).contains("It expires at"));
-    assert!(stdout_text(&first_run).contains("replaces every passkey"));
+    assert!(stdout_text(&first_run).contains("replaces every passkey and pair"));
     assert!(
         link_is_live(&first).await,
         "a new reset link opens the recovery page"

@@ -16,7 +16,7 @@ use crate::{Context, Failure};
 const LINK_NOTE: &str = "It works once, and it expires one hour after it is issued.";
 
 /// The usage note printed with every reset link. It names what opening the link does to the user.
-const RESET_NOTE: &str = "It works once, and it expires one hour after it is issued. Opening it and registering a new passkey replaces every passkey of this user and ends their sessions.";
+const RESET_NOTE: &str = "It works once, and it expires one hour after it is issued. Opening it and setting up a new passkey or password and authenticator pair replaces every passkey and pair of this user and ends their sessions.";
 
 pub async fn list(ctx: &Context) -> Result<(), Failure> {
     let users = admin_client(ctx).await?.list_users().await?;
@@ -279,7 +279,9 @@ pub async fn add(
     println!("Created user {}.", escape_control(&created.user.username));
     if let Some(url) = &created.enrollment_url {
         println!("Enrollment link: {}", escape_control(url));
-        println!("{LINK_NOTE} Give it to the new user to register a passkey.");
+        println!(
+            "{LINK_NOTE} Give it to the new user to set up a passkey or a password and authenticator app."
+        );
     }
     Ok(())
 }
@@ -297,7 +299,7 @@ pub enum Selector {
 }
 
 /// `hatid user enroll <username or user ID>`, or with `--username` or `--id`: issues a fresh
-/// enrollment link for a user who has no passkey yet. Any earlier link for the user stops working.
+/// enrollment link for a user who has no usable sign-in factor. Any earlier link for the user stops working.
 pub async fn enroll(
     ctx: &Context,
     target: Option<String>,
@@ -322,8 +324,9 @@ pub async fn enroll(
 }
 
 /// `hatid user reset <username or user ID>`, or with `--username` or `--id`: issues a one-hour
-/// account-recovery link for a user who has a passkey. Opening it replaces the user's passkeys and ends
-/// their sessions. Any earlier reset link for the user stops working.
+/// account-recovery link for a user who has a passkey or a password and authenticator pair. Opening it
+/// replaces the user's passkeys and pair and ends their sessions. Any earlier reset link for the user
+/// stops working.
 pub async fn reset(
     ctx: &Context,
     target: Option<String>,

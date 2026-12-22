@@ -16,7 +16,7 @@ hatid login --server http://localhost:8080
 ```
 
 1. `up` builds the image and starts hatid on <http://localhost:8080>, with SQLite in the `hatid-data` volume. The port is published on `127.0.0.1` only.
-2. `logs` shows the first-run setup banner once the server is ready. If it is not there yet, run the command again. Open the setup link in the banner to register the first administrator with a passkey. The link is valid for one hour; for a new one, run `docker compose -f deploy/compose/docker-compose.yml exec hatid /usr/local/bin/hatid-server setup-link`.
+2. `logs` shows the first-run setup banner once the server is ready. If it is not there yet, run the command again. Open the setup link in the banner to register the first administrator with a passkey. Setup accepts only a passkey, not a password, so the first administrator cannot use a password and authenticator app. The link is valid for one hour; for a new one, run `docker compose -f deploy/compose/docker-compose.yml exec hatid /usr/local/bin/hatid-server setup-link`.
 3. `hatid login --server http://localhost:8080` signs in through the browser and saves the server for later commands. Run it after the administrator exists. On a machine without a browser, use `hatid login --device --server http://localhost:8080`. See [Signing in without a browser](#signing-in-without-a-browser).
 
 To use PostgreSQL 17 instead of SQLite, create the bootstrap password file, then start `deploy/compose/docker-compose.postgres.yml` in place of the file above:
@@ -92,9 +92,9 @@ Never run `docker compose down -v` on a stack that holds data. It deletes the vo
 
 ## Creating and enrolling users
 
-An administrator creates an account with `hatid user add <username>`, with optional `--email` and `--name`. The command prints a one-time enrollment link for the new user. Give the link to that user, who opens it in a browser and registers a passkey. After that the user signs in through the normal path, and is not an administrator. `hatid --json user add` prints the same link in the JSON as `enrollment_url`.
+An administrator creates an account with `hatid user add <username>`, with optional `--email` and `--name`. The command prints a one-time enrollment link for the new user. Give the link to that user, who opens it in a browser and sets up a passkey, or a password with an authenticator app as described in [Passwords and authenticator apps](#passwords-and-authenticator-apps). After that the user signs in through the normal path, and is not an administrator. `hatid --json user add` prints the same link in the JSON as `enrollment_url`.
 
-To issue a new link for a user who has no passkey yet, run:
+To issue a new link for a user who has no usable sign-in factor, meaning no passkey and no password and authenticator pair, run:
 
 ```sh
 hatid user enroll <username or user ID>
@@ -110,13 +110,13 @@ The positional form resolves its argument as follows:
 
 `--username` and `--id` each match only their own form. Give exactly one selector.
 
-A reissued link works once and expires one hour after it is issued, like the first one. Reissuing revokes every earlier link for that user, so an earlier link stops working. A user who already has a passkey gets no link: the command reports a conflict, and the user recovers with a reset link instead (below).
+A reissued link works once and expires one hour after it is issued, like the first one. Reissuing revokes every earlier link for that user, so an earlier link stops working. A user who already has a passkey, or a password and authenticator pair, gets no link: the command reports a conflict, and the user recovers with a reset link instead (below).
 
-Every link is a secret. Anyone who has it can register a passkey for that account until it is used or expires, so send it only to the user it names.
+Every link is a secret. Anyone who has it can set up a sign-in factor for that account until it is used or expires, so send it only to the user it names.
 
-## Resetting a user's passkey
+## Resetting a user's sign-in factors
 
-When a user has lost every passkey, an administrator issues a reset link. The user opens it and registers a new passkey. Registering it does not sign the user in: the user then signs in with the new passkey from the normal sign-in page. Run:
+A sign-in factor is either a passkey or a password and authenticator pair. When a user has lost every factor they can use, an administrator issues a reset link. The user opens it and sets up a new passkey or a new pair. Completing the set-up does not sign the user in: the user then signs in with the new factor from the normal sign-in page. Run:
 
 ```sh
 hatid user reset <username or user ID>
@@ -127,9 +127,9 @@ hatid --json user reset <username or user ID>
 
 The selectors work as they do for `hatid user enroll`, including the refusal of an ambiguous positional argument. The command prints a `Reset link:` line. With `--json` it prints the same link as `reset_url`, with its expiry as `expires_at`.
 
-- **Who can reset.** Only an administrator can issue a reset link. The user must already have a passkey. A user with none gets an enrollment link instead, and the command reports a conflict and issues nothing.
-- **How long it lasts.** A reset link works once and expires one hour after it is issued. Reissuing revokes every earlier reset link for that user. Issuing a link removes no passkey and ends no session, so the user keeps access until the link is used.
-- **What opening it does.** The recovery page asks for a new passkey. When the new passkey is registered, every passkey the user had is deleted, the new one is the only passkey, every browser session of the user ends, every refresh token and unused authorization code of the user is revoked, and the user is sent to the sign-in page. If registration fails, for example because the passkey is already registered to another account, nothing changes and the link still works.
+- **Who can reset.** Only an administrator can issue a reset link. The user must already have a passkey or a password and authenticator pair. A user with neither gets an enrollment link instead, and the command reports a conflict and issues nothing.
+- **How long it lasts.** A reset link works once and expires one hour after it is issued. Reissuing revokes every earlier reset link for that user. Issuing a link removes no factor and ends no session, so the user keeps access until the link is used.
+- **What opening it does.** The recovery page asks for a new passkey, or for a new password and authenticator pair. When the new factor is stored, every passkey and any pair the user had is deleted, the new factor is the only one, every browser session of the user ends, every refresh token and unused authorization code of the user is revoked, set-ups that the user began before the reset can no longer finish, and the user is sent to the sign-in page. If the set-up fails, for example because the passkey is already registered to another account, nothing changes and the link still works.
 - **Audit.** Each issued link is recorded as `user.reset.issue` with the user's ID, and the completed reset is recorded in the audit log. No audit event holds a token.
 
 Every reset link is a secret, like an enrollment link. Send it only to the user it names.
@@ -138,10 +138,88 @@ Every reset link is a secret, like an enrollment link. Send it only to the user 
 
 hatid's access tokens and ID tokens are signed and last 10 minutes. The server checks an access token against the user's current state at its own endpoints: the user info endpoint and the admin API. There the user must be enabled, the token's access generation must equal the user's current generation, and the token's own `jti`, and its grant when it has one, must not be revoked. A reset advances the access generation. A relying party that verifies a token offline, by its signature and expiry, does not consult the server at all, so it keeps accepting the token until it expires.
 
-- After a reset, the user's browser sessions end, every refresh token and unused authorization code of the user is revoked, and the user cannot get a new access token by refreshing or sign in with the old passkey.
+- After a reset, the user's browser sessions end, every refresh token and unused authorization code of the user is revoked, and the user cannot get a new access token by refreshing or sign in with the old passkey or the old password and code.
 - An access token minted before the reset is refused at the user info endpoint and the admin API at once. That includes an administrator's token: the reset also ends the administrator access that token gave.
 - An ID token minted before the reset is not checked by the server against the user's state. It stays valid for relying parties that verify it offline until its 10-minute expiry.
 - A token with no access generation claim, which is one issued before generations existed, counts as generation 0. The server accepts it only for a user whose generation is 0.
+
+## Passwords and authenticator apps
+
+A user who has no passkey can sign in with a password and a one-time code from an authenticator app. The two always go together. The sign-in form takes both in one request, and the server never starts a session from a password alone. Passkeys remain the preferred method, because a password and code can be typed into a fake site and relayed, and a passkey cannot.
+
+hatid does not offer the OAuth resource owner password grant. An application never receives a user's password, and the password is typed only on hatid's own sign-in page.
+
+The first administrator sets up a passkey only, and `hatid-server setup-link` creates an administrator with a passkey. A password and authenticator pair cannot be used for that setup.
+
+Throughout this section, a **pair** is one password together with its authenticator key. A pair counts as one sign-in factor.
+
+### Setting up a pair
+
+An enrollment or reset link opens a set-up page that shows a key. Enter the key by hand in an authenticator app. The page shows no QR code and no `otpauth:` link in this release. The user then types a new password and the code the app shows. The server stores the pair only after that code is proved, so a set-up that is abandoned or expires changes nothing, and the old factors keep working until then.
+
+The password must have at least 12 Unicode characters and at most 1024 bytes, and it must not be the username. Passwords of 64 characters or more are accepted. The server does not trim spaces or change characters, so the password is compared exactly as typed, and leading or trailing spaces are part of it.
+
+Use an authenticator app that supports the common settings: SHA-1, 6 digits and a 30-second period. The server accepts the code for the current 30-second step and for one step either side of it. A phone or server clock more than 30 seconds out of step causes refusals.
+
+A wrong code keeps the set-up, so the user can try again with the same key. A password that breaks the rules keeps it too. A set-up lasts five minutes. Five wrong codes, or an expired set-up, end that set-up, and the user starts it again from the same link while the link is still valid. After setup, the user waits for the next code before signing in, because a code used during set-up cannot also sign in.
+
+### Signing in
+
+The sign-in page takes the username, the password and the code in one submission. The passkey stays the first choice on the page.
+
+Every refusal gets the same answer: status 401 and the same message. That covers a wrong password, a wrong code, an unknown username, a user with no pair, a disabled user, a code that was already used, and a spent code budget. When the attempts for a username use up their window, the server answers 429 with a `Retry-After` header, as it does for other refusals. That answer does not show whether the password was right.
+
+A code signs in once. After a code is accepted, that code and any earlier code are refused, on every replica.
+
+### Wrong codes
+
+Each pair allows 20 wrong codes in 24 hours. A wrong password never uses one, and a correct code costs nothing. Only a correct password with a wrong code counts. Set-up allows 5 wrong codes, and they count toward the same 20. A user who used 5 during set-up therefore has 15 left for sign-in. A reset starts a new count.
+
+When the 20 are used up, password sign-in is refused until the 24-hour window ends. The user can still sign in with a passkey, and an administrator can reset the user.
+
+### Changing and removing a pair
+
+Setting, replacing and removing a pair need a sign-in from the last 5 minutes, as adding a passkey does. Setting a pair sets the password and the key together, so changing the password also means adding the new key to the app. These changes do not end other sessions. The account page shows whether a pair is set, and it never shows the key, the password or the hash.
+
+A user cannot remove the last usable factor. Either kind may be the last one. A user with only a pair can be made an administrator, and then counts as a usable administrator if the account is enabled, is in `hatid-admins`, and holds that pair.
+
+A pair is removed when its user is deleted. Disabling a user keeps the pair and refuses password sign-in until the user is enabled again.
+
+### What to do when a factor is lost
+
+| What is lost | What still works | What to do |
+|---|---|---|
+| Password, or the authenticator app | A passkey | Sign in with the passkey, then replace the pair on the account page. |
+| The passkey | A pair | Sign in with the password and code, then add a passkey on the account page. |
+| Every factor, or a pair that may be known to someone else | Nothing | An administrator runs `hatid user reset`, and the user sets up a new factor from the link. |
+| Every factor of the last usable administrator | Nothing | An operator on the server host runs `hatid-server setup-link` to create a new administrator with a passkey, then resets the old account. |
+
+A `user.signin.failure` event with the reason `code_budget_spent` means the password was right, and someone else may know it. Reset the user, because the reset replaces the pair.
+
+### Upgrades, clocks and restores
+
+Replace every replica before anyone sets up a pair. An older replica treats a user whose only factor is a pair as having none, so it would issue an enrollment link to that user, and its reset would leave the pair in place. See [Upgrades](deploy/compose/README.md#upgrades).
+
+Replicas that share the database share the wrong-code counts and the codes already used, so they should agree on the time to well within 30 seconds. A replica that is 30 seconds behind rejects a code that another replica accepted, until the next code.
+
+A backup holds each pair with its key sealed by the master key. A pair opens only with the master key from the same backup. A restore also brings back passwords and pairs that were replaced or removed after the backup, so reset those users. See [Passwords in a restored backup](deploy/compose/README.md#passwords-in-a-restored-backup).
+
+### Stored data and secrets
+
+Passwords are stored as Argon2id hashes with 19 MiB of memory, two passes and one lane. Anyone who has a copy of the database can try guesses against those hashes offline. The TOTP key is sealed with the master key, so a copy of the database alone does not reveal it, but the database and the master key together do. Treat database archives as secret as the master key.
+
+Password and code events never hold the password, a code, a key or the username typed. See [Audit log](#audit-log).
+
+### Known gaps
+
+- **Username lockout.** Someone who knows a username can use up its password budget, and block that person's password sign-in for up to 15 minutes at a time. Passkey sign-in and resets are not affected.
+- **A known password.** Someone who knows the password can use up the 20 wrong codes and block password sign-in for a day. A reset stops this.
+- **Phishing.** A password and code can be relayed by a fake site. Prefer a passkey where one is available.
+- **Timing.** A correct password causes database writes that a wrong one does not. Over a network this is a weak signal. The server also runs the password check for an unknown username. Its timing has not been measured.
+- **No common-password check.** Passwords are compared as the bytes typed, with no Unicode normalization.
+- **Fixed hash cost.** Hashes are not rehashed when the cost changes.
+- **No QR code.** Keys are entered by hand.
+- **A lost response.** If a sign-in succeeds but the response is lost, that code is spent. The user waits for the next one.
 
 ## Showing, changing, disabling and deleting users
 
@@ -161,7 +239,7 @@ hatid user delete <username or user ID>
 
 `update` changes only the fields its flags name, and keeps the rest. It needs at least one change flag, so an update that names none is a usage error (exit 2).
 
-- `--new-username` renames the user. The name must be unused, and the server refuses a name it does not accept (422) or one another user holds (409). The user ID, passkeys and group memberships stay the same.
+- `--new-username` renames the user. The name must be unused, and the server refuses a name it does not accept (422) or one another user holds (409). The user ID, sign-in factors and group memberships stay the same.
 - `--email` sets the address. A new address is verified unless `--unverify-email` is given. Setting the address it already has keeps its verification state.
 - `--clear-email` removes the address. A removed address is not verified. It cannot be given with `--email` (exit 2), and combining it with `--verify-email` is refused by the server (422).
 - `--verify-email` and `--unverify-email` set the verification state of the address. Verifying needs an address: with none, the server refuses with 422.
@@ -169,15 +247,15 @@ hatid user delete <username or user ID>
 
 ### Disabling and enabling
 
-`disable` stops a user from signing in, at once. The user's sessions, unused authorization codes, refresh tokens, and outstanding enrollment and reset links end in the same change. The user's passkeys and group memberships are kept. Disabling a disabled user succeeds and changes nothing else.
+`disable` stops a user from signing in, at once. The user's sessions, unused authorization codes, refresh tokens, and outstanding enrollment and reset links end in the same change. The user's passkeys, password and authenticator pair, and group memberships are kept. Disabling a disabled user succeeds and changes nothing else.
 
-`enable` restores sign-in with the same passkeys. It does not bring back anything that `disable` ended: no session, code, refresh token, or enrollment or reset link. The server does not accept an access token issued before the disable, even after the enable: each disable advances the user's access generation, and the enable does not roll it back. The user signs in again to get a new session.
+`enable` restores sign-in with the same passkeys and pair. It does not bring back anything that `disable` ended: no session, code, refresh token, or enrollment or reset link. The server does not accept an access token issued before the disable, even after the enable: each disable advances the user's access generation, and the enable does not roll it back. The user signs in again to get a new session.
 
-The last usable administrator cannot be disabled, and the server refuses with 409. A usable administrator is a member of the built-in `hatid-admins` group, enabled, and holding at least one passkey. An enabled administrator with no passkey cannot sign in, so it does not count. The same rule applies to deleting, and to removing an administrator from the group (see Groups below).
+The last usable administrator cannot be disabled, and the server refuses with 409. A usable administrator is a member of the built-in `hatid-admins` group, enabled, and holding at least one usable factor, a passkey or a password and authenticator pair. An enabled administrator with no usable factor cannot sign in, so it does not count. The same rule applies to deleting, and to removing an administrator from the group (see Groups below).
 
 ### Deleting a user
 
-`delete` removes the user, with the passkeys, sessions, authorization codes, refresh tokens, enrollment and reset links, group memberships and external identities that depend on it. The audit trail is kept: audit events that named the user stay in the log. The last usable administrator cannot be deleted (409). Later commands that name the deleted user fail: by user ID the server answers 404, and by username the CLI reports that no user has the name.
+`delete` removes the user, with the passkeys, the password and authenticator pair, sessions, authorization codes, refresh tokens, enrollment and reset links, group memberships and external identities that depend on it. The audit trail is kept: audit events that named the user stay in the log. The last usable administrator cannot be deleted (409). Later commands that name the deleted user fail: by user ID the server answers 404, and by username the CLI reports that no user has the name.
 
 ### Where a disable takes effect
 
@@ -219,8 +297,8 @@ hatid group add-member Engineering carol
 - **Rename.** `update` keeps the group's ID and its members. Only the name changes.
 - **Delete.** `delete` removes the group and its memberships. The users are kept.
 - **Membership.** `add-member` and `remove-member` report whether the call changed anything, as the server reports it. Adding a member who already belongs, or removing one who does not, changes nothing and says so.
-- **The last usable administrator.** Removing the last usable administrator from `hatid-admins` is refused with 409, and so is deleting or disabling that user. Usable means the definition above: a member of the built-in group, enabled, and holding a passkey. An administrator with no passkey does not count, so it cannot take over from the last usable one.
-- **Recovery.** If the usable administrators have all lost their passkeys, the recovery setup link in "Recovering the first administrator" creates a new one. The last usable administrator cannot be removed, disabled or deleted through these commands, so the setup link is the way back.
+- **The last usable administrator.** Removing the last usable administrator from `hatid-admins` is refused with 409, and so is deleting or disabling that user. Usable means the definition above: a member of the built-in group, enabled, and holding a passkey or a password and authenticator pair. An administrator with no usable factor does not count, so it cannot take over from the last usable one.
+- **Recovery.** If the usable administrators have all lost every factor, the recovery setup link in "Recovering the first administrator" creates a new one. The last usable administrator cannot be removed, disabled or deleted through these commands, so the setup link is the way back.
 
 ### What group changes take effect
 
@@ -450,17 +528,17 @@ The discovery document advertises `introspection_endpoint` as `{issuer}/introspe
 - Ending a session here follows the same token policy as `hatid session revoke`, above. Logout is not subject to the last-administrator rule.
 - The raw `id_token_hint` is never stored, echoed, logged or audited.
 
-## Managing passkeys on the account page
+## Managing sign-in factors on the account page
 
-A signed-in user manages their own passkeys at `/account` on the issuer, for example <http://localhost:8080/account>. The page lists each passkey's name and when it was added or last used. It also lets the user add a passkey and remove one.
+A signed-in user manages their own sign-in factors at `/account` on the issuer, for example <http://localhost:8080/account>. The page lists each passkey's name and when it was added or last used. It also lets the user add a passkey and remove one. It shows whether a password and authenticator pair is set, and lets the user set, replace or remove that pair. See [Passwords and authenticator apps](#passwords-and-authenticator-apps).
 
-- Adding and removing need a recent sign-in: the session must have begun within the last 5 minutes, checked when the change starts and again when it is saved. Otherwise the page hides the change controls and offers **Sign in again**.
-- The last remaining passkey cannot be removed, including when a removal races a reset.
-- Each add, removal and reset is audited. No audit event holds a credential or a token.
+- Adding, removing and setting a factor need a recent sign-in: the session must have begun within the last 5 minutes, checked when the change starts and again when it is saved. Otherwise the page hides the change controls and offers **Sign in again**.
+- The last usable factor cannot be removed, including when a removal races a reset.
+- Each add, removal, pair change and reset is audited. No audit event holds a credential, a password, a code or a token.
 
 ## Recovering the first administrator
 
-If the only administrator has lost every passkey, an operator on the server host creates a recovery setup link. It works while an administrator exists, and it lasts one hour:
+If the only administrator has lost every factor, an operator on the server host creates a recovery setup link. It works while an administrator exists, and it lasts one hour:
 
 ```sh
 docker compose -f deploy/compose/docker-compose.yml exec hatid /usr/local/bin/hatid-server setup-link
@@ -468,7 +546,7 @@ docker compose -f deploy/compose/docker-compose.yml exec hatid /usr/local/bin/ha
 
 Open the printed link in a browser. It creates a new administrator account, with the username you choose and a new passkey. The existing administrator account is not changed.
 
-To replace the passkeys of an existing administrator instead, sign in as another administrator with `hatid login --server https://id.example.test` and run `hatid user reset <username>`. The reset replaces that account's passkeys and keeps the account, its administrator membership and its data.
+To replace the sign-in factors of an existing administrator instead, sign in as another administrator with `hatid login --server https://id.example.test` and run `hatid user reset <username>`. The reset replaces that account's passkeys and any password and authenticator pair, and keeps the account, its administrator membership and its data.
 
 Run `hatid-server setup-link` only where you control the server's data. Anyone who can run it can create an administrator.
 
@@ -615,7 +693,7 @@ The prompt goes to stderr. Stdout carries `Signed in.` once the sign-in is appro
 
 Open the link in a browser, then:
 
-1. If you are not signed in, sign in with your passkey. The page then returns to the code form. It acts only on a code you type there, never on one in a link, and hatid never puts a code in a link.
+1. If you are not signed in, sign in with your passkey, or with your password and the code from your authenticator app. The page then returns to the code form. It acts only on a code you type there, never on one in a link, and hatid never puts a code in a link.
 2. Enter the code as the command printed it. Hyphens and spaces are ignored, and lower case is read as upper case. The look-alike letters are read as the code's alphabet reads them: `I` and `L` as `1`, and `O` as `0`. After that, the code must have eight characters.
 3. Check the page. It names the application and your account, and lists the permissions the sign-in will get. Choose **Allow** to approve or **Deny** to refuse. If nothing can be approved, the page offers only **Deny**.
 
@@ -711,17 +789,19 @@ Each recorded mutation in the table below writes its audit event in the same dat
 | `key.rotate` | a signing key is rotated, by hand or on schedule | the administrator for a manual rotation, none for a scheduled one | `{"kid", "alg", "previous_kid", "trigger"}`, where `trigger` is `manual` or `scheduled` |
 | `key.retire` | the private bytes of a key that stopped signing are erased | the administrator for a manual rotation, none for a scheduled erasure | `{"kid", "alg"}` |
 | `user.create`, `user.update`, `user.enable`, `user.disable`, `user.delete` | an administrator changes a user | the administrator | `user.create`: `{"user_id", "username"}`; `user.update`: `{"user_id", "fields"}`, where `fields` names the changed fields and never holds their values; the others: `{"user_id"}`. A deletion keeps the user's principal row, so earlier events still name the user |
-| `user.enrollment.reissue`, `user.enrollment.complete` | an enrollment link is issued, or a passkey is enrolled through it | the administrator, or the user | `{"user_id"}` |
-| `user.reset.issue`, `user.reset.complete` | a recovery link is issued, or a reset completes | the administrator, or the user | `{"user_id"}` |
+| `user.enrollment.reissue`, `user.enrollment.complete` | an enrollment link is issued, or a sign-in factor is set up through it | the administrator, or the user | `{"user_id"}`, and a completed pair adds `"method": "password_totp"` |
+| `user.reset.issue`, `user.reset.complete` | a recovery link is issued, or a reset completes | the administrator, or the user | `{"user_id"}`, and a completed pair adds `"method": "password_totp"` |
 | `user.passkey.add`, `user.passkey.remove` | a user changes their own passkeys | the user | `{"user_id", "passkey_id"}`; `passkey_id` is the internal row ID, not the WebAuthn credential ID |
+| `user.password.set` | a user sets or replaces a password and authenticator pair | the user | `{"user_id", "replaced"}`, where `replaced` says whether an earlier pair was replaced |
+| `user.password.remove` | a user removes their password and authenticator pair | the user | `{"user_id"}` |
 | `user.session.revoke`, `user.sessions.revoke_all` | a browser session or all of a user's sessions are ended | the administrator, or the user | `{"user_id", "session_id"}` for one session; `{"user_id"}` for all of them |
 | `group.create`, `group.rename`, `group.delete`, `group.member.add`, `group.member.remove` | groups or their members change | the administrator | group ID, name, and user ID |
 | `client.create`, `client.update`, `client.secret.rotate`, `client.delete` | an application changes | the administrator | `client.create`: `{"client_id", "name", "client_type"}`; `client.update`: `{"client_id", "fields"}`, where `fields` names the changed fields; the others: `{"client_id"}`. No secret is recorded |
 | `token.issued` | a human token is issued | the user | `client_id` |
 | `token.reuse_detected`, `token.family_revoked`, `token.access_revoked` | a human refresh token is reused, or a human token family or access is revoked | the user | `client_id`, and the revocation's safe fields |
 | `token.service_issued`, `token.access_revoked` | a machine token is issued or revoked | none | `client_id`, `target_client_id` |
-| `user.signin` | a passkey sign-in succeeds | the signed-in user | `{"method": "passkey"}`, written with the new session |
-| `user.signin.failure` | an admitted sign-in attempt is refused | the owner of the presented passkey, or none if it matches no passkey | `{"reason": ...}` (see below) |
+| `user.signin` | a passkey sign-in, or a password and code sign-in, succeeds | the signed-in user | `{"method": "passkey"}` or `{"method": "password_totp"}`, written with the new session |
+| `user.signin.failure` | an admitted sign-in attempt is refused | the owner of the presented passkey, or the account the typed username matches, or none | `{"reason": ...}` (see below) |
 
 Key events hold the key's public ID and algorithm, and never key material. Each one is written in the same transaction as the change it records. A scheduled run that neither rotates nor erases writes no event.
 
@@ -735,6 +815,14 @@ A `user.signin.failure` is written only for a finish request that the rate limit
 - `user_handle_mismatch`: the assertion names someone other than the passkey's owner.
 - `rejected`: the account is disabled, or the passkey state changed before the session was stored.
 - `user_unavailable`: the matched account could not be read. This is rare.
+- `unknown_account`: the typed username matches no account. Password sign-in only.
+- `no_password`: the account has no password and authenticator pair. Password sign-in only.
+- `invalid_password`: the password is wrong. Password sign-in only.
+- `invalid_code`: the password was right and the code was wrong, and the code budget still had room. Password sign-in only.
+- `code_replayed`: the code was already used, or is older than a code that was. Password sign-in only.
+- `code_budget_spent`: the password was right, and the 24-hour code budget was already used up. Password sign-in only.
+
+For password sign-in, `rejected` covers a pair that changed or a disabled account. Every one of these answers the client with the same 401, so the reason appears only in the audit log.
 
 Nothing else is recorded. Refusals that the rate limiter makes before a sign-in is checked write no event, so the rate-limit behavior is unchanged (see Rate limits). A malformed request and the start of a sign-in write no event. A server error writes no failure event. A successful sign-in is stored with its session, so a server error after the session is stored can leave a `user.signin` event for a request that returned 500. A failure event holds no username, credential ID, cookie, token, IP address, return target or query string. Known and unknown accounts get the same response, so the sign-in response does not reveal whether an account exists. The audit log is an administrator's record, and a failure event names the owner that the presented passkey resolved to.
 
@@ -782,7 +870,7 @@ Confidential machine-only callers have one immutable API target and explicit all
 
 ## Rate limits
 
-hatid limits the browser passkey routes and the token endpoints so that repeated guesses are refused. The counters live in the database, so every replica of the same database shares them.
+hatid limits the browser sign-in routes, for passkeys and for passwords with codes, and the token endpoints so that repeated guesses are refused. The counters live in the database, so every replica of the same database shares them.
 
 ### Configuration
 
@@ -790,8 +878,8 @@ Set the limits in the optional TOML file, passed as `hatid-server --config <path
 
 | TOML key | Environment variable | Default | Charged by |
 | --- | --- | --- | --- |
-| `rate_limit_ip` | `HATID_RATE_LIMIT_IP` | 100 | Each browser passkey POST, and each `POST /device` and `POST /device/decision`, per client address |
-| `rate_limit_account` | `HATID_RATE_LIMIT_ACCOUNT` | 20 | Each browser passkey POST that names an account, and each `POST /device` and `POST /device/decision` from a signed-in session, per account |
+| `rate_limit_ip` | `HATID_RATE_LIMIT_IP` | 100 | Each browser passkey POST, each password route POST, and each `POST /device` and `POST /device/decision`, per client address |
+| `rate_limit_account` | `HATID_RATE_LIMIT_ACCOUNT` | 20 | Each browser passkey POST that names an account, each password setup or account password POST, each password sign-in POST under the `password` count, and each `POST /device` and `POST /device/decision` from a signed-in session, per account |
 | `rate_limit_token_ip` | `HATID_RATE_LIMIT_TOKEN_IP` | 300 | Each `POST /token`, `POST /revoke`, `POST /device_authorization` and `POST /introspect`, per client address |
 | `rate_limit_client` | `HATID_RATE_LIMIT_CLIENT` | 120 | Each `POST /token`, `POST /revoke`, `POST /device_authorization` and `POST /introspect`, per OAuth client ID |
 
@@ -807,8 +895,8 @@ trusted_proxies = ["10.0.0.1"]
 
 ### How windows count
 
-- Each limit uses a fixed window of 15 minutes. The first charge in a window starts it, and the window ends 15 minutes later. A charge at or after the window end starts a new window, and its count begins again at 1.
-- The client address is charged for each browser passkey ceremony POST, each device page POST and each OAuth token, revocation, device authorization or introspection POST, including malformed and refused ones. The account and client charges apply only after the presented identity is parsed: the account once the credential, link or session user is known, the OAuth client once its ID is read. A request that fails before that point counts only against the address limit. If a device authorization form cannot be parsed, only the client address is charged, even when HTTP Basic credentials are present. A success does not reset a count.
+- Each limit uses a fixed window of 15 minutes, except the code budget, which uses 24 hours. The first charge in a window starts it, and the window ends when its length has passed. A charge at or after the window end starts a new window, and its count begins again at 1.
+- The client address is charged for each browser passkey ceremony POST, each device page POST and each OAuth token, revocation, device authorization or introspection POST, including malformed and refused ones. The account and client charges apply only after the presented identity is parsed: the account once the credential, link or session user is known, the OAuth client once its ID is read. A request that fails before that point counts only against the address limit. If a device authorization form cannot be parsed, only the client address is charged, even when HTTP Basic credentials are present. A success does not reset a count. A correct code gives back only its own charge on the code budget, so it never clears a miss.
 - With matching limits, each count stops at one more than its limit, so a refused attempt does not raise it further. Replicas with different configurations, for example during a staggered configuration change, can charge a bucket under different caps. A live count is never lowered by a charge: a charge under a lower cap keeps a count that is already above it, and only raises a count that is below its cap. Counts therefore only rise within a window.
 - Requests that run at the same moment are counted one at a time, so exactly the limit's worth is admitted in a window.
 - Replicas that share a database need synchronized clocks, because the window end is set from each replica's clock.
@@ -818,6 +906,8 @@ trusted_proxies = ["10.0.0.1"]
 ### Which attempts are charged
 
 - **Browser passkey routes.** The ceremony `start` and `finish` POST requests for sign-in, setup, enrollment, reset and passkey registration from the account page are charged to the client address before their bodies are read, so a malformed request counts too. Setup is charged to the address only, because no account exists yet.
+- **Password routes.** `POST /signin/password`, the `start` and `finish` POSTs for password enrollment and reset, the `start` and `finish` POSTs for setting a password from the account page, and the removal form are charged to the client address before their bodies are read, as their passkey twins are. Password sign-in is charged to the `password` count for the typed username before the password is checked. That count uses the `rate_limit_account` limit and the 15-minute window, and an unknown username is charged to one of the `unknown` shards. Enrollment, reset and account set-up routes are charged to the account, as their passkey twins are. The removal form is charged to the client address only.
+- **Code budget.** Each pair has a `totp` count of 20 wrong codes in 24 hours, and each set-up has 5 wrong codes that count toward the same 20. These limits are fixed and are not settings. A code is charged before it is checked, and a correct code gives back its own charge. A spent count refuses the code without checking it. A reset starts a new count, because the new pair has a new key.
 - **Account charge.** Sign-in finish is charged to the account that owns the presented credential, not to the user handle the client claims. Enrollment and reset, start and finish, are charged to the owner of the presented link. Account passkey registration, start and finish, is charged to the signed-in account. An unknown credential or link is charged to one of 256 shards, `unknown.000` to `unknown.255`, under the same threshold as a known account. A shard is chosen from the first two bytes of a SHA-256 over a fixed domain label, the flow name, a zero byte and the presented value, taken modulo 256. One value always lands in the same shard. Different values can share a shard, and each shard has its own count.
 - **Token endpoints.** `POST /token`, `POST /revoke`, `POST /device_authorization` and `POST /introspect` are charged to the client address first, on every request, successful or not. The OAuth client is charged next, after its ID is read from the request and before its secret is compared or any grant, refresh token, family or device code is changed. A missing or unregistered client is charged to one of the same 256 shards. A registered and an unregistered client therefore face the same threshold. Each poll of a device sign-in is a `POST /token`, so it is charged too. A public caller of `/introspect` is charged to its client bucket before it is refused with 401.
 - **Browser device pages.** `POST /device` and `POST /device/decision` are charged to the client address before their bodies are read, on every request, successful or not. A request that fails the same-origin check, or comes from a browser with no live session, is charged to the client address only, and never reaches the code lookup or the confirmation. A signed-in request is then charged to its account after the same-origin check and before its form is read, so before any code is looked up or any confirmation is consumed. `GET /device` is not charged.
@@ -826,7 +916,7 @@ trusted_proxies = ["10.0.0.1"]
 
 ### What a refusal does
 
-A refused request gets status 429, a `Retry-After` header with the seconds to the window end, rounded up to a whole second and never below 1, and `Cache-Control: no-store`. The browser routes return `{"error":"Too many attempts. Wait before trying again."}`, including the client-address check on `POST /device` and `POST /device/decision`. After a person has signed in, a refusal of the account charge on those two device routes returns a fixed HTML page with the same status, the same `Retry-After` header and `Cache-Control: no-store`. The page names no code, account or limit. The token endpoints, including `/introspect`, return `{"error":"temporarily_unavailable","error_description":"Too many attempts. Wait before trying again."}`. The body never names the account, the client, the limit or the scope. A refusal sets no cookie.
+A refused request gets status 429, a `Retry-After` header with the seconds to the window end, rounded up to a whole second and never below 1, and `Cache-Control: no-store`. The browser routes return `{"error":"Too many attempts. Wait before trying again."}`, including the client-address check on `POST /device` and `POST /device/decision`. After a person has signed in, a refusal of the account charge on those two device routes returns a fixed HTML page with the same status, the same `Retry-After` header and `Cache-Control: no-store`. The page names no code, account or limit. The token endpoints, including `/introspect`, return `{"error":"temporarily_unavailable","error_description":"Too many attempts. Wait before trying again."}`. The body never names the account, the client, the limit or the scope. A refusal sets no cookie. A refused password sign-in gets the same 429 response and headers. A spent code budget does not: it gets the same 401 as a wrong code, and the audit log records it as `code_budget_spent`.
 
 A refusal spends nothing. A sign-in ceremony, enrollment or reset link, setup token, authorization code or refresh token is left unspent. If it is still valid when the window ends, it works then. If it has expired in the meantime, request a new one. A refusal does not extend or renew any of them. A refused device request spends no device code or confirmation, and does not renew the expiry of the device grant. A valid session cookie is not changed. A refused revoke leaves the token family usable on the server. `hatid logout` still removes the local sign-in when the server refuses or cannot be reached, so the remote token stays valid until it expires. If remote confirmation is needed, an administrator revokes the session.
 
@@ -850,6 +940,8 @@ The table `rate_limits` holds one row for each scope and key, with the window en
 - `ip` and `token-ip`: a canonical client address, or the /64 of an IPv6 address.
 - `account`: a canonical user ID, or `unknown.NNN`.
 - `client`: `id.` followed by a 40-character hex digest of the client ID, or `unknown.NNN`.
+- `password`: a canonical user ID, or `unknown.NNN`.
+- `totp`: a SHA-256 digest of the credential ID, under a fixed domain label, so the credential ID itself is never stored.
 
 No raw username, token, code, credential ID, client secret or token hash is stored, or appears in a log line or a response. Unknown shards store only the index.
 
@@ -863,6 +955,8 @@ The key count is bounded in part only:
 - Each protected request first deletes at most 100 expired rate-limit windows. It never deletes a live window. Retention is not a strict TTL: a window becomes eligible for deletion when its window end has passed, and it stays until a later successful cleanup deletes it. If the delete fails, a fixed message is logged, and the request is still checked and counted as normal. Enforcement does not depend on cleanup, so a stale row uses space but never changes a decision.
 - Revocation tombstones have a separate bounded purge after successful revocation. The service implementation bounds cleanup independently for each of three revocation tables. The 100-window rate-limit bound does not apply to them.
 - Each account has one budget. An attacker who presents credentials for a known account can use up its budget for the window and block that account's passkey attempts for up to 15 minutes. The address limit slows one source but does not stop a distributed attack.
+- The `password` count works the same way for password sign-in only. Anyone who knows a username can block that person's password sign-in for up to 15 minutes, and passkey sign-in is not affected.
+- The `totp` count is per pair. Anyone who knows the password can use up its 20 wrong codes and block password sign-in for up to 24 hours. A reset ends this, because it replaces the pair.
 - Shards are shared across the flows that use them, and different values can share one. A refusal from a shard can therefore refuse an unrelated unknown request for the same window.
 - Rate-limit refusals write no audit event in this release. A sign-in that the limiter admits and that then fails is recorded as `user.signin.failure` with a fixed reason and no request data; a successful passkey sign-in is recorded as `user.signin`.
 
