@@ -1750,13 +1750,17 @@ async fn set_password_recent_locked(
     {
         return Ok(super::AccountChange::CeremonyGone);
     }
-    sqlx::query("DELETE FROM password_credentials WHERE tenant_id = ?1 AND user_id = ?2")
-        .bind(tenant)
-        .bind(&user_text)
-        .execute(&mut *conn)
-        .await?;
+    let replaced =
+        sqlx::query("DELETE FROM password_credentials WHERE tenant_id = ?1 AND user_id = ?2")
+            .bind(tenant)
+            .bind(&user_text)
+            .execute(&mut *conn)
+            .await?
+            .rows_affected()
+            > 0;
     insert_password_tx(conn, tenant, pair).await?;
-    audit_tx(conn, tenant, audit, &at_text).await?;
+    let audit = super::password_set_audit(audit, replaced);
+    audit_tx(conn, tenant, &audit, &at_text).await?;
     Ok(super::AccountChange::Applied)
 }
 

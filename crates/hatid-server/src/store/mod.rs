@@ -2988,6 +2988,22 @@ pub struct AuditEvent {
     pub detail: serde_json::Value,
 }
 
+/// The audit event of an account password set, with its `replaced` flag set to `replaced`. The store calls
+/// this under its write lock, after it has deleted the user's pair, so the flag records what the store did
+/// and never the flag a caller supplied.
+#[must_use]
+pub(crate) fn password_set_audit(audit: &AuditEvent, replaced: bool) -> AuditEvent {
+    let mut detail = audit.detail.clone();
+    if let Some(object) = detail.as_object_mut() {
+        object.insert("replaced".to_owned(), serde_json::Value::Bool(replaced));
+    }
+    AuditEvent {
+        actor: audit.actor.clone(),
+        action: audit.action.clone(),
+        detail,
+    }
+}
+
 /// The `token.issued` audit event for a token issue to `client_id` for `user_id`. The single constructor for
 /// that event: the authorization-code path and the device-grant poll both call it, so the two cannot drift.
 #[must_use]

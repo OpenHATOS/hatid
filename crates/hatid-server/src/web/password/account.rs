@@ -99,22 +99,17 @@ pub async fn finish(
         ceremony_id: request.ceremony_id,
     };
     let proof = prove_setup(&state, &setup, request.password, &request.code).await?;
-    let replaced = state
-        .store
-        .password_credential(&state.tenant.id, &user.user_id)
-        .await
-        .map_err(store_fail)?
-        .is_some();
     let pair = new_pair(proof, &user.user_id, ACCOUNT_KIND);
     let session = RecentSession {
         id_hash: &user.session_hash,
         user: &user.user_id,
         max_age: RECENT_SIGN_IN,
     };
+    // The store writes the `replaced` flag itself, under its lock.
     let audit = AuditEvent {
         actor: Some(user.user_id.clone()),
         action: "user.password.set".to_owned(),
-        detail: json!({ "user_id": user.user_id.0.to_string(), "replaced": replaced }),
+        detail: json!({ "user_id": user.user_id.0.to_string() }),
     };
     match state
         .store

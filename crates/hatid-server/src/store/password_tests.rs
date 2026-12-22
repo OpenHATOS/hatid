@@ -735,6 +735,79 @@ async fn sign_in_after_replacement_is_rejected(store: DynStore) {
     );
 }
 
+/// The audit event of an account set. `supplied` is the `replaced` flag the caller passes in, which may be
+/// stale; the store decides the flag itself, under its lock.
+fn account_password_audit_with(user: &UserId, supplied: bool) -> AuditEvent {
+    AuditEvent {
+        actor: Some(user.clone()),
+        action: "user.password.set".to_owned(),
+        detail: json!({ "user_id": user.0.to_string(), "replaced": supplied }),
+    }
+}
+
+/// Sets `user`'s pair through the account path, with a recent session and a live ceremony, and a supplied
+/// `replaced` flag. Asserts that the set applies.
+async fn set_account_pair(store: &DynStore, tenant: &TenantId, user: &UserId, supplied: bool) {
+    let hash = recent_session_hash(store, tenant, user, Duration::minutes(5)).await;
+    let ceremony = put_ceremony(store, tenant, ACCOUNT_KIND, Some(user), future()).await;
+    let recent = RecentSession {
+        id_hash: &hash,
+        user,
+        max_age: Duration::minutes(5),
+    };
+    let change = store
+        .set_password_recent(
+            tenant,
+            &recent,
+            pair(ceremony, user, ACCOUNT_KIND, EARLIER_STEP),
+            account_password_audit_with(user, supplied),
+        )
+        .await
+        .expect("set password");
+    assert_eq!(
+        change,
+        AccountChange::Applied,
+        "the recent session may set a pair"
+    );
+}
+
+/// The `replaced` flag of the one `user.password.set` event `user` has.
+async fn replaced_flag_of(store: &DynStore, tenant: &TenantId, user: &UserId) -> bool {
+    let rows = store.list_audit(tenant).await.expect("list audit");
+    let events: Vec<&AuditRow> = rows
+        .iter()
+        .filter(|row| row.action == "user.password.set" && row.actor.as_ref() == Some(user))
+        .collect();
+    assert_eq!(events.len(), 1, "the set writes one event for the user");
+    events[0]
+        .detail
+        .get("replaced")
+        .and_then(serde_json::Value::as_bool)
+        .expect("the event names a boolean replaced flag")
+}
+
+/// The `replaced` flag is the store's answer, not the caller's. A user with a pair who sets another is
+/// reported as replaced even though the caller supplied `false`; a user with no pair who sets one is reported
+/// as not replaced even though the caller supplied `true`.
+async fn account_set_reports_the_replacement_it_made(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let replacing = new_user_in(&store, &tenant.id, "replacing").await;
+    enroll_pair(&store, &tenant.id, &replacing.id, EARLIER_STEP).await;
+    let first = new_user_in(&store, &tenant.id, "first").await;
+
+    set_account_pair(&store, &tenant.id, &replacing.id, false).await;
+    set_account_pair(&store, &tenant.id, &first.id, true).await;
+
+    assert!(
+        replaced_flag_of(&store, &tenant.id, &replacing.id).await,
+        "a set over an existing pair is reported as a replacement, whatever the caller supplied"
+    );
+    assert!(
+        !replaced_flag_of(&store, &tenant.id, &first.id).await,
+        "a first pair is not reported as a replacement, whatever the caller supplied"
+    );
+}
+
 /// Passkey only, or pair only: the last factor cannot be removed. Two removals of the last two
 /// factors at once leave exactly one.
 async fn the_last_factor_cannot_be_removed(store: DynStore) {
@@ -1431,6 +1504,7 @@ macro_rules! password_cases {
             reset_deletes_the_users_ceremonies,
             sign_in_accepts_a_step_once,
             sign_in_after_replacement_is_rejected,
+            account_set_reports_the_replacement_it_made,
             the_last_factor_cannot_be_removed,
             set_password_needs_a_recent_session_and_its_ceremony,
             tenants_do_not_share_pairs,
