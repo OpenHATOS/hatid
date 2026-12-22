@@ -28,6 +28,10 @@ const REAUTH_REQUIRED: &str =
 const SIGNIN_FOR_ACCOUNT: &str = "/signin?return_to=%2Faccount";
 /// The referrer policy of the account page. Its removal form is a same-origin POST.
 const ACCOUNT_REFERRER_POLICY: &str = "same-origin";
+/// The most bytes a removal request body may hold. The form is empty, so any larger body is refused.
+const REMOVE_BODY_LIMIT: usize = 8 * 1024;
+/// Shown when a removal request carries a body. The form has no fields, and nothing from the body is shown.
+const NO_FIELDS: &str = "The removal form takes no fields, so this request was refused.";
 
 /// The body that finishes a setup from the account page.
 #[derive(Deserialize)]
@@ -134,13 +138,27 @@ pub async fn finish(
 /// `POST /account/password/remove`: removes the user's pair. It takes no fields, so an empty form is
 /// the whole request. The answer is a redirect back to the account page with a notice, or to sign in
 /// again when the sign-in is not recent. The store refuses to remove the last usable factor.
+///
+/// The body is read to the end, up to [`REMOVE_BODY_LIMIT`] bytes of the actual body, before the sign-in
+/// or the store is looked at. A body that is too large is refused with 413, and any other non-empty body
+/// with 400. Neither refusal changes the pair, and neither echoes the body.
 pub async fn remove(
     State(state): State<AppState>,
     headers: HeaderMap,
     user: Option<SessionUser>,
+    body: Body,
 ) -> Response {
     if !same_origin(&state, &headers) {
-        return message_page(StatusCode::FORBIDDEN, "Request refused", CROSS_ORIGIN);
+        return no_store(message_page(
+            StatusCode::FORBIDDEN,
+            "Request refused",
+            CROSS_ORIGIN,
+        ));
+    }
+    match axum::body::to_bytes(body, REMOVE_BODY_LIMIT).await {
+        Ok(bytes) if bytes.is_empty() => {}
+        Ok(_) => return refused_form(StatusCode::BAD_REQUEST),
+        Err(_) => return refused_form(StatusCode::PAYLOAD_TOO_LARGE),
     }
     let Some(user) = user else {
         return account_response(Redirect::to(SIGNIN_FOR_ACCOUNT).into_response());
@@ -185,6 +203,11 @@ fn account_response(response: Response) -> Response {
 /// A redirect back to the account page with one notice code.
 fn see_account(notice: &str) -> Response {
     Redirect::to(&format!("/account?notice={notice}")).into_response()
+}
+
+/// A refusal of a removal body that is not the empty form. It is `no-store` and names no field.
+fn refused_form(status: StatusCode) -> Response {
+    no_store(message_page(status, "Request refused", NO_FIELDS))
 }
 
 /// The session when it is a sign-in from the last five minutes. Anything else asks for a sign-in.
