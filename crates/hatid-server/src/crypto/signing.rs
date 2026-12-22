@@ -156,7 +156,8 @@ const fn slot(alg: SigningAlg) -> usize {
 /// One tenant's keys as they were at one instant. Build it with [`KeyService::current`] for one request, and
 /// use it for that request only: it signs only within [`KEY_SKEW`] of the instant it was read.
 pub struct Keyring {
-    at: OffsetDateTime,
+    /// The instant the key windows were judged at. `None` for the legacy loader, which has no windows.
+    at: Option<OffsetDateTime>,
     keys: Vec<Held>,
     signers: [Option<usize>; 2],
 }
@@ -266,15 +267,16 @@ impl Keyring {
             })
             .collect();
         Ok(Self {
-            at: OffsetDateTime::now_utc(),
+            at: None,
             keys,
             signers: [last, None],
         })
     }
 
-    /// The instant this snapshot was judged at.
+    /// The instant this snapshot was judged at. `None` for the legacy loader, whose snapshot is not bounded by
+    /// the key windows and stays in use for the life of the process until P4 replaces it.
     #[must_use]
-    pub fn at(&self) -> OffsetDateTime {
+    pub fn at(&self) -> Option<OffsetDateTime> {
         self.at
     }
 
@@ -316,7 +318,7 @@ impl Keyring {
         now: OffsetDateTime,
         alg: SigningAlg,
     ) -> Result<String, SigningError> {
-        if now - self.at > KEY_SKEW {
+        if self.at.is_some_and(|at| now - at > KEY_SKEW) {
             return Err(SigningError::StaleSnapshot);
         }
         let index = self.signers[slot(alg)].ok_or(SigningError::NoActiveKey)?;
@@ -463,7 +465,11 @@ impl Keyring {
                     .position(|held| held.public.kid() == signer.kid.as_str())
             });
         }
-        Self { at, keys, signers }
+        Self {
+            at: Some(at),
+            keys,
+            signers,
+        }
     }
 }
 
@@ -1828,6 +1834,28 @@ mod snapshot_tests {
                 Err(SigningError::CorruptKey)
             ),
             "nothing can verify that key"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_legacy_snapshot_signs_after_the_skew_because_it_has_no_windows() {
+        let w = world().await;
+        w.store
+            .add_signing_key(es256(&w, at(0), None))
+            .await
+            .expect("key");
+        let ring = Keyring::load(&w.store, &w.master, w.tenant.clone())
+            .await
+            .expect("legacy snapshot");
+        let much_later = OffsetDateTime::now_utc() + Duration::hours(1);
+        assert!(
+            ring.sign_at(&claims(at(10)), much_later, SigningAlg::Es256)
+                .is_ok(),
+            "the legacy snapshot keeps signing for the life of the process"
+        );
+        assert!(
+            ring.at().is_none(),
+            "the legacy snapshot has no judged instant"
         );
     }
 
