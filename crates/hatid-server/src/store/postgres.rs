@@ -36,11 +36,11 @@ use super::service::{
 use super::{
     AuditEvent, AuditPage, AuditQuery, AuditRow, AuthCodeRow, BootstrapCompletion,
     CREDENTIAL_REGISTERED, CeremonyRow, ClientCheck, ClientCredentialCheck, ClientPatch, ClientRow,
-    CodeBinding, InspectedToken, Introspection, NewUser, PasskeyRow, RateBucket, RateCharge,
-    RateClock, RefreshFacts, RefreshTokenRow, Revocation, SecretHash, ServiceIssuance, SessionRow,
-    SigningKeyRow, Store, StoreError, TenantRow, USERNAME_TAKEN, UserRow, VerifiedPasskey,
-    continues, continues_code, device_judgment_at, issued_audit_event, new_user_row, now,
-    unique_violation,
+    CodeBinding, CodeBudget, CodeBudgetError, CodeMatch, InspectedToken, Introspection, NewUser,
+    PasskeyRow, RateBucket, RateCharge, RateClock, RefreshFacts, RefreshTokenRow, Revocation,
+    SecretHash, ServiceIssuance, SessionRow, SigningKeyRow, Store, StoreError, TenantRow,
+    USERNAME_TAKEN, UserRow, VerifiedPasskey, continues, continues_code, device_judgment_at,
+    issued_audit_event, new_user_row, now, unique_violation,
 };
 use super::{
     CLIENT_CHANGED, CLIENT_TAKEN, CONSENT_CHANGED, CONSENT_KIND, CONSENT_REAP_BATCH,
@@ -3020,6 +3020,62 @@ async fn granted_for_approval_tx(
     Ok(approvable.then_some(granted))
 }
 
+/// Begins a charge transaction at READ COMMITTED, the level every rate-limit transaction pins.
+async fn begin_charge(
+    pool: &PgPool,
+) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+        .execute(&mut *tx)
+        .await?;
+    Ok(tx)
+}
+
+/// The window arithmetic for one charge, run inside a transaction that has begun with
+/// [`begin_charge`]. The upsert locks the bucket's row in one statement, creating it as an expired
+/// placeholder if absent, so no purge can remove it between the insert and the lock. The clock is
+/// read only after that lock is held.
+async fn charge_locked(
+    conn: &mut sqlx::PgConnection,
+    tenant: &TenantId,
+    bucket: &RateBucket,
+    window: time::Duration,
+    cap: u32,
+    clock: &RateClock,
+) -> Result<RateCharge, StoreError> {
+    let row = sqlx::query(
+        "INSERT INTO rate_limits (tenant_id, scope, bucket, window_end, count) \
+         VALUES ($1, $2, $3, 'epoch', 0) \
+         ON CONFLICT (tenant_id, scope, bucket) DO UPDATE SET count = rate_limits.count \
+         RETURNING window_end, count",
+    )
+    .bind(tenant.0)
+    .bind(bucket.scope())
+    .bind(bucket.key())
+    .fetch_one(&mut *conn)
+    .await?;
+    let now = clock();
+    let stored_end: OffsetDateTime = row.try_get("window_end")?;
+    let stored: i64 = row.try_get("count")?;
+    let (window_end, count) = if stored_end <= now {
+        (now + window, 1)
+    } else {
+        (stored_end, next_live_count(stored, cap))
+    };
+    sqlx::query(
+        "UPDATE rate_limits SET window_end = $4, count = $5 \
+         WHERE tenant_id = $1 AND scope = $2 AND bucket = $3",
+    )
+    .bind(tenant.0)
+    .bind(bucket.scope())
+    .bind(bucket.key())
+    .bind(window_end)
+    .bind(i64::from(count))
+    .execute(&mut *conn)
+    .await?;
+    Ok(RateCharge { count, window_end })
+}
+
 #[async_trait]
 impl Store for PgStore {
     async fn ping(&self) -> Result<(), StoreError> {
@@ -4961,45 +5017,50 @@ impl Store for PgStore {
         cap: u32,
         clock: &RateClock,
     ) -> Result<RateCharge, StoreError> {
-        // READ COMMITTED is pinned. The upsert locks the bucket's row in one statement, creating it as an
-        // expired placeholder if absent, so no purge can remove it between the insert and the lock. The
-        // clock is read only after that lock is held.
-        let mut tx = self.pool.begin().await?;
-        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-            .execute(&mut *tx)
-            .await?;
-        let row = sqlx::query(
-            "INSERT INTO rate_limits (tenant_id, scope, bucket, window_end, count) \
-             VALUES ($1, $2, $3, 'epoch', 0) \
-             ON CONFLICT (tenant_id, scope, bucket) DO UPDATE SET count = rate_limits.count \
-             RETURNING window_end, count",
-        )
-        .bind(tenant.0)
-        .bind(bucket.scope())
-        .bind(bucket.key())
-        .fetch_one(&mut *tx)
-        .await?;
-        let now = clock();
-        let stored_end: OffsetDateTime = row.try_get("window_end")?;
-        let stored: i64 = row.try_get("count")?;
-        let (window_end, count) = if stored_end <= now {
-            (now + window, 1)
-        } else {
-            (stored_end, next_live_count(stored, cap))
-        };
-        sqlx::query(
-            "UPDATE rate_limits SET window_end = $4, count = $5 \
-             WHERE tenant_id = $1 AND scope = $2 AND bucket = $3",
-        )
-        .bind(tenant.0)
-        .bind(bucket.scope())
-        .bind(bucket.key())
-        .bind(window_end)
-        .bind(i64::from(count))
-        .execute(&mut *tx)
-        .await?;
+        let mut tx = begin_charge(&self.pool).await?;
+        let charge = charge_locked(&mut tx, tenant, bucket, window, cap, clock).await?;
         tx.commit().await?;
-        Ok(RateCharge { count, window_end })
+        Ok(charge)
+    }
+
+    async fn check_code_budget(
+        &self,
+        tenant: &TenantId,
+        bucket: &RateBucket,
+        window: time::Duration,
+        limit: u32,
+        clock: &RateClock,
+        check: CodeMatch<'_>,
+    ) -> Result<CodeBudget, CodeBudgetError> {
+        let mut tx = begin_charge(&self.pool).await?;
+        let charge = charge_locked(
+            &mut tx,
+            tenant,
+            bucket,
+            window,
+            limit.saturating_add(1),
+            clock,
+        )
+        .await?;
+        if charge.count > limit {
+            tx.commit().await?;
+            return Ok(CodeBudget::Spent);
+        }
+        let at = clock();
+        match check(at) {
+            Ok(Some(step)) => {
+                tx.rollback().await?;
+                Ok(CodeBudget::Matched(step))
+            }
+            Ok(None) => {
+                tx.commit().await?;
+                Ok(CodeBudget::Wrong)
+            }
+            Err(failed) => {
+                tx.rollback().await?;
+                Err(CodeBudgetError::Check(failed))
+            }
+        }
     }
 
     async fn delete_expired_rate_limits(
