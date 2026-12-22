@@ -1296,6 +1296,72 @@ async fn built_in_client_refuses_an_algorithm_change(backend: Backend) {
     );
 }
 
+/// The rotation response is the committed state: its times are the stored ones, its end is the stored end, and
+/// each status is the one the key list shows after the commit.
+async fn rotation_response_is_the_committed_rows(backend: Backend) {
+    let Some(server) = start_or_skip(backend).await else {
+        return;
+    };
+    let (admin, _passkey) = register_admin_with_passkey(&server, "alice").await;
+    let auth = admin_bearer(&server, &admin, ADMIN_REQUEST).await;
+    let (old, _rs) = bootstrap_pair(&server).await;
+
+    let rotated = keys_rotate(&server, Some(&auth), &old.kid).await;
+    assert_eq!(rotated.status, StatusCode::OK);
+    let new_kid = rotated.body["key"]["kid"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    let successor = stored_key(&server, &new_kid).await;
+    let closed = stored_key(&server, &old.kid).await;
+    let ended = closed
+        .retired_at
+        .expect("the replaced key has an end once it is rotated");
+
+    assert!(
+        parsed(rotated.body["key"]["created_at"].as_str()) == successor.created_at,
+        "the successor's creation time is the stored one"
+    );
+    assert!(
+        parsed(rotated.body["key"]["activates_at"].as_str()) == successor.activate_at,
+        "the successor's activation is the stored one"
+    );
+    assert!(
+        rotated.body["key"].get("signing_ends_at").is_none(),
+        "the successor has no end in the response, as in storage"
+    );
+    assert!(
+        parsed(rotated.body["replaced"]["created_at"].as_str()) == closed.created_at,
+        "the replaced key's creation time is the stored one"
+    );
+    assert!(
+        parsed(rotated.body["replaced"]["signing_ends_at"].as_str()) == ended,
+        "the replaced key's end is the stored end"
+    );
+    assert!(
+        parsed(rotated.body["replaced"]["published_until"].as_str())
+            == ended + Duration::minutes(15),
+        "the publication end is the stored end plus fifteen minutes"
+    );
+
+    let listed = keys_list(&server, Some(&auth)).await;
+    assert_eq!(listed.status, StatusCode::OK);
+    for (response, kid) in [
+        (&rotated.body["key"], new_kid.as_str()),
+        (&rotated.body["replaced"], old.kid.as_str()),
+    ] {
+        let entry = listed
+            .body
+            .as_array()
+            .and_then(|keys| keys.iter().find(|key| key["kid"] == kid))
+            .expect("the key list holds the key");
+        assert!(
+            entry["status"] == response["status"],
+            "the key list agrees with the response on the status"
+        );
+    }
+}
+
 macro_rules! on_both_backends {
     ($($case:ident),+ $(,)?) => {
         mod sqlite {
@@ -1329,6 +1395,7 @@ on_both_backends!(
     manual_rotation_returns_the_new_key_and_audits_both_events,
     rotating_a_superseded_key_is_a_conflict,
     rotating_an_unknown_key_is_not_found,
+    rotation_response_is_the_committed_rows,
     rs256_key_rotates_to_rs256_and_leaves_es256_untouched,
     clients_default_to_es256_in_every_view,
     explicit_algorithms_are_stored_and_returned_for_human_clients,
