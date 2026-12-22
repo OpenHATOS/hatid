@@ -54,10 +54,13 @@ pub struct Population {
     bob_session: String,
     /// Bob's second session. Alice ended it.
     revoked_session: String,
+    /// Bob's third session. Nobody ends it. Its access and refresh tokens are revoked at `/revoke`, so
+    /// the session must stay usable after the revoke, and a refused token can only mean the revoke.
+    pair_session: String,
     /// Bob's access and refresh token from the command-line client, as they were at backup time.
     bob_access: String,
     bob_refresh: String,
-    /// One access token and one refresh token, both revoked at `/revoke`.
+    /// One access token and one refresh token from `pair_session`, both revoked at `/revoke`.
     revoked_access: String,
     revoked_refresh: String,
     /// Carol's refresh token. Carol was disabled after she received it.
@@ -573,13 +576,11 @@ pub async fn populate(base: &Url, setup_token: &str) -> Population {
         None,
     )
     .await;
-    assert!(added.status.is_success(), "bob joins the group");
+    assert_eq!(added.status, StatusCode::OK, "bob joins the group");
 
-    let (bob_session, revoked_session, bob_access, bob_refresh, revoked_pair) =
-        bob_sessions_and_tokens(base, &admin, &bob, &bob_id).await;
-    let bob_tokens = tokens_for(base, &bob_session, RENEWABLE_SCOPE).await;
+    let record = bob_sessions_and_tokens(base, &admin, &bob, &bob_id).await;
+    let bob_tokens = tokens_for(base, &record.live_session, RENEWABLE_SCOPE).await;
     subjects.insert("bob", subject_of(&bob_tokens));
-    let (revoked_access, revoked_refresh) = revoked_pair;
 
     let (carol_id, carol) = enrolled(base, &admin, "carol").await;
     let carol_tokens = tokens_for(base, &session_for(base, &carol).await, RENEWABLE_SCOPE).await;
@@ -601,7 +602,7 @@ pub async fn populate(base: &Url, setup_token: &str) -> Population {
         None,
     )
     .await;
-    assert!(deleted.status.is_success(), "erin is deleted");
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "erin is deleted");
 
     let (ledger_id, ledger_first_secret, ledger_secret) = ledger(base, &admin).await;
     let roster = roster_of(&user_list(base, &admin).await);
@@ -616,12 +617,13 @@ pub async fn populate(base: &Url, setup_token: &str) -> Population {
         carol,
         frank,
         frank_replaced,
-        bob_session,
-        revoked_session,
-        bob_access,
-        bob_refresh,
-        revoked_access,
-        revoked_refresh,
+        bob_session: record.live_session,
+        revoked_session: record.ended_session,
+        pair_session: record.pair_session,
+        bob_access: record.live_access,
+        bob_refresh: record.live_refresh,
+        revoked_access: record.revoked_access,
+        revoked_refresh: record.revoked_refresh,
         carol_refresh,
         ledger_id,
         ledger_first_secret,
@@ -631,62 +633,110 @@ pub async fn populate(base: &Url, setup_token: &str) -> Population {
     }
 }
 
-/// Bob's sessions and tokens. Returns the live session, the session alice ends, the live access and
-/// refresh tokens, and the access and refresh tokens that are revoked at `/revoke`.
-async fn bob_sessions_and_tokens(
+/// Bob's sessions and tokens, as the population made them.
+struct BobRecord {
+    live_session: String,
+    ended_session: String,
+    pair_session: String,
+    live_access: String,
+    live_refresh: String,
+    revoked_access: String,
+    revoked_refresh: String,
+}
+
+/// Signs `bob` in again, and returns the cookie of the new session and its ID. The sign-in must make
+/// exactly one session that was not there before.
+async fn sign_in_again(
     base: &Url,
     admin: &str,
     bob: &TestPasskey,
     bob_id: &str,
-) -> (String, String, String, String, (String, String)) {
-    let bob_session = session_for(base, bob).await;
+) -> (String, String) {
     let before = session_ids(base, admin, bob_id).await;
-    let revoked_session = session_for(base, bob).await;
+    let cookie = session_for(base, bob).await;
     let fresh: Vec<String> = session_ids(base, admin, bob_id)
         .await
         .into_iter()
         .filter(|id| !before.contains(id))
         .collect();
-    assert!(
-        fresh.len() == 1,
-        "the second sign-in made exactly one session"
-    );
+    let Ok([id]) = <[String; 1]>::try_from(fresh) else {
+        panic!("the sign-in made exactly one session");
+    };
+    (cookie, id)
+}
 
-    // The revoked pair comes from the session that alice ends, so its family is separate from the
-    // live pair. Revoking a refresh token ends its whole family, so one shared family would break
-    // the live pair too.
-    let doomed = tokens_for(base, &revoked_session, RENEWABLE_SCOPE).await;
-    let revoked_access = access_of(&doomed);
-    let revoked_refresh = refresh_of(&doomed);
-    let revoked_access_reply = revoke(base, &revoked_access).await;
-    assert!(
-        revoked_access_reply.status.is_success(),
+/// Bob's sessions and tokens. Three sessions are made. The live one keeps the live pair. Alice ends the
+/// second. The third is never ended, and it issues the tokens that are revoked at `/revoke`, so a
+/// refused token can only be the result of that revoke. The revoked access token and refresh token
+/// come from separate issuances, because revoking a refresh token ends its whole family.
+async fn bob_sessions_and_tokens(
+    base: &Url,
+    admin: &str,
+    bob: &TestPasskey,
+    bob_id: &str,
+) -> BobRecord {
+    let (live_session, _) = sign_in_again(base, admin, bob, bob_id).await;
+    let (ended_session, ended_id) = sign_in_again(base, admin, bob, bob_id).await;
+    let (pair_session, _) = sign_in_again(base, admin, bob, bob_id).await;
+
+    // Each revoke gets its own issuance from the same session. Revoking a refresh token ends its whole
+    // family, access tokens included, so an access token from the refresh token's family would be
+    // refused for the wrong reason.
+    let access_pair = tokens_for(base, &pair_session, RENEWABLE_SCOPE).await;
+    let revoked_access = access_of(&access_pair);
+    let refresh_pair = tokens_for(base, &pair_session, RENEWABLE_SCOPE).await;
+    let renewed = refresh(base, &refresh_of(&refresh_pair)).await;
+    assert_eq!(
+        renewed.status,
+        StatusCode::OK,
+        "the refresh token renews before it is revoked"
+    );
+    let revoked_refresh = refresh_of(&renewed.body);
+    assert_eq!(
+        userinfo(base, &revoked_access).await.status,
+        StatusCode::OK,
+        "the access token reads userinfo before it is revoked"
+    );
+    assert_eq!(
+        revoke(base, &revoked_access).await.status,
+        StatusCode::OK,
         "the access token is revoked"
     );
-    let revoked_refresh_reply = revoke(base, &revoked_refresh).await;
-    assert!(
-        revoked_refresh_reply.status.is_success(),
+    assert_eq!(
+        revoke(base, &revoked_refresh).await.status,
+        StatusCode::OK,
         "the refresh token is revoked"
+    );
+    assert_eq!(
+        account(base, &pair_session).await.status,
+        StatusCode::OK,
+        "the pair's session stays usable after its tokens are revoked"
     );
 
     let ended = admin_request(
         base,
         Method::DELETE,
-        &format!("api/v1/users/{bob_id}/sessions/{}", fresh[0]),
+        &format!("api/v1/users/{bob_id}/sessions/{ended_id}"),
         admin,
         None,
     )
     .await;
-    assert!(ended.status.is_success(), "alice ends bob's second session");
+    assert_eq!(
+        ended.status,
+        StatusCode::OK,
+        "alice ends bob's second session"
+    );
 
-    let live = tokens_for(base, &bob_session, RENEWABLE_SCOPE).await;
-    (
-        bob_session,
-        revoked_session,
-        access_of(&live),
-        refresh_of(&live),
-        (revoked_access, revoked_refresh),
-    )
+    let live = tokens_for(base, &live_session, RENEWABLE_SCOPE).await;
+    BobRecord {
+        live_session,
+        ended_session,
+        pair_session,
+        live_access: access_of(&live),
+        live_refresh: refresh_of(&live),
+        revoked_access,
+        revoked_refresh,
+    }
 }
 
 /// Disables a user through the administrator API.
@@ -699,7 +749,7 @@ async fn disable(base: &Url, admin: &str, user: &str) {
         None,
     )
     .await;
-    assert!(disabled.status.is_success(), "the user is disabled");
+    assert_eq!(disabled.status, StatusCode::OK, "the user is disabled");
 }
 
 /// Registers the confidential client, rotates its secret once, and returns its ID, its first secret
@@ -931,6 +981,11 @@ impl Population {
             "the ended session goes to sign-in"
         );
         assert_eq!(
+            account(base, &self.pair_session).await.status,
+            StatusCode::OK,
+            "the pair's session stays usable after its tokens are revoked"
+        );
+        assert_eq!(
             userinfo(base, &self.revoked_access).await.status,
             StatusCode::UNAUTHORIZED,
             "a revoked access token is refused"
@@ -949,8 +1004,9 @@ impl Population {
     pub async fn revoke_live_refresh(&self, base: &Url, live: &Live) {
         self.assert_live_is_ours(live);
         let revoked = revoke(base, &live.refresh).await;
-        assert!(
-            revoked.status.is_success(),
+        assert_eq!(
+            revoked.status,
+            StatusCode::OK,
             "the live refresh token is revoked"
         );
     }
