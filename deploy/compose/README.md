@@ -322,8 +322,14 @@ hatid runs its database migrations at startup, from the image. Upgrade a deploym
    files and the reverse proxy configuration you run. A rollback needs these exact files, so keep
    them with the backup, not in the working tree.
 5. Pin the new image by digest (see above), keep the volumes, and start with `up -d --no-build`.
-6. Check readiness inside the host (`hatid-server healthcheck`), `/jwks` through the public URL, and a
-   real sign-in with each method in use. The notes for your version say which methods apply.
+6. Keep the public listener closed. Check readiness on the host with `hatid-server healthcheck`.
+   For browser checks, bind the reverse proxy to loopback only and use a browser on the host
+   with a temporary local hosts entry that maps the issuer hostname to `127.0.0.1`. Keep the
+   configured issuer, port and trusted TLS certificate unchanged. Verify that the browser reaches
+   the upgraded stack through this private route. Check `/jwks` and sign in with each method in use.
+   The notes for your version say which methods apply.
+7. If any check fails, keep traffic blocked and follow the rollback steps below. After all checks
+   pass, remove the temporary hosts entry and restore the public listener.
 
 **Downgrade is not supported.** An older binary must not run against a database that a newer
 version has migrated. A failed upgrade is rolled back this way instead:
@@ -361,7 +367,7 @@ This upgrade applies migrations `0013` to `0017` at one start. It needs downtime
 - **What survives.** The migrations delete no row. Users, subjects, user IDs, passkeys, groups, application secrets, sessions, refresh tokens and audit events stay as they were. Existing signing keys keep their bytes. The migrations do not invalidate authorization codes or pending ceremonies. Each expires by its own TTL, which is 60 seconds for a code and 5 minutes for a ceremony, so an unexpired code can be redeemed until its TTL passes. Apart from new columns, the migrations change two kinds of existing value. They change the grants of `hatid-cli` (`0013`), and they set an end time on older duplicate keys (`0015`).
 - **What changes for relying parties.** The server signs each application’s ID tokens with `ES256` unless you select `RS256`. Access tokens stay `ES256`. A relying party that needs `preferred_username` must request `profile` and sign in again, as [claims](../../docs/claims.md#upgrade-and-relying-parties) describes.
 - **Grants and revocation.** The migrations do not change how sessions, refresh tokens, authorization codes or access tokens end. The revocation and introspection rules of the new release apply from its first start, as the [revocation section](../../README.md#revoking-a-token-revoke) of the README describes.
-- **Checks before traffic.** Sign in for real through the public URL with each method in use. Check that `/jwks` lists the RS256 key next to the ES256 key, and that no setup link was printed.
+- **Checks before traffic.** Use the private route in step 6 of [Upgrades](#upgrades) to sign in with each method in use. Check that `/jwks` lists the RS256 key next to the ES256 key, and that no setup link was printed.
 - **Rollback.** There is no downgrade. To return to 0012, restore the backup from step 4 of [Upgrades](#upgrades), as [Rolling back to schema 0012](#rolling-back-to-schema-0012) describes. The 0012 image also refuses an upgraded database, because sqlx rejects applied migrations that it does not know. Do not rely on that refusal.
 
 #### Rolling back to schema 0012
