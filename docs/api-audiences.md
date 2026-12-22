@@ -49,7 +49,7 @@ The additive `target_client_id` field is omitted from human and resource JSON wh
 
 ## V1 introspection and lifecycle
 
-`POST /introspect` implements [RFC 7662](https://www.rfc-editor.org/rfc/rfc7662.html#section-2). It authenticates the caller before it evaluates the token, so the caller's identity and the inspected token's identity are judged separately. An authentication refusal reveals nothing about the token, and an inactive answer reveals nothing about the caller. The endpoint has no client status flag and hatid has no active disable feature. Introspection changes no state and writes no audit event. Its only side effects are the rate-limit charges described in the [README](../README.md#rate-limits).
+`POST /introspect` implements [RFC 7662](https://www.rfc-editor.org/rfc/rfc7662.html#section-2). It authenticates the caller before it evaluates the token, so the caller's identity and the inspected token's identity are judged separately. An authentication refusal reveals nothing about the token, and no token is examined before the caller authenticates. The endpoint has no client status flag and hatid has no active disable feature. Introspection changes no state and writes no audit event. Its only side effects are the rate-limit charges described in the [README](../README.md#rate-limits).
 
 ### Caller and token decision table
 
@@ -57,19 +57,21 @@ The additive `target_client_id` field is omitted from human and resource JSON wh
 | --- | --- | --- |
 | Unknown, deleted, wrong-secret, rotated-secret, missing-credential or public caller, including the built-in CLI | Any token, or none | HTTP 401 `invalid_client`. The token is not examined. |
 | Confidential caller, with `token` missing or empty | None | HTTP 400 `invalid_request`. Only an authenticated confidential caller reaches this check. |
-| Owner A | A's own human access token, with `aud` = A | Active |
+| Confidential human client X | X's own human access token, with `aud` = X | Active |
+| Confidential human client X | Another client's human access token, with `aud` other than X | `{"active":false}` |
+| Confidential machine-only client A | A's own machine token, with `client_id` = A and `aud` = B | Active |
 | B, the exact audience | A's machine token, with `aud` = B | Active |
 | Unrelated confidential client, such as A2 or C | A's machine token, with `aud` = B | `{"active":false}` |
-| Owner | Its own refresh token that satisfies the refresh rule | Active |
+| Owner | Its own refresh token that satisfies the refresh rule, whatever `token_type_hint` is sent | Active |
 | Any other confidential client | A refresh token it does not own | `{"active":false}` |
-| Any confidential client | ID token, forged or foreign-issuer token, malformed, expired or unknown token, or a refresh token presented as an access token | `{"active":false}` |
-| Owner A | A's machine token after target B is deleted | `{"active":false}` |
+| Any confidential client | ID token, forged or foreign-issuer token, or a malformed, expired or unknown token | `{"active":false}` |
+| Machine-only client A | A's machine token after target B is deleted | `{"active":false}` |
 | B | A's machine token after issuer A is deleted | `{"active":false}` |
 | The deleted application, which is now unknown | Its own human access token | HTTP 401 `invalid_client`. No other caller is entitled to inspect that token. |
 
 ### Rules that decide activity
 
-1. **Refresh tokens.** A refresh token is active only if `/token` would accept it now. It must be current and unexpired, its user must be enabled, and its client must still have the `refresh_token` grant and every scope on the token. Restoring the grant or scope makes the token active again. A rotated token is inactive. Inspecting it is not a replay, and it never ends the family. Only presenting it to `/token` does that.
+1. **Refresh tokens.** A refresh token is active only if `/token` would accept it now. It must be current and unexpired, its user must be enabled, and its client must still have the `refresh_token` grant and every scope on the token. Restoring the grant or scope makes the token active again. A rotated token is inactive. Inspecting it is not a replay, and it never ends the family. Only presenting it to `/token` does that. `token_type_hint` does not change the answer: an owner gets an active refresh answer even with a hint of `access_token`, and a consumer rejects that answer as a bearer token.
 2. **Human access tokens.** A human access token is active while it is unexpired, its user exists and is enabled, and the token's access generation equals the user's current generation. Its `jti` and grant must not be revoked. If `sid` is present, that session must exist for the user and must not be revoked. Session expiry alone does not end the token. `active` reports token state, not authority. A client losing a scope or grant, and a user leaving `hatid-admins`, do not make the token inactive. The admin API still checks membership at its own endpoint.
 3. **Machine access tokens.** A machine access token is active while it is unexpired and its issuing client still has the machine shape: confidential, machine-only, the `client_credentials` grant, and an allowlist that contains every scope on the token. Its target must still exist and be eligible, by the same rule as issuance. No service revocation may apply. The issuer's secret rotation does not matter. Scope removal, issuer deletion, target deletion and revocation each make the token inactive. The target may answer for it, and the issuer may too.
 4. **The caller.** The caller must be a current confidential client with a usable credential. It is checked when it authenticates and again when the answer is judged, in the same snapshot. If the caller is deleted, or its secret is rotated, between those two points, the answer is 401 and not inactive. A caller gets an active answer only for tokens it is entitled to inspect: its own human access and refresh tokens, the machine tokens it issued, and machine tokens that target it. A public client never gets an active answer.
@@ -110,7 +112,7 @@ The discovery document advertises `introspection_endpoint` as `{issuer}/introspe
 
 [RFC 6749 §4.4](https://www.rfc-editor.org/rfc/rfc6749.html#section-4.4) confines client credentials to confidential clients. [RFC 8707 §2](https://www.rfc-editor.org/rfc/rfc8707.html#section-2) offers explicit resource selection. V1 defers it to avoid per-request target binding, at the cost of a registration per caller and target pair.
 
-[RFC 9068 §2](https://www.rfc-editor.org/rfc/rfc9068.html#section-2) and [§5](https://www.rfc-editor.org/rfc/rfc9068.html#section-5) inform token typing and the separation of subject and audience from ID tokens. [RFC 9700 §4.10](https://www.rfc-editor.org/rfc/rfc9700.html#section-4.10) recommends audience-restricted access tokens. This decision makes no profile conformance claim. [RFC 7662 §2.1](https://www.rfc-editor.org/rfc/rfc7662.html#section-2.1), [§2.2](https://www.rfc-editor.org/rfc/rfc7662.html#section-2.2) and [§2.3](https://www.rfc-editor.org/rfc/rfc7662.html#section-2.3) inform the request, the response and the error answers. The exact audience, scope, lifetime and disclosure rules above are local V1 policy. The RFCs do not prescribe all of them.
+[RFC 9068 §2](https://www.rfc-editor.org/rfc/rfc9068.html#section-2), [§5](https://www.rfc-editor.org/rfc/rfc9068.html#section-5) and [RFC 9700 §4.15](https://www.rfc-editor.org/rfc/rfc9700.html#section-4.15) inform subject and token separation, since a resource server must not mistake a client's subject for a resource owner's. [RFC 9700 §4.10.2](https://www.rfc-editor.org/rfc/rfc9700.html#section-4.10.2) recommends audience-restricted access tokens. This decision makes no profile conformance claim. [RFC 7662 §2.1](https://www.rfc-editor.org/rfc/rfc7662.html#section-2.1), [§2.2](https://www.rfc-editor.org/rfc/rfc7662.html#section-2.2) and [§2.3](https://www.rfc-editor.org/rfc/rfc7662.html#section-2.3) inform the request, the response and the error answers. The exact audience, scope, lifetime and disclosure rules above are local V1 policy. The RFCs do not prescribe all of them.
 
 ## Fixtures and live ownership
 
