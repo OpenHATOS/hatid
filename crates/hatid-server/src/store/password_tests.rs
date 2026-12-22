@@ -1,0 +1,1320 @@
+//! Store invariants for password and TOTP credentials (plan P2, amendments 1 and 2).
+//!
+//! A password and its sealed TOTP key live in one row, so a pair is a single factor. Shared cases
+//! run against SQLite and, when `HATID_TEST_POSTGRES_URL` is set, PostgreSQL. Fault-injection and
+//! lock cases are written per backend. Every value here is synthetic: no password, code, or key
+//! text appears in fixtures or in assertion messages.
+
+use std::sync::Arc;
+
+use hatid::{TenantId, UserId};
+use serde_json::json;
+use sqlx::Connection;
+use sqlx::postgres::PgConnection;
+use time::{Duration, OffsetDateTime};
+use uuid::Uuid;
+
+use super::contract_tests::{
+    future, new_tenant, new_user_in, pg_lock_fixture_with, postgres_store, sqlite_store,
+    wait_for_lock_waiters,
+};
+use super::{
+    AccountChange, AuditEvent, AuditRow, CeremonyRow, DynStore, EnrollmentCompletion,
+    EnrollmentIssue, FactorRemoval, NewCredential, NewEnrollment, NewPasswordTotp, PasskeyRow,
+    PasswordSession, RateBucket, RateClock, RecentSession, ResetCompletion, ResetIssue, SecretHash,
+    SessionRow, VerifiedPassword, now,
+};
+
+const ENROLL_KIND: &str = "enroll-password";
+const RESET_KIND: &str = "reset-password";
+const ACCOUNT_KIND: &str = "account-password";
+
+/// 1_800_000_000 seconds since the epoch, on a 30-second step boundary.
+const STEP: i64 = 60_000_000;
+/// The step recorded for an earlier, already-spent setup.
+const EARLIER_STEP: i64 = STEP - 10;
+
+fn new_id() -> String {
+    Uuid::new_v4().to_string()
+}
+
+/// A clock that always reads `at`. It drives both step checks and rate windows.
+fn fixed_clock(at: OffsetDateTime) -> RateClock {
+    Arc::new(move || at)
+}
+
+fn step_clock() -> RateClock {
+    fixed_clock(
+        OffsetDateTime::from_unix_timestamp(STEP * 30).expect("fixed step time is in range"),
+    )
+}
+
+fn synthetic_hash() -> String {
+    format!("synthetic-phc-{}", Uuid::new_v4().simple())
+}
+
+fn synthetic_sealed_key() -> Vec<u8> {
+    Uuid::new_v4().as_bytes().to_vec()
+}
+
+fn pair(id: Uuid, user: &UserId, kind: &'static str, step: i64) -> NewPasswordTotp {
+    NewPasswordTotp {
+        id,
+        user_id: user.clone(),
+        ceremony_kind: kind,
+        password_hash: synthetic_hash(),
+        sealed_totp_key: synthetic_sealed_key(),
+        used_step: step,
+        created_at: now(),
+    }
+}
+
+fn passkey(user: &UserId) -> PasskeyRow {
+    PasskeyRow {
+        id: Uuid::new_v4(),
+        user_id: user.clone(),
+        credential_id: new_id(),
+        passkey_json: "{}".to_owned(),
+        name: "synthetic passkey".to_owned(),
+        created_at: now(),
+        last_used_at: None,
+    }
+}
+
+fn session_row(tenant: &TenantId, user: &UserId, raw: &str, lifetime: Duration) -> SessionRow {
+    SessionRow {
+        id_hash: SecretHash::of(raw),
+        tenant_id: tenant.clone(),
+        user_id: user.clone(),
+        created_at: now(),
+        expires_at: now() + lifetime,
+    }
+}
+
+fn signin_audit(user: &UserId) -> AuditEvent {
+    AuditEvent {
+        actor: Some(user.clone()),
+        action: "user.signin".to_owned(),
+        detail: json!({ "method": "password_totp" }),
+    }
+}
+
+fn enroll_complete_audit(user: &UserId) -> AuditEvent {
+    AuditEvent {
+        actor: Some(user.clone()),
+        action: "user.enroll.complete".to_owned(),
+        detail: json!({ "user_id": user.0.to_string(), "method": "password_totp" }),
+    }
+}
+
+fn enroll_issue_audit(actor: &UserId, user: &UserId) -> AuditEvent {
+    AuditEvent {
+        actor: Some(actor.clone()),
+        action: "user.enroll.issue".to_owned(),
+        detail: json!({ "user_id": user.0.to_string() }),
+    }
+}
+
+fn reset_complete_audit(user: &UserId, method: &str) -> AuditEvent {
+    AuditEvent {
+        actor: Some(user.clone()),
+        action: "user.reset.complete".to_owned(),
+        detail: json!({ "user_id": user.0.to_string(), "method": method }),
+    }
+}
+
+fn account_password_audit(user: &UserId) -> AuditEvent {
+    AuditEvent {
+        actor: Some(user.clone()),
+        action: "user.password.set".to_owned(),
+        detail: json!({ "user_id": user.0.to_string(), "replaced": false }),
+    }
+}
+
+async fn put_ceremony(
+    store: &DynStore,
+    tenant: &TenantId,
+    kind: &str,
+    user: Option<&UserId>,
+    expires_at: OffsetDateTime,
+) -> Uuid {
+    let id = Uuid::new_v4();
+    store
+        .put_ceremony(CeremonyRow {
+            id,
+            tenant_id: tenant.clone(),
+            kind: kind.to_owned(),
+            state_json: "{}".to_owned(),
+            user_id: user.cloned(),
+            expires_at,
+        })
+        .await
+        .expect("store ceremony");
+    id
+}
+
+/// Issues an enrollment link, stores a live `enroll-password` ceremony, and completes enrollment
+/// with a password pair. Returns the pair's ID, which is also the ceremony's ID.
+async fn enroll_pair(store: &DynStore, tenant: &TenantId, user: &UserId, step: i64) -> Uuid {
+    let raw = new_id();
+    let link = SecretHash::of(&raw);
+    let issued = store
+        .issue_enrollment(
+            tenant,
+            user,
+            NewEnrollment {
+                token_hash: link.clone(),
+                expires_at: future(),
+            },
+            enroll_issue_audit(user, user),
+        )
+        .await
+        .expect("issue enrollment");
+    assert_eq!(
+        issued,
+        EnrollmentIssue::Issued,
+        "a user with no factor can enroll"
+    );
+    let ceremony = put_ceremony(store, tenant, ENROLL_KIND, Some(user), future()).await;
+    let stored = store
+        .complete_enrollment(
+            tenant,
+            &link,
+            EnrollmentCompletion {
+                credential: NewCredential::Password(pair(ceremony, user, ENROLL_KIND, step)),
+                audit: enroll_complete_audit(user),
+            },
+        )
+        .await
+        .expect("complete enrollment");
+    assert!(stored.is_some(), "the enrollment link stores the pair");
+    ceremony
+}
+
+/// Enrolls a user with one passkey.
+async fn enroll_passkey(store: &DynStore, tenant: &TenantId, user: &UserId) {
+    let raw = new_id();
+    let link = SecretHash::of(&raw);
+    store
+        .issue_enrollment(
+            tenant,
+            user,
+            NewEnrollment {
+                token_hash: link.clone(),
+                expires_at: future(),
+            },
+            enroll_issue_audit(user, user),
+        )
+        .await
+        .expect("issue enrollment");
+    let stored = store
+        .complete_enrollment(
+            tenant,
+            &link,
+            EnrollmentCompletion {
+                credential: NewCredential::Passkey(passkey(user)),
+                audit: enroll_complete_audit(user),
+            },
+        )
+        .await
+        .expect("complete enrollment");
+    assert!(stored.is_some(), "the enrollment link stores the passkey");
+}
+
+/// Stores a live session and returns the hash a recent-session check needs.
+async fn recent_session_hash(
+    store: &DynStore,
+    tenant: &TenantId,
+    user: &UserId,
+    lifetime: Duration,
+) -> SecretHash {
+    let raw = new_id();
+    store
+        .create_session(session_row(tenant, user, &raw, lifetime))
+        .await
+        .expect("store session");
+    SecretHash::of(&raw)
+}
+
+async fn count_events(store: &DynStore, tenant: &TenantId, action: &str) -> usize {
+    store
+        .list_audit(tenant)
+        .await
+        .expect("list audit")
+        .iter()
+        .filter(|row: &&AuditRow| row.action == action)
+        .count()
+}
+
+/// Runs `n` sign-ins on one step at once. Every outcome is returned, in no particular order.
+async fn race_sign_in(
+    store: &DynStore,
+    tenant: &TenantId,
+    user: &UserId,
+    pair_id: Uuid,
+    step: i64,
+    clock: &RateClock,
+    n: usize,
+) -> Vec<PasswordSession> {
+    let mut set = tokio::task::JoinSet::new();
+    for _ in 0..n {
+        let store = store.clone();
+        let tenant = tenant.clone();
+        let user = user.clone();
+        let clock = clock.clone();
+        set.spawn(async move {
+            let session = session_row(&tenant, &user, &new_id(), Duration::hours(1));
+            store
+                .create_session_with_password(
+                    session,
+                    &VerifiedPassword { id: pair_id, step },
+                    signin_audit(&user),
+                    &clock,
+                )
+                .await
+                .expect("sign-in is decided, not failed")
+        });
+    }
+    let mut outcomes = Vec::with_capacity(n);
+    while let Some(joined) = set.join_next().await {
+        outcomes.push(joined.expect("sign-in task finished"));
+    }
+    outcomes
+}
+
+// ---------------------------------------------------------------------------------------------
+// Shared cases: run against each backend by the macro below.
+// ---------------------------------------------------------------------------------------------
+
+/// A user who has only a pair is still enrolled: enrollment is refused, a reset link is issued,
+/// and the pair is one usable factor.
+async fn a_pair_counts_as_a_factor_everywhere(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    enroll_pair(&store, &tenant.id, &alice.id, EARLIER_STEP).await;
+
+    let again = store
+        .issue_enrollment(
+            &tenant.id,
+            &alice.id,
+            NewEnrollment {
+                token_hash: SecretHash::of(&new_id()),
+                expires_at: future(),
+            },
+            enroll_issue_audit(&alice.id, &alice.id),
+        )
+        .await
+        .expect("issue enrollment");
+    assert_eq!(
+        again,
+        EnrollmentIssue::AlreadyEnrolled,
+        "a pair is an enrolled factor"
+    );
+
+    let reset = store
+        .issue_reset(
+            &tenant.id,
+            &alice.id,
+            NewEnrollment {
+                token_hash: SecretHash::of(&new_id()),
+                expires_at: future(),
+            },
+            enroll_issue_audit(&alice.id, &alice.id),
+        )
+        .await
+        .expect("issue reset");
+    assert_eq!(
+        reset,
+        ResetIssue::Issued,
+        "a pair-only user can be recovered"
+    );
+
+    let stored = store
+        .password_credential(&tenant.id, &alice.id)
+        .await
+        .expect("read pair");
+    assert!(stored.is_some(), "the pair is stored for the user");
+}
+
+/// Eight racers finish one enrollment link: one stores the pair, seven get `None`, one event.
+async fn enrollment_with_a_pair_spends_link_and_ceremony_once(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    let raw = new_id();
+    let link = SecretHash::of(&raw);
+    store
+        .issue_enrollment(
+            &tenant.id,
+            &alice.id,
+            NewEnrollment {
+                token_hash: link.clone(),
+                expires_at: future(),
+            },
+            enroll_issue_audit(&alice.id, &alice.id),
+        )
+        .await
+        .expect("issue enrollment");
+    let ceremony = put_ceremony(&store, &tenant.id, ENROLL_KIND, Some(&alice.id), future()).await;
+
+    let mut set = tokio::task::JoinSet::new();
+    for _ in 0..8 {
+        let store = store.clone();
+        let tenant = tenant.id.clone();
+        let user = alice.id.clone();
+        let link = link.clone();
+        set.spawn(async move {
+            store
+                .complete_enrollment(
+                    &tenant,
+                    &link,
+                    EnrollmentCompletion {
+                        credential: NewCredential::Password(pair(
+                            ceremony,
+                            &user,
+                            ENROLL_KIND,
+                            EARLIER_STEP,
+                        )),
+                        audit: enroll_complete_audit(&user),
+                    },
+                )
+                .await
+                .expect("completion is decided, not failed")
+                .is_some()
+        });
+    }
+    let mut stored = 0;
+    while let Some(joined) = set.join_next().await {
+        if joined.expect("racer finished") {
+            stored += 1;
+        }
+    }
+    assert_eq!(stored, 1, "exactly one racer stores the pair");
+    assert_eq!(
+        count_events(&store, &tenant.id, "user.enroll.complete").await,
+        1,
+        "exactly one enrollment event"
+    );
+}
+
+/// The pair's ceremony is one-shot: a second completion of the same link stores nothing.
+async fn reset_replaces_all_factors_with_either_kind(store: DynStore) {
+    let combos: [(bool, bool); 4] = [(true, false), (false, true), (false, false), (true, true)];
+    for (old_is_passkey, new_is_passkey) in combos {
+        let tenant = new_tenant(&store, &format!("t-{}", Uuid::new_v4().simple())).await;
+        let alice = new_user_in(&store, &tenant.id, "alice").await;
+        if old_is_passkey {
+            enroll_passkey(&store, &tenant.id, &alice.id).await;
+        } else {
+            enroll_pair(&store, &tenant.id, &alice.id, EARLIER_STEP).await;
+        }
+
+        let raw = new_id();
+        let link = SecretHash::of(&raw);
+        let issued = store
+            .issue_reset(
+                &tenant.id,
+                &alice.id,
+                NewEnrollment {
+                    token_hash: link.clone(),
+                    expires_at: future(),
+                },
+                enroll_issue_audit(&alice.id, &alice.id),
+            )
+            .await
+            .expect("issue reset");
+        assert_eq!(issued, ResetIssue::Issued, "an enrolled user can be reset");
+
+        let credential = if new_is_passkey {
+            NewCredential::Passkey(passkey(&alice.id))
+        } else {
+            let ceremony =
+                put_ceremony(&store, &tenant.id, RESET_KIND, Some(&alice.id), future()).await;
+            NewCredential::Password(pair(ceremony, &alice.id, RESET_KIND, STEP))
+        };
+        let outcome = store
+            .complete_reset(
+                &tenant.id,
+                &link,
+                ResetCompletion {
+                    credential,
+                    audit: reset_complete_audit(&alice.id, "reset"),
+                },
+            )
+            .await
+            .expect("complete reset")
+            .expect("a live reset link completes");
+        assert_eq!(outcome.user.id, alice.id, "the reset recovers its own user");
+        assert_eq!(
+            outcome.superseded_password, !old_is_passkey,
+            "a pair is superseded only when the old factor was a pair"
+        );
+
+        let passkeys = store
+            .passkeys_for_user(&tenant.id, &alice.id)
+            .await
+            .expect("list passkeys")
+            .len();
+        let pair_now = store
+            .password_credential(&tenant.id, &alice.id)
+            .await
+            .expect("read pair")
+            .is_some();
+        assert_eq!(
+            passkeys + usize::from(pair_now),
+            1,
+            "exactly one factor remains after a reset"
+        );
+        assert_eq!(
+            pair_now, !new_is_passkey,
+            "the remaining factor is the new one"
+        );
+    }
+}
+
+/// A reset link that never completes changes nothing. Its ceremony expiring changes nothing either.
+async fn an_unfinished_reset_changes_nothing(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    let ceremony = enroll_pair(&store, &tenant.id, &alice.id, EARLIER_STEP).await;
+
+    let raw = new_id();
+    let link = SecretHash::of(&raw);
+    store
+        .issue_reset(
+            &tenant.id,
+            &alice.id,
+            NewEnrollment {
+                token_hash: link.clone(),
+                expires_at: future(),
+            },
+            enroll_issue_audit(&alice.id, &alice.id),
+        )
+        .await
+        .expect("issue reset");
+    let peeked = store
+        .peek_reset(&tenant.id, &link)
+        .await
+        .expect("peek reset");
+    assert!(peeked.is_some(), "the live link can be peeked");
+
+    let expired = put_ceremony(
+        &store,
+        &tenant.id,
+        RESET_KIND,
+        Some(&alice.id),
+        now() - Duration::hours(1),
+    )
+    .await;
+    let before = store
+        .password_credential(&tenant.id, &alice.id)
+        .await
+        .expect("read pair")
+        .expect("the pair is still stored");
+    assert_eq!(
+        before.id, ceremony,
+        "the original pair is still the stored pair"
+    );
+    let gone = store
+        .peek_ceremony(&tenant.id, expired, RESET_KIND)
+        .await
+        .expect("peek expired ceremony");
+    assert!(gone.is_none(), "an expired ceremony is not readable");
+}
+
+/// A setup begun before a reset cannot finish after it.
+async fn reset_deletes_the_users_ceremonies(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    enroll_passkey(&store, &tenant.id, &alice.id).await;
+    let setup = put_ceremony(&store, &tenant.id, ENROLL_KIND, Some(&alice.id), future()).await;
+
+    let raw = new_id();
+    let link = SecretHash::of(&raw);
+    store
+        .issue_reset(
+            &tenant.id,
+            &alice.id,
+            NewEnrollment {
+                token_hash: link.clone(),
+                expires_at: future(),
+            },
+            enroll_issue_audit(&alice.id, &alice.id),
+        )
+        .await
+        .expect("issue reset");
+    store
+        .complete_reset(
+            &tenant.id,
+            &link,
+            ResetCompletion {
+                credential: NewCredential::Passkey(passkey(&alice.id)),
+                audit: reset_complete_audit(&alice.id, "passkey"),
+            },
+        )
+        .await
+        .expect("complete reset")
+        .expect("a live reset link completes");
+
+    let after = store
+        .peek_ceremony(&tenant.id, setup, ENROLL_KIND)
+        .await
+        .expect("peek ceremony");
+    assert!(after.is_none(), "the reset deleted the user's ceremony");
+}
+
+/// Eight racers on one step: one `Started`, seven `Replayed`, one event. An older step is `Replayed`.
+async fn sign_in_accepts_a_step_once(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    let pair_id = enroll_pair(&store, &tenant.id, &alice.id, EARLIER_STEP).await;
+    let clock = step_clock();
+
+    let outcomes = race_sign_in(&store, &tenant.id, &alice.id, pair_id, STEP, &clock, 8).await;
+    let started = outcomes
+        .iter()
+        .filter(|o| matches!(o, PasswordSession::Started))
+        .count();
+    let replayed = outcomes
+        .iter()
+        .filter(|o| matches!(o, PasswordSession::Replayed))
+        .count();
+    assert_eq!(started, 1, "exactly one racer starts a session");
+    assert_eq!(replayed, 7, "the other racers replay the same step");
+    assert_eq!(
+        count_events(&store, &tenant.id, "user.signin").await,
+        1,
+        "exactly one sign-in event"
+    );
+
+    let older = race_sign_in(&store, &tenant.id, &alice.id, pair_id, STEP - 1, &clock, 1).await;
+    assert!(
+        matches!(older[0], PasswordSession::Replayed),
+        "an older step than the last accepted one is replayed"
+    );
+}
+
+/// A pair replaced or reset after verification: the verified sign-in is rejected and writes nothing.
+async fn sign_in_after_replacement_is_rejected(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    let pair_id = enroll_pair(&store, &tenant.id, &alice.id, EARLIER_STEP).await;
+    let clock = step_clock();
+
+    // Replace the pair through the account path, which needs a recent session and a ceremony.
+    let hash = recent_session_hash(&store, &tenant.id, &alice.id, Duration::minutes(5)).await;
+    let ceremony = put_ceremony(&store, &tenant.id, ACCOUNT_KIND, Some(&alice.id), future()).await;
+    let recent = RecentSession {
+        id_hash: &hash,
+        user: &alice.id,
+        max_age: Duration::minutes(5),
+    };
+    let change = store
+        .set_password_recent(
+            &tenant.id,
+            &recent,
+            pair(ceremony, &alice.id, ACCOUNT_KIND, EARLIER_STEP),
+            account_password_audit(&alice.id),
+        )
+        .await
+        .expect("set password");
+    assert_eq!(
+        change,
+        AccountChange::Applied,
+        "the recent session may set a pair"
+    );
+
+    let before = count_events(&store, &tenant.id, "user.signin").await;
+    let outcome = store
+        .create_session_with_password(
+            session_row(&tenant.id, &alice.id, &new_id(), Duration::hours(1)),
+            &VerifiedPassword {
+                id: pair_id,
+                step: STEP,
+            },
+            signin_audit(&alice.id),
+            &clock,
+        )
+        .await
+        .expect("sign-in is decided");
+    assert!(
+        matches!(outcome, PasswordSession::Rejected),
+        "a replaced pair cannot finish a sign-in verified against the old one"
+    );
+    assert_eq!(
+        count_events(&store, &tenant.id, "user.signin").await,
+        before,
+        "a rejected sign-in writes no event"
+    );
+}
+
+/// Passkey only, or pair only: the last factor cannot be removed. Two removals of the last two
+/// factors at once leave exactly one.
+async fn the_last_factor_cannot_be_removed(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    enroll_pair(&store, &tenant.id, &alice.id, EARLIER_STEP).await;
+    let hash = recent_session_hash(&store, &tenant.id, &alice.id, Duration::minutes(5)).await;
+    let recent = RecentSession {
+        id_hash: &hash,
+        user: &alice.id,
+        max_age: Duration::minutes(5),
+    };
+    let removal = store
+        .remove_password_recent(&tenant.id, &recent, account_password_audit(&alice.id))
+        .await
+        .expect("remove password");
+    assert_eq!(removal, FactorRemoval::LastFactor, "the only factor stays");
+
+    // Bob has a passkey and a pair: two factors, so one of two removals may land.
+    let bob = new_user_in(&store, &tenant.id, "bob").await;
+    enroll_pair(&store, &tenant.id, &bob.id, EARLIER_STEP).await;
+    store
+        .add_passkey(&tenant.id, passkey(&bob.id))
+        .await
+        .expect("add passkey");
+    let bob_hash = recent_session_hash(&store, &tenant.id, &bob.id, Duration::minutes(5)).await;
+    let bob_passkey = store
+        .passkeys_for_user(&tenant.id, &bob.id)
+        .await
+        .expect("list passkeys")[0]
+        .id;
+
+    let mut set = tokio::task::JoinSet::new();
+    {
+        let store = store.clone();
+        let tenant = tenant.id.clone();
+        let user = bob.id.clone();
+        let hash = bob_hash.clone();
+        set.spawn(async move {
+            let recent = RecentSession {
+                id_hash: &hash,
+                user: &user,
+                max_age: Duration::minutes(5),
+            };
+            store
+                .remove_passkey_recent(&tenant, &recent, bob_passkey, account_password_audit(&user))
+                .await
+                .expect("remove passkey")
+        });
+    }
+    {
+        let store = store.clone();
+        let tenant = tenant.id.clone();
+        let user = bob.id.clone();
+        let hash = bob_hash.clone();
+        set.spawn(async move {
+            let recent = RecentSession {
+                id_hash: &hash,
+                user: &user,
+                max_age: Duration::minutes(5),
+            };
+            store
+                .remove_password_recent(&tenant, &recent, account_password_audit(&user))
+                .await
+                .expect("remove password")
+        });
+    }
+    let mut removed = 0;
+    let mut last = 0;
+    while let Some(joined) = set.join_next().await {
+        match joined.expect("removal finished") {
+            FactorRemoval::Removed => removed += 1,
+            FactorRemoval::LastFactor => last += 1,
+            other => panic!("unexpected removal outcome: {other:?}"),
+        }
+    }
+    assert_eq!(
+        (removed, last),
+        (1, 1),
+        "exactly one of the two removals lands"
+    );
+    let passkeys = store
+        .passkeys_for_user(&tenant.id, &bob.id)
+        .await
+        .expect("list passkeys")
+        .len();
+    let pair_left = store
+        .password_credential(&tenant.id, &bob.id)
+        .await
+        .expect("read pair")
+        .is_some();
+    assert_eq!(
+        passkeys + usize::from(pair_left),
+        1,
+        "one factor remains for bob"
+    );
+}
+
+/// Setting a pair needs a recent session and a live ceremony of the right kind, for the same user.
+async fn set_password_needs_a_recent_session_and_its_ceremony(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let alice = new_user_in(&store, &tenant.id, "alice").await;
+    let bob = new_user_in(&store, &tenant.id, "bob").await;
+    enroll_passkey(&store, &tenant.id, &alice.id).await;
+
+    // An old session: created long before its max age.
+    let old_raw = new_id();
+    store
+        .create_session(SessionRow {
+            id_hash: SecretHash::of(&old_raw),
+            tenant_id: tenant.id.clone(),
+            user_id: alice.id.clone(),
+            created_at: now() - Duration::hours(2),
+            expires_at: now() + Duration::hours(1),
+        })
+        .await
+        .expect("store old session");
+    let old_hash = SecretHash::of(&old_raw);
+    let own = put_ceremony(&store, &tenant.id, ACCOUNT_KIND, Some(&alice.id), future()).await;
+    let old = RecentSession {
+        id_hash: &old_hash,
+        user: &alice.id,
+        max_age: Duration::minutes(5),
+    };
+    let change = store
+        .set_password_recent(
+            &tenant.id,
+            &old,
+            pair(own, &alice.id, ACCOUNT_KIND, EARLIER_STEP),
+            account_password_audit(&alice.id),
+        )
+        .await
+        .expect("set password");
+    assert_eq!(
+        change,
+        AccountChange::ReauthRequired,
+        "an old session is not recent"
+    );
+
+    // A revoked session is one that was never stored, from this caller's point of view.
+    let revoked_hash = SecretHash::of(&new_id());
+    let revoked = RecentSession {
+        id_hash: &revoked_hash,
+        user: &alice.id,
+        max_age: Duration::minutes(5),
+    };
+    let change = store
+        .set_password_recent(
+            &tenant.id,
+            &revoked,
+            pair(own, &alice.id, ACCOUNT_KIND, EARLIER_STEP),
+            account_password_audit(&alice.id),
+        )
+        .await
+        .expect("set password");
+    assert_eq!(
+        change,
+        AccountChange::ReauthRequired,
+        "a revoked session is refused"
+    );
+
+    // Alice's live, recent session, but Bob's ceremony.
+    let hash = recent_session_hash(&store, &tenant.id, &alice.id, Duration::minutes(5)).await;
+    let bobs = put_ceremony(&store, &tenant.id, ACCOUNT_KIND, Some(&bob.id), future()).await;
+    let recent = RecentSession {
+        id_hash: &hash,
+        user: &alice.id,
+        max_age: Duration::minutes(5),
+    };
+    let change = store
+        .set_password_recent(
+            &tenant.id,
+            &recent,
+            pair(bobs, &alice.id, ACCOUNT_KIND, EARLIER_STEP),
+            account_password_audit(&alice.id),
+        )
+        .await
+        .expect("set password");
+    assert_eq!(
+        change,
+        AccountChange::CeremonyGone,
+        "another user's ceremony is refused"
+    );
+
+    // An expired ceremony of the right user.
+    let expired = put_ceremony(
+        &store,
+        &tenant.id,
+        ACCOUNT_KIND,
+        Some(&alice.id),
+        now() - Duration::hours(1),
+    )
+    .await;
+    let change = store
+        .set_password_recent(
+            &tenant.id,
+            &recent,
+            pair(expired, &alice.id, ACCOUNT_KIND, EARLIER_STEP),
+            account_password_audit(&alice.id),
+        )
+        .await
+        .expect("set password");
+    assert_eq!(
+        change,
+        AccountChange::CeremonyGone,
+        "an expired ceremony is refused"
+    );
+
+    let stored = store
+        .password_credential(&tenant.id, &alice.id)
+        .await
+        .expect("read pair");
+    assert!(stored.is_none(), "no refused change wrote a pair");
+    assert_eq!(
+        count_events(&store, &tenant.id, "user.password.set").await,
+        0,
+        "no refused change wrote an event"
+    );
+}
+
+/// The same username in two tenants: each tenant sees only its own pair.
+async fn tenants_do_not_share_pairs(store: DynStore) {
+    let first = new_tenant(&store, "first").await;
+    let second = new_tenant(&store, "second").await;
+    let a = new_user_in(&store, &first.id, "alice").await;
+    let _b = new_user_in(&store, &second.id, "alice").await;
+    enroll_pair(&store, &first.id, &a.id, EARLIER_STEP).await;
+
+    let in_first = store
+        .password_for_username(&first.id, "alice")
+        .await
+        .expect("look up in first tenant")
+        .expect("the user exists in the first tenant");
+    assert!(in_first.1.is_some(), "the first tenant sees its own pair");
+
+    let in_second = store
+        .password_for_username(&second.id, "alice")
+        .await
+        .expect("look up in second tenant")
+        .expect("the user exists in the second tenant");
+    assert!(in_second.1.is_none(), "the second tenant sees no pair");
+}
+
+/// Charges and refunds of one window: a refund lowers only a live count, never below zero.
+async fn a_refund_lowers_only_a_live_count(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let at = OffsetDateTime::from_unix_timestamp(1_800_000_000).expect("fixed time");
+    let clock = fixed_clock(at);
+    let window = Duration::minutes(15);
+    let bucket = RateBucket::new("password", &format!("u-{}", Uuid::new_v4().simple()))
+        .expect("bucket key is public and valid");
+
+    // Absent window: a refund does nothing, and the next charge counts from one.
+    let end = at + window;
+    store
+        .refund_rate_limit(&tenant.id, &bucket, end, &clock)
+        .await
+        .expect("refund on an absent window");
+    let first = store
+        .charge_rate_limit(&tenant.id, &bucket, window, 20, &clock)
+        .await
+        .expect("charge");
+    assert_eq!(
+        first.count, 1,
+        "a refund on an absent window stores nothing"
+    );
+
+    // Live window from 3 to 2, then the next charge reads 3.
+    for _ in 0..2 {
+        store
+            .charge_rate_limit(&tenant.id, &bucket, window, 20, &clock)
+            .await
+            .expect("charge");
+    }
+    store
+        .refund_rate_limit(&tenant.id, &bucket, first.window_end, &clock)
+        .await
+        .expect("refund a live window");
+    let after = store
+        .charge_rate_limit(&tenant.id, &bucket, window, 20, &clock)
+        .await
+        .expect("charge");
+    assert_eq!(
+        after.count, 3,
+        "one refund lowers the live count from 3 to 2"
+    );
+
+    // Stale refund after rollover: the old window's end does not touch the new window.
+    let later = fixed_clock(at + window + Duration::minutes(1));
+    let fresh = store
+        .charge_rate_limit(&tenant.id, &bucket, window, 20, &later)
+        .await
+        .expect("charge in the next window");
+    assert_eq!(fresh.count, 1, "the next window starts from one");
+    store
+        .refund_rate_limit(&tenant.id, &bucket, first.window_end, &later)
+        .await
+        .expect("stale refund");
+    let still = store
+        .charge_rate_limit(&tenant.id, &bucket, window, 20, &later)
+        .await
+        .expect("charge");
+    assert_eq!(
+        still.count, 2,
+        "a stale refund does not lower the next window"
+    );
+
+    // Sub-microsecond source clock: the window end is taken from the charge itself.
+    // Inside the current (next) window, with a sub-microsecond part on the source clock.
+    let nanos_at = at + window + Duration::minutes(1) + Duration::nanoseconds(123);
+    let nanos_clock = fixed_clock(nanos_at);
+    let charged = store
+        .charge_rate_limit(&tenant.id, &bucket, window, 20, &nanos_clock)
+        .await
+        .expect("charge with nanoseconds");
+    store
+        .refund_rate_limit(&tenant.id, &bucket, charged.window_end, &nanos_clock)
+        .await
+        .expect("refund with the charged window end");
+    let back = store
+        .charge_rate_limit(&tenant.id, &bucket, window, 20, &nanos_clock)
+        .await
+        .expect("charge");
+    assert_eq!(
+        back.count, charged.count,
+        "a refund with the exact charged window end lowers that window"
+    );
+}
+
+macro_rules! password_cases {
+    ($fresh:ident) => {
+        password_cases!(@each $fresh;
+            a_pair_counts_as_a_factor_everywhere,
+            enrollment_with_a_pair_spends_link_and_ceremony_once,
+            reset_replaces_all_factors_with_either_kind,
+            an_unfinished_reset_changes_nothing,
+            reset_deletes_the_users_ceremonies,
+            sign_in_accepts_a_step_once,
+            sign_in_after_replacement_is_rejected,
+            the_last_factor_cannot_be_removed,
+            set_password_needs_a_recent_session_and_its_ceremony,
+            tenants_do_not_share_pairs,
+            a_refund_lowers_only_a_live_count,
+        );
+    };
+    (@each $fresh:ident; $($case:ident),+ $(,)?) => {
+        $(
+            #[tokio::test]
+            async fn $case() {
+                let Some(store) = $fresh().await else { return };
+                super::$case(store).await;
+            }
+        )+
+    };
+}
+
+mod sqlite {
+    use super::*;
+
+    password_cases!(sqlite_store);
+
+    /// SQLite: a failed enrollment audit keeps the link and the ceremony; the same finish then works.
+    #[tokio::test]
+    async fn a_failed_enrollment_audit_keeps_link_and_ceremony() {
+        let concrete = Arc::new(
+            super::super::sqlite::SqliteStore::in_memory()
+                .await
+                .expect("open in-memory SQLite"),
+        );
+        let store: DynStore = concrete.clone();
+        sqlx::query(
+            "CREATE TRIGGER fail_password_audit BEFORE INSERT ON audit_events \
+             WHEN NEW.action = 'user.enroll.complete' \
+             BEGIN SELECT RAISE(ABORT, 'injected audit failure'); END",
+        )
+        .execute(concrete.pool_for_tests())
+        .await
+        .expect("install audit failure");
+
+        let (tenant, user, link, ceremony) = enrollment_fault_attempt(&store).await;
+        sqlx::query("DROP TRIGGER fail_password_audit")
+            .execute(concrete.pool_for_tests())
+            .await
+            .expect("remove audit failure");
+        enrollment_fault_recovers(&store, &tenant, &user, &link, ceremony).await;
+    }
+
+    /// SQLite: a failed sign-in audit does not spend the step; the same step then starts a session.
+    #[tokio::test]
+    async fn a_failed_sign_in_audit_does_not_spend_the_step() {
+        let concrete = Arc::new(
+            super::super::sqlite::SqliteStore::in_memory()
+                .await
+                .expect("open in-memory SQLite"),
+        );
+        let store: DynStore = concrete.clone();
+        sqlx::query(
+            "CREATE TRIGGER fail_password_audit BEFORE INSERT ON audit_events \
+             WHEN NEW.action = 'user.signin' \
+             BEGIN SELECT RAISE(ABORT, 'injected audit failure'); END",
+        )
+        .execute(concrete.pool_for_tests())
+        .await
+        .expect("install audit failure");
+
+        let (tenant, user, pair_id, clock) = sign_in_fault_attempt(&store).await;
+        sqlx::query("DROP TRIGGER fail_password_audit")
+            .execute(concrete.pool_for_tests())
+            .await
+            .expect("remove audit failure");
+        sign_in_fault_recovers(&store, &tenant, &user, pair_id, &clock).await;
+    }
+}
+
+mod postgres {
+    use super::*;
+
+    password_cases!(postgres_store);
+
+    /// PostgreSQL: a failed enrollment audit keeps the link and the ceremony; the same finish then works.
+    #[tokio::test]
+    async fn a_failed_enrollment_audit_keeps_link_and_ceremony() {
+        let app = format!("hatid-password-audit-{}", Uuid::new_v4().simple());
+        let Some((store, options)) = pg_lock_fixture_with(&app, &[]).await else {
+            return;
+        };
+        let mut conn = PgConnection::connect_with(&options)
+            .await
+            .expect("connection for audit failure");
+        install_pg_audit_failure(&mut conn, "user.enroll.complete").await;
+
+        let (tenant, user, link, ceremony) = enrollment_fault_attempt(&store).await;
+        drop_pg_audit_failure(&mut conn).await;
+        enrollment_fault_recovers(&store, &tenant, &user, &link, ceremony).await;
+    }
+
+    /// PostgreSQL: a failed sign-in audit does not spend the step; the same step then starts a session.
+    #[tokio::test]
+    async fn a_failed_sign_in_audit_does_not_spend_the_step() {
+        let app = format!("hatid-password-signin-{}", Uuid::new_v4().simple());
+        let Some((store, options)) = pg_lock_fixture_with(&app, &[]).await else {
+            return;
+        };
+        let mut conn = PgConnection::connect_with(&options)
+            .await
+            .expect("connection for audit failure");
+        install_pg_audit_failure(&mut conn, "user.signin").await;
+
+        let (tenant, user, pair_id, clock) = sign_in_fault_attempt(&store).await;
+        drop_pg_audit_failure(&mut conn).await;
+        sign_in_fault_recovers(&store, &tenant, &user, pair_id, &clock).await;
+    }
+
+    /// PostgreSQL: a rival that replaces the pair while holding the user lock makes a queued sign-in
+    /// `Rejected`. The sign-in waits for the lock rather than reading the old pair.
+    #[tokio::test]
+    async fn sign_in_waits_for_the_user_lock() {
+        let app = format!("hatid-password-lock-{}", Uuid::new_v4().simple());
+        let Some((store, options)) = pg_lock_fixture_with(&app, &[]).await else {
+            return;
+        };
+        let tenant = new_tenant(&store, "default").await;
+        let alice = new_user_in(&store, &tenant.id, "alice").await;
+        let pair_id = enroll_pair(&store, &tenant.id, &alice.id, EARLIER_STEP).await;
+        let clock = step_clock();
+
+        let mut rival = PgConnection::connect_with(&options)
+            .await
+            .expect("rival connection");
+        let mut observer = PgConnection::connect_with(&options)
+            .await
+            .expect("observer connection");
+        let mut tx = rival.begin().await.expect("rival transaction");
+        super::super::contract_tests::rival_locks_user(&mut tx, &tenant.id, &alice.id).await;
+        sqlx::query("DELETE FROM password_credentials WHERE tenant_id = $1 AND user_id = $2")
+            .bind(tenant.id.0)
+            .bind(alice.id.0)
+            .execute(&mut *tx)
+            .await
+            .expect("rival removes the pair");
+
+        let waiting_store = store.clone();
+        let waiting_tenant = tenant.id.clone();
+        let waiting_user = alice.id.clone();
+        let waiting_clock = clock.clone();
+        let sign_in = tokio::spawn(async move {
+            waiting_store
+                .create_session_with_password(
+                    session_row(
+                        &waiting_tenant,
+                        &waiting_user,
+                        &new_id(),
+                        Duration::hours(1),
+                    ),
+                    &VerifiedPassword {
+                        id: pair_id,
+                        step: STEP,
+                    },
+                    signin_audit(&waiting_user),
+                    &waiting_clock,
+                )
+                .await
+                .expect("sign-in is decided")
+        });
+        wait_for_lock_waiters(&mut observer, &app, 1).await;
+        tx.commit().await.expect("rival commits");
+
+        let outcome = sign_in.await.expect("sign-in task finished");
+        assert!(
+            matches!(outcome, PasswordSession::Rejected),
+            "a sign-in queued behind a pair removal is rejected"
+        );
+        assert_eq!(
+            count_events(&store, &tenant.id, "user.signin").await,
+            0,
+            "the rejected sign-in writes no event"
+        );
+    }
+}
+
+/// Enrollment with a failing audit: the link and ceremony are both still there afterwards.
+async fn enrollment_fault_attempt(store: &DynStore) -> (TenantId, UserId, SecretHash, Uuid) {
+    let tenant = new_tenant(store, "default").await;
+    let alice = new_user_in(store, &tenant.id, "alice").await;
+    let link = SecretHash::of(&new_id());
+    store
+        .issue_enrollment(
+            &tenant.id,
+            &alice.id,
+            NewEnrollment {
+                token_hash: link.clone(),
+                expires_at: future(),
+            },
+            enroll_issue_audit(&alice.id, &alice.id),
+        )
+        .await
+        .expect("issue enrollment");
+    let ceremony = put_ceremony(store, &tenant.id, ENROLL_KIND, Some(&alice.id), future()).await;
+    let failed = store
+        .complete_enrollment(
+            &tenant.id,
+            &link,
+            EnrollmentCompletion {
+                credential: NewCredential::Password(pair(
+                    ceremony,
+                    &alice.id,
+                    ENROLL_KIND,
+                    EARLIER_STEP,
+                )),
+                audit: enroll_complete_audit(&alice.id),
+            },
+        )
+        .await;
+    assert!(
+        failed.is_err(),
+        "the injected audit failure refuses the finish"
+    );
+    assert!(
+        store
+            .password_credential(&tenant.id, &alice.id)
+            .await
+            .expect("read pair")
+            .is_none(),
+        "nothing was written when the audit failed"
+    );
+    (tenant.id, alice.id, link, ceremony)
+}
+
+async fn enrollment_fault_recovers(
+    store: &DynStore,
+    tenant: &TenantId,
+    user: &UserId,
+    link: &SecretHash,
+    ceremony: Uuid,
+) {
+    let stored = store
+        .complete_enrollment(
+            tenant,
+            link,
+            EnrollmentCompletion {
+                credential: NewCredential::Password(pair(
+                    ceremony,
+                    user,
+                    ENROLL_KIND,
+                    EARLIER_STEP,
+                )),
+                audit: enroll_complete_audit(user),
+            },
+        )
+        .await
+        .expect("the same finish succeeds once the audit works");
+    assert!(
+        stored.is_some(),
+        "the link and ceremony survived the failure"
+    );
+}
+
+/// Sign-in with a failing audit: the step is not spent.
+async fn sign_in_fault_attempt(store: &DynStore) -> (TenantId, UserId, Uuid, RateClock) {
+    let tenant = new_tenant(store, "default").await;
+    let alice = new_user_in(store, &tenant.id, "alice").await;
+    let pair_id = enroll_pair(store, &tenant.id, &alice.id, EARLIER_STEP).await;
+    let clock = step_clock();
+    let failed = store
+        .create_session_with_password(
+            session_row(&tenant.id, &alice.id, &new_id(), Duration::hours(1)),
+            &VerifiedPassword {
+                id: pair_id,
+                step: STEP,
+            },
+            signin_audit(&alice.id),
+            &clock,
+        )
+        .await;
+    assert!(
+        failed.is_err(),
+        "the injected audit failure refuses the sign-in"
+    );
+    (tenant.id, alice.id, pair_id, clock)
+}
+
+async fn sign_in_fault_recovers(
+    store: &DynStore,
+    tenant: &TenantId,
+    user: &UserId,
+    pair_id: Uuid,
+    clock: &RateClock,
+) {
+    let outcome = store
+        .create_session_with_password(
+            session_row(tenant, user, &new_id(), Duration::hours(1)),
+            &VerifiedPassword {
+                id: pair_id,
+                step: STEP,
+            },
+            signin_audit(user),
+            clock,
+        )
+        .await
+        .expect("sign-in is decided");
+    assert!(
+        matches!(outcome, PasswordSession::Started),
+        "the step was not spent by the failed sign-in"
+    );
+}
+
+async fn install_pg_audit_failure(conn: &mut PgConnection, action: &str) {
+    // `action` is one of this file's constants, never input from outside the test.
+    let statements = [
+        "CREATE OR REPLACE FUNCTION fail_password_audit() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN RAISE EXCEPTION 'injected audit failure'; END $$"
+            .to_owned(),
+        format!(
+            "CREATE TRIGGER fail_password_audit BEFORE INSERT ON audit_events FOR EACH ROW \
+             WHEN (NEW.action = '{action}') EXECUTE FUNCTION fail_password_audit()"
+        ),
+    ];
+    for statement in statements {
+        sqlx::query(sqlx::AssertSqlSafe(statement))
+            .execute(&mut *conn)
+            .await
+            .expect("install audit failure");
+    }
+}
+
+async fn drop_pg_audit_failure(conn: &mut PgConnection) {
+    sqlx::query("DROP TRIGGER fail_password_audit ON audit_events")
+        .execute(&mut *conn)
+        .await
+        .expect("remove audit failure");
+}
