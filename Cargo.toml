@@ -56,6 +56,8 @@ aes-gcm = "0.11"
 base64 = "0.22"
 jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto"] }
 p256 = { version = "0.14", default-features = false, features = ["ecdsa", "pkcs8", "getrandom"] }
+aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sys"] }
+pkcs1 = "0.8"
 rand = "0.10"
 # Logging
 tracing = "0.1"

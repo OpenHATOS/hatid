@@ -17,6 +17,7 @@ test-support-client = ["test-support", "hatid/client"]
 
 [dependencies]
 aes-gcm.workspace = true
+aws-lc-rs.workspace = true
 async-trait.workspace = true
 askama.workspace = true
 axum.workspace = true
@@ -26,6 +27,7 @@ dirs.workspace = true
 hatid = { version = "0.1.0", path = "../hatid" }
 jsonwebtoken.workspace = true
 p256.workspace = true
+pkcs1.workspace = true
 rand.workspace = true
 reqwest.workspace = true
 serde.workspace = true
