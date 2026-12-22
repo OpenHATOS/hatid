@@ -12456,6 +12456,19 @@ pub(super) fn expect_new_device_grants(
     );
 }
 
+/// Migration 0016 adds `password_credentials`, which a snapshot from before 0016 cannot hold. The upgrade must leave
+/// it empty, and it is removed from the post-upgrade snapshot here so the remaining tables are compared exactly.
+/// `user_factors` is a view, so the table snapshots do not list it.
+pub(super) fn expect_new_password_credentials(
+    after: &mut std::collections::BTreeMap<String, Vec<String>>,
+) {
+    assert_eq!(
+        after.remove("password_credentials"),
+        Some(Vec::new()),
+        "password_credentials is the table migration 0016 adds, and it starts empty"
+    );
+}
+
 /// Populates a 0010 SQLite database with one representative row in each table the upgrade must keep.
 pub(super) async fn sqlite_0010_population(
     pool: &sqlx::SqlitePool,
@@ -12605,6 +12618,7 @@ async fn sqlite_0011_upgrade_keeps_populated_rows_and_adds_rate_limits() {
         .expect("inspection connection");
     let mut after = sqlite_table_snapshot(&mut inspect).await;
     expect_new_device_grants(&mut after);
+    expect_new_password_credentials(&mut after);
     assert_eq!(
         after, before,
         "every existing row keeps its exact values across the upgrade"
@@ -12678,6 +12692,7 @@ async fn postgres_0011_upgrade_keeps_populated_rows_and_adds_rate_limits() {
         .expect("inspection connection");
     let mut after = postgres_table_snapshot(&mut inspect).await;
     expect_new_device_grants(&mut after);
+    expect_new_password_credentials(&mut after);
     assert_eq!(
         after, before,
         "every existing row keeps its exact values across the upgrade"
