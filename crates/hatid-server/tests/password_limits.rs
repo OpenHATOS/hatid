@@ -4,17 +4,11 @@
 //! does. A spent budget is the same fixed 401 as a wrong code, with no cookie. Tests run on a controlled
 //! clock. Every case runs on SQLite, and on PostgreSQL when `HATID_TEST_POSTGRES_URL` is set.
 
-#[expect(
-    dead_code,
-    reason = "the shared harness has a start helper this suite does not use"
-)]
-mod common;
-
-use common::*;
 use hatid::UserId;
 use hatid_server::config::RateLimits;
 use hatid_server::enrollment::{new_enrollment, new_reset, new_token};
 use hatid_server::store::{AuditEvent, NewUser};
+use hatid_server::test_support::*;
 use reqwest::StatusCode;
 use serde_json::json;
 use time::{Duration, OffsetDateTime};
