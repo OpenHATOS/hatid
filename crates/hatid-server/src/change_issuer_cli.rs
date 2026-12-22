@@ -22,26 +22,27 @@ pub(crate) struct Request {
 /// fixed text.
 #[derive(Debug, Error)]
 pub(crate) enum CliError {
+    /// Neither flag was given.
+    #[error("--from and --to are both required")]
+    MissingBoth,
     /// `--from` was not given.
-    #[error("--from is required: name the issuer the database stores now")]
+    #[error("--from is required and names the issuer the database stores now")]
     MissingFrom,
     /// `--to` was not given.
-    #[error(
-        "--to is required: name the new issuer, an https origin such as https://id.example.org"
-    )]
+    #[error("--to is required and names the new issuer, such as https://id.example.org")]
     MissingTo,
     /// `--from` fails the policy serving applies to the configured issuer.
-    #[error("--from is not a valid current issuer: {0}")]
+    #[error("--from is not a valid current issuer ({0})")]
     FromInvalid(ConfigError),
     /// `--to` is not a new issuer that can host passkeys.
-    #[error("--to is not a valid new issuer: {0}")]
+    #[error("--to is not a valid new issuer ({0})")]
     ToInvalid(NewIssuerError),
     /// `--from` and `--to` name the same issuer after normalization.
-    #[error("--from and --to name the same issuer; nothing was changed")]
+    #[error("--from and --to name the same issuer, so nothing was changed")]
     SameIssuer,
     /// The configuration could not be read. Its text can name a raw setting, so it is not shown.
     #[error(
-        "the configuration could not be loaded; check the HATID_* settings and any --config file"
+        "the configuration could not be loaded, so check the HATID_* settings and any --config file"
     )]
     Config,
     /// The change did not happen, or its outcome is unknown. The inner error is fixed text.
@@ -56,6 +57,9 @@ pub(crate) enum CliError {
 ///
 /// Returns [`CliError`] for a missing flag, a malformed `--from` or `--to`, or equal normalized issuers.
 pub(crate) fn request(from: Option<&str>, to: Option<&str>) -> Result<Request, CliError> {
+    if from.is_none() && to.is_none() {
+        return Err(CliError::MissingBoth);
+    }
     let from_raw = from.ok_or(CliError::MissingFrom)?;
     let to_raw = to.ok_or(CliError::MissingTo)?;
     let from = issuer::current(from_raw).map_err(CliError::FromInvalid)?;
@@ -100,15 +104,14 @@ fn print_report(request: &Request, report: &IssuerChangeReport) {
     );
     if report.host_changed {
         println!(
-            "Passkeys retired: {}. Users who must enroll a new passkey: {}.",
+            "Retired {} passkeys. {} users need to enroll.",
             report.passkeys, report.users_to_enroll
         );
     } else {
-        println!("Passkeys kept: only the scheme or port changed.");
+        println!("Kept passkeys because only the scheme or port changed.");
     }
     println!(
-        "Ended: sessions {}, refresh tokens {}, authorization codes {}, setup and enrollment links {}, \
-         device grants {}, sign-in ceremonies {}.",
+        "Ended {} sessions, {} refresh tokens, {} authorization codes, {} setup and enrollment links, {} device grants, and {} sign-in ceremonies.",
         report.sessions,
         report.refresh_tokens,
         report.auth_codes,
@@ -116,19 +119,22 @@ fn print_report(request: &Request, report: &IssuerChangeReport) {
         report.device_grants,
         report.ceremonies
     );
-    println!("Next steps:");
+    println!("Next steps");
     println!(
-        "  1. Set HATID_ISSUER to {} and point the public address at this instance.",
+        "  1. Keep the public listener closed. Set HATID_ISSUER to {} and start the server.",
         request.to.as_str()
     );
     println!(
-        "  2. Start the server. If no administrator can sign in, run setup-link to recover one."
+        "  2. If needed, use setup-link to create a temporary administrator. Enroll users who lost access. Verify an original administrator can sign in before deleting the temporary account."
     );
-    println!("  3. Enroll each user who must enroll a new passkey, with an administrator.");
     println!(
-        "  4. Update each application's issuer, discovery and JWKS settings, and run hatid login --server {} for each CLI.",
+        "  3. Update each application's issuer, discovery and JWKS settings, then restart it."
+    );
+    println!(
+        "  4. Each CLI profile signs in again with hatid login --server {}.",
         request.to.as_str()
     );
+    println!("  5. Open public traffic only after steps 1 to 4 pass.");
 }
 
 #[cfg(test)]
@@ -146,7 +152,10 @@ mod tests {
 
     #[test]
     fn a_missing_flag_is_named_before_anything_else() {
-        assert!(refusal(None, None).contains("--from"));
+        let both = refusal(None, None);
+        assert!(both.contains("--from"), "{both}");
+        assert!(both.contains("--to"), "{both}");
+        assert!(refusal(None, Some("https://id.example.org")).contains("--from"));
         assert!(refusal(None, Some("https://id.example.org")).contains("--from"));
         assert!(refusal(Some("http://localhost:8080"), None).contains("--to"));
     }

@@ -72,7 +72,7 @@ async fn main() -> ExitCode {
             ) {
                 err.exit();
             }
-            eprintln!("hatid-server: invalid command line; run hatid-server --help");
+            eprintln!("hatid-server: invalid command line. Run hatid-server --help for usage.");
             return ExitCode::from(2);
         }
     };
