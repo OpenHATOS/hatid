@@ -215,15 +215,12 @@ async fn signing_kid(server: &TestServer, authorization: &str, alg: &str) -> Str
         status == StatusCode::OK,
         "the admin API lists the signing keys"
     );
-    let signing: Vec<String> = keys
-        .as_array()
-        .map(|rows| {
-            rows.iter()
-                .filter(|row| row["alg"] == alg && row["status"] == "signing")
-                .filter_map(|row| row["kid"].as_str().map(str::to_owned))
-                .collect()
-        })
-        .unwrap_or_default();
+    let signing: Vec<String> = keys.as_array().map_or_else(Vec::new, |rows| {
+        rows.iter()
+            .filter(|row| row["alg"] == alg && row["status"] == "signing")
+            .filter_map(|row| row["kid"].as_str().map(str::to_owned))
+            .collect()
+    });
     assert!(
         signing.len() == 1,
         "exactly one signing key of the algorithm exists"
@@ -587,6 +584,34 @@ async fn retired_fixture(
     }
 }
 
+/// Changes the client's ID token algorithm to ES256, then back to RS256. Each change applies to the next code
+/// grant, which must carry an ID token of the new algorithm and an ES256 access token.
+async fn switch_applies_to_next_token(
+    server: &TestServer,
+    browser: &reqwest::Client,
+    auth: &str,
+    client: &str,
+    issuer: &str,
+    jwks: &Value,
+    (es, rs): (&str, &str),
+) {
+    set_id_token_alg(server, auth, client, ES256).await;
+    let (status, switched) = code_tokens(server, browser, client).await;
+    assert!(
+        status == StatusCode::OK,
+        "the code grant answers 200 after the change"
+    );
+    checked(issuer, jwks, &switched, client, (Algorithm::ES256, es), es);
+
+    set_id_token_alg(server, auth, client, RS256).await;
+    let (status, back) = code_tokens(server, browser, client).await;
+    assert!(
+        status == StatusCode::OK,
+        "the code grant answers 200 after switching back"
+    );
+    checked(issuer, jwks, &back, client, (Algorithm::RS256, rs), es);
+}
+
 async fn rs256_client_gets_rs256_id_tokens_only(backend: Backend) {
     let Some(server) = start_or_skip(backend).await else {
         return;
@@ -656,35 +681,16 @@ async fn rs256_client_gets_rs256_id_tokens_only(backend: Backend) {
         &es,
     );
 
-    set_id_token_alg(&server, &auth, &client, ES256).await;
-    let (status, switched) = code_tokens(&server, &browser, &client).await;
-    assert!(
-        status == StatusCode::OK,
-        "the code grant answers 200 after the change"
-    );
-    checked(
+    switch_applies_to_next_token(
+        &server,
+        &browser,
+        &auth,
+        &client,
         &issuer,
         &jwks,
-        &switched,
-        &client,
-        (Algorithm::ES256, es.as_str()),
-        &es,
-    );
-
-    set_id_token_alg(&server, &auth, &client, RS256).await;
-    let (status, back) = code_tokens(&server, &browser, &client).await;
-    assert!(
-        status == StatusCode::OK,
-        "the code grant answers 200 after switching back"
-    );
-    checked(
-        &issuer,
-        &jwks,
-        &back,
-        &client,
-        (Algorithm::RS256, rs.as_str()),
-        &es,
-    );
+        (es.as_str(), rs.as_str()),
+    )
+    .await;
 
     let ended = end_session(
         &server,
