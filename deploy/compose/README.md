@@ -599,7 +599,7 @@ Each actual change of the stored issuer gives a fresh epoch, including a change 
 
 #### Change back from the new issuer
 
-Use this when the instance still runs on the new issuer with an intact database, and the old issuer is a valid `https://` origin. The command accepts only a valid HTTPS `--to`, so it cannot restore an `http://` issuer. Stop every hatid process, take a new backup as [Preparing a backup](#preparing-a-backup) describes, and run the command with the same image.
+Use this when the instance still runs on the new issuer with an intact database, and the old issuer is a valid `https://` origin. The command accepts only a valid HTTPS `--to`, so it cannot restore an `http://` issuer. Record the live keys, stop every hatid process and take a new backup as [Preparing a backup](#preparing-a-backup) describes, and run the command with the same image.
 
 ```sh
 docker compose -f deploy/compose/docker-compose.yml run --rm hatid change-issuer --from <NEW_ISSUER> --to <OLD_ISSUER>
@@ -615,11 +615,11 @@ If the host differs between the two issuers, the change deletes every passkey ag
 
 Use this only when the change back cannot be used, for example after a committed or uncertain move that left the new host unusable. The copy needs an image of this release or later, the master key from the same backup, and a new isolated project as [Restore](#restore) describes.
 
-Nothing may accept requests from the network while the copy is in this state. The Compose files publish the hatid port on `127.0.0.1` only, and the PostgreSQL service publishes no port. Run the commands below with `run --rm`, or with `up -d postgres` on the PostgreSQL stack, until step 6. Do not add a port mapping, and do not open a listener at the temporary address.
+Nothing may accept requests from the network while the copy is in this state. The Compose files publish the hatid port on `127.0.0.1` only, and the PostgreSQL service publishes no port. Set `STACK` to the SQLite or PostgreSQL Compose file and `NEW` to the isolated project name. Run the commands below with `run --rm`, or with `up -d postgres` on the PostgreSQL stack, until step 6. Do not add a port mapping, and do not open a listener at the temporary address.
 
 1. **Read the stored issuer.** Confirm the origin that the copy stores. This section calls it `<RESTORED_ORIGIN>`. If it is an `http://` origin, follow [If the old issuer is http](#if-the-old-issuer-is-http).
 2. **Choose a temporary origin.** `<TEMP_ORIGIN>` is an `https://` origin with the same host and another valid port, such as `https://id.example.org:8443` for `https://id.example.org`. Nothing listens at that address at any point in this procedure.
-3. **Record the existing audit events.** Save the IDs of the `issuer.change` events the copy already holds, before any change. They come from earlier moves, and step 5 ignores them. On the PostgreSQL stack, start the database service and and run the query through it.
+3. **Record the existing audit events.** Save the IDs of the `issuer.change` events the copy already holds, before any change. They come from earlier moves, and step 5 ignores them. On the PostgreSQL stack, start the database service and run the query through it.
 
    ```sh
    docker compose -p "$NEW" -f "$STACK" up -d postgres
@@ -641,20 +641,20 @@ Nothing may accept requests from the network while the copy is in this state. Th
    SELECT issuer FROM tenants;
    ```
 
-6. **Start through the private route, then check old artifacts.** Confirm the binding before you start with `docker compose -p "$NEW" -f "$STACK" port hatid 8080`. It must print a `127.0.0.1` address and nothing else. Then start the project as [Starting the restored project](#starting-the-restored-project) describes, and use the private route only. Check each artifact kept from before the move, if any, in the following ways.
-   - An access or machine token must return `200` with exactly `{"active":false}` from `POST /introspect`. The request authenticates with HTTP Basic as a confidential application that the restored copy holds, the application that owns the API. Only that answer counts as inactive. A `401`, `400`, `429`, `500` or any other status means the check did not run, and it fails until its cause is fixed.
-   - A refresh token must get no new token from `/token`.
-   - An ID token must not end a session when it is used as an `id_token_hint` at `/end_session`.
-
-   Print none of the artifact values. Keep them out of the restored project.
-7. **Reconcile accounts and secrets.** Apply [Users to reset](#users-to-reset) to the restored data before any sign-in check, including the passkeys that the move had deleted. Each application is then reconciled as follows.
+6. **Check the private route.** Before starting hatid, inspect the Compose configuration including any overrides. Only the hatid service may publish a port, with host address `127.0.0.1`. Keep the public listener down. Start the project as [Starting the restored project](#starting-the-restored-project) describes. Then run `docker compose -p "$NEW" -f "$STACK" port hatid 8080`. Stop the project if the binding is missing or differs from the expected loopback address and port.
+7. **Reconcile accounts and secrets.** Apply [Users to reset](#users-to-reset) to the restored data before testing sign-in, including the passkeys that the move had deleted. Reconcile applications against an independent record.
    - An application whose secret changed or was revoked after the backup, as a `client.secret.rotate` event shows, is rotated again at the restored server with `hatid app rotate-secret <client ID>`. A record that is incomplete rotates every confidential application. Update the application with the new secret that the command prints, once. Do not reuse a secret from the snapshot or from before the move.
    - An application deleted after the backup, as a `client.delete` event shows, is deleted again with `hatid app delete <client ID>`.
-8. **Reconfigure and reopen.** Follow [Checks before traffic](#checks-before-traffic) for the copy. In its fresh sign-in check, a token from that sign-in must return `active: true` from `/introspect` for the same caller. A caller that always reports inactive then fails this check. Point each relying party and CLI profile at `<RESTORED_ORIGIN>`, not at `<NEW_ISSUER>`. Reconfiguring an application does not change what it already accepts offline. Those tokens stay valid until they expire, at most 10 minutes plus the application's own allowance, and no setting ends them earlier.
+8. **Check old artifacts before reopening.** Follow [Checks before traffic](#checks-before-traffic) in isolation. For each available pre-move artifact, use the same client and request as a successful check with a fresh equivalent. Keep credentials and tokens out of logs, shell history and command arguments.
+   - For human access tokens, authenticate at `POST /introspect` as the owning confidential client. For machine tokens, use the issuing client or the exact target API. The fresh token must return HTTP 200 with `active` true. The old token must return HTTP 200 with exactly `{"active":false}`. An unrelated caller would always get an inactive answer. For a public client's human access token, use the same protected endpoint it could access before the move, such as `/userinfo` with `openid`. Expect 200 for the fresh token and 401 for the old one.
+   - Redeeming an old refresh token at `/token` must return HTTP 400 with `invalid_grant`.
+   - Posting an old ID token as `id_token_hint` with its `client_id` to `/end_session` must return HTTP 400 and leave the current session usable.
+
+   An error authenticating the client, a rate limit or a server failure leaves the result unverified. Record any unavailable controls, including deleted clients. Point each relying party and CLI profile at `<RESTORED_ORIGIN>`, not at `<NEW_ISSUER>`. Reconfiguring an application does not change what it already accepts offline. Those tokens stay valid until they expire, at most 10 minutes plus the application's own allowance, and no setting ends them earlier.
 
 #### If the old issuer is http
 
-The command cannot restore an `http://` issuer, because `--to` must be a valid HTTPS origin. Keep the copy isolated and do not start it with that issuer. In the isolated project, run once `change-issuer --from <RESTORED_ORIGIN> --to <HTTPS_ORIGIN>`, where `<HTTPS_ORIGIN>` is a valid `https://` origin for this instance. Run step 3 before it, and step 5 after it. Exactly one new event must appear, and the stored issuer must be `<HTTPS_ORIGIN>` and not `<RESTORED_ORIGIN>`. A move away from `localhost` deletes its passkeys, so users follow step 7. Then reconfigure every relying party and CLI profile to `<HTTPS_ORIGIN>`, and follow steps 6 and 8 with `<HTTPS_ORIGIN>` in place of `<RESTORED_ORIGIN>`. If no valid HTTPS origin is available, do not reopen the copy.
+The command cannot restore an `http://` issuer, because `--to` must be a valid HTTPS origin. Keep the copy isolated and do not start it with that issuer. In the isolated project, run once `change-issuer --from <RESTORED_ORIGIN> --to <HTTPS_ORIGIN>`, where `<HTTPS_ORIGIN>` is a valid `https://` origin for this instance. Run step 3 before it, and step 5 after it. Exactly one new event must appear, and the stored issuer must be `<HTTPS_ORIGIN>` and not `<RESTORED_ORIGIN>`. A move away from `localhost` deletes its passkeys. Follow steps 6 through 8 with `<HTTPS_ORIGIN>` in place of `<RESTORED_ORIGIN>`. If no valid HTTPS origin is available, do not reopen the copy.
 
 ## Backup
 
