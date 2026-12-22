@@ -62,7 +62,7 @@ The additive `target_client_id` field is omitted from human and resource JSON wh
 | Confidential machine-only client A | A's own machine token, with `client_id` = A and `aud` = B | Active |
 | B, the exact audience | A's machine token, with `aud` = B | Active |
 | Unrelated confidential client, such as A2 or C | A's machine token, with `aud` = B | `{"active":false}` |
-| Owner | Its own refresh token that satisfies the refresh rule, whatever `token_type_hint` is sent | Active |
+| Owner | Its own refresh token, whatever `token_type_hint` is sent | Active when rule 1 holds |
 | Any other confidential client | A refresh token it does not own | `{"active":false}` |
 | Any confidential client | ID token, forged or foreign-issuer token, or a malformed, expired or unknown token | `{"active":false}` |
 | Machine-only client A | A's machine token after target B is deleted | `{"active":false}` |
@@ -76,7 +76,7 @@ The additive `target_client_id` field is omitted from human and resource JSON wh
 3. **Machine access tokens.** A machine access token is active while it is unexpired and its issuing client still has the machine shape: confidential, machine-only, the `client_credentials` grant, and an allowlist that contains every scope on the token. Its target must still exist and be eligible, by the same rule as issuance. No service revocation may apply. The issuer's secret rotation does not matter. Scope removal, issuer deletion, target deletion and revocation each make the token inactive. The target may answer for it, and the issuer may too.
 4. **The caller.** The caller must be a current confidential client with a usable credential. It is checked when it authenticates and again when the answer is judged, in the same snapshot. If the caller is deleted, or its secret is rotated, between those two points, the answer is 401 and not inactive. A caller gets an active answer only for tokens it is entitled to inspect: its own human access and refresh tokens, the machine tokens it issued, and machine tokens that target it. A public client never gets an active answer.
 5. **Disclosure.** An active answer omits `jti`, `username`, `sid`, `grant`, `access_generation`, and all profile, email and group data. An inactive answer is always exactly `{"active":false}`. Its body is the same whatever the reason.
-6. **Rate limits.** `/introspect` shares the token-address bucket and the caller's client bucket with `/token`, `/revoke` and `/device_authorization`. The defaults are 120 requests per client and 300 per client address, each per 15-minute window, and the configured values apply. A busy API that introspects through one client can reach 120 in one window. After that, the same client's token, revoke and introspection requests are refused until the window ends.
+6. **Rate limits.** `/introspect` shares the token-address bucket and the caller's client bucket with `/token`, `/revoke` and `/device_authorization`. The defaults are 120 requests per client and 300 per client address, each per 15-minute window, and the configured values apply. A busy API that introspects through one client can reach 120 in one window. After that, that client's requests to `/token`, `/revoke`, `/device_authorization` and `/introspect` are refused until the window ends.
 
 ### Intentional differences from online authorization
 
@@ -100,13 +100,13 @@ The authenticated issuing client may revoke its own access token or refresh fami
 | --- | --- |
 | Active human or machine access token | `active`, `iss`, `sub`, `aud`, `client_id`, `scope`, `token_type` (always `Bearer`), `iat`, `exp` |
 | Active refresh token | `active`, `iss`, `sub`, `client_id`, `scope`, `exp` |
-| Any other answer | Exactly `{"active":false}` |
+| Any other token that is not active, with HTTP 200 | Exactly `{"active":false}`. An HTTP error, including 401, 429 and 500, is never an inactive answer. |
 
 `sub` is the user UUID for a human token and `client:<UUID>` for a machine token. Refresh `exp` is the stored expiry floored to a whole Unix second. A refresh answer has no `token_type` or `aud`. Every answer carries `Cache-Control: no-store`.
 
 The discovery document advertises `introspection_endpoint` as `{issuer}/introspect`. Its `introspection_endpoint_auth_methods_supported` are `client_secret_basic` and `client_secret_post`. It does not advertise `none`.
 
-**Consumer rule.** Accept a token only when `active` is `true`, `token_type` is `Bearer`, `aud` is the API's own identifier and `scope` contains what the call needs. A refresh answer lacks `token_type` and `aud`, so it fails both checks, and a refresh token is never accepted as an API bearer token. Treat HTTP 401, 429 and 500 as not verified, and never as inactive. Caching an active answer delays revocation for as long as the cache holds it, so keep the cache short.
+**Consumer rule.** Accept a token only when `active` is `true`, `token_type` is `Bearer`, `aud` is the API's own identifier and `scope` contains what the call needs. A refresh answer lacks `token_type` and `aud`, so it fails both checks, and a refresh token is never accepted as an API bearer token. Treat any HTTP error, including 401, 429 and 500, as not verified, and never as inactive. Caching an active answer delays revocation for as long as the cache holds it, so keep the cache short.
 
 ## Alternatives and sources
 

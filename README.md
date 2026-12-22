@@ -399,7 +399,7 @@ The caller and the token are judged separately. The address gate and form parsin
 | Condition | Answer |
 | --- | --- |
 | Not `POST` | 405 `invalid_request`, with `Allow: POST` |
-| Wrong content type, a repeated parameter, or a Basic secret and a form secret together | 400 `invalid_request` |
+| Wrong content type, a repeated `token`, `client_id` or `client_secret`, or a Basic secret and a form secret together | 400 `invalid_request` |
 | Body over 8 KiB | 413 `invalid_request` |
 | Unknown, deleted, wrong-secret, rotated-secret, missing-credential or public caller | 401 `invalid_client`. `WWW-Authenticate: Basic` is sent only when Basic was attempted, as RFC 6749 §5.2 describes. |
 | Authenticated confidential caller, with `token` missing or empty | 400 `invalid_request` |
@@ -415,9 +415,9 @@ A 401 says nothing about the token, because no token is examined before the call
 
 The answer omits `jti`, `username`, `sid`, `grant`, `access_generation` and all profile, email and group data. An ID token, a forged, malformed, expired, unknown or rotated token, and a token of another client all get the same `{"active":false}` body. A machine token is active for its owner and for its exact audience, B, and for no other client. Inspecting a rotated refresh token is not a replay: its successor stays active, and the family is not ended. Introspection writes no audit event and changes no state, apart from the rate-limit charges.
 
-**Consumer rules.** Treat 401, 429 and 500 as "not verified", never as inactive. Accept a token only when `active` is `true`, `token_type` is `Bearer`, `aud` is the API's own identifier and `scope` covers what the call needs. A refresh answer fails the `token_type` and `aud` checks, so a refresh token is never accepted as an API bearer token, whatever `token_type_hint` was sent. Caching an active answer delays revocation for as long as the cache keeps it, so keep the cache short and never beyond the token's `exp`.
+**Consumer rules.** Treat any HTTP error, including 401, 429 and 500, as "not verified", never as inactive. Accept a token only when `active` is `true`, `token_type` is `Bearer`, `aud` is the API's own identifier and `scope` covers what the call needs. A refresh answer fails the `token_type` and `aud` checks, so a refresh token is never accepted as an API bearer token, whatever `token_type_hint` was sent. Caching an active answer delays revocation for as long as the cache keeps it, so keep the cache short and never beyond the token's `exp`.
 
-`/introspect` shares the token-address bucket and the caller's client bucket with `/token`, `/revoke` and `/device_authorization`. With the defaults, that is 120 requests per client and 300 per client address in each 15-minute window. A busy API that introspects through one client can use up its 120, and then that client's token, revoke and introspection requests are refused until the window ends.
+`/introspect` shares the token-address bucket and the caller's client bucket with `/token`, `/revoke` and `/device_authorization`. With the defaults, that is 120 requests per client and 300 per client address in each 15-minute window. A busy API that introspects through one client can use up its 120, and then that client's requests to `/token`, `/revoke`, `/device_authorization` and `/introspect` are refused until the window ends.
 
 The discovery document advertises `introspection_endpoint` as `{issuer}/introspect`. Its `introspection_endpoint_auth_methods_supported` are `client_secret_basic` and `client_secret_post`. It does not advertise `none`, so a public client cannot introspect.
 
