@@ -153,6 +153,7 @@ async fn register_clients(server: &TestServer) {
 /// A public device client row with the given display name, grants and scopes.
 fn client_row(id: &str, name: &str, grant_types_json: &str, scopes_json: &str) -> ClientRow {
     ClientRow {
+        id_token_signed_response_alg: "ES256".to_owned(),
         target_client_id: None,
         id: id.to_owned(),
         name: name.to_owned(),

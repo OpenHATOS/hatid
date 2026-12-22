@@ -299,7 +299,7 @@ impl SqliteStore {
         // A plain INSERT: a clash with an existing ID is refused, never written over.
         sqlx::query(
             "INSERT INTO clients (id, tenant_id, name, client_type, secret_hash, redirect_uris_json, \
-             grant_types_json, scopes_json, skip_consent, post_logout_redirect_uris_json, target_client_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+             grant_types_json, scopes_json, skip_consent, post_logout_redirect_uris_json, target_client_id, id_token_signed_response_alg) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         )
         .bind(client.id)
         .bind(&tenant_text)
@@ -312,6 +312,7 @@ impl SqliteStore {
         .bind(client.skip_consent)
         .bind(client.post_logout_redirect_uris_json)
         .bind(client.target_client_id)
+        .bind(client.id_token_signed_response_alg)
         .execute(&mut *tx)
         .await
         .map_err(|err| unique_violation(err, CLIENT_TAKEN))?;
@@ -364,12 +365,15 @@ impl SqliteStore {
         if let Some(post_logout_redirect_uris_json) = patch.post_logout_redirect_uris_json {
             updated.post_logout_redirect_uris_json = post_logout_redirect_uris_json;
         }
+        if let Some(id_token_signed_response_alg) = patch.id_token_signed_response_alg {
+            updated.id_token_signed_response_alg = id_token_signed_response_alg;
+        }
         // A service caller keeps its machine shape and a resource keeps its name under the lock: no
         // patch can change either registration's kind.
         service_update_guard(&current, &updated)?;
         sqlx::query(
             "UPDATE clients SET name = ?1, redirect_uris_json = ?2, grant_types_json = ?3, \
-             scopes_json = ?4, skip_consent = ?5, post_logout_redirect_uris_json = ?8 WHERE tenant_id = ?6 AND id = ?7",
+             scopes_json = ?4, skip_consent = ?5, post_logout_redirect_uris_json = ?8, id_token_signed_response_alg = ?9 WHERE tenant_id = ?6 AND id = ?7",
         )
         .bind(&updated.name)
         .bind(&updated.redirect_uris_json)
@@ -379,6 +383,7 @@ impl SqliteStore {
         .bind(&tenant_text)
         .bind(client_id)
         .bind(&updated.post_logout_redirect_uris_json)
+        .bind(&updated.id_token_signed_response_alg)
         .execute(&mut *tx)
         .await?;
         audit_tx(&mut tx, &tenant_text, &audit, &encode_ts(now())).await?;
@@ -638,6 +643,7 @@ fn client_from_row(row: &SqliteRow) -> Result<ClientRow, sqlx::Error> {
         skip_consent: row.try_get("skip_consent")?,
         post_logout_redirect_uris_json: row.try_get("post_logout_redirect_uris_json")?,
         target_client_id: row.try_get("target_client_id")?,
+        id_token_signed_response_alg: row.try_get("id_token_signed_response_alg")?,
     })
 }
 
@@ -712,14 +718,17 @@ fn refresh_token_from_row(row: &SqliteRow) -> Result<RefreshTokenRow, sqlx::Erro
 }
 
 fn signing_key_from_row(row: &SqliteRow) -> Result<SigningKeyRow, sqlx::Error> {
+    let created_at = col_ts(row, "created_at")?;
     Ok(SigningKeyRow {
         kid: row.try_get("kid")?,
         tenant_id: TenantId(col_uuid(row, "tenant_id")?),
         alg: row.try_get("alg")?,
         sealed_private_key: row.try_get("sealed_private_key")?,
         public_jwk_json: row.try_get("public_jwk_json")?,
-        created_at: col_ts(row, "created_at")?,
+        created_at,
+        activate_at: col_opt_ts(row, "activate_at")?.unwrap_or(created_at),
         retired_at: col_opt_ts(row, "retired_at")?,
+        sealed_public_jwk: row.try_get("sealed_public_jwk")?,
     })
 }
 
@@ -1365,7 +1374,7 @@ async fn client_in_tx(
 ) -> Result<Option<ClientRow>, StoreError> {
     let row = sqlx::query(
         "SELECT id, name, client_type, secret_hash, redirect_uris_json, grant_types_json, \
-         scopes_json, skip_consent, post_logout_redirect_uris_json, target_client_id FROM clients WHERE tenant_id = ?1 AND id = ?2",
+         scopes_json, skip_consent, post_logout_redirect_uris_json, target_client_id, id_token_signed_response_alg FROM clients WHERE tenant_id = ?1 AND id = ?2",
     )
     .bind(tenant)
     .bind(client_id)
@@ -3995,13 +4004,13 @@ impl Store for SqliteStore {
     async fn upsert_client(&self, tenant: &TenantId, client: ClientRow) -> Result<(), StoreError> {
         sqlx::query(
             "INSERT INTO clients (id, tenant_id, name, client_type, secret_hash, redirect_uris_json, \
-             grant_types_json, scopes_json, skip_consent, post_logout_redirect_uris_json, target_client_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
+             grant_types_json, scopes_json, skip_consent, post_logout_redirect_uris_json, target_client_id, id_token_signed_response_alg) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) \
              ON CONFLICT (tenant_id, id) DO UPDATE SET name = excluded.name, \
              client_type = excluded.client_type, secret_hash = excluded.secret_hash, \
              redirect_uris_json = excluded.redirect_uris_json, \
              grant_types_json = excluded.grant_types_json, scopes_json = excluded.scopes_json, \
              skip_consent = excluded.skip_consent, \
-             post_logout_redirect_uris_json = excluded.post_logout_redirect_uris_json, target_client_id = excluded.target_client_id",
+             post_logout_redirect_uris_json = excluded.post_logout_redirect_uris_json, target_client_id = excluded.target_client_id, id_token_signed_response_alg = excluded.id_token_signed_response_alg",
         )
         .bind(client.id)
         .bind(tenant.0.to_string())
@@ -4014,6 +4023,7 @@ impl Store for SqliteStore {
         .bind(client.skip_consent)
         .bind(client.post_logout_redirect_uris_json)
         .bind(client.target_client_id)
+        .bind(client.id_token_signed_response_alg)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -4022,7 +4032,7 @@ impl Store for SqliteStore {
     async fn list_clients(&self, tenant: &TenantId) -> Result<Vec<ClientRow>, StoreError> {
         let rows = sqlx::query(
             "SELECT id, name, client_type, secret_hash, redirect_uris_json, grant_types_json, \
-             scopes_json, skip_consent, post_logout_redirect_uris_json, target_client_id FROM clients WHERE tenant_id = ?1 ORDER BY name, id",
+             scopes_json, skip_consent, post_logout_redirect_uris_json, target_client_id, id_token_signed_response_alg FROM clients WHERE tenant_id = ?1 ORDER BY name, id",
         )
         .bind(tenant.0.to_string())
         .fetch_all(&self.pool)
@@ -4171,7 +4181,7 @@ impl Store for SqliteStore {
     ) -> Result<Option<ClientRow>, StoreError> {
         let row = sqlx::query(
             "SELECT id, name, client_type, secret_hash, redirect_uris_json, grant_types_json, \
-             scopes_json, skip_consent, post_logout_redirect_uris_json, target_client_id FROM clients WHERE tenant_id = ?1 AND id = ?2",
+             scopes_json, skip_consent, post_logout_redirect_uris_json, target_client_id, id_token_signed_response_alg FROM clients WHERE tenant_id = ?1 AND id = ?2",
         )
         .bind(tenant.0.to_string())
         .bind(client_id)
@@ -5490,7 +5500,7 @@ impl Store for SqliteStore {
     async fn add_signing_key(&self, key: SigningKeyRow) -> Result<(), StoreError> {
         sqlx::query(
             "INSERT INTO signing_keys (kid, tenant_id, alg, sealed_private_key, public_jwk_json, \
-             created_at, retired_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+             created_at, retired_at, activate_at, sealed_public_jwk) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         )
         .bind(key.kid)
         .bind(key.tenant_id.0.to_string())
@@ -5499,6 +5509,8 @@ impl Store for SqliteStore {
         .bind(key.public_jwk_json)
         .bind(encode_ts(key.created_at))
         .bind(key.retired_at.map(encode_ts))
+        .bind(encode_ts(key.activate_at))
+        .bind(key.sealed_public_jwk.clone())
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -5516,9 +5528,9 @@ impl Store for SqliteStore {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let result = sqlx::query(
             "INSERT INTO signing_keys (kid, tenant_id, alg, sealed_private_key, public_jwk_json, \
-             created_at, retired_at) \
-             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7 \
-             WHERE NOT EXISTS (SELECT 1 FROM signing_keys WHERE tenant_id = ?2 AND retired_at IS NULL)",
+             created_at, retired_at, activate_at, sealed_public_jwk) \
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9 \
+             WHERE NOT EXISTS (SELECT 1 FROM signing_keys WHERE tenant_id = ?2 AND alg = ?3 AND retired_at IS NULL)",
         )
         .bind(key.kid)
         .bind(&tenant)
@@ -5527,6 +5539,8 @@ impl Store for SqliteStore {
         .bind(key.public_jwk_json)
         .bind(encode_ts(key.created_at))
         .bind(key.retired_at.map(encode_ts))
+        .bind(encode_ts(key.activate_at))
+        .bind(key.sealed_public_jwk.clone())
         .execute(&mut *tx)
         .await?;
         if result.rows_affected() != 1 {
@@ -5543,10 +5557,30 @@ impl Store for SqliteStore {
         tenant: &TenantId,
     ) -> Result<Vec<SigningKeyRow>, StoreError> {
         let rows = sqlx::query(
-            "SELECT kid, tenant_id, alg, sealed_private_key, public_jwk_json, created_at, retired_at \
-             FROM signing_keys WHERE tenant_id = ?1 AND retired_at IS NULL ORDER BY created_at, kid",
+            "SELECT kid, tenant_id, alg, sealed_private_key, public_jwk_json, created_at, activate_at, retired_at, \
+             sealed_public_jwk FROM signing_keys WHERE tenant_id = ?1 AND retired_at IS NULL ORDER BY created_at, kid",
         )
         .bind(tenant.0.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .iter()
+            .map(signing_key_from_row)
+            .collect::<Result<_, _>>()?)
+    }
+
+    async fn signing_keys(
+        &self,
+        tenant: &TenantId,
+        usable_after: Option<OffsetDateTime>,
+    ) -> Result<Vec<SigningKeyRow>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT kid, tenant_id, alg, sealed_private_key, public_jwk_json, created_at, activate_at, retired_at, \
+             sealed_public_jwk FROM signing_keys WHERE tenant_id = ?1 \
+             AND (?2 IS NULL OR retired_at IS NULL OR retired_at > ?2) ORDER BY created_at, kid",
+        )
+        .bind(tenant.0.to_string())
+        .bind(usable_after.map(encode_ts))
         .fetch_all(&self.pool)
         .await?;
         Ok(rows
@@ -5991,6 +6025,7 @@ mod refresh_family_tests {
 
     fn client(id: &str) -> ClientRow {
         ClientRow {
+            id_token_signed_response_alg: "ES256".to_owned(),
             target_client_id: None,
             id: id.to_owned(),
             name: id.to_owned(),
@@ -6008,6 +6043,7 @@ mod refresh_family_tests {
     /// code is redeemed with, and no consent step.
     fn admitted_client(id: &str) -> ClientRow {
         ClientRow {
+            id_token_signed_response_alg: "ES256".to_owned(),
             redirect_uris_json: json!([REDIRECT]).to_string(),
             grant_types_json: json!(["authorization_code"]).to_string(),
             scopes_json: json!(["openid"]).to_string(),
@@ -6273,6 +6309,23 @@ mod refresh_family_tests {
         assert!(family.starts_with("legacy:"), "{family}");
     }
 
+    /// The built-in CLI registration as an upgraded database holds it.
+    fn cli_client_row() -> ClientRow {
+        ClientRow {
+            id_token_signed_response_alg: "ES256".to_owned(),
+            target_client_id: None,
+            id: "hatid-cli".to_owned(),
+            name: "hatid CLI".to_owned(),
+            client_type: "public".to_owned(),
+            secret_hash: None,
+            redirect_uris_json: "[\"http://127.0.0.1/callback\"]".to_owned(),
+            grant_types_json: "[\"authorization_code\",\"refresh_token\"]".to_owned(),
+            scopes_json: "[\"openid\",\"offline_access\"]".to_owned(),
+            post_logout_redirect_uris_json: "[]".to_owned(),
+            skip_consent: true,
+        }
+    }
+
     #[tokio::test]
     async fn legacy_refresh_rows_are_grouped_by_their_exact_tuple() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -6294,21 +6347,7 @@ mod refresh_family_tests {
         let store = SqliteStore::open(&url).await.expect("migrate to version 4");
         // Register the built-in client so the legacy refresh grant remains admissible.
         store
-            .upsert_client(
-                &TenantId(tenant_uuid),
-                ClientRow {
-                    target_client_id: None,
-                    id: "hatid-cli".to_owned(),
-                    name: "hatid CLI".to_owned(),
-                    client_type: "public".to_owned(),
-                    secret_hash: None,
-                    redirect_uris_json: "[\"http://127.0.0.1/callback\"]".to_owned(),
-                    grant_types_json: "[\"authorization_code\",\"refresh_token\"]".to_owned(),
-                    scopes_json: "[\"openid\",\"offline_access\"]".to_owned(),
-                    post_logout_redirect_uris_json: "[]".to_owned(),
-                    skip_consent: true,
-                },
-            )
+            .upsert_client(&TenantId(tenant_uuid), cli_client_row())
             .await
             .expect("register the CLI client");
         let family = |raw: &'static str| {
@@ -6460,6 +6499,7 @@ mod lifecycle_fixture_tests {
             .upsert_client(
                 &tenant,
                 ClientRow {
+                    id_token_signed_response_alg: "ES256".to_owned(),
                     target_client_id: None,
                     id: CLIENT.to_owned(),
                     name: "hatid CLI".to_owned(),

@@ -40,6 +40,7 @@ const TEST_KEY: &[u8] = b"issue-22-test-subkey-not-a-secret";
 
 fn app_row(id: &str, name: &str, grants: &serde_json::Value) -> ClientRow {
     ClientRow {
+        id_token_signed_response_alg: "ES256".to_owned(),
         target_client_id: None,
         id: id.to_owned(),
         name: name.to_owned(),

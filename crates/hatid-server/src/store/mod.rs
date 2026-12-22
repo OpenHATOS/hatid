@@ -34,6 +34,8 @@ mod device_tests;
 #[cfg(test)]
 mod introspection_tests;
 #[cfg(test)]
+mod key_migration_tests;
+#[cfg(test)]
 mod service_tests;
 
 use std::fmt::{self, Write as _};
@@ -388,6 +390,8 @@ pub struct ClientRow {
     pub skip_consent: bool,
     /// JSON array of exact post-logout redirect URIs. Empty when none are registered.
     pub post_logout_redirect_uris_json: String,
+    /// JWS algorithm for ID tokens: `ES256` (the default) or `RS256`. Access tokens are always ES256.
+    pub id_token_signed_response_alg: String,
 }
 
 impl ClientRow {
@@ -456,6 +460,10 @@ impl fmt::Debug for ClientRow {
             .field(
                 "post_logout_redirect_uris_json",
                 &self.post_logout_redirect_uris_json,
+            )
+            .field(
+                "id_token_signed_response_alg",
+                &self.id_token_signed_response_alg,
             )
             .finish()
     }
@@ -707,17 +715,22 @@ pub struct SigningKeyRow {
     pub tenant_id: TenantId,
     /// JWS algorithm, such as `ES256`.
     pub alg: String,
-    /// Sealed private key bytes.
+    /// Sealed private key bytes. Empty once the key has stopped signing and its private bytes are erased.
     pub sealed_private_key: Vec<u8>,
     /// Public key as a JWK JSON object.
     pub public_jwk_json: String,
     /// When the key was created.
     pub created_at: OffsetDateTime,
+    /// When the key starts signing. A stored `NULL` reads as `created_at`.
+    pub activate_at: OffsetDateTime,
     /// When the key was retired. `None` while it is active.
     pub retired_at: Option<OffsetDateTime>,
+    /// The public JWK sealed with the master key, used for verification after the private bytes are erased.
+    /// `None` until the store fills it.
+    pub sealed_public_jwk: Option<Vec<u8>>,
 }
 
-// Manual `Debug` so sealed key bytes never reach logs.
+// Manual `Debug` so sealed key bytes, sealed public copies and their presence never reach logs.
 impl fmt::Debug for SigningKeyRow {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SigningKeyRow")
@@ -727,7 +740,9 @@ impl fmt::Debug for SigningKeyRow {
             .field("sealed_private_key", &"[redacted]")
             .field("public_jwk_json", &self.public_jwk_json)
             .field("created_at", &self.created_at)
+            .field("activate_at", &self.activate_at)
             .field("retired_at", &self.retired_at)
+            .field("sealed_public_jwk", &"[redacted]")
             .finish()
     }
 }
@@ -1650,7 +1665,7 @@ pub trait Store: Send + Sync {
     /// Stores a signing key with no audit event. Only test fixtures call it. Production code must not:
     /// key rotation (issue #25) needs an audited form of this insert before it is wired to any route.
     async fn add_signing_key(&self, key: SigningKeyRow) -> Result<(), StoreError>;
-    /// Stores the key only if its tenant has no active key, and appends `audit` in the same transaction,
+    /// Stores the key only if its tenant has no active key of the same algorithm, and appends `audit` in the same transaction,
     /// only when the key is stored. The check and the insert are atomic, so two concurrent bootstraps
     /// cannot both insert, and a refused insert appends no event. If the audit cannot be stored, the
     /// key is not stored either. Returns `true` if the key was stored.
@@ -1659,6 +1674,13 @@ pub trait Store: Send + Sync {
         key: SigningKeyRow,
         audit: AuditEvent,
     ) -> Result<bool, StoreError>;
+    /// Lists the tenant's keys whose `retired_at` is null or after `usable_after`, ordered by `created_at, kid`.
+    /// `None` lists every row, including keys that ended long ago.
+    async fn signing_keys(
+        &self,
+        tenant: &TenantId,
+        usable_after: Option<OffsetDateTime>,
+    ) -> Result<Vec<SigningKeyRow>, StoreError>;
     /// Lists the tenant's keys that have not been retired, ordered by creation time.
     async fn active_signing_keys(
         &self,
@@ -1698,6 +1720,10 @@ pub const SERVICE_CALLER_SHAPE: &str =
     "a service caller's registration does not match a machine caller";
 /// Conflict message for a patch that would change a service caller's or a resource's kind or shape.
 pub const SERVICE_IMMUTABLE: &str = "a service caller or resource registration cannot change kind";
+/// Conflict message for a machine caller or resource that asks for any ID token algorithm but the inert ES256
+/// default. Such a registration never signs an ID token, so no change to its algorithm is stored.
+pub const SERVICE_ID_TOKEN_ALG: &str =
+    "a service caller or resource registration keeps the default ID token algorithm";
 /// Conflict message for a code issue whose client registration no longer allows it, or whose client is
 /// gone. Nothing is stored and no event is written.
 pub const CLIENT_CHANGED: &str = "the client's registration changed; start the request again";
@@ -2186,6 +2212,8 @@ pub struct ClientPatch {
     pub skip_consent: Option<bool>,
     /// A new JSON array of post-logout redirect URIs. `None` keeps the stored list.
     pub post_logout_redirect_uris_json: Option<String>,
+    /// A new ID token algorithm. `None` keeps the stored one.
+    pub id_token_signed_response_alg: Option<String>,
 }
 
 /// What an authorization code redemption must match. A redemption that differs in any field spends
@@ -2845,6 +2873,7 @@ mod tests {
             );
         }
         let mut row = super::ClientRow {
+            id_token_signed_response_alg: "ES256".to_owned(),
             target_client_id: None,
             id: String::new(),
             name: String::new(),

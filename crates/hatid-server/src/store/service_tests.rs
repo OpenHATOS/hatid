@@ -40,6 +40,7 @@ fn credential<'a>(client_id: &'a str, secret_hash: &'a str) -> ClientCredentialC
 
 fn caller(id: &str, secret_hash: &str, target: &str, scopes: &[&str]) -> ClientRow {
     ClientRow {
+        id_token_signed_response_alg: "ES256".to_owned(),
         target_client_id: Some(target.to_owned()),
         id: id.to_owned(),
         name: "Service caller".to_owned(),
@@ -55,6 +56,7 @@ fn caller(id: &str, secret_hash: &str, target: &str, scopes: &[&str]) -> ClientR
 
 fn resource(id: &str, secret_hash: &str) -> ClientRow {
     ClientRow {
+        id_token_signed_response_alg: "ES256".to_owned(),
         target_client_id: None,
         id: id.to_owned(),
         name: "Resource target".to_owned(),
@@ -70,6 +72,7 @@ fn resource(id: &str, secret_hash: &str) -> ClientRow {
 
 fn human_rp(id: &str, secret_hash: &str) -> ClientRow {
     ClientRow {
+        id_token_signed_response_alg: "ES256".to_owned(),
         target_client_id: None,
         id: id.to_owned(),
         name: "Human relying party".to_owned(),
@@ -477,6 +480,7 @@ async fn service_creation_refuses_ineligible_target_rows(store: DynStore) {
         .upsert_client(
             &tenant.id,
             ClientRow {
+                id_token_signed_response_alg: "ES256".to_owned(),
                 id: hatid::CLI_CLIENT_ID.to_owned(),
                 ..resource(hatid::CLI_CLIENT_ID, &random_secret_hash())
             },
@@ -513,6 +517,7 @@ async fn service_resource_update_only_renames(store: DynStore) {
             &tenant.id,
             &target_id,
             ClientPatch {
+                id_token_signed_response_alg: None,
                 name: Some("Renamed resource".to_owned()),
                 ..ClientPatch::default()
             },
@@ -522,22 +527,27 @@ async fn service_resource_update_only_renames(store: DynStore) {
         .expect("rename resource");
     let patches = [
         ClientPatch {
+            id_token_signed_response_alg: None,
             scopes_json: Some(json!(["api:read"]).to_string()),
             ..ClientPatch::default()
         },
         ClientPatch {
+            id_token_signed_response_alg: None,
             grant_types_json: Some(json!(["authorization_code"]).to_string()),
             ..ClientPatch::default()
         },
         ClientPatch {
+            id_token_signed_response_alg: None,
             redirect_uris_json: Some(json!(["https://resource.example/cb"]).to_string()),
             ..ClientPatch::default()
         },
         ClientPatch {
+            id_token_signed_response_alg: None,
             skip_consent: Some(true),
             ..ClientPatch::default()
         },
         ClientPatch {
+            id_token_signed_response_alg: None,
             post_logout_redirect_uris_json: Some(
                 json!(["https://resource.example/bye"]).to_string(),
             ),
@@ -565,6 +575,7 @@ async fn service_caller_update_keeps_shape_and_target(store: DynStore) {
             &fixture.tenant,
             &fixture.caller_id,
             ClientPatch {
+                id_token_signed_response_alg: None,
                 name: Some("Renamed caller".to_owned()),
                 scopes_json: Some(json!(["api:read"]).to_string()),
                 ..ClientPatch::default()
@@ -585,46 +596,57 @@ async fn service_caller_update_keeps_shape_and_target(store: DynStore) {
     );
     let patches = vec![
         ClientPatch {
+            id_token_signed_response_alg: None,
             grant_types_json: Some(json!(["client_credentials", "authorization_code"]).to_string()),
             ..ClientPatch::default()
         },
         ClientPatch {
+            id_token_signed_response_alg: None,
             redirect_uris_json: Some(json!(["https://caller.example/cb"]).to_string()),
             ..ClientPatch::default()
         },
         ClientPatch {
+            id_token_signed_response_alg: None,
             skip_consent: Some(true),
             ..ClientPatch::default()
         },
         ClientPatch {
+            id_token_signed_response_alg: None,
             post_logout_redirect_uris_json: Some(json!(["https://caller.example/bye"]).to_string()),
             ..ClientPatch::default()
         },
         ClientPatch {
+            id_token_signed_response_alg: None,
             scopes_json: Some("[]".to_owned()),
             ..ClientPatch::default()
         },
         ClientPatch {
+            id_token_signed_response_alg: None,
             scopes_json: Some(json!(["api:read", "api:read"]).to_string()),
             ..ClientPatch::default()
         },
         ClientPatch {
+            id_token_signed_response_alg: None,
             scopes_json: Some(json!(["openid"]).to_string()),
             ..ClientPatch::default()
         },
         ClientPatch {
+            id_token_signed_response_alg: None,
             scopes_json: Some(json!(["hatid:admin"]).to_string()),
             ..ClientPatch::default()
         },
         ClientPatch {
+            id_token_signed_response_alg: None,
             scopes_json: Some(json!(["api: read"]).to_string()),
             ..ClientPatch::default()
         },
         ClientPatch {
+            id_token_signed_response_alg: None,
             scopes_json: Some(json!(["API:read"]).to_string()),
             ..ClientPatch::default()
         },
         ClientPatch {
+            id_token_signed_response_alg: None,
             scopes_json: Some(
                 json!((0..33).map(|index| format!("s{index}")).collect::<Vec<_>>()).to_string(),
             ),
@@ -663,6 +685,7 @@ async fn service_update_refuses_raw_malformed_target(store: DynStore) {
         &tenant.id,
         &id,
         ClientPatch {
+            id_token_signed_response_alg: None,
             name: Some("Should not apply".to_owned()),
             ..ClientPatch::default()
         },
@@ -679,6 +702,7 @@ async fn service_human_patches_preserved_and_kind_changes_refused(store: DynStor
             &tenant.id,
             &human_id,
             ClientPatch {
+                id_token_signed_response_alg: None,
                 grant_types_json: Some("[]".to_owned()),
                 ..ClientPatch::default()
             },
@@ -687,6 +711,7 @@ async fn service_human_patches_preserved_and_kind_changes_refused(store: DynStor
         .await
         .expect("ordinary human grant removal is preserved");
     let to_resource = ClientPatch {
+        id_token_signed_response_alg: None,
         redirect_uris_json: Some("[]".to_owned()),
         grant_types_json: Some("[]".to_owned()),
         scopes_json: Some("[]".to_owned()),
@@ -695,6 +720,7 @@ async fn service_human_patches_preserved_and_kind_changes_refused(store: DynStor
         ..ClientPatch::default()
     };
     let to_machine = ClientPatch {
+        id_token_signed_response_alg: None,
         grant_types_json: Some(json!(["client_credentials"]).to_string()),
         ..ClientPatch::default()
     };
@@ -721,6 +747,7 @@ async fn service_admin_update_enforces_same_invariants(store: DynStore) {
             &tenant.id,
             &target_id,
             ClientPatch {
+                id_token_signed_response_alg: None,
                 scopes_json: Some(json!(["api:read"]).to_string()),
                 ..ClientPatch::default()
             },
@@ -737,6 +764,7 @@ async fn service_admin_update_enforces_same_invariants(store: DynStore) {
             &tenant.id,
             &caller_id,
             ClientPatch {
+                id_token_signed_response_alg: None,
                 name: Some("Admin renamed caller".to_owned()),
                 ..ClientPatch::default()
             },
@@ -923,6 +951,7 @@ async fn service_issuance_tracks_rotation_and_scope_shrink(store: DynStore) {
             &fixture.tenant,
             &fixture.caller_id,
             ClientPatch {
+                id_token_signed_response_alg: None,
                 scopes_json: Some(json!(["api:read"]).to_string()),
                 ..ClientPatch::default()
             },
@@ -1534,6 +1563,7 @@ async fn service_revocation_survives_scope_and_target_deletion(store: DynStore) 
             &fixture.tenant,
             &fixture.caller_id,
             ClientPatch {
+                id_token_signed_response_alg: None,
                 scopes_json: Some(json!(["api:write"]).to_string()),
                 ..ClientPatch::default()
             },
@@ -1702,18 +1732,22 @@ async fn service_update_refuses_identical_forbidden_fields(store: DynStore) {
     let caller = fixture.caller_id;
     for patch in [
         ClientPatch {
+            id_token_signed_response_alg: None,
             grant_types_json: Some(json!(["client_credentials"]).to_string()),
             ..ClientPatch::default()
         },
         ClientPatch {
+            id_token_signed_response_alg: None,
             redirect_uris_json: Some("[]".to_owned()),
             ..ClientPatch::default()
         },
         ClientPatch {
+            id_token_signed_response_alg: None,
             skip_consent: Some(false),
             ..ClientPatch::default()
         },
         ClientPatch {
+            id_token_signed_response_alg: None,
             post_logout_redirect_uris_json: Some("[]".to_owned()),
             ..ClientPatch::default()
         },
@@ -1722,22 +1756,27 @@ async fn service_update_refuses_identical_forbidden_fields(store: DynStore) {
     }
     for patch in [
         ClientPatch {
+            id_token_signed_response_alg: None,
             scopes_json: Some("[]".to_owned()),
             ..ClientPatch::default()
         },
         ClientPatch {
+            id_token_signed_response_alg: None,
             grant_types_json: Some("[]".to_owned()),
             ..ClientPatch::default()
         },
         ClientPatch {
+            id_token_signed_response_alg: None,
             redirect_uris_json: Some("[]".to_owned()),
             ..ClientPatch::default()
         },
         ClientPatch {
+            id_token_signed_response_alg: None,
             skip_consent: Some(false),
             ..ClientPatch::default()
         },
         ClientPatch {
+            id_token_signed_response_alg: None,
             post_logout_redirect_uris_json: Some("[]".to_owned()),
             ..ClientPatch::default()
         },

@@ -339,6 +339,18 @@ version has migrated. A failed upgrade is rolled back this way instead:
 Never point an old binary at an upgraded database, and never restore a database without the master
 key it was sealed with.
 
+### Upgrading to the signing key lifecycle
+
+This version adds migration `0015`, an RS256 key for each deployment, and key rotation. Read these points before you start it.
+
+- **Migration.** `0015` adds the key windows, a column for a sealed public copy of each key, and the ID token algorithm of every application, which starts as `ES256`. For each algorithm of a tenant with more than one key without an end time, it keeps the newest key open and ends each older one at the creation time of its successor. No private key is resealed. Check the keys with `hatid key list` after the start.
+- **Startup.** Migrations run first, as before. Then the start checks the existing key material with the master key before it writes anything. A wrong master key fails the start and writes no key, no sealed copy and no event. With the right master key, the start creates the missing RS256 key for the default tenant, with its `key.create` event, and seals a public copy for each existing key that has none.
+- **Overdue keys.** The hourly check also runs at start. If the ES256 key is already past its rotation period, the check rotates it, and the successor signs 24 hours later.
+- **Older versions.** An older binary cannot start on the migrated database. To go back, use the rollback steps above.
+- **Mixed versions.** Replace every replica before anyone selects RS256 for an application or rotates a key. An older replica keeps the key set it loaded when it started. It does not publish the RS256 key, it does not see rotations, and it issues ES256 ID tokens even for an application set to RS256. After a rotation it can keep signing with a key that has been erased from the database. On the new replicas, that key leaves `/jwks` 15 minutes after it stops signing, so tokens signed with it fail verification at relying parties once it has left. An old replica keeps that key in its own `/jwks` until it is replaced.
+- **Clocks.** Replicas that share the database need clocks within 5 minutes of each other.
+- **Checks.** After the start, `/jwks` lists an RS256 key next to the ES256 key. Verify a real passkey sign-in through the public URL.
+
 ### Rolling back to an image without the readiness probe
 
 The current Compose files run `hatid-server healthcheck` as the container health check. An image
@@ -586,7 +598,7 @@ docker compose -p "$NEW" -f deploy/compose/docker-compose.postgres.yml ps -a
 ```
 
 The restored project must become healthy (`hatid-server healthcheck` passes in its container), and
-`/jwks` must match the value recorded before the backup. A fresh passkey sign-in with an existing credential must work. It must print no new setup
+`/jwks` must match the value recorded before the backup, unless a rotation happened between the two readings. See [keys in a restored backup](#keys-in-a-restored-backup). A fresh passkey sign-in with an existing credential must work. It must print no new setup
 link. Only after those checks, decide what to do with the old project. Remove it with `down` and by
 name, after you confirm you no longer need its volumes.
 
@@ -597,6 +609,12 @@ issuer. The refusal does not promise that nothing was written. Startup steps suc
 the preparation of key material, can run before the issuer check. So after a refused start, treat that
 project's volumes as used. Do not start it again with a corrected issuer as a repair. Restore again
 from the archives into a fresh project with a new name, using the stored issuer.
+
+### Keys in a restored backup
+
+A backup holds the signing keys as they were when it was taken. Restoring it brings back keys that a later rotation ended, and it drops keys that were created after the backup. Tokens signed with a key created after the backup fail verification in the restored project, and relying parties that cached the key set may accept them until their cache expires. Keys erased after the backup are present again, with their sealed private bytes. Those bytes open only with the master key from the same backup, so restore both together, as the steps above say.
+
+Compare `/jwks` with a value recorded earlier only when no rotation happened between the two readings. A rotation adds, ends and erases keys, so a rotation in between changes the set.
 
 ## Upgrade and recovery checklist
 

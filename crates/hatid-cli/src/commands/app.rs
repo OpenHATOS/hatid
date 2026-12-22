@@ -46,6 +46,7 @@ pub fn new_request(
     post_logout_redirect_uris: Vec<String>,
 ) -> CreateClientRequest {
     CreateClientRequest {
+        id_token_signed_response_alg: None,
         target_client_id: None,
         name,
         client_type,
@@ -102,6 +103,7 @@ pub fn update_request(
     post_logout_redirect_uris: Option<Vec<String>>,
 ) -> UpdateClientRequest {
     UpdateClientRequest {
+        id_token_signed_response_alg: None,
         name,
         client_type: None,
         redirect_uris: (!redirect_uris.is_empty()).then_some(redirect_uris),
@@ -343,6 +345,7 @@ mod tests {
 
     fn client(name: &str, client_type: &str, skip_consent: bool) -> Client {
         Client {
+            id_token_signed_response_alg: "ES256".to_owned(),
             target_client_id: None,
             id: ClientId("8f3c2a1e-6b4d-4e2a-9c1f-0d5e7a9b2c3d".to_owned()),
             name: name.to_owned(),

@@ -192,6 +192,7 @@ async fn ensure_cli_client(store: &DynStore, tenant: &TenantId) -> Result<(), St
         .upsert_client(
             tenant,
             ClientRow {
+                id_token_signed_response_alg: "ES256".to_owned(),
                 target_client_id: None,
                 id: CLI_CLIENT_ID.to_owned(),
                 name: CLI_CLIENT_NAME.to_owned(),

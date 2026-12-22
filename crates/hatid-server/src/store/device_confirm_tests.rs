@@ -38,6 +38,7 @@ fn full_grants() -> serde_json::Value {
 
 fn app_row(scopes: &serde_json::Value) -> ClientRow {
     ClientRow {
+        id_token_signed_response_alg: "ES256".to_owned(),
         target_client_id: None,
         id: APP.to_owned(),
         name: "Confirm App".to_owned(),

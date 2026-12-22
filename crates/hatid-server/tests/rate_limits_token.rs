@@ -183,6 +183,7 @@ async fn register_grafana(server: &TestServer) {
         .upsert_client(
             &tenant,
             ClientRow {
+                id_token_signed_response_alg: "ES256".to_owned(),
                 target_client_id: None,
                 id: "grafana".to_owned(),
                 name: "Grafana".to_owned(),

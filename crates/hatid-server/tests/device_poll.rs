@@ -173,6 +173,7 @@ fn client_row(
     scopes_json: &str,
 ) -> ClientRow {
     ClientRow {
+        id_token_signed_response_alg: "ES256".to_owned(),
         target_client_id: None,
         id: id.to_owned(),
         name: format!("Device {id}"),

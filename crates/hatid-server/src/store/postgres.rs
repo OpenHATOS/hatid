@@ -268,7 +268,7 @@ impl PgStore {
         // A plain INSERT: a clash with an existing ID is refused, never written over.
         sqlx::query(
             "INSERT INTO clients (id, tenant_id, name, client_type, secret_hash, redirect_uris_json, \
-             grant_types_json, scopes_json, skip_consent, post_logout_redirect_uris_json, target_client_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+             grant_types_json, scopes_json, skip_consent, post_logout_redirect_uris_json, target_client_id, id_token_signed_response_alg) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
         )
         .bind(client.id)
         .bind(tenant.0)
@@ -281,6 +281,7 @@ impl PgStore {
         .bind(client.skip_consent)
         .bind(client.post_logout_redirect_uris_json)
         .bind(client.target_client_id)
+        .bind(client.id_token_signed_response_alg)
         .execute(&mut *tx)
         .await
         .map_err(|err| unique_violation(err, CLIENT_TAKEN))?;
@@ -339,12 +340,15 @@ impl PgStore {
         if let Some(post_logout_redirect_uris_json) = patch.post_logout_redirect_uris_json {
             updated.post_logout_redirect_uris_json = post_logout_redirect_uris_json;
         }
+        if let Some(id_token_signed_response_alg) = patch.id_token_signed_response_alg {
+            updated.id_token_signed_response_alg = id_token_signed_response_alg;
+        }
         // A service caller keeps its machine shape and a resource keeps its name under the row lock:
         // no patch can change either registration's kind.
         service_update_guard(&current, &updated)?;
         sqlx::query(
             "UPDATE clients SET name = $1, redirect_uris_json = $2, grant_types_json = $3, \
-             scopes_json = $4, skip_consent = $5, post_logout_redirect_uris_json = $8 WHERE tenant_id = $6 AND id = $7",
+             scopes_json = $4, skip_consent = $5, post_logout_redirect_uris_json = $8, id_token_signed_response_alg = $9 WHERE tenant_id = $6 AND id = $7",
         )
         .bind(&updated.name)
         .bind(&updated.redirect_uris_json)
@@ -354,6 +358,7 @@ impl PgStore {
         .bind(tenant.0)
         .bind(client_id)
         .bind(&updated.post_logout_redirect_uris_json)
+        .bind(&updated.id_token_signed_response_alg)
         .execute(&mut *tx)
         .await?;
         audit_tx(&mut tx, tenant.0, &audit, now()).await?;
@@ -491,6 +496,7 @@ fn client_from_row(row: &PgRow) -> Result<ClientRow, sqlx::Error> {
         skip_consent: row.try_get("skip_consent")?,
         post_logout_redirect_uris_json: row.try_get("post_logout_redirect_uris_json")?,
         target_client_id: row.try_get("target_client_id")?,
+        id_token_signed_response_alg: row.try_get("id_token_signed_response_alg")?,
     })
 }
 
@@ -571,14 +577,19 @@ fn refresh_token_from_row(row: &PgRow) -> Result<RefreshTokenRow, sqlx::Error> {
 }
 
 fn signing_key_from_row(row: &PgRow) -> Result<SigningKeyRow, sqlx::Error> {
+    let created_at: OffsetDateTime = row.try_get("created_at")?;
     Ok(SigningKeyRow {
         kid: row.try_get("kid")?,
         tenant_id: TenantId(row.try_get("tenant_id")?),
         alg: row.try_get("alg")?,
         sealed_private_key: row.try_get("sealed_private_key")?,
         public_jwk_json: row.try_get("public_jwk_json")?,
-        created_at: row.try_get("created_at")?,
+        created_at,
+        activate_at: row
+            .try_get::<Option<OffsetDateTime>, _>("activate_at")?
+            .unwrap_or(created_at),
         retired_at: row.try_get("retired_at")?,
+        sealed_public_jwk: row.try_get("sealed_public_jwk")?,
     })
 }
 
@@ -1122,7 +1133,7 @@ async fn client_locked_tx(
 ) -> Result<Option<ClientRow>, StoreError> {
     let row = sqlx::query(
         "SELECT id, name, client_type, secret_hash, redirect_uris_json, grant_types_json, \
-         scopes_json, skip_consent, post_logout_redirect_uris_json, target_client_id FROM clients WHERE tenant_id = $1 AND id = $2 FOR UPDATE",
+         scopes_json, skip_consent, post_logout_redirect_uris_json, target_client_id, id_token_signed_response_alg FROM clients WHERE tenant_id = $1 AND id = $2 FOR UPDATE",
     )
     .bind(tenant)
     .bind(client_id)
@@ -1141,7 +1152,7 @@ async fn client_shared_tx(
 ) -> Result<Option<ClientRow>, StoreError> {
     let row = sqlx::query(
         "SELECT id, name, client_type, secret_hash, redirect_uris_json, grant_types_json, \
-         scopes_json, skip_consent, post_logout_redirect_uris_json, target_client_id FROM clients WHERE tenant_id = $1 AND id = $2 FOR SHARE",
+         scopes_json, skip_consent, post_logout_redirect_uris_json, target_client_id, id_token_signed_response_alg FROM clients WHERE tenant_id = $1 AND id = $2 FOR SHARE",
     )
     .bind(tenant)
     .bind(client_id)
@@ -2192,7 +2203,7 @@ where
 {
     let row = sqlx::query(
         "SELECT id, name, client_type, secret_hash, redirect_uris_json, grant_types_json, \
-         scopes_json, skip_consent, post_logout_redirect_uris_json, target_client_id FROM clients WHERE tenant_id = $1 AND id = $2",
+         scopes_json, skip_consent, post_logout_redirect_uris_json, target_client_id, id_token_signed_response_alg FROM clients WHERE tenant_id = $1 AND id = $2",
     )
     .bind(tenant)
     .bind(client_id)
@@ -4121,13 +4132,13 @@ impl Store for PgStore {
     async fn upsert_client(&self, tenant: &TenantId, client: ClientRow) -> Result<(), StoreError> {
         sqlx::query(
             "INSERT INTO clients (id, tenant_id, name, client_type, secret_hash, redirect_uris_json, \
-             grant_types_json, scopes_json, skip_consent, post_logout_redirect_uris_json, target_client_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) \
+             grant_types_json, scopes_json, skip_consent, post_logout_redirect_uris_json, target_client_id, id_token_signed_response_alg) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) \
              ON CONFLICT (tenant_id, id) DO UPDATE SET name = EXCLUDED.name, \
              client_type = EXCLUDED.client_type, secret_hash = EXCLUDED.secret_hash, \
              redirect_uris_json = EXCLUDED.redirect_uris_json, \
              grant_types_json = EXCLUDED.grant_types_json, scopes_json = EXCLUDED.scopes_json, \
              skip_consent = EXCLUDED.skip_consent, \
-             post_logout_redirect_uris_json = EXCLUDED.post_logout_redirect_uris_json, target_client_id = EXCLUDED.target_client_id",
+             post_logout_redirect_uris_json = EXCLUDED.post_logout_redirect_uris_json, target_client_id = EXCLUDED.target_client_id, id_token_signed_response_alg = EXCLUDED.id_token_signed_response_alg",
         )
         .bind(client.id)
         .bind(tenant.0)
@@ -4140,6 +4151,7 @@ impl Store for PgStore {
         .bind(client.skip_consent)
         .bind(client.post_logout_redirect_uris_json)
         .bind(client.target_client_id)
+        .bind(client.id_token_signed_response_alg)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -4148,7 +4160,7 @@ impl Store for PgStore {
     async fn list_clients(&self, tenant: &TenantId) -> Result<Vec<ClientRow>, StoreError> {
         let rows = sqlx::query(
             "SELECT id, name, client_type, secret_hash, redirect_uris_json, grant_types_json, \
-             scopes_json, skip_consent, post_logout_redirect_uris_json, target_client_id FROM clients WHERE tenant_id = $1 ORDER BY name, id",
+             scopes_json, skip_consent, post_logout_redirect_uris_json, target_client_id, id_token_signed_response_alg FROM clients WHERE tenant_id = $1 ORDER BY name, id",
         )
         .bind(tenant.0)
         .fetch_all(&self.pool)
@@ -4297,7 +4309,7 @@ impl Store for PgStore {
     ) -> Result<Option<ClientRow>, StoreError> {
         let row = sqlx::query(
             "SELECT id, name, client_type, secret_hash, redirect_uris_json, grant_types_json, \
-             scopes_json, skip_consent, post_logout_redirect_uris_json, target_client_id FROM clients WHERE tenant_id = $1 AND id = $2",
+             scopes_json, skip_consent, post_logout_redirect_uris_json, target_client_id, id_token_signed_response_alg FROM clients WHERE tenant_id = $1 AND id = $2",
         )
         .bind(tenant.0)
         .bind(client_id)
@@ -5713,7 +5725,7 @@ impl Store for PgStore {
     async fn add_signing_key(&self, key: SigningKeyRow) -> Result<(), StoreError> {
         sqlx::query(
             "INSERT INTO signing_keys (kid, tenant_id, alg, sealed_private_key, public_jwk_json, \
-             created_at, retired_at) VALUES ($1, $2, $3, $4, $5, $6, $7)",
+             created_at, retired_at, activate_at, sealed_public_jwk) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
         )
         .bind(key.kid)
         .bind(key.tenant_id.0)
@@ -5722,6 +5734,8 @@ impl Store for PgStore {
         .bind(key.public_jwk_json)
         .bind(key.created_at)
         .bind(key.retired_at)
+        .bind(key.activate_at)
+        .bind(key.sealed_public_jwk.clone())
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -5750,11 +5764,11 @@ impl Store for PgStore {
         let tenant = key.tenant_id.0;
         let result = sqlx::query(
             "INSERT INTO signing_keys (kid, tenant_id, alg, sealed_private_key, public_jwk_json, \
-             created_at, retired_at) \
+             created_at, retired_at, activate_at, sealed_public_jwk) \
              SELECT $1::text, $2::uuid, $3::text, $4::bytea, $5::text, $6::timestamptz, \
-             $7::timestamptz \
+             $7::timestamptz, $8::timestamptz, $9::bytea \
              WHERE NOT EXISTS (SELECT 1 FROM signing_keys WHERE tenant_id = $2::uuid \
-             AND retired_at IS NULL)",
+             AND alg = $3::text AND retired_at IS NULL)",
         )
         .bind(key.kid)
         .bind(tenant)
@@ -5763,6 +5777,8 @@ impl Store for PgStore {
         .bind(key.public_jwk_json)
         .bind(key.created_at)
         .bind(key.retired_at)
+        .bind(key.activate_at)
+        .bind(key.sealed_public_jwk.clone())
         .execute(&mut *tx)
         .await?;
         if result.rows_affected() != 1 {
@@ -5779,10 +5795,30 @@ impl Store for PgStore {
         tenant: &TenantId,
     ) -> Result<Vec<SigningKeyRow>, StoreError> {
         let rows = sqlx::query(
-            "SELECT kid, tenant_id, alg, sealed_private_key, public_jwk_json, created_at, retired_at \
-             FROM signing_keys WHERE tenant_id = $1 AND retired_at IS NULL ORDER BY created_at, kid",
+            "SELECT kid, tenant_id, alg, sealed_private_key, public_jwk_json, created_at, activate_at, retired_at, \
+             sealed_public_jwk FROM signing_keys WHERE tenant_id = $1 AND retired_at IS NULL ORDER BY created_at, kid",
         )
         .bind(tenant.0)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .iter()
+            .map(signing_key_from_row)
+            .collect::<Result<_, _>>()?)
+    }
+
+    async fn signing_keys(
+        &self,
+        tenant: &TenantId,
+        usable_after: Option<OffsetDateTime>,
+    ) -> Result<Vec<SigningKeyRow>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT kid, tenant_id, alg, sealed_private_key, public_jwk_json, created_at, activate_at, retired_at, \
+             sealed_public_jwk FROM signing_keys WHERE tenant_id = $1 \
+             AND ($2::timestamptz IS NULL OR retired_at IS NULL OR retired_at > $2::timestamptz) ORDER BY created_at, kid",
+        )
+        .bind(tenant.0)
+        .bind(usable_after)
         .fetch_all(&self.pool)
         .await?;
         Ok(rows
