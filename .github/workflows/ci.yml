@@ -12,13 +12,14 @@ jobs:
   ci:
     name: Format, Clippy, Test & Deny
     runs-on: ubuntu-latest
+    # The CLI tests check for the database password in output, so keep it distinct from the program name.
     env:
-      HATID_TEST_POSTGRES_URL: postgres://postgres:hatid@127.0.0.1:55432/postgres
+      HATID_TEST_POSTGRES_URL: postgres://postgres:probe-${{ github.run_id }}-${{ github.run_attempt }}@127.0.0.1:55432/postgres
     services:
       postgres:
         image: postgres:17
         env:
-          POSTGRES_PASSWORD: hatid
+          POSTGRES_PASSWORD: probe-${{ github.run_id }}-${{ github.run_attempt }}
         ports:
           - 55432:5432
         options: >-
