@@ -42,6 +42,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 const { once } = require('node:events');
+const { runRestartPlan } = require('./restart-order.cjs');
 
 const COMPOSE_DIR = path.resolve(__dirname, '..');
 const RUNTIMES = { 'podman-compose': 'podman', 'docker-compose': 'docker' };
@@ -289,6 +290,30 @@ async function assertStopped(S, services, project = S.project) {
       throw new Error(`${service} is still ${state} before backup`);
     }
   }
+}
+
+// Container StartedAt, read by the exact container id of one service of this project.
+async function serviceStartedAt(S, service) {
+  const id = await containerId(S, service);
+  return (await engineOk(S, ['inspect', '--format', '{{.State.StartedAt}}', id], 'inspect')).trim();
+}
+
+// Operations for restart-order.cjs. Stop, start and restart use the engine directly, with the exact
+// container id of one service of this project, so the order is the order of the calls. Compose
+// decides nothing here. SQLite keeps `compose restart`, which has one service to restart.
+function restartOps(S) {
+  const byId = async (op, service) => engineOk(S, [op, await containerId(S, service)], op);
+  return {
+    stop: service => byId('stop', service),
+    start: service => byId('start', service),
+    restart: service => byId('restart', service),
+    composeRestart: async service => {
+      await compose(S, 'restart', [service], { label: 'restart' });
+    },
+    assertStopped: services => assertStopped(S, services),
+    waitHealthy: service => waitHealthy(S, service),
+    startedAt: service => serviceStartedAt(S, service),
+  };
 }
 
 // Setup links are counted and read from the in-memory logs only; never printed.
@@ -782,9 +807,8 @@ async function runStore(store, ctx, browser) {
 
     // Stage 2: restart the same project.
     stage = `${store}:restart`;
-    await compose(S, 'restart', [], { label: 'restart' });
-    await waitHealthy(S, 'hatid');
-    if (store === 'postgres') await waitHealthy(S, 'postgres');
+    await runRestartPlan(store, restartOps(S), { onFailure: service => reportStartupFailure(S, service) });
+    mark(`${store} restart order`, store === 'postgres' ? 'hatid stopped, postgres restarted and healthy, then hatid healthy' : 'hatid restarted and healthy');
     await readiness(S, `${store} readiness after restart`);
     const jwks2 = await jwksText(S);
     if (jwks2 !== jwks1) throw new Error('/jwks changed across restart');

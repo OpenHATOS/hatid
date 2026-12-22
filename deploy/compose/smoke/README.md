@@ -12,8 +12,15 @@ For each store:
 2. passkey sign-in through `/authorize` with PKCE and `max_age=0` (the sign-in page must appear),
    a real loopback callback, token redeem, and an ID token checked against `/jwks`
    (ES256 signature, `iss`, `aud`, `nonce`), then `whoami` returns a UUID;
-3. `compose restart`: `/jwks` is byte-identical, the setup link is not printed again, and a fresh
-   passkey sign-in gives the same admin subject;
+3. restart, in a fixed order (`restart-order.cjs`). SQLite: `compose restart` of `hatid`, then a
+   strict health wait. PostgreSQL: `hatid` is stopped and verified stopped; only `postgres` is
+   restarted, and it must become healthy; only then is `hatid` started, and it must become healthy.
+   Stop, start and restart use the engine directly, by the exact container id of the project's
+   service, so the order is the order of those calls and does not depend on how Compose orders
+   dependent services on `restart`. Each restart must change the container's start time. A
+   failing step stops the run; the failing service gets the same safe `DIAG` line as a first start.
+   Then `/jwks` is byte-identical, the setup link is not printed again, and a fresh passkey sign-in
+   gives the same admin subject;
 4. quiesced backup: every service is verified stopped, then the data volumes are archived with
    `tar --numeric-owner` into 0600 files in a 0700 temp directory;
 5. restore into a NEW project with new volumes, the same issuer and the same image. The restored
@@ -128,6 +135,19 @@ signals.
 ```sh
 node deploy/compose/smoke/signal-cleanup-test.cjs
 ```
+
+`restart-order-test.cjs` checks the restart order from step 3 against `restart-order.cjs` itself,
+with fake operations and no engine, image or timer. It checks that PostgreSQL's `hatid` is not
+started while `postgres` is unhealthy, that a failed step stops the plan and names its service once,
+that a restart which does not change the start time fails, that SQLite restarts only `hatid`, and
+that the failure text carries no raw operation output.
+
+```sh
+node deploy/compose/smoke/restart-order-test.cjs
+```
+
+It does not show that a real engine restarts the containers in this order. That needs a hosted or
+local engine run of the smoke.
 
 ## Remote PostgreSQL over TLS (`remote-pg-tls.sh`)
 
