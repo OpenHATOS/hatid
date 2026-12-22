@@ -614,13 +614,13 @@ from the archives into a fresh project with a new name, using the stored issuer.
 
 A backup holds the signing keys as they were when it was taken. Restoring it brings back keys that a later rotation ended, and it drops keys that were created after the backup. Tokens signed with a key created after the backup fail verification in the restored project, and relying parties that cached the key set may accept them until their cache expires. Keys erased after the backup are present again, with their sealed private bytes. Those bytes open only with the master key from the same backup, so restore both together, as the steps above say.
 
-Compare `/jwks` with a value recorded earlier by each key's `kid` and public key values, not by the raw response. The set changes without a rotation, so these differences are expected and do not by themselves mean the restore failed:
+Compare `/jwks` with a value recorded earlier, by each key's `kid` and public key values, not by the raw response. Record `/jwks` and the `hatid key list` output in the backup directory when you take a backup, so there are values to compare. The set also changes without a rotation, and such changes do not by themselves mean the restore failed. Three kinds are expected:
 
-- A key leaves `/jwks` 15 minutes after its `retired_at`. Time alone removes it.
+- A key leaves `/jwks` at its `published until` time, 15 minutes after its database `retired_at`. Time alone removes it. The CLI's `signs until` shows the same `retired_at`. The hint window ends 14 days and 5 minutes after `retired_at`, and `hatid key list` does not show that time.
 - Starting the restored server runs the scheduler at once. An overdue key rotates at start, which adds a pending key. The old key keeps signing until the pending key's activation.
 - A manual rotation adds a key, ends the one it replaces at once, and erases its private bytes. A scheduled rotation ends the old key at the pending key's activation, and erases it later.
 
-Treat a difference as a restore problem only when a key that the backup published, and that is still within its publication window, is missing or has different key values.
+Treat a difference as a restore problem when a key that the backup published, and that is still within its publication window, is missing or has different key values. Also stop when `/jwks` shows an extra key that the audit log and `hatid key list` do not explain. Before you send traffic to the restored project, account for every change between the backup and the restored project, using the `key.create`, `key.rotate` and `key.retire` events and the `hatid key list` output. Restore traffic only when every change is accounted for.
 
 ## Upgrade and recovery checklist
 
@@ -631,6 +631,7 @@ Treat a difference as a restore problem only when a key that the backup publishe
   same backup. No `.partial` file is left.
 - The PostgreSQL password file in place matches the `pgdata` you restore.
 - The restore has been tested into a new project before you rely on it.
+- Every difference in `/jwks` from the recorded values is accounted for by the `key.*` audit events and `hatid key list`, before traffic is restored.
 - Nothing from the restored data is printed to logs or chat.
 
 ## Real OIDC relying-party verification

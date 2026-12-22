@@ -490,7 +490,13 @@ Run `hatid key list` to see every key. Each key has one status.
 | `logout_only` | no | no | yes | Verifies logout hints only, until its hint window ends. |
 | `retired` | no | no | no | Verifies nothing. |
 
-The list shows `created`, `signs from`, `signs until` and `published until`. `signs until` is empty while a key has no end time. `published until` is when the key leaves `/jwks`. The list does not show when the hint window ends. With `--json`, times are RFC 3339, and the fields are `kid`, `alg`, `status`, `created_at`, `activates_at`, `signing_ends_at` and `published_until`.
+The list shows `created`, `signs from`, `signs until` and `published until`. Three times mark the end of a key. Each means something different.
+
+- `signs until` is the database's `retired_at`. Signing stops then. It is empty while the key has no end time.
+- `published until` is `retired_at` plus 15 minutes, when the key leaves `/jwks`. The API derives it from `retired_at`, and the database does not store it.
+- The hint window ends at `retired_at` plus 14 days and 5 minutes. The list does not show it.
+
+With `--json`, times are RFC 3339, and the fields are `kid`, `alg`, `status`, `created_at`, `activates_at`, `signing_ends_at` and `published_until`. `signing_ends_at` is the same value as `signs until`.
 
 The admin API gives the same keys. `GET /api/v1/keys` returns every key, newest first. `POST /api/v1/keys/{kid}/rotate` rotates the key that signs now, and returns the new key and the replaced key. Both need an administrator, and both answer with `Cache-Control: no-store`. An administrator whose authority goes stale while the rotation waits for its lock, for example after being demoted or disabled, gets 403, and nothing rotates.
 
@@ -503,7 +509,7 @@ hatid key rotate <kid>
 
 **By hand.** `hatid key rotate <kid>` replaces the key that signs now, so `<kid>` must name that key. Any other key is refused with 409, an unknown `kid` gets 404, and an administrator whose authority has gone stale gets 403. The new key signs from the moment of the rotation. The replaced key stops signing in the same transaction, and its private bytes are erased in that transaction too. A pending key of the same algorithm is closed without signing. The command prints the new `kid`, and one line saying that apps which cached the key set may refuse sign-ins until they fetch it again.
 
-**On schedule.** Each algorithm rotates on its own period, set by `key_rotation_days`. The server checks every algorithm once at start and then every hour. When a key has 24 hours or less left in its period, the check adds its successor as a pending key. The successor signs at the later of the period's end and 24 hours after the locked scheduling decision. That 24 hours is a floor on the activation time, not a guarantee of notice. Publication starts only when the pending row commits, so a slow commit leaves relying parties with less than 24 hours to fetch the new key before it signs. Nothing announces a scheduled rotation: no notice goes to relying parties or administrators.
+**On schedule.** Each algorithm rotates on its own period, set by `key_rotation_days`. The server checks every algorithm once at start and then every hour. When a key has 24 hours or less left in its period, the check adds its successor as a pending key. The successor signs at the later of the period's end and 24 hours after the locked scheduling decision. That 24 hours is a floor on the activation time, not a guarantee of notice. Publication starts only when the pending row commits, so a slow commit leaves relying parties with less than 24 hours to fetch the new key before it signs. Nothing announces a scheduled rotation to relying parties or administrators.
 
 | TOML key | Environment variable | Default | Allowed |
 | --- | --- | --- | --- |
@@ -532,33 +538,31 @@ A key stays in `/jwks` for 15 minutes after it stops signing, which covers the 1
 
 A `GET` ends the browser session at once only when the hint names that live session by `sid`, subject and sign-in time. Sessions last 14 days from sign-in and never slide. A hint is issued after its session began, so a hint from a key that stopped signing can name a session only during the 14 days after that stop. The 5 minutes cover clock skew.
 
-An expired hint ends the session only when it names the live session. A `GET` with an expired hint that does not name the live session gets the sign-out page with status 400, and the session stays.
+An expired hint ends the session only when it names the live session. A `GET` with an expired hint that does not name the live session gets a 400 page, and the session stays.
 
 ### Erasing private keys
 
-When a key stops signing, its private bytes are erased. A manual rotation erases them in its transaction. The hourly check erases a scheduled key's bytes 5 minutes after it stopped signing, so erasure happens 5 to 65 minutes later, or later when no server runs. A scheduled erasure runs on its own, so its `key.retire` event can appear in a pass that writes no `key.rotate`. The sealed public copy stays, so an erased key still verifies its tokens and hints.
+When a key stops signing, its stored private bytes are erased. A manual rotation erases them in its transaction. The hourly check erases a scheduled key's bytes 5 minutes after it stopped signing, so erasure happens 5 to 65 minutes later, or later when no server runs. A scheduled erasure runs on its own, so its `key.retire` event can appear in a pass that writes no `key.rotate`. The sealed public copy stays, so an erased key still verifies its tokens and hints.
 
 Erasure has these limits.
 
 - **Earlier copies.** A backup, archive or replica taken before erasure still holds the sealed private bytes. Those bytes open only with the master key, so protect the master key as the [operator guide](deploy/compose/README.md#secrets-and-files) describes. hatid cannot reach these copies.
 - **Database storage.** Write-ahead logs, replication streams and storage snapshots can keep old values until the database or the storage removes them.
-- **Process memory.** Each replica caches unsealed key material, and each cache entry is validated against its stored row. A reused entry must match the row's sealed bytes, algorithm, public material, timestamps and tenant. The next key read drops the private material of a key whose row no longer holds it. A replica that reads no keys keeps that material until it reads again or stops. Every sign, verify and `/jwks` request reads keys, so on a busy replica the copy is short-lived. hatid does not control swap, core dumps or other operating system copies of process memory.
+- **Process memory.** Each replica caches unsealed key material, and each cache entry is validated against its stored row. A reused entry must match the row's sealed bytes, algorithm, public material, timestamps and tenant. The next key read drops the cached private material of a key whose row no longer holds it. Dropping it does not overwrite the memory that held it. A replica that reads no keys keeps the cached material until it reads again or stops. Every sign, verify and `/jwks` request reads keys, so on a busy replica the cached copy is held briefly. hatid does not control swap, core dumps or other operating system copies of process memory.
 - **Database administrators.** Whoever administers the database can read or change rows directly, as the [audit log](#audit-log) section also notes.
 
 ### Suspected compromise
 
 hatid has no command that revokes a key. Manual rotation stops a key from signing at once. Tokens it already signed stay valid for their normal life, which is 10 minutes for access and ID tokens, and relying parties that check signatures alone accept them until they expire. Online checks, in the admin API, UserInfo and `/introspect`, still apply the revocation rules in this README. Offline checks do not see those rules.
 
-What a leak exposes depends on what leaked:
-
-- **A running replica's memory.** A replica holds the unsealed private material of each key it signs with, and of a key whose erasure is still pending. A memory dump of that replica exposes that plaintext without the master key. Erasure drops it at the replica's next key read, and a restart clears it.
+- **A running replica's memory.** A replica holds the unsealed private material of each key it signs with, and of a key whose erasure is still pending. A memory dump of that replica can show that plaintext without the master key. hatid drops its cached copy at the replica's next key read, and a restart ends the process. hatid does not promise that the memory which held the bytes is overwritten.
 - **The database alone.** Private keys are stored sealed with the master key. A copy of the database does not give the private key of any key that still holds its bytes, and an erased key has no bytes to give.
 - **The database and the master key.** Together they open the sealed private bytes of every key that still holds them, and of any erased key whose bytes survive in a backup, archive, replica or write-ahead log, as [Erasing private keys](#erasing-private-keys) lists. Treat this as a wider incident. hatid does not yet provide a way to change the master key or to revoke a key for compromise.
 
 ### Limits
 
 - **Availability.** Every key read is a database read. When it fails, each endpoint that uses keys answers 500, and never 401, `invalid_token` or `active:false`. `/revoke` needs no key read for an issued opaque refresh token, so an authenticated client can still revoke one while keys are unreadable. Any other token is judged as a signed JWT first, so while the key read fails `/revoke` answers 500 and revokes nothing. Retry it once the keys can be read. `/jwks` needs the database too, so a relying party that starts during an outage cannot fetch keys. hatid keeps no last-known-good copy.
-- **Relying parties.** A relying party that caches the key set for more than 24 hours and ignores unknown `kid` values fails at a scheduled rotation too. A manual rotation gives relying parties no warning. One that ignores unknown `kid` values fails until its cache expires, which is at most 5 minutes if it honors the 300-second `max-age`. A consumer must refetch on an unknown `kid` whatever its cache life; see [API audiences](docs/api-audiences.md#signing-algorithms-and-key-rotation).
+- **Relying parties.** A relying party that caches the key set for more than 24 hours and ignores unknown `kid` values fails at a scheduled rotation too. A manual rotation gives relying parties no warning. One that ignores unknown `kid` values fails until its cache expires, which is at most 5 minutes if it honors the 300-second `max-age`. A consumer must refetch `/jwks` on an unknown `kid` whatever its cache age. It retries a bounded number of times, then rejects the token, and it never accepts a token on a key it does not hold. See [API audiences](docs/api-audiences.md#signing-algorithms-and-key-rotation).
 - **Hint size.** An RS256 signature adds about 256 characters to a hint. The 4 KiB limit on a logout hint is unchanged, so users in many groups reach it sooner.
 - **Repeated rotations.** Each manual rotation adds a key. The key set grows until each key's windows end, and no cap limits it.
 
