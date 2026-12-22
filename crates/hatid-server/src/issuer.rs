@@ -10,6 +10,19 @@ use webauthn_rs::prelude::WebauthnBuilder;
 
 use crate::config::{ConfigError, parse_issuer};
 
+/// Checks the issuer the database stores now, which `change-issuer --from` names, with the same policy
+/// serving applies to the configured issuer: plain `http` only on loopback, and a legacy path is kept.
+/// Returns it in the stored form, with no trailing slash, exactly as `Config::issuer_str` returns it.
+///
+/// # Errors
+///
+/// Returns [`ConfigError`] with fixed text when the issuer is malformed, carries credentials, a query or
+/// a fragment, uses another scheme, or is plain `http` on a non-loopback host. The error never includes `raw`.
+pub fn current(raw: &str) -> Result<String, ConfigError> {
+    let url = parse_issuer(raw)?;
+    Ok(url.as_str().trim_end_matches('/').to_owned())
+}
+
 /// A new issuer origin that has passed every check. [`NewIssuer::as_str`] has no trailing slash,
 /// the same form as `Config::issuer_str`.
 #[derive(Debug, Clone, PartialEq, Eq)]

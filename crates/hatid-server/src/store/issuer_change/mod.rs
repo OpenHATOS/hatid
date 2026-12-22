@@ -77,14 +77,16 @@ pub enum IssuerChangeOutcome {
 #[derive(Debug, Error)]
 pub enum IssuerChangeError {
     /// No SQLite file exists at the configured path. Nothing was created.
-    #[error("no database exists at the configured location; nothing was created")]
+    #[error("no database exists at the configured location, so nothing was created")]
     NoDatabase,
     /// The database has no `tenants` table or no default tenant. Run the server once to bootstrap it.
-    #[error("the database has no default tenant; start the server once before changing its issuer")]
+    #[error(
+        "the database has no default tenant, so start the server once before changing its issuer"
+    )]
     NotBootstrapped,
     /// The database stores a different issuer from `from`. Nothing was written.
     #[error(
-        "the stored issuer is {stored}, which is not the issuer named by --from; nothing was changed"
+        "the stored issuer is {stored}, which is not the issuer named by --from, so nothing was changed"
     )]
     WrongCurrent {
         /// The issuer the database stores.
@@ -92,14 +94,14 @@ pub enum IssuerChangeError {
     },
     /// Another process holds the serving lease. Stop every hatid process and try again.
     #[error(
-        "another hatid process is still serving this database; stop every hatid process and try again"
+        "another hatid process is still serving this database, so stop every hatid process and try again"
     )]
     StillServing,
     /// The commit did not report success or failure. The stored issuer must be checked before retrying.
-    #[error("the commit outcome is unknown; check the stored issuer before retrying")]
+    #[error("the commit outcome is unknown, so check the stored issuer before retrying")]
     OutcomeUnknown,
     /// A database step failed before the commit. The issuer was not changed. The error is not shown.
-    #[error("a database step failed and the issuer was not changed")]
+    #[error("a database step failed, and the issuer was not changed")]
     Store(StoreError),
 }
 

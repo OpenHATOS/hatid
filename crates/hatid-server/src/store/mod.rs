@@ -11,6 +11,7 @@ mod service;
 pub use service::ServiceIssuance;
 mod introspection;
 pub use introspection::{InspectedToken, Introspection, RefreshFacts};
+pub mod issuer_change;
 mod lease;
 mod postgres;
 mod postgres_tls;

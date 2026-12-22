@@ -10,7 +10,7 @@ use std::time::Duration;
 use hatid_server::bootstrap::BootstrapError;
 use hatid_server::config::Config;
 use hatid_server::crypto::master_key::MasterKey;
-use hatid_server::store::{DynStore, Store, StoreError, connect, connect_serving, connect_shared};
+use hatid_server::store::{DynStore, StoreError, connect, connect_serving, connect_shared};
 use hatid_server::test_support::{Backend, TestDatabase, test_database};
 use hatid_server::{BuildError, build_app};
 use sqlx::{Connection, PgConnection, SqliteConnection};
@@ -128,9 +128,8 @@ async fn a_differing_issuer_is_refused_before_migrations() {
         .await;
         let rows = migration_rows(&db.url).await;
 
-        let err = match connect_serving(&db.url, MOVED).await {
-            Ok(_) => panic!("{backend:?}: a differing issuer must not start"),
-            Err(err) => err,
+        let Err(err) = connect_serving(&db.url, MOVED).await else {
+            panic!("{backend:?}: a differing issuer must not start");
         };
         assert!(
             is_issuer_mismatch(&err, ISSUER),

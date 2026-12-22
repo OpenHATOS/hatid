@@ -3,6 +3,7 @@ use std::io::IsTerminal as _;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use clap::error::ErrorKind;
 use clap::{Parser, Subcommand};
 use hatid_server::bootstrap;
 use hatid_server::build_app_with_state;
@@ -18,6 +19,8 @@ use tracing_subscriber::filter::{LevelFilter, Targets};
 use tracing_subscriber::layer::SubscriberExt as _;
 use tracing_subscriber::util::SubscriberInitExt as _;
 use url::Url;
+
+mod change_issuer_cli;
 
 /// The crates whose events reach the log at the configured level. Every other crate, such as the
 /// database driver, HTTP stack and HTTP client, is capped at `warn`, so a debug or trace setting
@@ -44,11 +47,36 @@ enum Command {
     /// Exit 0 only if the server on the configured address answers `/readyz` with 200. For
     /// container health checks. Prints nothing on success and a fixed line on failure.
     Healthcheck,
+    /// Move a stopped instance to a new HTTPS issuer. Stop every other hatid process first. Both flags
+    /// are required. The command never creates a data directory or reads the master key.
+    ChangeIssuer {
+        /// The issuer the database stores now, as the server is configured for it.
+        #[arg(long, value_name = "URL")]
+        from: Option<String>,
+        /// The new issuer: an https origin with a domain name, such as <https://id.example.org>.
+        #[arg(long, value_name = "URL")]
+        to: Option<String>,
+    },
 }
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
-    match run(Cli::parse()).await {
+    // clap quotes the argument it refused, so a usage error prints only a fixed line. Help and version
+    // keep clap's static text.
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(err) => {
+            if matches!(
+                err.kind(),
+                ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
+            ) {
+                err.exit();
+            }
+            eprintln!("hatid-server: invalid command line. Run hatid-server --help for usage.");
+            return ExitCode::from(2);
+        }
+    };
+    match run(cli).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("hatid-server: {err}");
@@ -75,6 +103,11 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let command = cli.command.unwrap_or(Command::Serve);
+    // The flags are checked before any configuration or database is read, and the command logs nothing.
+    if let Command::ChangeIssuer { from, to } = &command {
+        return change_issuer_command(cli.config.as_deref(), &env, from.as_deref(), to.as_deref())
+            .await;
+    }
     let config = match Config::load(cli.config.as_deref(), &env) {
         Ok(config) => config,
         // The probe prints only its fixed line. A configuration error can echo the raw setting it
@@ -95,12 +128,26 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Command::Serve => serve(config, &env).await?,
         Command::SetupLink => {
             data_dir::prepare(&config.data_dir)?;
-            let store = store::connect(&config.database_url).await?;
+            let store = store::connect_shared(&config.database_url).await?;
             let link = bootstrap::mint_setup_link(&store).await?;
             println!("{link}");
         }
-        Command::Healthcheck => {}
+        Command::Healthcheck | Command::ChangeIssuer { .. } => {}
     }
+    Ok(())
+}
+
+/// Runs `change-issuer`: checks both flags, then loads the configuration, then changes the stored issuer.
+/// Every error is fixed text from [`change_issuer_cli::CliError`].
+async fn change_issuer_command(
+    config_file: Option<&std::path::Path>,
+    env: &HashMap<String, String>,
+    from: Option<&str>,
+    to: Option<&str>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let request = change_issuer_cli::request(from, to)?;
+    let config = Config::load(config_file, env).map_err(|_| change_issuer_cli::CliError::Config)?;
+    change_issuer_cli::apply(&config.database_url, &request).await?;
     Ok(())
 }
 
