@@ -1130,7 +1130,7 @@ async fn password_sign_in_completes_an_authorization(backend: Backend) {
     let target = authorize_url(
         &server,
         SIGN_IN_SCOPE,
-        &[("max_age", "0"), ("prompt", "login")],
+        &[("max_age", "0"), ("prompt", "login"), ("state", "fresh")],
     );
     let return_to = format!("{}?{}", target.path(), target.query().unwrap_or_default());
     let asked = plain_client()
@@ -1149,7 +1149,7 @@ async fn password_sign_in_completes_an_authorization(backend: Backend) {
     );
 
     let before = OffsetDateTime::now_utc().unix_timestamp();
-    let (browser, signed_in) = signin_password_attempt(
+    let (_, signed_in) = signin_password_attempt(
         &server,
         "pat",
         &password,
@@ -1167,38 +1167,26 @@ async fn password_sign_in_completes_an_authorization(backend: Backend) {
         .expect("the sign-in names a redirect")
         .to_owned();
 
-    // Follow the continuation to the callback. It may take a few local hops, but never back to sign-in.
-    let mut next = redirect;
-    let callback = loop {
-        assert!(
-            !next.starts_with("/signin"),
-            "the continuation does not loop back to sign-in"
-        );
-        let hop = browser
-            .get(server.base.join(&next).expect("a local redirect"))
-            .send()
-            .await
-            .expect("follow the continuation");
-        let location = hop
-            .headers()
-            .get(reqwest::header::LOCATION)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned)
-            .expect("the continuation redirects to the callback");
-        if location.starts_with(REDIRECT) {
-            break location;
-        }
-        next = location;
-    };
-    let code = Url::parse(&callback)
-        .expect("the callback is a URL")
-        .query_pairs()
-        .filter(|(key, _)| key == "code")
-        .map(|(_, value)| value.into_owned())
-        .collect::<Vec<_>>();
-    assert_eq!(code.len(), 1, "exactly one callback carries one code");
+    // The CLI client skips consent. The sign-in answer already contains the registered
+    // loopback callback. Inspect it here without sending the code to a listener.
+    let mut callback = Url::parse(&redirect).expect("the callback is a URL");
+    let mut query = callback.query_pairs();
+    let (name, code) = query.next().expect("the callback has a code");
+    assert!(
+        name == "code" && !code.is_empty(),
+        "expected a nonempty code"
+    );
+    let (name, state) = query.next().expect("the callback carries state");
+    assert!(name == "state" && state == "fresh", "state round-trips");
+    assert!(query.next().is_none(), "unexpected callback fields");
+    let code = code.into_owned();
+    callback.set_query(None);
+    assert!(
+        callback.as_str() == REDIRECT,
+        "expected the exact CLI callback"
+    );
 
-    let tokens = exchange_code(&server, &code[0]).await;
+    let tokens = exchange_code(&server, &code).await;
     let id_token = tokens["id_token"].as_str().expect("an ID token");
     let payload = id_token.split('.').nth(1).expect("a JWT payload");
     let claims: Value = serde_json::from_slice(
