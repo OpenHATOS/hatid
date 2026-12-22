@@ -476,15 +476,21 @@ async fn failed_rotation_keeps_sign_in_working(backend: Backend) {
     let Some(a) = start_or_skip(backend).await else {
         return;
     };
+    let b = a.replica().await;
     let (_session, mut passkey, bearer) = administrator(&a).await;
     let old = current_kid(&a).await;
     let published_before = jwks(&a).await;
+    let published_before_on_b = jwks(&b).await;
 
     a.inject_audit_fault(ROTATE_ACTION).await;
     let failed = rotate(&a, &bearer, &old).await;
     assert!(
         failed.status.is_server_error(),
         "a rotation whose audit write fails answers a server error"
+    );
+    assert!(
+        failed.status == StatusCode::INTERNAL_SERVER_ERROR,
+        "a rotation whose audit write fails answers exactly 500"
     );
     assert!(
         current_kid(&a).await == old,
@@ -500,6 +506,10 @@ async fn failed_rotation_keeps_sign_in_working(backend: Backend) {
         jwks(&a).await == published_before,
         "the JWKS is unchanged after the failed rotation"
     );
+    assert!(
+        jwks(&b).await == published_before_on_b,
+        "replica B publishes the same JWKS after the failed rotation"
+    );
 
     // Sign-in still works, from a client with no cookies, with the same passkey.
     let fresh = signin(&a, &mut passkey).await;
@@ -513,7 +523,29 @@ async fn failed_rotation_keeps_sign_in_working(backend: Backend) {
         Some(CLI_CLIENT_ID),
     );
 
-    // Once the fault clears, the next rotation succeeds.
+    // Replica B signs in and issues tokens while the fault is still installed. Its tokens are on the
+    // key that still signs, and they verify offline against B's own JWKS.
+    let on_b = signin(&b, &mut passkey).await;
+    let issued_on_b = exchange(&b, &on_b, PLAIN_REQUEST).await;
+    let published_on_b = jwks(&b).await;
+    assert!(
+        kid_of(access_of(&issued_on_b)) == old,
+        "replica B signs with the old key while the rotation keeps failing"
+    );
+    verify_offline(
+        access_of(&issued_on_b),
+        &published_on_b,
+        &issuer_of(&b),
+        None,
+    );
+    verify_offline(
+        id_of(&issued_on_b),
+        &published_on_b,
+        &issuer_of(&b),
+        Some(CLI_CLIENT_ID),
+    );
+
+    // Once the fault clears, the next rotation succeeds, and replica B publishes and signs with it.
     a.clear_audit_fault(ROTATE_ACTION).await;
     let rotated = rotate(&a, &bearer, &old).await;
     assert!(
@@ -523,6 +555,29 @@ async fn failed_rotation_keeps_sign_in_working(backend: Backend) {
     assert!(
         text(&rotated.body["key"], "kid") != old,
         "the next rotation names a new key"
+    );
+    let new = text(&rotated.body["key"], "kid").to_owned();
+    let published_after_retry = jwks(&b).await;
+    assert!(
+        kids(&published_after_retry).contains(&old) && kids(&published_after_retry).contains(&new),
+        "replica B publishes the old and the rotated key after the retry"
+    );
+    let after_retry = exchange(&b, &on_b, PLAIN_REQUEST).await;
+    assert!(
+        kid_of(access_of(&after_retry)) == new,
+        "replica B signs with the rotated key after the retry"
+    );
+    verify_offline(
+        access_of(&after_retry),
+        &published_after_retry,
+        &issuer_of(&b),
+        None,
+    );
+    verify_offline(
+        id_of(&after_retry),
+        &published_after_retry,
+        &issuer_of(&b),
+        Some(CLI_CLIENT_ID),
     );
 }
 
