@@ -3,7 +3,10 @@ use hatid::oidc::TokenResponse;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::{ACCESS_TOKEN_TTL, token::Failure};
+use super::{
+    ACCESS_TOKEN_TTL,
+    token::{Failure, remaining_lifetime},
+};
 use crate::{
     AppState,
     crypto::signing::Keyring,
@@ -148,17 +151,12 @@ fn token_response(
     exp: i64,
     clock: time::OffsetDateTime,
 ) -> Result<TokenResponse, Failure> {
-    let remaining = exp
-        .saturating_sub(clock.unix_timestamp())
-        .min(ACCESS_TOKEN_TTL.whole_seconds());
-    if remaining <= 0 {
-        return Err(Failure::server("service issuance expired"));
-    }
+    let expires_in = remaining_lifetime(exp, clock)
+        .ok_or_else(|| Failure::server("service issuance expired"))?;
     Ok(TokenResponse {
         access_token,
         token_type: "Bearer".to_owned(),
-        expires_in: u64::try_from(remaining)
-            .map_err(|_| Failure::server("service issuance expired"))?,
+        expires_in,
         id_token: None,
         refresh_token: None,
         scope: Some(scope.to_owned()),

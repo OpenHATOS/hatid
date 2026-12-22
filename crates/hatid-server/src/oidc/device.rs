@@ -25,14 +25,16 @@ use serde::Serialize;
 use hatid::oidc::TokenResponse;
 use uuid::Uuid;
 
-use super::token::{Failure, Issued, authenticate_client, basic_credentials, build_tokens};
+use super::token::{
+    Failure, Issued, authenticate_client, basic_credentials, build_tokens, finish_response,
+};
 use super::{SCOPES_SUPPORTED, no_store};
 use crate::AppState;
 use crate::session::random_value;
 use crate::store::{
     CLIENT_CHANGED, ClientCheck, ClientRow, DEVICE_CODE_GRANT, DEVICE_CODE_TTL,
     DEVICE_INTERVAL_SECS, DEVICE_PROOF_MISMATCH, DEVICE_SUCCESSOR_MISMATCH, DeviceIssue,
-    DevicePoll, NewDeviceGrant, StoreError, USER_CODE_COLLISION, UserRow, device_code_hash,
+    DevicePoll, NewDeviceGrant, StoreError, USER_CODE_COLLISION, UserRow, device_code_hash, now,
 };
 
 /// The attempts one device-token request may make: each is one peek and at most one poll (policy, reviewer §19).
@@ -289,6 +291,7 @@ pub(super) async fn poll(
                     let Issued {
                         response,
                         successor,
+                        access_exp,
                     } = build_tokens(
                         state,
                         client,
@@ -305,7 +308,9 @@ pub(super) async fn poll(
                         .poll_device_grant(tenant, &hash, check, Some(proof), successor)
                         .await
                     {
-                        Ok(DevicePoll::Issued(_)) => return Ok(response),
+                        Ok(DevicePoll::Issued(_)) => {
+                            return finish_response(response, access_exp, now());
+                        }
                         other => other,
                     }
                 }
