@@ -4,9 +4,10 @@
 //! SQLite takes a lock on a file beside the database. The file is named after the database's canonical
 //! path with a fixed suffix, so every path to the same database meets the same lock. The file is opened
 //! without following a link, and it must be a private, empty, regular file with one name that the
-//! effective user owns. It is never truncated or changed. The lock belongs to the open file, so the
-//! operating system frees it when the process exits. The database file itself is never opened for
-//! locking, because closing that handle would drop SQLite's own locks.
+//! effective user owns. It is never truncated or changed. On Windows only the regular-file and empty
+//! checks are made; the owner and the access control list are not inspected. The lock belongs to the
+//! open file, so the operating system frees it when the process exits. The database file itself is
+//! never opened for locking, because closing that handle would drop SQLite's own locks.
 //!
 //! PostgreSQL takes a session advisory lock on the connection. The key comes from the schema that holds
 //! `tenants`, so two search paths that reach the same schema share one lock, and two schemas do not block
@@ -18,6 +19,7 @@
 //! caller owns its wait.
 
 use std::ffi::OsString;
+use std::fmt;
 use std::fs::{self, File, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -59,9 +61,16 @@ pub(super) enum LeaseMode {
 }
 
 /// A held SQLite lease. The lock is released when this value is dropped.
-#[derive(Debug)]
 pub(super) struct FileLease {
     _file: File,
+}
+
+impl fmt::Debug for FileLease {
+    /// The file's path is never shown: `std` would print it from the open handle, which would reveal
+    /// where the database lives.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FileLease").finish_non_exhaustive()
+    }
 }
 
 impl FileLease {
@@ -196,7 +205,8 @@ fn check_private(file: &File) -> Result<(), StoreError> {
 
 /// Windows has no no-follow open in `std`, so an existing link or other non-regular entry is refused
 /// before the open, and the opened handle is checked as well. A link created between the check and the
-/// open is not caught here; the database's directory is the operator's to keep private.
+/// open is not caught here; the database's directory is the operator's to keep private. The owner and
+/// the access control list are not checked, so the privacy of the file rests on that directory too.
 #[cfg(not(unix))]
 fn open_lease_file(path: &Path) -> Result<File, StoreError> {
     match fs::symlink_metadata(path) {
@@ -381,6 +391,7 @@ mod tests {
         assert!(!db.exists(), "taking the lease never creates the database");
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_dangling_database_link_is_refused() {
         let (_root, dir) = canonical_dir();
@@ -394,6 +405,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_symlinked_database_uses_the_same_lease() {
         let (_root, dir) = canonical_dir();
@@ -415,6 +427,7 @@ mod tests {
         drop(held);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_non_utf8_database_name_gets_its_own_lease_beside_it() {
         use std::os::unix::ffi::OsStrExt;
@@ -435,8 +448,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_lease_file_is_owner_only_empty_and_regular() {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    async fn the_lease_file_is_empty_and_regular() {
         let (_root, dir) = canonical_dir();
         let db = database_at(&dir, "hatid.db");
         let held = FileLease::acquire(&db, LeaseMode::Shared)
@@ -445,6 +457,19 @@ mod tests {
         let meta = fs::symlink_metadata(lease_file_of(&db)).expect("the lease file");
         assert!(meta.is_file(), "the lease file is a regular file");
         assert_eq!(meta.len(), 0, "the lease file is empty");
+        drop(held);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_lease_file_is_owner_only_with_one_name() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let (_root, dir) = canonical_dir();
+        let db = database_at(&dir, "hatid.db");
+        let held = FileLease::acquire(&db, LeaseMode::Shared)
+            .await
+            .expect("the shared lease");
+        let meta = fs::symlink_metadata(lease_file_of(&db)).expect("the lease file");
         assert_eq!(
             meta.permissions().mode() & 0o777,
             0o600,
@@ -454,6 +479,7 @@ mod tests {
         drop(held);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_symlinked_lease_file_is_refused_and_never_followed() {
         let (_root, dir) = canonical_dir();
@@ -472,6 +498,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_hard_linked_lease_file_is_refused() {
         let (_root, dir) = canonical_dir();
@@ -485,6 +512,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_lease_file_that_is_not_owner_only_is_refused_unchanged() {
         use std::os::unix::fs::PermissionsExt;
