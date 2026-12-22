@@ -16,6 +16,8 @@ use super::{
 };
 use crate::store::lease::{FileLease, LeaseMode};
 use crate::store::sqlite::{audit_tx, encode_ts, migrator};
+#[cfg(unix)]
+use crate::store::sqlite_file;
 use crate::store::{AuditEvent, StoreError};
 
 /// Runs the change on the SQLite file that `url` names.
@@ -26,12 +28,9 @@ pub(super) async fn change(
     let options = SqliteConnectOptions::from_str(url)
         .map_err(|_| store_error("the database URL is not usable"))?
         .foreign_keys(true)
-        .create_if_missing(false)
         .disable_statement_logging();
-    // Nothing is created: a missing file is refused before the connection opens.
-    if !options.get_filename().is_file() {
-        return Err(IssuerChangeError::NoDatabase);
-    }
+    // Nothing is created: a name that is not an existing file is refused before the connection opens.
+    let options = existing_options(options)?.ok_or(IssuerChangeError::NoDatabase)?;
     let mut conn = SqliteConnection::connect_with(&options)
         .await
         .map_err(db_error)?;
@@ -78,6 +77,33 @@ pub(super) async fn change(
         .await
         .map_err(|_| IssuerChangeError::OutcomeUnknown)?;
     Ok(outcome)
+}
+
+/// The options that open the existing database file `options` names, without creating anything. `None`
+/// when the name names no file.
+#[cfg(unix)]
+fn existing_options(
+    options: SqliteConnectOptions,
+) -> Result<Option<SqliteConnectOptions>, IssuerChangeError> {
+    sqlite_file::existing_only(options).map_err(db_error)
+}
+
+/// Without the Unix planner, only a plain path to a regular file is opened, as before. A `file:` name is
+/// refused, because SQLite would read its options; a name that is not a file, such as memory, is `None`.
+#[cfg(not(unix))]
+fn existing_options(
+    options: SqliteConnectOptions,
+) -> Result<Option<SqliteConnectOptions>, IssuerChangeError> {
+    let name = options.get_filename().to_path_buf();
+    if !name.is_file() {
+        return Ok(None);
+    }
+    if name.to_str().is_none_or(|text| text.starts_with("file:")) {
+        return Err(store_error(
+            "a file: database URL cannot change the issuer on this platform; use a plain path",
+        ));
+    }
+    Ok(Some(options.create_if_missing(false)))
 }
 
 /// The change itself, inside the caller's transaction. It repeats the issuer check, then writes the state

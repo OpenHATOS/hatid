@@ -19,6 +19,7 @@ mod sqlite;
 #[cfg(test)]
 mod tests;
 
+use std::fmt;
 use std::time::Duration;
 
 use thiserror::Error;
@@ -74,7 +75,10 @@ pub enum IssuerChangeOutcome {
 
 /// Why a change did not happen. Every variant has fixed text; none carries a database error's text,
 /// a URL or a username. The issuers in [`IssuerChangeError::WrongCurrent`] are public and may be shown.
-#[derive(Debug, Error)]
+///
+/// `Debug` shows the variant and the fixed text, never the inner database error (see the manual
+/// implementation below).
+#[derive(Error)]
 pub enum IssuerChangeError {
     /// No SQLite file exists at the configured path. Nothing was created.
     #[error("no database exists at the configured location, so nothing was created")]
@@ -103,6 +107,22 @@ pub enum IssuerChangeError {
     /// A database step failed before the commit. The issuer was not changed. The error is not shown.
     #[error("a database step failed, and the issuer was not changed")]
     Store(StoreError),
+}
+
+impl fmt::Debug for IssuerChangeError {
+    /// Shows the variant name and its fixed `Display` text. The `Store` variant's database error is never
+    /// formatted, so no database detail reaches a panic message or a log line.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let variant = match self {
+            Self::NoDatabase => "NoDatabase",
+            Self::NotBootstrapped => "NotBootstrapped",
+            Self::WrongCurrent { .. } => "WrongCurrent",
+            Self::StillServing => "StillServing",
+            Self::OutcomeUnknown => "OutcomeUnknown",
+            Self::Store(_) => "Store",
+        };
+        write!(f, "{variant}({self})")
+    }
 }
 
 /// Changes the stored issuer of the default tenant from `change.from` to `change.to`.

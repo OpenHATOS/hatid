@@ -1148,3 +1148,147 @@ async fn each_actual_change_gets_a_new_epoch_and_a_repeat_keeps_it(backend: Back
         "a repeat keeps the epoch"
     );
 }
+
+/// A SQLite database at `dir/hatid.db`, bootstrapped with a default tenant that stores [`FROM`]. The
+/// store is closed before it is returned, so the change runs on its own.
+async fn bootstrapped_sqlite(dir: &std::path::Path) -> Db {
+    let url = format!("sqlite://{}?mode=rwc", dir.join("hatid.db").display());
+    let db = Db {
+        url,
+        dir: None,
+        postgres: None,
+    };
+    let store = connect(&db.url)
+        .await
+        .expect("open and migrate the database");
+    new_tenant(&store, "default").await;
+    drop(store);
+    db
+}
+
+/// The default tenant's stored issuer, read on the plain path, not through any alias.
+async fn stored_issuer(dir: &std::path::Path) -> String {
+    let url = format!("sqlite://{}", dir.join("hatid.db").display());
+    let mut conn = SqliteConnection::connect(&url)
+        .await
+        .expect("connect to the test file");
+    sqlx::query_scalar("SELECT issuer FROM tenants WHERE slug = 'default'")
+        .fetch_one(&mut conn)
+        .await
+        .expect("read the stored issuer")
+}
+
+/// Every URL form that names an existing database file changes its issuer. Each alias runs on a fresh
+/// database, so each one starts from [`FROM`].
+#[tokio::test]
+async fn sqlite_uri_aliases_of_an_existing_database_change_its_issuer() {
+    let root = tempfile::tempdir().expect("temp dir");
+    let spaced = root.path().join("a b");
+    std::fs::create_dir(&spaced).expect("a directory with a space in its name");
+    let plain = root.path().join("hatid.db").display().to_string();
+    let encoded = spaced
+        .join("hatid.db")
+        .display()
+        .to_string()
+        .replace(' ', "%20");
+    let aliases = [
+        format!("sqlite://{plain}?mode=rw"),
+        format!("sqlite:file://{plain}"),
+        format!("sqlite:file:{plain}?mode=rw"),
+        format!("sqlite://file:{plain}?mode=rw"),
+        format!("sqlite://file:{plain}?mode=rwc"),
+        format!("sqlite:file://{encoded}"),
+        format!("sqlite://{encoded}?mode=rw"),
+    ];
+    for (index, alias) in aliases.iter().enumerate() {
+        let dir = if index < 5 {
+            root.path()
+        } else {
+            spaced.as_path()
+        };
+        let db = bootstrapped_sqlite(dir).await;
+        let to = NewIssuer::parse(NEW_HOST).expect("valid");
+        let outcome = change_issuer(
+            alias,
+            &IssuerChange {
+                from: FROM,
+                to: &to,
+            },
+        )
+        .await;
+        assert!(
+            matches!(outcome, Ok(IssuerChangeOutcome::Changed(_))),
+            "alias {index} changes the existing database"
+        );
+        assert_eq!(
+            stored_issuer(dir).await,
+            NEW_HOST,
+            "alias {index} stores the new issuer"
+        );
+        drop(db);
+        std::fs::remove_file(dir.join("hatid.db")).expect("remove the test database");
+    }
+}
+
+/// Every URL form that names a missing file, or no file, is refused and creates nothing: no database, no
+/// lease file, and no journal file, whatever the inner or outer options say.
+#[tokio::test]
+async fn sqlite_missing_database_aliases_create_nothing() {
+    let root = tempfile::tempdir().expect("temp dir");
+    let absent = root.path().join("absent.db").display().to_string();
+    let aliases = [
+        format!("sqlite://{absent}?mode=rwc"),
+        format!("sqlite://{absent}"),
+        format!("sqlite://file:{absent}?mode=rwc"),
+        format!("sqlite:file:{absent}?mode=rwc"),
+        format!("sqlite://file:{absent}%3Fmode=rwc?mode=rwc"),
+        format!("sqlite://file:{absent}%3Fmode=rwc?mode=memory"),
+        format!("sqlite://file:{absent}%3Fmode=memory%26mode=rwc?mode=rwc"),
+        format!("sqlite://file:{absent}%3Fmode=rwc?vfs=unix"),
+        format!("sqlite://{absent}?mode=rwc&vfs=unix"),
+        format!("sqlite://{absent}?mode=ro"),
+        "sqlite::memory:".to_owned(),
+        "sqlite://?mode=memory".to_owned(),
+        "sqlite://?mode=rwc".to_owned(),
+    ];
+    let to = NewIssuer::parse(NEW_HOST).expect("valid");
+    for (index, alias) in aliases.iter().enumerate() {
+        let outcome = change_issuer(
+            alias,
+            &IssuerChange {
+                from: FROM,
+                to: &to,
+            },
+        )
+        .await;
+        assert!(
+            outcome.is_err(),
+            "alias {index} names no existing database and is refused"
+        );
+        assert!(
+            std::fs::read_dir(root.path())
+                .expect("read the directory")
+                .next()
+                .is_none(),
+            "alias {index} creates no file beside the path"
+        );
+    }
+}
+
+/// The error's `Debug` output is its fixed text. A database detail inside `Store` never reaches a panic
+/// message or a log line that formats the error with `{:?}`.
+#[test]
+fn issuer_change_error_debug_shows_no_database_detail() {
+    let error = IssuerChangeError::Store(crate::store::StoreError::Db(sqlx::Error::Configuration(
+        "synthetic-detail-for-redaction".into(),
+    )));
+    let shown = format!("{error:?}");
+    assert!(
+        !shown.contains("synthetic-detail-for-redaction"),
+        "the database detail is not shown"
+    );
+    assert!(
+        shown.contains("the issuer was not changed"),
+        "the fixed text is shown instead"
+    );
+}
