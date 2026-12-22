@@ -144,11 +144,10 @@ pub(super) fn refresh_client_allows(client: &ClientRow, scope: &str) -> bool {
 pub(super) fn settle(judged: Judged, at: OffsetDateTime) -> Introspection {
     match judged {
         Judged::ClientRefused => Introspection::ClientRefused,
-        Judged::Inactive => Introspection::Inactive,
         Judged::Active { expires_at } if unexpired(expires_at, at) => Introspection::Active,
         Judged::Refresh(facts) if unexpired(facts.expires_at, at) => {
             Introspection::ActiveRefresh(facts)
         }
-        Judged::Active { .. } | Judged::Refresh(_) => Introspection::Inactive,
+        Judged::Inactive | Judged::Active { .. } | Judged::Refresh(_) => Introspection::Inactive,
     }
 }

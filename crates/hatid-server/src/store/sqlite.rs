@@ -2242,10 +2242,14 @@ async fn judge_introspection_tx(
             if revoked {
                 return Ok(Judged::Inactive);
             }
-            if let Some(public_id) = session {
-                if !session_not_revoked_on(&mut *conn, tenant, &user_text, public_id).await? {
-                    return Ok(Judged::Inactive);
+            let live = match session {
+                Some(public_id) => {
+                    session_not_revoked_on(&mut *conn, tenant, &user_text, public_id).await?
                 }
+                None => true,
+            };
+            if !live {
+                return Ok(Judged::Inactive);
             }
             Ok(Judged::Active {
                 expires_at: access.expires_at,
@@ -5438,7 +5442,7 @@ impl Store for SqliteStore {
         // wait for the connection this transaction holds.
         let mut tx = self.pool.begin().await?;
         let judged =
-            judge_introspection_tx(&mut *tx, &tenant.0.to_string(), caller, token, now()).await?;
+            judge_introspection_tx(&mut tx, &tenant.0.to_string(), caller, token, now()).await?;
         tx.rollback().await?;
         // The expiry is settled only after the snapshot has ended, against a clock read afterwards.
         Ok(settle(judged, now()))

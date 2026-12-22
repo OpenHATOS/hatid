@@ -19,12 +19,12 @@ use uuid::Uuid;
 use super::contract_tests::{
     create_postgres_schema, future, new_tenant, new_user_in, pg_lock_fixture_with,
 };
-use super::introspection::{Judged, settle};
+use super::introspection::{Judged, human_user_current, settle};
 use super::sqlite::SqliteStore;
 use super::{
     AccessIdentity, AdminAuthority, AuditEvent, ClientCheck, ClientCredentialCheck, ClientPatch,
     ClientRow, DynStore, InspectedToken, Introspection, PasskeyRow, RefreshTokenRow, SecretHash,
-    ServiceIssuance, SessionActor, SessionRow, StoreError, grant_ref, hash_secret, now,
+    ServiceIssuance, SessionActor, SessionRow, StoreError, UserRow, grant_ref, hash_secret, now,
 };
 
 /// The outcome the tests compare, without the refresh facts or any identifier.
@@ -75,6 +75,18 @@ fn audit(action: &str, client_id: &str) -> AuditEvent {
         actor: None,
         action: action.to_owned(),
         detail: json!({ "client_id": client_id }),
+    }
+}
+
+/// A client patch that changes only the grant and scope lists it is given.
+fn patch(grants: Option<String>, scopes: Option<String>) -> ClientPatch {
+    ClientPatch {
+        name: None,
+        redirect_uris_json: None,
+        grant_types_json: grants,
+        scopes_json: scopes,
+        skip_consent: None,
+        post_logout_redirect_uris_json: None,
     }
 }
 
@@ -347,12 +359,14 @@ async fn rotate(
 }
 
 fn verdict(outcome: Result<Introspection, StoreError>) -> Verdict {
-    match outcome {
-        Ok(Introspection::ClientRefused) => Verdict::ClientRefused,
-        Ok(Introspection::Inactive) => Verdict::Inactive,
-        Ok(Introspection::Active) => Verdict::Active,
-        Ok(Introspection::ActiveRefresh(_)) => Verdict::Refresh,
-        Err(_) => panic!("the introspection failed unexpectedly"),
+    let Ok(answer) = outcome else {
+        panic!("the introspection returned a store error")
+    };
+    match answer {
+        Introspection::ClientRefused => Verdict::ClientRefused,
+        Introspection::Inactive => Verdict::Inactive,
+        Introspection::Active => Verdict::Active,
+        Introspection::ActiveRefresh(_) => Verdict::Refresh,
     }
 }
 
@@ -431,17 +445,13 @@ async fn inspect_refresh(
 /// The one machine scope the service tests grant and inspect.
 const READ: &str = "api:read";
 
-fn assert_service(verdict: Verdict, expected: Verdict, label: &str) {
-    assert_eq!(verdict, expected, "{label}");
-}
-
 /// Every caller that is refused gets the same answer for each token kind, and the owner is active first.
 async fn introspect_refuses_stale_missing_and_public_callers(store: DynStore) {
     let tenant = new_tenant(&store, "refusals").await.id;
     let alice = new_user_in(&store, &tenant, "alice").await.id;
     let target = resource(&store, &tenant, "refusal-target").await;
-    let mut issuer = machine(&store, &tenant, "refusal-issuer", &target.id).await;
-    let mut app = human(&store, &tenant, "refusal-app").await;
+    let issuer = machine(&store, &tenant, "refusal-issuer", &target.id).await;
+    let app = human(&store, &tenant, "refusal-app").await;
     let public = public_app(&store, &tenant).await;
     let missing = Caller {
         id: new_id(),
@@ -470,7 +480,7 @@ async fn introspect_refuses_stale_missing_and_public_callers(store: DynStore) {
         Verdict::Active,
         "the owner's access token is active before any refusal"
     );
-    assert_service(
+    assert_eq!(
         inspect_service(
             &store,
             &tenant,
@@ -520,6 +530,27 @@ async fn introspect_refuses_stale_missing_and_public_callers(store: DynStore) {
             "{label} is refused for refresh tokens"
         );
     }
+}
+
+async fn introspect_refuses_callers_with_rotated_secrets(store: DynStore) {
+    let tenant = new_tenant(&store, "rotated-refusals").await.id;
+    let alice = new_user_in(&store, &tenant, "alice").await.id;
+    let target = resource(&store, &tenant, "rotated-target").await;
+    // The initial secrets use their own labels, so the rotations below change the secret for real.
+    let mut issuer = machine(&store, &tenant, "rotated-issuer-initial", &target.id).await;
+    let mut app = human(&store, &tenant, "rotated-app-initial").await;
+    let access = access_for(&app.id, "jti-refusal", None);
+    store
+        .create_refresh_token(refresh_row(
+            &tenant,
+            &app.id,
+            &alice,
+            "family-refusal",
+            "rt-refusal",
+            future(),
+        ))
+        .await
+        .expect("create refresh token");
 
     // Rotating both confidential secrets makes the old credentials stale: refused, while the new ones work.
     let stale_app = Caller {
@@ -579,7 +610,7 @@ async fn introspect_refuses_stale_missing_and_public_callers(store: DynStore) {
         Verdict::Active,
         "the rotated secret works for the owner's access token"
     );
-    assert_service(
+    assert_eq!(
         inspect_service(
             &store,
             &tenant,
@@ -603,8 +634,7 @@ async fn introspect_human_access_follows_user_session_and_tombstones(store: DynS
     let app = human(&store, &tenant, "human-app").await;
     let other = human(&store, &tenant, "other-app").await;
 
-    let (a_hash, session_a) = open_session(&store, &tenant, &alice, "session-a", future()).await;
-    let (_, session_b) = open_session(&store, &tenant, &alice, "session-b", future()).await;
+    let (_, session_a) = open_session(&store, &tenant, &alice, "session-a", future()).await;
     let (_, bobs_session) = open_session(&store, &tenant, &bob, "session-bob", future()).await;
 
     let live = access_for(&app.id, "jti-live", None);
@@ -661,6 +691,15 @@ async fn introspect_human_access_follows_user_session_and_tombstones(store: DynS
         Verdict::Inactive,
         "an unrelated confidential client learns nothing about the token"
     );
+}
+
+async fn introspect_human_tombstones_end_their_tokens(store: DynStore) {
+    let tenant = new_tenant(&store, "human-tombstones").await.id;
+    let alice = new_user_in(&store, &tenant, "alice").await.id;
+    let app = human(&store, &tenant, "tombstone-app").await;
+    let (a_hash, session_a) = open_session(&store, &tenant, &alice, "session-a", future()).await;
+    let (_, session_b) = open_session(&store, &tenant, &alice, "session-b", future()).await;
+    let live = access_for(&app.id, "jti-live", None);
 
     // A JTI tombstone ends only its own token.
     store
@@ -757,33 +796,33 @@ async fn introspect_service_access_is_for_owner_and_exact_target(store: DynStore
     let other_target = resource(&store, &tenant, "owner-other-target").await;
     let issuer = machine(&store, &tenant, "owner-issuer", &target.id).await;
     let peer = machine(&store, &tenant, "owner-peer", &target.id).await;
-    let issued = store
+    let outcome = store
         .issue_service_token_audited(&tenant, issuer.cred(), &target.id, READ, future())
         .await
         .expect("issue service token");
     assert_eq!(
-        issued,
+        outcome,
         ServiceIssuance::Issued,
         "the issuer receives its service token"
     );
 
     let jti = "jti-owner";
-    assert_service(
+    assert_eq!(
         inspect_service(&store, &tenant, &issuer, &issuer.id, &target.id, jti, READ).await,
         Verdict::Active,
         "the issuer sees its own token as active",
     );
-    assert_service(
+    assert_eq!(
         inspect_service(&store, &tenant, &target, &issuer.id, &target.id, jti, READ).await,
         Verdict::Active,
         "the exact audience sees the token as active",
     );
-    assert_service(
+    assert_eq!(
         inspect_service(&store, &tenant, &peer, &issuer.id, &target.id, jti, READ).await,
         Verdict::Inactive,
         "a peer machine caller sees nothing about another machine caller's token",
     );
-    assert_service(
+    assert_eq!(
         inspect_service(
             &store,
             &tenant,
@@ -797,7 +836,7 @@ async fn introspect_service_access_is_for_owner_and_exact_target(store: DynStore
         Verdict::Inactive,
         "an unrelated resource sees nothing about the token",
     );
-    assert_service(
+    assert_eq!(
         inspect_service(
             &store,
             &tenant,
@@ -811,7 +850,7 @@ async fn introspect_service_access_is_for_owner_and_exact_target(store: DynStore
         Verdict::Inactive,
         "a claimed target other than the issuer's registered target is inactive for the issuer",
     );
-    assert_service(
+    assert_eq!(
         inspect_service(
             &store,
             &tenant,
@@ -835,7 +874,7 @@ async fn introspect_service_access_follows_registration(store: DynStore) {
     let target = resource(&store, &tenant, "scope-target").await;
     let mut issuer = machine(&store, &tenant, "scope-issuer", &target.id).await;
     let scope = "api:read";
-    assert_service(
+    assert_eq!(
         inspect_service(
             &store, &tenant, &issuer, &issuer.id, &target.id, "jti-s1", scope,
         )
@@ -847,19 +886,12 @@ async fn introspect_service_access_follows_registration(store: DynStore) {
         .update_client_audited(
             &tenant,
             &issuer.id,
-            ClientPatch {
-                name: None,
-                redirect_uris_json: None,
-                grant_types_json: None,
-                scopes_json: Some(json!(["api:write"]).to_string()),
-                skip_consent: None,
-                post_logout_redirect_uris_json: None,
-            },
+            patch(None, Some(json!(["api:write"]).to_string())),
             audit("client.update", &issuer.id),
         )
         .await
         .expect("remove the read scope");
-    assert_service(
+    assert_eq!(
         inspect_service(
             &store, &tenant, &issuer, &issuer.id, &target.id, "jti-s1", scope,
         )
@@ -867,7 +899,7 @@ async fn introspect_service_access_follows_registration(store: DynStore) {
         Verdict::Inactive,
         "a token whose scope the issuer lost is inactive for the issuer",
     );
-    assert_service(
+    assert_eq!(
         inspect_service(
             &store, &tenant, &target, &issuer.id, &target.id, "jti-s1", scope,
         )
@@ -879,19 +911,12 @@ async fn introspect_service_access_follows_registration(store: DynStore) {
         .update_client_audited(
             &tenant,
             &issuer.id,
-            ClientPatch {
-                name: None,
-                redirect_uris_json: None,
-                grant_types_json: None,
-                scopes_json: Some(json!(["api:read", "api:write"]).to_string()),
-                skip_consent: None,
-                post_logout_redirect_uris_json: None,
-            },
+            patch(None, Some(json!(["api:read", "api:write"]).to_string())),
             audit("client.update", &issuer.id),
         )
         .await
         .expect("restore the read scope");
-    assert_service(
+    assert_eq!(
         inspect_service(
             &store, &tenant, &target, &issuer.id, &target.id, "jti-s1", scope,
         )
@@ -911,7 +936,7 @@ async fn introspect_service_access_follows_registration(store: DynStore) {
         )
         .await
         .expect("rotate issuer secret");
-    assert_service(
+    assert_eq!(
         inspect_service(
             &store, &tenant, &target, &issuer.id, &target.id, "jti-s1", scope,
         )
@@ -920,7 +945,7 @@ async fn introspect_service_access_follows_registration(store: DynStore) {
         "the issuer's secret rotation leaves the audience's view of the token active",
     );
     issuer.secret = Some(rotated);
-    assert_service(
+    assert_eq!(
         inspect_service(
             &store, &tenant, &issuer, &issuer.id, &target.id, "jti-s1", scope,
         )
@@ -928,6 +953,13 @@ async fn introspect_service_access_follows_registration(store: DynStore) {
         Verdict::Active,
         "the issuer with its new secret still sees its token",
     );
+}
+
+async fn introspect_service_access_follows_self_revocation(store: DynStore) {
+    let tenant = new_tenant(&store, "service-self-revocation").await.id;
+    let scope = "api:read";
+    let target = resource(&store, &tenant, "self-revocation-target").await;
+    let issuer = machine(&store, &tenant, "self-revocation-issuer", &target.id).await;
 
     // A self-revocation ends exactly that token, for both sides.
     store
@@ -940,7 +972,7 @@ async fn introspect_service_access_follows_registration(store: DynStore) {
         )
         .await
         .expect("revoke service token");
-    assert_service(
+    assert_eq!(
         inspect_service(
             &store,
             &tenant,
@@ -954,7 +986,7 @@ async fn introspect_service_access_follows_registration(store: DynStore) {
         Verdict::Inactive,
         "a revoked service token is inactive for the audience",
     );
-    assert_service(
+    assert_eq!(
         inspect_service(
             &store,
             &tenant,
@@ -968,7 +1000,7 @@ async fn introspect_service_access_follows_registration(store: DynStore) {
         Verdict::Inactive,
         "a revoked service token is inactive for the issuer",
     );
-    assert_service(
+    assert_eq!(
         inspect_service(
             &store, &tenant, &target, &issuer.id, &target.id, "jti-s1", scope,
         )
@@ -976,11 +1008,16 @@ async fn introspect_service_access_follows_registration(store: DynStore) {
         Verdict::Active,
         "a different service token stays active after one is revoked",
     );
+}
+
+async fn introspect_service_access_follows_issuer_deletion(store: DynStore) {
+    let tenant = new_tenant(&store, "service-issuer-deletion").await.id;
+    let scope = "api:read";
 
     // Issuer deletion ends its tokens for the audience.
     let gone_target = resource(&store, &tenant, "gone-issuer-target").await;
     let gone_issuer = machine(&store, &tenant, "gone-issuer", &gone_target.id).await;
-    assert_service(
+    assert_eq!(
         inspect_service(
             &store,
             &tenant,
@@ -1002,7 +1039,7 @@ async fn introspect_service_access_follows_registration(store: DynStore) {
         )
         .await
         .expect("delete issuer");
-    assert_service(
+    assert_eq!(
         inspect_service(
             &store,
             &tenant,
@@ -1016,11 +1053,16 @@ async fn introspect_service_access_follows_registration(store: DynStore) {
         Verdict::Inactive,
         "a token whose issuer was deleted is inactive for the audience",
     );
+}
+
+async fn introspect_service_access_follows_target_deletion(store: DynStore) {
+    let tenant = new_tenant(&store, "service-target-deletion").await.id;
+    let scope = "api:read";
 
     // Target deletion ends the token for its issuer.
     let dropped_target = resource(&store, &tenant, "dropped-target").await;
     let issuer_of_dropped = machine(&store, &tenant, "dropped-issuer", &dropped_target.id).await;
-    assert_service(
+    assert_eq!(
         inspect_service(
             &store,
             &tenant,
@@ -1042,7 +1084,7 @@ async fn introspect_service_access_follows_registration(store: DynStore) {
         )
         .await
         .expect("delete target");
-    assert_service(
+    assert_eq!(
         inspect_service(
             &store,
             &tenant,
@@ -1128,14 +1170,7 @@ async fn introspect_refresh_matches_rotation_policy(store: DynStore) {
         .update_client_audited(
             &tenant,
             &app.id,
-            ClientPatch {
-                name: None,
-                redirect_uris_json: None,
-                grant_types_json: Some(grants_without_refresh),
-                scopes_json: None,
-                skip_consent: None,
-                post_logout_redirect_uris_json: None,
-            },
+            patch(Some(grants_without_refresh), None),
             audit("client.update", &app.id),
         )
         .await
@@ -1149,14 +1184,7 @@ async fn introspect_refresh_matches_rotation_policy(store: DynStore) {
         .update_client_audited(
             &tenant,
             &app.id,
-            ClientPatch {
-                name: None,
-                redirect_uris_json: None,
-                grant_types_json: Some(grants_with_refresh),
-                scopes_json: None,
-                skip_consent: None,
-                post_logout_redirect_uris_json: None,
-            },
+            patch(Some(grants_with_refresh), None),
             audit("client.update", &app.id),
         )
         .await
@@ -1166,20 +1194,30 @@ async fn introspect_refresh_matches_rotation_policy(store: DynStore) {
         Verdict::Refresh,
         "restoring the refresh grant makes the token active again"
     );
+}
+
+async fn introspect_refresh_follows_token_scope(store: DynStore) {
+    let tenant = new_tenant(&store, "refresh-scope").await.id;
+    let alice = new_user_in(&store, &tenant, "alice").await.id;
+    let app = human(&store, &tenant, "refresh-scope-app").await;
+    store
+        .create_refresh_token(refresh_row(
+            &tenant,
+            &app.id,
+            &alice,
+            "family-1",
+            "rt-1",
+            future(),
+        ))
+        .await
+        .expect("create refresh token");
 
     // The owner loses the token's scope: inactive. Restoring it makes the token active again.
     store
         .update_client_audited(
             &tenant,
             &app.id,
-            ClientPatch {
-                name: None,
-                redirect_uris_json: None,
-                grant_types_json: None,
-                scopes_json: Some(json!(["openid", "profile"]).to_string()),
-                skip_consent: None,
-                post_logout_redirect_uris_json: None,
-            },
+            patch(None, Some(json!(["openid", "profile"]).to_string())),
             audit("client.update", &app.id),
         )
         .await
@@ -1193,14 +1231,10 @@ async fn introspect_refresh_matches_rotation_policy(store: DynStore) {
         .update_client_audited(
             &tenant,
             &app.id,
-            ClientPatch {
-                name: None,
-                redirect_uris_json: None,
-                grant_types_json: None,
-                scopes_json: Some(json!(["openid", "profile", "offline_access"]).to_string()),
-                skip_consent: None,
-                post_logout_redirect_uris_json: None,
-            },
+            patch(
+                None,
+                Some(json!(["openid", "profile", "offline_access"]).to_string()),
+            ),
             audit("client.update", &app.id),
         )
         .await
@@ -1210,6 +1244,23 @@ async fn introspect_refresh_matches_rotation_policy(store: DynStore) {
         Verdict::Refresh,
         "restoring the token scope makes the token active again"
     );
+}
+
+async fn introspect_refresh_follows_rotation_and_expiry(store: DynStore) {
+    let tenant = new_tenant(&store, "refresh-rotation").await.id;
+    let alice = new_user_in(&store, &tenant, "alice").await.id;
+    let app = human(&store, &tenant, "refresh-rotation-app").await;
+    store
+        .create_refresh_token(refresh_row(
+            &tenant,
+            &app.id,
+            &alice,
+            "family-1",
+            "rt-1",
+            future(),
+        ))
+        .await
+        .expect("create refresh token");
 
     // A rotated token is inactive; its successor is active.
     rotate(&store, &tenant, &app, &alice, "rt-1", "rt-2").await;
@@ -1367,36 +1418,84 @@ async fn introspect_is_tenant_scoped(store: DynStore) {
         "the owner is active in its own tenant"
     );
 
+    // The same human client, with the same identifier and current secret, exists in the other tenant. Its
+    // tokens from the first tenant are judged there on their own terms: the user and the refresh token are
+    // absent, so the answer is exactly Inactive, not a refusal of the caller.
     let elsewhere = new_tenant(&store, "scope-elsewhere").await.id;
-    assert!(
-        !matches!(
-            inspect_human(&store, &elsewhere, &app, &alice, &access, 0, None).await,
-            Verdict::Active | Verdict::Refresh
+    register(
+        &store,
+        &elsewhere,
+        client_row(
+            &app.id,
+            "confidential",
+            app.secret.as_deref(),
+            None,
+            &["authorization_code", "refresh_token"],
+            &["openid", "profile", "offline_access"],
+            &["https://rp.example/callback"],
         ),
-        "an access token is never active in another tenant"
+    )
+    .await;
+    assert_eq!(
+        inspect_human(&store, &elsewhere, &app, &alice, &access, 0, None).await,
+        Verdict::Inactive,
+        "an access token of another tenant's user is exactly inactive for the same client there"
+    );
+    assert_eq!(
+        inspect_refresh(&store, &elsewhere, &app, "rt-scope").await,
+        Verdict::Inactive,
+        "a refresh token of another tenant is exactly inactive for the same client there"
+    );
+    // The issuer is not registered in the other tenant, so its caller is refused there.
+    assert_eq!(
+        inspect_service(
+            &store,
+            &elsewhere,
+            &issuer,
+            &issuer.id,
+            &target.id,
+            "jti-scope",
+            READ
+        )
+        .await,
+        Verdict::ClientRefused,
+        "an unregistered issuer is refused in the other tenant"
+    );
+}
+
+/// The human user judgment: the user row must exist, be enabled, and be at the token's generation.
+#[test]
+fn human_user_is_current_only_when_enabled_at_the_token_generation() {
+    let user = UserRow {
+        id: UserId(Uuid::nil()),
+        tenant_id: TenantId(Uuid::nil()),
+        username: "pure-user".to_owned(),
+        email: None,
+        email_verified: false,
+        display_name: None,
+        created_at: now(),
+        enabled: true,
+        access_generation: 3,
+    };
+    assert!(
+        human_user_current(Some(&user), 3),
+        "an enabled user at the token's generation is current"
     );
     assert!(
-        !matches!(
-            inspect_refresh(&store, &elsewhere, &app, "rt-scope").await,
-            Verdict::Active | Verdict::Refresh
-        ),
-        "a refresh token is never active in another tenant"
+        !human_user_current(Some(&user), 2),
+        "a token from an earlier generation is not current"
+    );
+    let disabled = UserRow {
+        enabled: false,
+        ..user.clone()
+    };
+    assert!(
+        !human_user_current(Some(&disabled), 3),
+        "a disabled user is not current even at the token's generation"
     );
     assert!(
-        !matches!(
-            inspect_service(
-                &store,
-                &elsewhere,
-                &issuer,
-                &issuer.id,
-                &target.id,
-                "jti-scope",
-                READ
-            )
-            .await,
-            Verdict::Active | Verdict::Refresh
-        ),
-        "a service token is never active in another tenant"
+        !human_user_current(None, 3),
+        "a missing user is not current"
     );
 }
 
@@ -1748,10 +1847,17 @@ macro_rules! introspection_cases {
     ($fresh:ident) => {
         introspection_cases!(@each $fresh;
             introspect_refuses_stale_missing_and_public_callers,
+            introspect_refuses_callers_with_rotated_secrets,
             introspect_human_access_follows_user_session_and_tombstones,
+            introspect_human_tombstones_end_their_tokens,
             introspect_service_access_is_for_owner_and_exact_target,
             introspect_service_access_follows_registration,
+            introspect_service_access_follows_self_revocation,
+            introspect_service_access_follows_issuer_deletion,
+            introspect_service_access_follows_target_deletion,
             introspect_refresh_matches_rotation_policy,
+            introspect_refresh_follows_token_scope,
+            introspect_refresh_follows_rotation_and_expiry,
             introspect_rotated_refresh_does_not_end_the_family,
             introspect_is_tenant_scoped,
         );

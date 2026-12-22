@@ -951,10 +951,14 @@ async fn judge_introspection_tx(
             if revoked {
                 return Ok(Judged::Inactive);
             }
-            if let Some(public_id) = session {
-                if !session_not_revoked_on(&mut *conn, tenant, user.0, public_id).await? {
-                    return Ok(Judged::Inactive);
+            let live = match session {
+                Some(public_id) => {
+                    session_not_revoked_on(&mut *conn, tenant, user.0, public_id).await?
                 }
+                None => true,
+            };
+            if !live {
+                return Ok(Judged::Inactive);
             }
             Ok(Judged::Active {
                 expires_at: access.expires_at,
