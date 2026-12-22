@@ -36,6 +36,8 @@ mod device_tests;
 #[cfg(test)]
 mod introspection_tests;
 #[cfg(test)]
+mod issuer_schema_tests;
+#[cfg(test)]
 mod key_migration_tests;
 #[cfg(test)]
 mod password_migration_tests;
@@ -170,6 +172,16 @@ pub enum StoreError {
     /// never carries the URL, the host or a credential.
     #[error("insecure database connection refused: {0}")]
     InsecureConnection(&'static str),
+    /// The database stores a different issuer from the one this process serves. `stored` is the issuer the
+    /// database holds. Issuers are public URLs, so it may be shown.
+    #[error("issuer mismatch: the database stores {stored}")]
+    IssuerMismatch {
+        /// The issuer the database holds.
+        stored: String,
+    },
+    /// A lease could not be taken. The text names the rule and never carries a path or a credential.
+    #[error("lease refused: {0}")]
+    Lease(&'static str),
 }
 
 /// A tenant: an isolated namespace with its own issuer, users, clients and keys.
@@ -184,6 +196,9 @@ pub struct TenantRow {
     /// Set by the first passkey. It tells first setup from recovery; it does not decide whether the
     /// issuer may change, because startup never changes a stored issuer (see `bootstrap`).
     pub issuer_locked: bool,
+    /// Random identifier of the tenant's current issuer generation, or `None` if the issuer has never changed.
+    /// The store only reads and writes it; the issuer-change path sets it.
+    pub issuer_epoch: Option<Uuid>,
     /// When the tenant was created, in UTC.
     pub created_at: OffsetDateTime,
 }
@@ -1217,6 +1232,10 @@ pub trait Store: Send + Sync {
     async fn set_issuer(&self, tenant: &TenantId, issuer: &str) -> Result<(), StoreError>;
     /// Marks the tenant's issuer as locked.
     async fn lock_issuer(&self, tenant: &TenantId) -> Result<(), StoreError>;
+
+    /// Lists the users of the tenant whose passkeys were retired by an issuer change and who have no passkey
+    /// now, in ID order. Users are listed only within `tenant`.
+    async fn users_awaiting_passkey(&self, tenant: &TenantId) -> Result<Vec<UserId>, StoreError>;
 
     /// Creates a user and its principal together.
     async fn create_user(&self, tenant: &TenantId, user: NewUser) -> Result<UserRow, StoreError>;
