@@ -63,6 +63,11 @@ enum Command {
         #[command(subcommand)]
         command: AppCommand,
     },
+    /// Manage the signing keys: list them, and rotate the key that signs now. Requires an administrator's sign-in.
+    Key {
+        #[command(subcommand)]
+        command: KeyCommand,
+    },
     /// Manage groups and their members. Requires an administrator's sign-in.
     Group {
         #[command(subcommand)]
@@ -250,6 +255,15 @@ enum AppCommand {
         /// An exact URI the browser may return to after logout. Repeat the flag for each one. Omitted means none.
         #[arg(long = "post-logout-redirect", value_name = "URI")]
         post_logout_redirect_uris: Vec<String>,
+        /// The algorithm of the ID tokens this application receives: `ES256` (the default) or `RS256`. Access tokens
+        /// are always ES256. Not for a machine or resource application.
+        #[arg(
+            long = "id-token-alg",
+            value_name = "ALG",
+            value_parser = ["ES256", "RS256"],
+            conflicts_with_all = ["target", "resource_only"]
+        )]
+        id_token_alg: Option<String>,
     },
     /// List the applications, including the built-in `hatid-cli`.
     List,
@@ -273,6 +287,7 @@ enum AppCommand {
                 "require_consent",
                 "post_logout_redirect_uris",
                 "clear_post_logout_redirects",
+                "id_token_alg",
             ])
     ))]
     Update {
@@ -307,6 +322,10 @@ enum AppCommand {
         /// Remove every post-logout redirect URI. Cannot be combined with `--post-logout-redirect`.
         #[arg(long, conflicts_with = "post_logout_redirect_uris")]
         clear_post_logout_redirects: bool,
+        /// The algorithm of this application's ID tokens: `ES256` or `RS256`. The next ID token uses it, so change
+        /// the relying party at the same time. Access tokens stay ES256.
+        #[arg(long = "id-token-alg", value_name = "ALG", value_parser = ["ES256", "RS256"])]
+        id_token_alg: Option<String>,
     },
     /// Delete an application, with its authorization codes and refresh tokens.
     Delete {
@@ -318,6 +337,19 @@ enum AppCommand {
     RotateSecret {
         /// The client ID.
         client_id: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum KeyCommand {
+    /// List the signing keys, newest first, with the times each one signs and is published.
+    List,
+    /// Rotate the key that is signing now. Name it by its key ID, as `hatid key list` prints it. The new key
+    /// signs at once, and tokens the old key signed stay valid for their normal life. Apps that cached the key
+    /// set may refuse sign-ins until they fetch it again.
+    Rotate {
+        /// The key ID of the key that is signing now.
+        kid: String,
     },
 }
 
@@ -675,6 +707,7 @@ async fn run(cli: Cli) -> Result<(), Failure> {
                 },
         } => commands::user::delete(&ctx, target, username, id).await,
         Command::App { command } => run_app(&ctx, command).await,
+        Command::Key { command } => run_key(&ctx, command).await,
         Command::Group { command } => run_group(&ctx, command).await,
         Command::Session { command } => run_session(&ctx, command).await,
         Command::Audit(args) => commands::audit::list(&ctx, args).await,
@@ -775,6 +808,14 @@ fn validate_app_type(client_type: &str, machine: bool) -> Result<(), Failure> {
     Ok(())
 }
 
+async fn run_key(ctx: &Context, command: KeyCommand) -> Result<(), Failure> {
+    use commands::key;
+    match command {
+        KeyCommand::List => key::list(ctx).await,
+        KeyCommand::Rotate { kid } => key::rotate(ctx, &kid).await,
+    }
+}
+
 async fn run_app(ctx: &Context, command: AppCommand) -> Result<(), Failure> {
     use commands::app;
     match command {
@@ -788,6 +829,7 @@ async fn run_app(ctx: &Context, command: AppCommand) -> Result<(), Failure> {
             scopes,
             require_consent,
             post_logout_redirect_uris,
+            id_token_alg,
         } => {
             validate_app_type(&client_type, target.is_some() || resource_only)?;
             let mut request = app::new_request(
@@ -800,6 +842,7 @@ async fn run_app(ctx: &Context, command: AppCommand) -> Result<(), Failure> {
                 post_logout_redirect_uris,
             );
             request = app::machine_request(request, target, resource_only);
+            request = app::registration_alg(request, id_token_alg);
             app::add(ctx, request).await
         }
         AppCommand::List => app::list(ctx).await,
@@ -814,6 +857,7 @@ async fn run_app(ctx: &Context, command: AppCommand) -> Result<(), Failure> {
             require_consent,
             post_logout_redirect_uris,
             clear_post_logout_redirects,
+            id_token_alg,
         } => {
             let request = app::update_request(
                 name,
@@ -824,6 +868,7 @@ async fn run_app(ctx: &Context, command: AppCommand) -> Result<(), Failure> {
                 require_consent,
                 app::post_logout_change(post_logout_redirect_uris, clear_post_logout_redirects),
             );
+            let request = app::update_alg(request, id_token_alg);
             app::update(ctx, &client_id, request).await
         }
         AppCommand::Delete { client_id } => app::delete(ctx, &client_id).await,
@@ -853,6 +898,89 @@ async fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_id_token_algorithm_is_parsed_with_its_conflicts() {
+        use clap::Parser;
+        let human = [
+            "hatid",
+            "app",
+            "add",
+            "notes",
+            "--redirect",
+            "https://app.example.test/cb",
+            "--id-token-alg",
+            "RS256",
+        ];
+        assert!(
+            Cli::try_parse_from(human).is_ok(),
+            "a human app may name RS256"
+        );
+        assert!(
+            Cli::try_parse_from([
+                "hatid",
+                "app",
+                "add",
+                "notes",
+                "--redirect",
+                "https://a.example/cb",
+                "--id-token-alg",
+                "HS256",
+            ])
+            .is_err(),
+            "an algorithm outside ES256 and RS256 is refused"
+        );
+        assert!(
+            Cli::try_parse_from([
+                "hatid",
+                "app",
+                "add",
+                "caller",
+                "--target",
+                "id",
+                "--scope",
+                "api:read",
+                "--id-token-alg",
+                "RS256",
+            ])
+            .is_err(),
+            "a machine caller may not name the algorithm at add"
+        );
+        assert!(
+            Cli::try_parse_from([
+                "hatid",
+                "app",
+                "add",
+                "resource",
+                "--resource-only",
+                "--id-token-alg",
+                "ES256",
+            ])
+            .is_err(),
+            "a resource may not name the algorithm at add"
+        );
+        assert!(
+            Cli::try_parse_from(["hatid", "app", "update", "id", "--id-token-alg", "RS256"])
+                .is_ok(),
+            "update may change the algorithm alone"
+        );
+        assert!(
+            Cli::try_parse_from(["hatid", "app", "update", "id", "--id-token-alg", "none"])
+                .is_err(),
+            "update refuses a value outside the two algorithms"
+        );
+    }
+
+    #[test]
+    fn key_commands_are_parsed() {
+        use clap::Parser;
+        assert!(Cli::try_parse_from(["hatid", "key", "list"]).is_ok());
+        assert!(Cli::try_parse_from(["hatid", "key", "rotate", "kid-1"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["hatid", "key", "rotate"]).is_err(),
+            "rotate names the key that is signing now"
+        );
+    }
 
     #[test]
     fn machine_add_arguments_are_checked_before_signin() {

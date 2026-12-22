@@ -5162,3 +5162,355 @@ async fn service_cli_live_sqlite() {
 async fn service_cli_live_postgres() {
     service_cli_live_on(Backend::Postgres).await;
 }
+
+/// One request as the local fake admin API received it: its request line, whether it carried a bearer
+/// header, and its body. The token itself is never recorded.
+struct SeenRequest {
+    line: String,
+    bearer: bool,
+    body: String,
+}
+
+/// A loopback admin API that answers one request per reply, in order, and reports each request it
+/// receives. The fake serves no other path, so every command under test gets exactly the replies it
+/// is given. Returns the server URL, with its trailing slash, and the channel of requests.
+fn mock_admin(
+    replies: Vec<(&'static str, String)>,
+) -> (String, std::sync::mpsc::Receiver<SeenRequest>) {
+    use std::io::{Read, Write};
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind a loopback port");
+    let server = format!(
+        "http://127.0.0.1:{}/",
+        listener.local_addr().expect("the bound address").port()
+    );
+    let (sent, received) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for (status, body) in replies {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut raw = Vec::new();
+            let mut chunk = [0_u8; 1024];
+            let split = loop {
+                if let Some(at) = raw.windows(4).position(|window| window == b"\r\n\r\n") {
+                    break at;
+                }
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break raw.len(),
+                    Ok(read) => raw.extend_from_slice(&chunk[..read]),
+                }
+            };
+            let head = String::from_utf8_lossy(&raw[..split]).into_owned();
+            let length = head
+                .lines()
+                .filter_map(|line| line.split_once(':'))
+                .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            let mut body_bytes = raw.get(split + 4..).unwrap_or_default().to_vec();
+            while body_bytes.len() < length {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => body_bytes.extend_from_slice(&chunk[..read]),
+                }
+            }
+            let _ = sent.send(SeenRequest {
+                line: head.lines().next().unwrap_or_default().to_owned(),
+                bearer: head.lines().any(|line| {
+                    line.to_ascii_lowercase()
+                        .starts_with("authorization: bearer ")
+                }),
+                body: String::from_utf8_lossy(&body_bytes).into_owned(),
+            });
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+    (server, received)
+}
+
+/// A sign-in for `server` that the CLI accepts without refreshing: it names the server as its issuer and
+/// expires well after the test.
+fn mock_sign_in(sandbox: &Sandbox, server: &str) {
+    sandbox.write_config(server);
+    let tokens = TokenSet {
+        access_token: token_naming(server.trim_end_matches('/')),
+        refresh_token: Some("refresh-token-for-test".to_owned()),
+        id_token: None,
+        expires_at: OffsetDateTime::now_utc() + TimeDuration::hours(1),
+        scope: format!("openid {ADMIN_SCOPE}"),
+    };
+    sandbox
+        .token_store()
+        .save("default", &tokens)
+        .expect("store the sign-in");
+}
+
+const KEY_LIST: &str = r#"[{"kid":"kid-new","alg":"RS256","status":"signing","created_at":"2026-12-22T00:00:00Z","activates_at":"2026-12-22T00:00:00Z"},{"kid":"kid-old","alg":"ES256","status":"published","created_at":"2026-12-01T00:00:00Z","activates_at":"2026-12-01T00:00:00Z","signing_ends_at":"2026-12-22T00:00:00Z","published_until":"2026-12-22T00:15:00Z"}]"#;
+
+const KEY_ROTATED: &str = r#"{"key":{"kid":"kid-new","alg":"ES256","status":"signing","created_at":"2026-12-22T00:00:00Z","activates_at":"2026-12-22T00:00:00Z"},"replaced":{"kid":"kid-old","alg":"ES256","status":"published","created_at":"2026-12-01T00:00:00Z","activates_at":"2026-12-01T00:00:00Z","signing_ends_at":"2026-12-22T00:00:00Z","published_until":"2026-12-22T00:15:00Z"}}"#;
+
+/// A registered client as an older server answers it: no algorithm field.
+const CLIENT_BEFORE_0015: &str = r#"{"id":"8f3c2a1e-6b4d-4e2a-9c1f-0d5e7a9b2c3d","name":"Notes","client_type":"public","redirect_uris":["https://app.example.test/cb"],"grant_types":["authorization_code"],"scopes":["openid"],"skip_consent":true}"#;
+
+/// The same client with the algorithm the server now stores.
+const CLIENT_RS256: &str = r#"{"id":"8f3c2a1e-6b4d-4e2a-9c1f-0d5e7a9b2c3d","name":"Notes","client_type":"public","redirect_uris":["https://app.example.test/cb"],"grant_types":["authorization_code"],"scopes":["openid"],"skip_consent":true,"id_token_signed_response_alg":"RS256"}"#;
+
+#[tokio::test]
+async fn key_list_prints_a_table_and_json_is_one_document() {
+    let (server, seen) = mock_admin(vec![
+        ("200 OK", KEY_LIST.to_owned()),
+        ("200 OK", KEY_LIST.to_owned()),
+    ]);
+    let sandbox = Sandbox::new();
+    mock_sign_in(&sandbox, &server);
+
+    let table = run(sandbox.command(&["key", "list"])).await;
+    assert_eq!(table.status.code(), Some(0), "{}", stderr_text(&table));
+    let text = stdout_text(&table);
+    for header in [
+        "key ID",
+        "algorithm",
+        "status",
+        "signs until",
+        "published until",
+    ] {
+        assert!(text.contains(header), "the table has {header}: {text}");
+    }
+    assert!(text.contains("kid-new") && text.contains("RS256"), "{text}");
+    assert!(text.contains("2026-12-22T00:15:00Z"), "{text}");
+    let first = seen.recv().expect("the list was requested");
+    assert_eq!(first.line, "GET /api/v1/keys HTTP/1.1");
+    assert!(first.bearer, "the list carries the sign-in");
+    assert!(first.body.is_empty(), "a list sends no body");
+
+    let json = run(sandbox.command(&["--json", "key", "list"])).await;
+    assert_eq!(json.status.code(), Some(0), "{}", stderr_text(&json));
+    let keys = stdout_json(&json);
+    assert_eq!(
+        keys.as_array().map(Vec::len),
+        Some(2),
+        "every key, as one JSON array"
+    );
+    assert_eq!(keys[0]["kid"], "kid-new");
+    seen.recv().expect("the JSON list was requested");
+}
+
+#[tokio::test]
+async fn key_rotate_posts_once_with_no_body_and_warns_about_cached_sets() {
+    let (server, seen) = mock_admin(vec![
+        ("200 OK", KEY_ROTATED.to_owned()),
+        ("200 OK", KEY_ROTATED.to_owned()),
+    ]);
+    let sandbox = Sandbox::new();
+    mock_sign_in(&sandbox, &server);
+
+    let text_run = run(sandbox.command(&["key", "rotate", "kid-old"])).await;
+    assert_eq!(
+        text_run.status.code(),
+        Some(0),
+        "{}",
+        stderr_text(&text_run)
+    );
+    let text = stdout_text(&text_run);
+    assert!(text.contains("New key ID: kid-new"), "{text}");
+    assert!(text.contains("Replaced key ID: kid-old"), "{text}");
+    assert!(
+        text.contains(
+            "Apps that cached the key set may refuse sign-ins until they fetch it again."
+        ),
+        "{text}"
+    );
+    let sent = seen.recv().expect("the rotation was requested");
+    assert_eq!(sent.line, "POST /api/v1/keys/kid-old/rotate HTTP/1.1");
+    assert!(sent.bearer, "the rotation carries the sign-in");
+    assert!(sent.body.is_empty(), "a rotation sends no body");
+
+    let json = run(sandbox.command(&["--json", "key", "rotate", "kid-old"])).await;
+    assert_eq!(json.status.code(), Some(0), "{}", stderr_text(&json));
+    assert_eq!(stdout_json(&json)["key"]["kid"], "kid-new");
+    seen.recv().expect("the JSON rotation was requested");
+}
+
+#[tokio::test]
+async fn key_rotate_refusals_are_fixed_text_and_never_echo_the_server() {
+    let marker = "server-echo-marker";
+    let body_404 = format!(r#"{{"error":"not_found","message":"no key {marker}"}}"#);
+    let body_409 = format!(r#"{{"error":"not_current","message":"key {marker} is not current"}}"#);
+    let (server, seen) = mock_admin(vec![
+        ("404 Not Found", body_404),
+        ("409 Conflict", body_409),
+    ]);
+    let sandbox = Sandbox::new();
+    mock_sign_in(&sandbox, &server);
+
+    for (label, code, needle) in [
+        ("404", 1, "hatid key list"),
+        ("409", 1, "not the one signing now"),
+    ] {
+        let kid = if label == "404" {
+            "kid-gone"
+        } else {
+            "kid-old"
+        };
+        let output = run(sandbox.command(&["--json", "key", "rotate", kid])).await;
+        assert_eq!(
+            output.status.code(),
+            Some(code),
+            "{label}: {}",
+            stderr_text(&output)
+        );
+        assert!(
+            stdout_text(&output).is_empty(),
+            "{label}: --json prints nothing on failure"
+        );
+        let err = stderr_text(&output);
+        assert!(err.contains(needle), "{label}: {err}");
+        assert!(!err.contains(marker), "{label}: the server text stays out");
+        seen.recv().expect("the refused rotation was requested");
+    }
+}
+
+#[tokio::test]
+async fn app_add_sends_the_algorithm_only_when_the_flag_names_one() {
+    let (server, seen) = mock_admin(vec![
+        (
+            "200 OK",
+            format!(r#"{{"client":{CLIENT_RS256},"client_secret":null}}"#),
+        ),
+        (
+            "200 OK",
+            format!(r#"{{"client":{CLIENT_BEFORE_0015},"client_secret":null}}"#),
+        ),
+    ]);
+    let sandbox = Sandbox::new();
+    mock_sign_in(&sandbox, &server);
+
+    let named = run(sandbox.command(&[
+        "app",
+        "add",
+        "Notes",
+        "--type",
+        "public",
+        "--redirect",
+        "https://app.example.test/cb",
+        "--id-token-alg",
+        "RS256",
+    ]))
+    .await;
+    assert_eq!(named.status.code(), Some(0), "{}", stderr_text(&named));
+    let body = serde_json::from_str::<Value>(&seen.recv().expect("the add was requested").body)
+        .expect("the add body is JSON");
+    assert_eq!(
+        body["id_token_signed_response_alg"], "RS256",
+        "the flag is sent exactly"
+    );
+
+    let plain = run(sandbox.command(&[
+        "app",
+        "add",
+        "Notes",
+        "--type",
+        "public",
+        "--redirect",
+        "https://app.example.test/cb",
+    ]))
+    .await;
+    assert_eq!(plain.status.code(), Some(0), "{}", stderr_text(&plain));
+    let body = serde_json::from_str::<Value>(&seen.recv().expect("the add was requested").body)
+        .expect("the add body is JSON");
+    assert!(
+        body.get("id_token_signed_response_alg").is_none(),
+        "no flag sends no algorithm, so the server keeps ES256"
+    );
+}
+
+#[tokio::test]
+async fn app_update_sends_only_the_algorithm_and_show_reads_older_clients_as_es256() {
+    let (server, seen) = mock_admin(vec![
+        ("200 OK", CLIENT_RS256.to_owned()),
+        ("200 OK", CLIENT_BEFORE_0015.to_owned()),
+    ]);
+    let sandbox = Sandbox::new();
+    mock_sign_in(&sandbox, &server);
+
+    let updated = run(sandbox.command(&[
+        "app",
+        "update",
+        "8f3c2a1e-6b4d-4e2a-9c1f-0d5e7a9b2c3d",
+        "--id-token-alg",
+        "RS256",
+    ]))
+    .await;
+    assert_eq!(updated.status.code(), Some(0), "{}", stderr_text(&updated));
+    let sent = seen.recv().expect("the update was requested");
+    assert_eq!(
+        sent.line,
+        "PATCH /api/v1/clients/8f3c2a1e-6b4d-4e2a-9c1f-0d5e7a9b2c3d HTTP/1.1"
+    );
+    let body = serde_json::from_str::<Value>(&sent.body).expect("the update body is JSON");
+    assert_eq!(
+        body,
+        json!({"id_token_signed_response_alg": "RS256"}),
+        "nothing else is sent"
+    );
+
+    let shown =
+        run(sandbox.command(&["app", "show", "8f3c2a1e-6b4d-4e2a-9c1f-0d5e7a9b2c3d"])).await;
+    assert_eq!(shown.status.code(), Some(0), "{}", stderr_text(&shown));
+    assert!(
+        stdout_text(&shown).contains("ID token algorithm: ES256"),
+        "an older server's client reads as ES256: {}",
+        stdout_text(&shown)
+    );
+    seen.recv().expect("the show was requested");
+}
+
+#[tokio::test]
+async fn an_id_token_algorithm_that_conflicts_is_a_usage_error_before_any_request() {
+    let sandbox = Sandbox::new();
+    sandbox.write_config("http://127.0.0.1:9/");
+    for args in [
+        vec![
+            "app",
+            "add",
+            "caller",
+            "--target",
+            "8f3c2a1e-6b4d-4e2a-9c1f-0d5e7a9b2c3d",
+            "--scope",
+            "api:read",
+            "--id-token-alg",
+            "RS256",
+        ],
+        vec![
+            "app",
+            "add",
+            "resource",
+            "--resource-only",
+            "--id-token-alg",
+            "RS256",
+        ],
+        vec![
+            "app",
+            "update",
+            "8f3c2a1e-6b4d-4e2a-9c1f-0d5e7a9b2c3d",
+            "--id-token-alg",
+            "HS256",
+        ],
+    ] {
+        let output = run(sandbox.command(&args)).await;
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{args:?}: {}",
+            stderr_text(&output)
+        );
+        assert!(
+            stdout_text(&output).is_empty(),
+            "{args:?}: nothing is printed"
+        );
+    }
+}
