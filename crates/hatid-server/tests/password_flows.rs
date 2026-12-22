@@ -1292,7 +1292,7 @@ async fn remove_the_pair(
     replacement: &TestAuthenticator,
 ) {
     // The last usable factor cannot be removed.
-    let last = remove_current_password(browser, server).await;
+    let last = attempt_last_password_removal(browser, server, user).await;
     assert_eq!(
         last.status,
         StatusCode::SEE_OTHER,
