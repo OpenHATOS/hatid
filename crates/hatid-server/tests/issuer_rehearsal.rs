@@ -35,6 +35,7 @@ use reqwest::{Client, Method, StatusCode};
 use serde_json::{Value, json};
 use time::{Duration, OffsetDateTime};
 use url::Url;
+use uuid::Uuid;
 
 const BIN: &str = env!("CARGO_BIN_EXE_hatid-server");
 /// The upper bound for each run of the binary. Each wait polls for the child's exit and never sleeps
@@ -43,7 +44,10 @@ const DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
 const POLL: std::time::Duration = std::time::Duration::from_millis(20);
 const NEW_ISSUER: &str = "https://id.example.test";
 const MOVED_ISSUER: &str = "https://id2.example.test";
-const PASSWORD: &str = "rehearsal passphrase for dana";
+/// A password from runtime UUID randomness alone, well over the twelve-character minimum. It is never printed.
+fn fresh_password() -> String {
+    Uuid::new_v4().simple().to_string()
+}
 const REDIRECT: &str = "http://127.0.0.1:53817/callback";
 const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
 const CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
@@ -539,8 +543,9 @@ struct Seeded {
     subjects: HashMap<&'static str, String>,
     /// Each passkey-only or passkey user's passkey from before the move.
     passkeys: HashMap<&'static str, TestPasskey>,
-    /// The password and authenticator pair of `dana`.
+    /// The password and authenticator pair of `dana`, and the password itself.
     dana: TestAuthenticator,
+    password: String,
     /// Live browser sessions that the move must end.
     alice_session: Client,
     dana_session: Client,
@@ -580,7 +585,8 @@ async fn seed(server: &TestServer, clock: ManualClock) -> Seeded {
     let mut carol = enroll_passkey(server, &carol_token).await;
 
     let (_, dana_token) = create_user(server, &admin, "dana").await;
-    let dana = enroll_user_password(server, &dana_token, PASSWORD).await;
+    let password = fresh_password();
+    let dana = enroll_user_password(server, &dana_token, &password).await;
 
     let (_, enroll_token) = create_user(server, &admin, "erin").await;
     let (status, enroll_ceremony) = post_json(
@@ -624,7 +630,7 @@ async fn seed(server: &TestServer, clock: ManualClock) -> Seeded {
     subjects.insert("bob", subject_by_passkey(server, &mut bob).await);
     subjects.insert("carol", subject_by_passkey(server, &mut carol).await);
     next_totp_step(&clock);
-    let dana_session = signin_password(server, "dana", PASSWORD, &dana).await;
+    let dana_session = signin_password(server, "dana", &password, &dana).await;
     let dana_tokens = tokens_for(server, &dana_session, PLAIN_SCOPE).await;
     subjects.insert("dana", subject_of(&dana_tokens));
 
@@ -635,6 +641,7 @@ async fn seed(server: &TestServer, clock: ManualClock) -> Seeded {
         subjects,
         passkeys: HashMap::from([("alice", alice), ("bob", bob), ("carol", carol)]),
         dana,
+        password,
         alice_session,
         dana_session,
         alice_tokens,
@@ -882,7 +889,7 @@ async fn assert_old_tokens_refused(server: &TestServer, seeded: &Seeded) {
 async fn pair_user_signs_in(server: &TestServer, seeded: &Seeded) {
     let origin = origin_of(&server.issuer);
     next_totp_step(&seeded.clock);
-    let session = signin_password(server, "dana", PASSWORD, &seeded.dana).await;
+    let session = signin_password(server, "dana", &seeded.password, &seeded.dana).await;
     let tokens = tokens_for(server, &session, PLAIN_SCOPE).await;
     assert_eq!(
         issuer_of(&tokens),
@@ -1077,7 +1084,7 @@ async fn round_trip(server: TestServer, seeded: &mut Seeded, admin_auth: &str) {
         "a token from the first period is refused after the return"
     );
     next_totp_step(&seeded.clock);
-    let session = signin_password(&server, "dana", PASSWORD, &seeded.dana).await;
+    let session = signin_password(&server, "dana", &seeded.password, &seeded.dana).await;
     let tokens = tokens_for(&server, &session, PLAIN_SCOPE).await;
     assert_eq!(
         issuer_of(&tokens),

@@ -37,13 +37,17 @@ use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 use time::{Duration as TimeDuration, OffsetDateTime};
 use url::Url;
+use uuid::Uuid;
 
 /// The two new issuers the rehearsal moves to, and the loopback issuer it starts from.
 const FIRST: &str = "https://id.example.test";
 const SECOND: &str = "https://id2.example.test";
 /// The ordinary user, with a password and an authenticator.
 const PAIR_USER: &str = "pair-user";
-const PAIR_PASSWORD: &str = "issuer-rehearsal-pass-27";
+/// A password from runtime UUID randomness alone, well over the twelve-character minimum. It is never printed.
+fn fresh_password() -> String {
+    Uuid::new_v4().simple().to_string()
+}
 /// The public client for the device grant, and the public client that asks for consent.
 const DEVICE_APP: &str = "device-app";
 const CONSENT_APP: &str = "consent-app";
@@ -74,6 +78,7 @@ struct World {
     admin_session: reqwest::Client,
     admin_passkey: TestPasskey,
     pair: TestAuthenticator,
+    pair_password: String,
     resource: Confidential,
     machine: Confidential,
     device_code: String,
@@ -145,7 +150,7 @@ async fn admin_access_token(server: &TestServer, session: &reqwest::Client) -> S
 }
 
 /// Creates the ordinary user and pairs a password and an authenticator for them through the enrollment link.
-async fn create_pair_user(server: &TestServer, admin: &str) -> TestAuthenticator {
+async fn create_pair_user(server: &TestServer, admin: &str, password: &str) -> TestAuthenticator {
     let reply = api(
         &server.base,
         Method::POST,
@@ -168,7 +173,7 @@ async fn create_pair_user(server: &TestServer, admin: &str) -> TestAuthenticator
         .query_pairs()
         .find_map(|(key, value)| (key == "token").then(|| value.into_owned()))
         .expect("the enrollment link carries a token");
-    enroll_user_password(server, &token, PAIR_PASSWORD).await
+    enroll_user_password(server, &token, password).await
 }
 
 /// Starts a consent request as `session` and returns the opaque ID of the pending consent page. The page must
@@ -216,7 +221,8 @@ impl World {
         let (admin_session, admin_passkey) =
             register_admin_with_passkey(&server, "synthetic-admin").await;
         let admin_access = admin_access_token(&server, &admin_session).await;
-        let pair = create_pair_user(&server, &admin_access).await;
+        let pair_password = fresh_password();
+        let pair = create_pair_user(&server, &admin_access, &pair_password).await;
         register_apps(&server).await;
         let resource = register_confidential(
             &server.base,
@@ -251,6 +257,7 @@ impl World {
             admin_session,
             admin_passkey,
             pair,
+            pair_password,
             resource,
             machine,
             device_code,
@@ -264,7 +271,7 @@ impl World {
     /// from a new authenticator step and no step is reused.
     async fn sign_in_user(&self) -> reqwest::Client {
         self.clock.advance(TimeDuration::seconds(60));
-        signin_password(&self.server, PAIR_USER, PAIR_PASSWORD, &self.pair).await
+        signin_password(&self.server, PAIR_USER, &self.pair_password, &self.pair).await
     }
 
     /// The ordinary user's code grant with the user scope, as `session`.
