@@ -3,14 +3,22 @@
 //! A live instance on `http://localhost` holds two administrators who have only passkeys, an
 //! ordinary passkey user, and a user with a password and authenticator pair. It also holds pending
 //! setup, enrollment, reset and sign-in state, and sessions and tokens from before the move. The
-//! instance is stopped, moved to `https://id.example.test`, and started. The checks then prove the new
-//! discovery, the WebAuthn origin and RP ID, refusal of everything the old issuer made, preserved
-//! user IDs, subjects and roles, the `setup-link` recovery path, passkey re-enrollment through the
-//! admin API, and the markers. A move to `https://id2.example.test` and back shows that a token from
-//! the first period stays refused. Machine clients, consent and device grants are outside this file.
-//! Every case runs on SQLite, and on PostgreSQL when `HATID_TEST_POSTGRES_URL` is set.
+//! instance is stopped and moved to `https://id.example.test`, and started. The first move calls the
+//! store directly, so its report is counted. Every later move, and the repeat, runs the real
+//! `change-issuer` binary on the stopped database. Recovery runs the real `setup-link` binary while
+//! the server is still serving, which proves that the shared lease works alongside it. The checks
+//! then prove the new discovery, the WebAuthn origin and RP ID, refusal of everything the old issuer
+//! made, each with its exact status, preserved user IDs, subjects and roles, the re-enrollment
+//! markers, and passkey re-enrollment through the admin API. A move to `https://id2.example.test`
+//! and back shows that a token from the first period stays refused. Machine clients, consent and
+//! device grants are outside this file. Every case runs on SQLite, and on PostgreSQL when
+//! `HATID_TEST_POSTGRES_URL` is set.
 
 use std::collections::HashMap;
+use std::fs::{self, File};
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::time::Instant;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -28,6 +36,11 @@ use serde_json::{Value, json};
 use time::{Duration, OffsetDateTime};
 use url::Url;
 
+const BIN: &str = env!("CARGO_BIN_EXE_hatid-server");
+/// The upper bound for each run of the binary. Each wait polls for the child's exit and never sleeps
+/// for a fixed time.
+const DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+const POLL: std::time::Duration = std::time::Duration::from_millis(20);
 const NEW_ISSUER: &str = "https://id.example.test";
 const MOVED_ISSUER: &str = "https://id2.example.test";
 const PASSWORD: &str = "rehearsal passphrase for dana";
@@ -37,6 +50,13 @@ const CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
 /// Administrator scope with a refresh token, so the rehearsal can check a refused refresh.
 const ADMIN_SCOPE: &str = "openid profile groups hatid:admin offline_access";
 const PLAIN_SCOPE: &str = "openid profile groups";
+/// Where a signed-out browser is sent from the account page.
+const SIGNIN_FOR_ACCOUNT: &str = "/signin?return_to=%2Faccount";
+/// The username of the setup request that the expired setup link must refuse. The request is well
+/// formed, so only the link can cause the refusal.
+const SETUP_RETRY: &str = "setup-retry";
+/// The users the seeded instance holds, and no others, outside the temporary administrators.
+const SEEDED_USERS: [&str; 5] = ["alice", "bob", "carol", "dana", "erin"];
 
 /// Limits high enough that the rehearsal's own sign-ins never meet them.
 fn roomy_limits() -> RateLimits {
@@ -107,6 +127,95 @@ fn bearer(tokens: &Value) -> String {
     format!("Bearer {}", access_of(tokens))
 }
 
+/// The variables that point the binary at an instance's data directory and database.
+fn instance_vars(data_dir: &Path, database_url: &str) -> Vec<(&'static str, String)> {
+    vec![
+        ("HATID_DATA_DIR", data_dir.display().to_string()),
+        ("HATID_DATABASE_URL", database_url.to_owned()),
+    ]
+}
+
+/// One finished run of the binary: its exit code and its standard output. Standard error stays in a
+/// private file that is never shown, because a diagnostic can carry a raw setting.
+struct Run {
+    code: Option<i32>,
+    stdout: String,
+}
+
+/// A child process that is killed when this value is dropped, so a failed assertion leaves no process
+/// behind.
+struct KillOnDrop(Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Runs `hatid-server` with `args` in a cleared environment. Only `vars`, the platform's base
+/// variables and `PATH` reach it. The child is killed if it outlives [`DEADLINE`].
+async fn run_binary(args: &[&str], vars: &[(&str, String)]) -> Run {
+    let output = tempfile::tempdir().expect("create a directory for the process output");
+    let stdout_path = output.path().join("stdout.txt");
+    let child = Command::new(BIN)
+        .args(args)
+        .env_clear()
+        .envs(child_base_env())
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .envs(vars.iter().map(|(key, value)| (*key, value.as_str())))
+        .stdin(Stdio::null())
+        .stdout(File::create(&stdout_path).expect("stdout file"))
+        .stderr(File::create(output.path().join("stderr.txt")).expect("stderr file"))
+        .spawn()
+        .expect("start the hatid-server process");
+    let mut child = KillOnDrop(child);
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = child.0.try_wait().expect("poll the process") {
+            break status;
+        }
+        assert!(
+            started.elapsed() < DEADLINE,
+            "the process did not finish within the time bound"
+        );
+        tokio::time::sleep(POLL).await;
+    };
+    Run {
+        code: status.code(),
+        stdout: fs::read_to_string(&stdout_path).unwrap_or_default(),
+    }
+}
+
+/// Runs the real `change-issuer` command on a stopped instance, from `from` to `to`. Returns its exit
+/// code. The caller asserts the code.
+async fn change_with_binary(
+    data_dir: &Path,
+    database_url: &str,
+    from: &str,
+    to: &str,
+) -> Option<i32> {
+    let vars = instance_vars(data_dir, database_url);
+    run_binary(&["change-issuer", "--from", from, "--to", to], &vars)
+        .await
+        .code
+}
+
+/// Runs the real `setup-link` command against the running `server`'s database, data directory and
+/// issuer, and returns the token of the link it prints. The link is never shown.
+async fn setup_link_from_binary(server: &TestServer) -> String {
+    let config = &server.app_state.config;
+    let mut vars = instance_vars(&config.data_dir, &config.database_url);
+    vars.push(("HATID_ISSUER", text_of(&config.issuer).to_owned()));
+    let run = run_binary(&["setup-link"], &vars).await;
+    assert_eq!(
+        run.code,
+        Some(0),
+        "setup-link exits 0 while the server serves"
+    );
+    token_of(run.stdout.trim())
+}
+
 /// Sends a request to the admin API with `auth` as its bearer credential. Returns the status and the
 /// JSON body, which is `null` when there is none.
 async fn api(
@@ -153,6 +262,24 @@ fn id_in(users: &Value, name: &str) -> String {
         .as_str()
         .expect("a user has an ID")
         .to_owned()
+}
+
+/// The user list holds exactly `expected`, by username. A refused request that had created a user
+/// would fail here.
+fn assert_usernames(users: &Value, expected: &[&str]) {
+    let mut names: Vec<&str> = users
+        .as_array()
+        .expect("the user list is an array")
+        .iter()
+        .map(|user| user["username"].as_str().expect("a user has a username"))
+        .collect();
+    names.sort_unstable();
+    let mut wanted = expected.to_vec();
+    wanted.sort_unstable();
+    assert_eq!(
+        names, wanted,
+        "the user list holds exactly the expected users"
+    );
 }
 
 /// A form body with each value percent-encoded.
@@ -214,14 +341,15 @@ async fn tokens_for(server: &TestServer, session: &Client, scope: &str) -> Value
     tokens
 }
 
-/// Whether a refresh token still exchanges for tokens. Returns the status of the attempt.
-async fn refresh_status(server: &TestServer, refresh_token: &str) -> StatusCode {
+/// Sends a refresh token to `/token`, as the command-line client does. Returns the status and the JSON
+/// body.
+async fn refresh_attempt(server: &TestServer, refresh_token: &str) -> (StatusCode, Value) {
     let body = form_body(&[
         ("grant_type", "refresh_token"),
         ("refresh_token", refresh_token),
         ("client_id", CLI_CLIENT_ID),
     ]);
-    token_post(server, body).await.0
+    token_post(server, body).await
 }
 
 /// Sends a request from a browser session. `origin` is the `Origin` header, which the server checks on
@@ -521,8 +649,8 @@ async fn seed(server: &TestServer, clock: ManualClock) -> Seeded {
     }
 }
 
-/// Runs the change from `from` to `to` on a stopped instance and returns what it did. Any other outcome
-/// fails the rehearsal.
+/// Runs the change from `from` to `to` on a stopped instance through the store, and returns what it
+/// did. Any other outcome fails the rehearsal.
 async fn move_issuer(stopped: &StoppedServer, from: &str, to: &str) -> IssuerChangeReport {
     let to = NewIssuer::parse(to).expect("the new issuer is a valid HTTPS origin");
     let change = IssuerChange { from, to: &to };
@@ -591,45 +719,54 @@ async fn assert_discovery(server: &TestServer, issuer: &str) {
     }
 }
 
-/// A link the move ended is refused by the endpoint that starts its ceremony.
-async fn assert_refused_link(server: &TestServer, path: &str, token: &str) {
-    let (status, _) = post_json(&plain_client(), server, path, json!({ "token": token })).await;
-    assert_ne!(
-        status,
-        StatusCode::OK,
-        "a link ended by the move is refused"
-    );
+/// Posts `body` to `path` without cookies, and asserts the exact status of the refusal.
+async fn assert_refused_at(
+    server: &TestServer,
+    path: &str,
+    body: Value,
+    expected: StatusCode,
+    what: &str,
+) {
+    let (status, _) = post_json(&plain_client(), server, path, body).await;
+    assert_eq!(status, expected, "{what}");
 }
 
-/// Checks that everything the old issuer made is refused on the new one: passkeys, open ceremonies,
-/// links, sessions, and tokens including a refresh token.
+/// Checks that everything the old issuer made is refused on the new one, each with its exact status:
+/// passkeys, open ceremonies, links, sessions, and tokens including a refresh token.
 async fn assert_old_state_refused(server: &TestServer, seeded: &mut Seeded) {
+    assert_old_passkeys_refused(server, seeded).await;
+    assert_old_ceremonies_and_links_refused(server, seeded).await;
+    assert_old_sessions_refused(server, seeded).await;
+    assert_old_tokens_refused(server, seeded).await;
+}
+
+/// Each passkey the move retired is refused as a failed sign-in.
+async fn assert_old_passkeys_refused(server: &TestServer, seeded: &mut Seeded) {
     for (name, passkey) in &mut seeded.passkeys {
         let (_, status, _) = signin_attempt(server, passkey, "/", UserHandle::Owner).await;
-        assert_ne!(
+        assert_eq!(
             status,
-            StatusCode::OK,
-            "{name}'s old passkey no longer signs in"
+            StatusCode::UNAUTHORIZED,
+            "{name}'s old passkey is refused as a failed sign-in"
         );
     }
-    let (status, _) = post_json(
-        &plain_client(),
+}
+
+/// The open ceremonies and the links the move ended are refused, each with its exact status.
+async fn assert_old_ceremonies_and_links_refused(server: &TestServer, seeded: &Seeded) {
+    // The move deleted these ceremonies, so the finish finds nothing to take: 410 Gone.
+    assert_refused_at(
         server,
         "/signin/passkey/finish",
         json!({
             "ceremony_id": seeded.sign_in_ceremony["ceremony_id"],
             "credential": seeded.sign_in_answer,
         }),
+        StatusCode::GONE,
+        "an open sign-in ceremony is refused as expired",
     )
     .await;
-    assert_ne!(
-        status,
-        StatusCode::OK,
-        "an open sign-in ceremony is refused"
-    );
-
-    let (status, _) = post_json(
-        &plain_client(),
+    assert_refused_at(
         server,
         "/enroll/passkey/finish",
         json!({
@@ -637,17 +774,44 @@ async fn assert_old_state_refused(server: &TestServer, seeded: &mut Seeded) {
             "ceremony_id": seeded.enroll_ceremony["ceremony_id"],
             "credential": seeded.enroll_answer,
         }),
+        StatusCode::GONE,
+        "an open enrollment ceremony is refused as expired",
     )
     .await;
-    assert_ne!(
-        status,
-        StatusCode::OK,
-        "an open enrollment ceremony is refused"
-    );
-    assert_refused_link(server, "/enroll/passkey/start", &seeded.enroll_token).await;
-    assert_refused_link(server, "/reset/passkey/start", &seeded.reset_token).await;
-    assert_refused_link(server, "/setup/passkey/start", &seeded.setup_token).await;
 
+    // Each link is well formed for its endpoint, so a refusal can only come from the link itself.
+    assert_refused_at(
+        server,
+        "/enroll/passkey/start",
+        json!({ "token": seeded.enroll_token }),
+        StatusCode::GONE,
+        "an enrollment link ended by the move is refused",
+    )
+    .await;
+    assert_refused_at(
+        server,
+        "/reset/passkey/start",
+        json!({ "token": seeded.reset_token }),
+        StatusCode::GONE,
+        "a reset link ended by the move is refused",
+    )
+    .await;
+    assert_refused_at(
+        server,
+        "/setup/passkey/start",
+        json!({
+            "token": seeded.setup_token,
+            "username": SETUP_RETRY,
+            "display_name": "Setup Retry",
+        }),
+        StatusCode::GONE,
+        "a setup link ended by the move is refused",
+    )
+    .await;
+}
+
+/// The browser sessions the move ended send their owners to sign in again.
+async fn assert_old_sessions_refused(server: &TestServer, seeded: &Seeded) {
     for (name, session) in [
         ("alice", &seeded.alice_session),
         ("dana", &seeded.dana_session),
@@ -657,13 +821,23 @@ async fn assert_old_state_refused(server: &TestServer, seeded: &mut Seeded) {
             .send()
             .await
             .expect("request the account page");
-        assert_ne!(
+        assert_eq!(
             page.status(),
-            StatusCode::OK,
-            "{name}'s old session is ended"
+            StatusCode::SEE_OTHER,
+            "{name}'s old session is ended, so the account page redirects"
+        );
+        assert_eq!(
+            page.headers()
+                .get(LOCATION)
+                .and_then(|value| value.to_str().ok()),
+            Some(SIGNIN_FOR_ACCOUNT),
+            "{name}'s old session is sent to sign in"
         );
     }
+}
 
+/// The access tokens and the refresh token from before the move are refused.
+async fn assert_old_tokens_refused(server: &TestServer, seeded: &Seeded) {
     let (status, _) = api(
         server,
         Method::GET,
@@ -691,10 +865,15 @@ async fn assert_old_state_refused(server: &TestServer, seeded: &mut Seeded) {
     let refresh = seeded.alice_tokens["refresh_token"]
         .as_str()
         .expect("alice's tokens include a refresh token");
-    assert_ne!(
-        refresh_status(server, refresh).await,
-        StatusCode::OK,
+    let (status, body) = refresh_attempt(server, refresh).await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
         "alice's old refresh token is refused"
+    );
+    assert_eq!(
+        body["error"], "invalid_grant",
+        "the refresh refusal is the invalid_grant answer"
     );
 }
 
@@ -738,10 +917,10 @@ async fn pair_user_signs_in(server: &TestServer, seeded: &Seeded) {
         json!({ "name": "Work laptop", "ceremony_id": started["ceremony_id"], "credential": stray }),
     )
     .await;
-    assert_ne!(
+    assert_eq!(
         status,
-        StatusCode::OK,
-        "a registration bound to the old origin is refused"
+        StatusCode::BAD_REQUEST,
+        "a registration bound to the old origin is refused as invalid"
     );
 
     let mut passkey = add_passkey(server, &session, &origin).await;
@@ -752,17 +931,16 @@ async fn pair_user_signs_in(server: &TestServer, seeded: &Seeded) {
     );
 }
 
-/// Recovers an administrator through `setup-link`: a temporary administrator, created by a recovery
-/// token that the move did not write. Returns its passkey and the bearer for its admin API calls.
-async fn recover_with_setup_link(server: &TestServer) -> (TestPasskey, String) {
+/// Recovers an administrator through the real `setup-link` command, run while `server` serves. The
+/// link it prints is used once, to create a temporary administrator named `username`. Returns the
+/// temporary administrator's passkey and the bearer for its admin API calls.
+async fn recover_with_setup_link(server: &TestServer, username: &str) -> (TestPasskey, String) {
     assert!(
         server.setup_link.is_none(),
         "no setup link is created automatically after the move"
     );
-    let link = mint_setup_link(&server.app_state.store)
-        .await
-        .expect("mint a recovery setup link");
-    let (session, passkey) = setup_admin(server, &token_of(link.as_str()), "recovery-temp").await;
+    let token = setup_link_from_binary(server).await;
+    let (session, passkey) = setup_admin(server, &token, username).await;
     let tokens = tokens_for(server, &session, ADMIN_SCOPE).await;
     assert_eq!(
         issuer_of(&tokens),
@@ -801,10 +979,11 @@ async fn reenroll(server: &TestServer, seeded: &Seeded, auth: &str, name: &str) 
     session
 }
 
-/// The admin API shows the same IDs and roles as before the move. The re-enrollment marker is set for
-/// each passkey-only user who has not re-enrolled yet, and for no one else.
-fn assert_roster(users: &Value, seeded: &Seeded, reenrolled: &[&str]) {
-    for name in ["alice", "bob", "carol", "dana", "erin"] {
+/// The admin API shows the same IDs and roles as before the move, for each seeded user. The
+/// re-enrollment marker is set for exactly the users in `marked`: passkey holders whose passkeys an
+/// issuer move retired and who have none since.
+fn assert_roster(users: &Value, seeded: &Seeded, marked: &[&str]) {
+    for name in SEEDED_USERS {
         let before = row(&seeded.roster, name);
         let now = row(users, name);
         assert_eq!(now["id"], before["id"], "{name} keeps the user ID");
@@ -812,9 +991,9 @@ fn assert_roster(users: &Value, seeded: &Seeded, reenrolled: &[&str]) {
             now["is_admin"], before["is_admin"],
             "{name} keeps the original role"
         );
-        let marked = matches!(name, "alice" | "bob" | "carol") && !reenrolled.contains(&name);
         assert_eq!(
-            now["needs_passkey_enrollment"], marked,
+            now["needs_passkey_enrollment"],
+            marked.contains(&name),
             "{name}'s re-enrollment marker matches its state"
         );
     }
@@ -852,15 +1031,18 @@ async fn delete_temporary_admin(
         "the temporary administrator is gone from the list"
     );
     let (_, status, _) = signin_attempt(server, temporary, "/", UserHandle::Owner).await;
-    assert_ne!(
+    assert_eq!(
         status,
-        StatusCode::OK,
-        "the deleted administrator's passkey no longer signs in"
+        StatusCode::UNAUTHORIZED,
+        "the deleted administrator's passkey is refused as a failed sign-in"
     );
 }
 
-/// Moves to `MOVED_ISSUER` and back to `NEW_ISSUER`. A token issued before the first move stays refused
-/// after the return, the return is a real change with a new epoch, and a token issued after it works.
+/// Moves to `MOVED_ISSUER` and back to `NEW_ISSUER`, each time with the real `change-issuer` binary on
+/// the stopped database. Each start refuses to run unless the stored issuer is the configured one, so
+/// a start after a move proves that the command stored it. A token issued before the first move stays
+/// refused after the return, and a token issued after it works. The IDs, roles and subjects the first
+/// period recorded are still there after the return.
 async fn round_trip(server: TestServer, seeded: &mut Seeded, admin_auth: &str) {
     let (status, _) = api(&server, Method::GET, "/api/v1/whoami", admin_auth, None).await;
     assert_eq!(
@@ -869,15 +1051,22 @@ async fn round_trip(server: TestServer, seeded: &mut Seeded, admin_auth: &str) {
         "the administrator's token works before the round trip"
     );
 
+    let data_dir = server.app_state.config.data_dir.clone();
     let stopped = server.stop().await;
-    let away = move_issuer(&stopped, NEW_ISSUER, MOVED_ISSUER).await;
-    assert!(away.host_changed, "the move away changes the host");
+    assert_eq!(
+        change_with_binary(&data_dir, stopped.database_url(), NEW_ISSUER, MOVED_ISSUER).await,
+        Some(0),
+        "change-issuer moves the stopped instance away"
+    );
     let moved = stopped.start(MOVED_ISSUER).await;
     assert_discovery(&moved, MOVED_ISSUER).await;
 
     let stopped = moved.stop().await;
-    let back = move_issuer(&stopped, MOVED_ISSUER, NEW_ISSUER).await;
-    assert!(back.host_changed, "the return changes the host");
+    assert_eq!(
+        change_with_binary(&data_dir, stopped.database_url(), MOVED_ISSUER, NEW_ISSUER).await,
+        Some(0),
+        "change-issuer brings the stopped instance back"
+    );
     let server = stopped.start(NEW_ISSUER).await;
     assert_discovery(&server, NEW_ISSUER).await;
 
@@ -911,6 +1100,12 @@ async fn round_trip(server: TestServer, seeded: &mut Seeded, admin_auth: &str) {
         StatusCode::OK,
         "the new token is accepted after the return"
     );
+
+    // Recovery again, through the same command, to read the roster the round trip left behind. The
+    // moves retired every passkey enrolled since the first move, so those holders are marked again.
+    let (_, auth) = recover_with_setup_link(&server, "recovery-again").await;
+    let users = listed(&server, &auth).await;
+    assert_roster(&users, seeded, &["alice", "bob", "carol", "dana"]);
 }
 
 /// The whole rehearsal on one backend.
@@ -926,13 +1121,17 @@ async fn the_rehearsal(backend: Backend) {
         return;
     };
     let mut seeded = seed(&server, clock).await;
+    let data_dir = server.app_state.config.data_dir.clone();
     let stopped = server.stop().await;
     let report = move_issuer(&stopped, text_of(&seeded.old), NEW_ISSUER).await;
     assert_report(&report);
+
+    // A repeat names the original --from and the new --to. The stored issuer is already the new one,
+    // so the store and the command both report it current, and the command exits 0.
     let repeat = change_issuer(
         stopped.database_url(),
         &IssuerChange {
-            from: NEW_ISSUER,
+            from: text_of(&seeded.old),
             to: &NewIssuer::parse(NEW_ISSUER).expect("a valid issuer"),
         },
     )
@@ -941,20 +1140,35 @@ async fn the_rehearsal(backend: Backend) {
         matches!(repeat, Ok(IssuerChangeOutcome::AlreadyCurrent)),
         "repeating the change finds the new issuer current"
     );
+    assert_eq!(
+        change_with_binary(
+            &data_dir,
+            stopped.database_url(),
+            text_of(&seeded.old),
+            NEW_ISSUER
+        )
+        .await,
+        Some(0),
+        "the command repeated with the original --from exits 0"
+    );
 
     let server = stopped.start(NEW_ISSUER).await;
     assert_discovery(&server, NEW_ISSUER).await;
     assert_old_state_refused(&server, &mut seeded).await;
     pair_user_signs_in(&server, &seeded).await;
 
-    let (mut temporary, auth) = recover_with_setup_link(&server).await;
-    assert_roster(&listed(&server, &auth).await, &seeded, &[]);
+    let (mut temporary, auth) = recover_with_setup_link(&server, "recovery-temp").await;
+    assert_roster(
+        &listed(&server, &auth).await,
+        &seeded,
+        &["alice", "bob", "carol"],
+    );
     let mut admin_sessions = HashMap::new();
     for name in ["alice", "bob", "carol"] {
         admin_sessions.insert(name, reenroll(&server, &seeded, &auth, name).await);
     }
     let users = listed(&server, &auth).await;
-    assert_roster(&users, &seeded, &["alice", "bob", "carol"]);
+    assert_roster(&users, &seeded, &[]);
     assert_eq!(
         row(&users, "recovery-temp")["is_admin"],
         true,
@@ -964,6 +1178,8 @@ async fn the_rehearsal(backend: Backend) {
     let alice = &admin_sessions["alice"];
     delete_temporary_admin(&server, alice, &mut temporary).await;
     let admin_auth = bearer(&tokens_for(&server, alice, ADMIN_SCOPE).await);
+    // Only the seeded users remain: the refused setup request created nothing.
+    assert_usernames(&listed(&server, &admin_auth).await, &SEEDED_USERS);
     round_trip(server, &mut seeded, &admin_auth).await;
 }
 
