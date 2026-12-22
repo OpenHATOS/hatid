@@ -53,6 +53,10 @@ use super::{
     consent_redirect_admissible, fresh_for_max_age, granted_scopes, json_list, jti_hash,
     refuse_built_in, refuse_inconsistent, requests_admin,
 };
+use super::{
+    KEY_ID_TAKEN, KEY_PUBLIC_COPY_EMPTY, KeyRotation, RotationMode, check_successor, cut_micros,
+    key_retire_audit, plan_erasure, plan_rotation,
+};
 use crate::oidc::{ACCESS_TOKEN_TTL, AUTH_CODE_TTL};
 
 /// Fixed-width UTC timestamp with nanoseconds, so text order matches time order.
@@ -730,6 +734,66 @@ fn signing_key_from_row(row: &SqliteRow) -> Result<SigningKeyRow, sqlx::Error> {
         retired_at: col_opt_ts(row, "retired_at")?,
         sealed_public_jwk: row.try_get("sealed_public_jwk")?,
     })
+}
+
+/// Reads every key of the tenant in the order `signing_keys` uses, inside the caller's transaction, so a
+/// rotation judges the rows it then changes.
+async fn signing_keys_in_tx(
+    conn: &mut SqliteConnection,
+    tenant: &str,
+) -> Result<Vec<SigningKeyRow>, StoreError> {
+    let rows = sqlx::query(
+        "SELECT kid, tenant_id, alg, sealed_private_key, public_jwk_json, created_at, activate_at, retired_at, \
+         sealed_public_jwk FROM signing_keys WHERE tenant_id = ?1 ORDER BY created_at, kid",
+    )
+    .bind(tenant)
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(rows
+        .iter()
+        .map(signing_key_from_row)
+        .collect::<Result<_, _>>()?)
+}
+
+/// Writes one key row inside the caller's transaction. A kid that is already used is refused.
+async fn insert_signing_key_tx(
+    conn: &mut SqliteConnection,
+    key: &SigningKeyRow,
+) -> Result<(), StoreError> {
+    sqlx::query(
+        "INSERT INTO signing_keys (kid, tenant_id, alg, sealed_private_key, public_jwk_json, \
+         created_at, retired_at, activate_at, sealed_public_jwk) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+    )
+    .bind(&key.kid)
+    .bind(key.tenant_id.0.to_string())
+    .bind(&key.alg)
+    .bind(&key.sealed_private_key)
+    .bind(&key.public_jwk_json)
+    .bind(encode_ts(key.created_at))
+    .bind(key.retired_at.map(encode_ts))
+    .bind(encode_ts(key.activate_at))
+    .bind(&key.sealed_public_jwk)
+    .execute(&mut *conn)
+    .await
+    .map_err(|err| unique_violation(err, KEY_ID_TAKEN))?;
+    Ok(())
+}
+
+/// Erases the private bytes of one key of the tenant, inside the caller's transaction.
+async fn erase_private_tx(
+    conn: &mut SqliteConnection,
+    tenant: &str,
+    kid: &str,
+) -> Result<(), StoreError> {
+    sqlx::query(
+        "UPDATE signing_keys SET sealed_private_key = ?1 WHERE tenant_id = ?2 AND kid = ?3",
+    )
+    .bind(Vec::<u8>::new())
+    .bind(tenant)
+    .bind(kid)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
 }
 
 /// Spends the setup token if it is unused and unexpired. Returns whether the token is an
@@ -5550,6 +5614,110 @@ impl Store for SqliteStore {
         audit_tx(&mut tx, &tenant, &audit, &encode_ts(now())).await?;
         tx.commit().await?;
         Ok(true)
+    }
+
+    async fn rotate_signing_key(
+        &self,
+        tenant: &TenantId,
+        expected_kid: &str,
+        successor: SigningKeyRow,
+        mode: RotationMode<'_>,
+        audit: AuditEvent,
+    ) -> Result<KeyRotation, StoreError> {
+        check_successor(&successor, tenant)?;
+        let tenant_text = tenant.0.to_string();
+        // BEGIN IMMEDIATE takes the write lock before the administrator is judged and before any row is read.
+        // Nothing else can write until it commits, so one check is enough. A refusal rolls back on drop.
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if let RotationMode::Now(admin) = mode {
+            require_administrator_tx(&mut tx, &tenant_text, admin, &audit).await?;
+        }
+        let rows = signing_keys_in_tx(&mut tx, &tenant_text).await?;
+        let at = cut_micros(now());
+        let scheduled = matches!(mode, RotationMode::Scheduled);
+        let Some(plan) = plan_rotation(&rows, expected_kid, &successor, scheduled, at)? else {
+            return Ok(KeyRotation::NotCurrent);
+        };
+        let ends_at = encode_ts(plan.activate_at);
+        for kid in &plan.closed {
+            sqlx::query(
+                "UPDATE signing_keys SET retired_at = ?1 WHERE tenant_id = ?2 AND kid = ?3",
+            )
+            .bind(&ends_at)
+            .bind(&tenant_text)
+            .bind(kid)
+            .execute(&mut *tx)
+            .await?;
+        }
+        for (kid, alg) in &plan.erased {
+            erase_private_tx(&mut tx, &tenant_text, kid).await?;
+            let event = key_retire_audit(audit.actor.clone(), kid, alg);
+            audit_tx(&mut tx, &tenant_text, &event, &encode_ts(at)).await?;
+        }
+        insert_signing_key_tx(&mut tx, &plan.successor).await?;
+        audit_tx(&mut tx, &tenant_text, &audit, &encode_ts(at)).await?;
+        tx.commit().await?;
+        Ok(KeyRotation::Rotated {
+            key: Box::new(plan.successor),
+            replaced: Box::new(plan.replaced),
+        })
+    }
+
+    async fn seal_signing_key_public(
+        &self,
+        tenant: &TenantId,
+        kid: &str,
+        sealed: &[u8],
+    ) -> Result<bool, StoreError> {
+        if sealed.is_empty() {
+            return Err(StoreError::Conflict(KEY_PUBLIC_COPY_EMPTY.to_owned()));
+        }
+        let tenant_text = tenant.0.to_string();
+        let stored = sqlx::query(
+            "UPDATE signing_keys SET sealed_public_jwk = ?1 WHERE tenant_id = ?2 AND kid = ?3 \
+             AND sealed_public_jwk IS NULL",
+        )
+        .bind(sealed)
+        .bind(&tenant_text)
+        .bind(kid)
+        .execute(&self.pool)
+        .await?
+        .rows_affected()
+            == 1;
+        if stored {
+            return Ok(true);
+        }
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM signing_keys WHERE tenant_id = ?1 AND kid = ?2)",
+        )
+        .bind(&tenant_text)
+        .bind(kid)
+        .fetch_one(&self.pool)
+        .await?;
+        if exists {
+            Ok(false)
+        } else {
+            Err(StoreError::NotFound)
+        }
+    }
+
+    async fn erase_ended_private_keys(
+        &self,
+        tenant: &TenantId,
+        ended_by: OffsetDateTime,
+    ) -> Result<Vec<String>, StoreError> {
+        let tenant_text = tenant.0.to_string();
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let rows = signing_keys_in_tx(&mut tx, &tenant_text).await?;
+        let erased = plan_erasure(&rows, cut_micros(ended_by))?;
+        let at = encode_ts(cut_micros(now()));
+        for (kid, alg) in &erased {
+            erase_private_tx(&mut tx, &tenant_text, kid).await?;
+            let event = key_retire_audit(None, kid, alg);
+            audit_tx(&mut tx, &tenant_text, &event, &at).await?;
+        }
+        tx.commit().await?;
+        Ok(erased.into_iter().map(|(kid, _)| kid).collect())
     }
 
     async fn active_signing_keys(

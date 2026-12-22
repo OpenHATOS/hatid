@@ -923,7 +923,7 @@ async fn refresh_token_rotates(store: DynStore) {
 }
 
 /// A fresh SQLite database that exists only for one test.
-async fn sqlite_store() -> Option<DynStore> {
+pub(super) async fn sqlite_store() -> Option<DynStore> {
     let store = super::sqlite::SqliteStore::in_memory()
         .await
         .expect("open in-memory SQLite");
@@ -945,7 +945,7 @@ pub(super) async fn create_postgres_schema(url: &str) -> String {
 }
 
 /// A fresh PostgreSQL schema for one test, or `None` when no test server is configured.
-async fn postgres_store() -> Option<DynStore> {
+pub(super) async fn postgres_store() -> Option<DynStore> {
     let Ok(url) = std::env::var("HATID_TEST_POSTGRES_URL") else {
         eprintln!("skipping PostgreSQL contract tests: HATID_TEST_POSTGRES_URL is not set");
         return None;
@@ -13379,7 +13379,12 @@ fn lifecycle_audit(actor: &UserId, action: &str, detail: serde_json::Value) -> A
 }
 
 /// Adds an enrolled passkey and membership in `hatid-admins` for `user`.
-async fn make_enrolled_admin(store: &DynStore, tenant: &TenantId, user: &UserId, credential: &str) {
+pub(super) async fn make_enrolled_admin(
+    store: &DynStore,
+    tenant: &TenantId,
+    user: &UserId,
+    credential: &str,
+) {
     store
         .add_passkey(tenant, passkey_for(user, credential))
         .await
@@ -19286,7 +19291,7 @@ async fn postgres_0006_names_legacy_links_as_enrollment_and_checks_purpose() {
 // Issue #15: PostgreSQL parity with the SQLite fixtures, and deterministic races behind the lifecycle lock.
 
 /// Two enrolled administrators, `root` and `carol`, in one tenant's `hatid-admins` group.
-async fn two_administrators(store: &DynStore) -> (TenantId, UserId, UserId) {
+pub(super) async fn two_administrators(store: &DynStore) -> (TenantId, UserId, UserId) {
     let tenant = new_tenant(store, "default").await.id;
     let root = new_user_in(store, &tenant, "root").await.id;
     make_enrolled_admin(store, &tenant, &root, "cred-root").await;

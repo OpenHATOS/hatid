@@ -50,6 +50,10 @@ use super::{
     consent_redirect_admissible, fresh_for_max_age, granted_scopes, json_list, jti_hash,
     refuse_built_in, refuse_inconsistent, requests_admin,
 };
+use super::{
+    KEY_ID_TAKEN, KEY_PUBLIC_COPY_EMPTY, KeyRotation, RotationMode, check_successor, cut_micros,
+    key_retire_audit, plan_erasure, plan_rotation,
+};
 use crate::oidc::{ACCESS_TOKEN_TTL, AUTH_CODE_TTL};
 
 pub(super) struct PgStore {
@@ -2347,6 +2351,80 @@ async fn complete_reset_tx(
         revoked_refresh_tokens,
         revoked_auth_codes,
     }))
+}
+
+/// Takes the tenant's signing key lock: a transaction-scoped advisory lock keyed by the bare tenant ID. Every
+/// writer of the tenant's signing keys takes it, so first-key inserts, rotations and erasures serialize. It is
+/// taken after the lifecycle lock and an administrator's row, the order every writer uses.
+async fn lock_signing_keys_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tenant: Uuid,
+) -> Result<(), StoreError> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(tenant.to_string())
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+/// Reads every key of the tenant in the order `signing_keys` uses, inside the caller's transaction. The
+/// caller holds the signing key lock, so the rows it judges are the rows it then changes.
+async fn signing_keys_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tenant: Uuid,
+) -> Result<Vec<SigningKeyRow>, StoreError> {
+    let rows = sqlx::query(
+        "SELECT kid, tenant_id, alg, sealed_private_key, public_jwk_json, created_at, activate_at, retired_at, \
+         sealed_public_jwk FROM signing_keys WHERE tenant_id = $1 ORDER BY created_at, kid",
+    )
+    .bind(tenant)
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(rows
+        .iter()
+        .map(signing_key_from_row)
+        .collect::<Result<_, _>>()?)
+}
+
+/// Writes one key row inside the caller's transaction. A kid that is already used is refused.
+async fn insert_signing_key_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    key: &SigningKeyRow,
+) -> Result<(), StoreError> {
+    sqlx::query(
+        "INSERT INTO signing_keys (kid, tenant_id, alg, sealed_private_key, public_jwk_json, \
+         created_at, retired_at, activate_at, sealed_public_jwk) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+    )
+    .bind(&key.kid)
+    .bind(key.tenant_id.0)
+    .bind(&key.alg)
+    .bind(&key.sealed_private_key)
+    .bind(&key.public_jwk_json)
+    .bind(key.created_at)
+    .bind(key.retired_at)
+    .bind(key.activate_at)
+    .bind(&key.sealed_public_jwk)
+    .execute(&mut **tx)
+    .await
+    .map_err(|err| unique_violation(err, KEY_ID_TAKEN))?;
+    Ok(())
+}
+
+/// Erases the private bytes of one key of the tenant, inside the caller's transaction.
+async fn erase_private_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tenant: Uuid,
+    kid: &str,
+) -> Result<(), StoreError> {
+    sqlx::query(
+        "UPDATE signing_keys SET sealed_private_key = $1 WHERE tenant_id = $2 AND kid = $3",
+    )
+    .bind(Vec::<u8>::new())
+    .bind(tenant)
+    .bind(kid)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }
 
 /// Takes the tenant's lifecycle lock: a transaction-scoped advisory lock keyed by the tenant. Every
@@ -5757,11 +5835,8 @@ impl Store for PgStore {
         sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             .execute(&mut *tx)
             .await?;
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-            .bind(key.tenant_id.0.to_string())
-            .execute(&mut *tx)
-            .await?;
         let tenant = key.tenant_id.0;
+        lock_signing_keys_tx(&mut tx, tenant).await?;
         let result = sqlx::query(
             "INSERT INTO signing_keys (kid, tenant_id, alg, sealed_private_key, public_jwk_json, \
              created_at, retired_at, activate_at, sealed_public_jwk) \
@@ -5788,6 +5863,119 @@ impl Store for PgStore {
         audit_tx(&mut tx, tenant, &audit, now()).await?;
         tx.commit().await?;
         Ok(true)
+    }
+
+    async fn rotate_signing_key(
+        &self,
+        tenant: &TenantId,
+        expected_kid: &str,
+        successor: SigningKeyRow,
+        mode: RotationMode<'_>,
+        audit: AuditEvent,
+    ) -> Result<KeyRotation, StoreError> {
+        check_successor(&successor, tenant)?;
+        let mut tx = self.pool.begin().await?;
+        // READ COMMITTED is set before the first lock, as the other transactions here do.
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .execute(&mut *tx)
+            .await?;
+        if let RotationMode::Now(admin) = mode {
+            lock_lifecycle_tx(&mut tx, tenant.0).await?;
+            require_administrator_tx(&mut tx, tenant.0, admin, &audit).await?;
+        }
+        // The signing key lock is taken after the lifecycle lock and the administrator's row. The administrator is
+        // judged again under it, so a session or token revoked while this call waited refuses the rotation.
+        lock_signing_keys_tx(&mut tx, tenant.0).await?;
+        if let RotationMode::Now(admin) = mode {
+            require_administrator_tx(&mut tx, tenant.0, admin, &audit).await?;
+        }
+        let rows = signing_keys_in_tx(&mut tx, tenant.0).await?;
+        let at = cut_micros(now());
+        let scheduled = matches!(mode, RotationMode::Scheduled);
+        let Some(plan) = plan_rotation(&rows, expected_kid, &successor, scheduled, at)? else {
+            return Ok(KeyRotation::NotCurrent);
+        };
+        for kid in &plan.closed {
+            sqlx::query(
+                "UPDATE signing_keys SET retired_at = $1 WHERE tenant_id = $2 AND kid = $3",
+            )
+            .bind(plan.activate_at)
+            .bind(tenant.0)
+            .bind(kid)
+            .execute(&mut *tx)
+            .await?;
+        }
+        for (kid, alg) in &plan.erased {
+            erase_private_tx(&mut tx, tenant.0, kid).await?;
+            let event = key_retire_audit(audit.actor.clone(), kid, alg);
+            audit_tx(&mut tx, tenant.0, &event, at).await?;
+        }
+        insert_signing_key_tx(&mut tx, &plan.successor).await?;
+        audit_tx(&mut tx, tenant.0, &audit, at).await?;
+        tx.commit().await?;
+        Ok(KeyRotation::Rotated {
+            key: Box::new(plan.successor),
+            replaced: Box::new(plan.replaced),
+        })
+    }
+
+    async fn seal_signing_key_public(
+        &self,
+        tenant: &TenantId,
+        kid: &str,
+        sealed: &[u8],
+    ) -> Result<bool, StoreError> {
+        if sealed.is_empty() {
+            return Err(StoreError::Conflict(KEY_PUBLIC_COPY_EMPTY.to_owned()));
+        }
+        let stored = sqlx::query(
+            "UPDATE signing_keys SET sealed_public_jwk = $1 WHERE tenant_id = $2 AND kid = $3 \
+             AND sealed_public_jwk IS NULL",
+        )
+        .bind(sealed)
+        .bind(tenant.0)
+        .bind(kid)
+        .execute(&self.pool)
+        .await?
+        .rows_affected()
+            == 1;
+        if stored {
+            return Ok(true);
+        }
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM signing_keys WHERE tenant_id = $1 AND kid = $2)",
+        )
+        .bind(tenant.0)
+        .bind(kid)
+        .fetch_one(&self.pool)
+        .await?;
+        if exists {
+            Ok(false)
+        } else {
+            Err(StoreError::NotFound)
+        }
+    }
+
+    async fn erase_ended_private_keys(
+        &self,
+        tenant: &TenantId,
+        ended_by: OffsetDateTime,
+    ) -> Result<Vec<String>, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .execute(&mut *tx)
+            .await?;
+        lock_signing_keys_tx(&mut tx, tenant.0).await?;
+        let rows = signing_keys_in_tx(&mut tx, tenant.0).await?;
+        let erased = plan_erasure(&rows, cut_micros(ended_by))?;
+        let at = cut_micros(now());
+        for (kid, alg) in &erased {
+            erase_private_tx(&mut tx, tenant.0, kid).await?;
+            let event = key_retire_audit(None, kid, alg);
+            audit_tx(&mut tx, tenant.0, &event, at).await?;
+        }
+        tx.commit().await?;
+        Ok(erased.into_iter().map(|(kid, _)| kid).collect())
     }
 
     async fn active_signing_keys(
