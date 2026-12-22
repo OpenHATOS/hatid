@@ -52,9 +52,9 @@ async fn start(backend: Backend, limits: RateLimits, clock: &ManualClock) -> Opt
     server
 }
 
-/// A password that is unique per run and well over the twelve-character minimum. It is never printed.
-fn fresh_password(tag: &str) -> String {
-    format!("{tag}-{}", Uuid::new_v4().simple())
+/// A password from runtime UUID randomness alone, well over the twelve-character minimum. It is never printed.
+fn fresh_password() -> String {
+    Uuid::new_v4().simple().to_string()
 }
 
 /// Creates a user with no factors and returns its ID.
@@ -157,7 +157,7 @@ async fn password_attempts_do_not_block_passkeys(backend: Backend) {
         return;
     };
     let (_user, mut passkey) = user_with_passkey(&server, "pia").await;
-    let guess = fresh_password("guess");
+    let guess = fresh_password();
     for attempt_number in 1..=3 {
         let answer = attempt(&server, "pia", &guess, "000000").await;
         assert!(
@@ -186,10 +186,10 @@ async fn wrong_codes_have_a_daily_budget(backend: Backend) {
     };
     let user = bare_user(&server, "dana").await;
     let token = issue_enrollment(&server, &user).await;
-    let password = fresh_password("dana");
+    let password = fresh_password();
     let auth = enroll_user_password(&server, &token, &password).await;
 
-    let wrong_password = fresh_password("wrong");
+    let wrong_password = fresh_password();
     for _ in 0..10 {
         let answer = attempt(&server, "dana", &wrong_password, &miss(&server, &auth)).await;
         assert!(
@@ -252,7 +252,7 @@ async fn successful_sign_ins_never_spend_the_budget(backend: Backend) {
     };
     let user = bare_user(&server, "erin").await;
     let token = issue_enrollment(&server, &user).await;
-    let password = fresh_password("erin");
+    let password = fresh_password();
     let auth = enroll_user_password(&server, &token, &password).await;
 
     for _ in 0..19 {
@@ -297,7 +297,7 @@ async fn a_reset_clears_a_spent_budget(backend: Backend) {
     };
     let user = bare_user(&server, "fay").await;
     let token = issue_enrollment(&server, &user).await;
-    let old_password = fresh_password("fay-old");
+    let old_password = fresh_password();
     let auth = enroll_user_password(&server, &token, &old_password).await;
 
     for _ in 0..CODE_BUDGET {
@@ -320,7 +320,7 @@ async fn a_reset_clears_a_spent_budget(backend: Backend) {
     );
 
     let reset_token = issue_reset(&server, &user).await;
-    let new_password = fresh_password("fay-new");
+    let new_password = fresh_password();
     let new_auth = reset_user_password(&server, &reset_token, &new_password).await;
     // The setup consumed the current TOTP step, and a step is never accepted twice, so the first sign-in
     // with the new pair waits for the next step.

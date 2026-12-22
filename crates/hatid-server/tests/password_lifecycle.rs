@@ -154,9 +154,9 @@ fn step() -> Duration {
     Duration::seconds(30)
 }
 
-/// A password for one test run, generated at run time.
-fn fresh_password(tag: &str) -> String {
-    format!("Lifecycle-{tag}-{}", Uuid::new_v4().simple())
+/// A password from runtime UUID randomness alone. It is never printed.
+fn fresh_password() -> String {
+    Uuid::new_v4().simple().to_string()
 }
 
 fn assert_ready(answer: &PasswordAnswer, what: &str) {
@@ -766,7 +766,7 @@ async fn refuse_stale_finishes(server: &TestServer, browser: &reqwest::Client, s
         "/account/password/finish",
         &json!({
             "ceremony_id": stale.account_pair["ceremony_id"],
-            "password": fresh_password("stale"),
+            "password": fresh_password(),
             "code": stale.account_auth.code_at(server_time(server)),
         }),
     )
@@ -816,7 +816,7 @@ async fn a_stale_ceremony_cannot_undo_a_reset(backend: Backend) {
     let (enroll_pair, enroll_auth) = pair_start(&server, "enroll", &enroll_token).await;
     let enroll_key = passkey_start(&server, "enroll", &enroll_token).await;
     // Finishing the pair enrollment spends the link, so the passkey enrollment is stale from here on.
-    let first = fresh_password("carol-first");
+    let first = fresh_password();
     let finished = pair_finish(
         &server,
         "enroll",
@@ -840,7 +840,7 @@ async fn a_stale_ceremony_cannot_undo_a_reset(backend: Backend) {
     let reset_key = passkey_start(&server, "reset", &reset_token).await;
 
     // The reset completes with the pair. It replaces every factor the user had.
-    let second = fresh_password("carol-reset");
+    let second = fresh_password();
     let reset = pair_finish(
         &server,
         "reset",
@@ -905,7 +905,7 @@ async fn reset_ends_bearer_access_of_a_password_session(backend: Backend) {
     let app = create_app(&server, &ops, &APP_SCOPES).await;
     let device = register_device_client(&server).await;
     let (bob, enroll_token) = create_user(&server, &ops, "bob").await;
-    let first = fresh_password("bob-first");
+    let first = fresh_password();
     let enrolled = enroll_user_password(&server, &enroll_token, &first).await;
     clock.advance(step());
     let browser = signin_password(&server, "bob", &first, &enrolled).await;
@@ -927,7 +927,7 @@ async fn reset_ends_bearer_access_of_a_password_session(backend: Backend) {
     approve_device_grant(&server, &pending, &bob).await;
 
     let reset = issue_reset(&server, &ops, &bob).await;
-    let second = fresh_password("bob-second");
+    let second = fresh_password();
     let replaced = reset_user_password(&server, &reset, &second).await;
     expect_withdrawn(&server, &app, &before, "reset").await;
     poll_refused(&server, &device, &pending, "reset").await;
@@ -966,7 +966,7 @@ async fn a_mixed_user_can_lose_either_factor(backend: Backend) {
     let (admin, _key) = register_admin_with_passkey(&server, "ops").await;
     let ops = admin_bearer(&server, &admin).await;
     let (carol, enroll_token) = create_user(&server, &ops, "carol").await;
-    let first = fresh_password("carol-first");
+    let first = fresh_password();
     let auth = enroll_user_password(&server, &enroll_token, &first).await;
     let mut passkey = enroll_user_passkey(&server, carol.clone()).await;
 
@@ -990,7 +990,7 @@ async fn a_mixed_user_can_lose_either_factor(backend: Backend) {
 
     // Add the pair back from the passkey session, then sign in with it.
     let (started, second_auth) = account_pair_start(&server, &passkey_browser).await;
-    let second = fresh_password("carol-second");
+    let second = fresh_password();
     let added = post_password(
         &passkey_browser,
         &server,
@@ -1105,7 +1105,7 @@ async fn an_administrator_with_only_a_pair_keeps_control(backend: Backend) {
     let (admin, _key) = register_admin_with_passkey(&server, "ops").await;
     let ops = admin_bearer(&server, &admin).await;
     let (dana, enroll_token) = create_user(&server, &ops, "dana").await;
-    let first = fresh_password("dana-first");
+    let first = fresh_password();
     let auth = enroll_user_password(&server, &enroll_token, &first).await;
 
     // The pair alone promotes the user to an administrator, who is then the last usable one.
@@ -1159,7 +1159,7 @@ async fn an_administrator_with_only_a_pair_keeps_control(backend: Backend) {
     let root = setup_administrator(&server, &query_token(link.as_str()), "root").await;
     let root_bearer = admin_bearer(&server, &root).await;
     let reset = issue_reset(&server, &root_bearer, &dana).await;
-    let second = fresh_password("dana-second");
+    let second = fresh_password();
     let replaced = reset_user_password(&server, &reset, &second).await;
     clock.advance(step());
     assert!(

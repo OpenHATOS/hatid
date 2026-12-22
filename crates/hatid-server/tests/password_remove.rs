@@ -37,9 +37,9 @@ fn step() -> Duration {
     Duration::seconds(30)
 }
 
-/// A password that is new for each call. It is at least 12 characters.
-fn fresh_password(tag: &str) -> String {
-    format!("{tag}-{}", Uuid::new_v4().simple())
+/// A password from runtime UUID randomness alone, at least 12 characters. It is never printed.
+fn fresh_password() -> String {
+    Uuid::new_v4().simple().to_string()
 }
 
 /// The origin the browser reports for the server, such as `http://localhost:8080`.
@@ -222,7 +222,7 @@ async fn mixed_account_named(
     name: &str,
 ) -> MixedAccount {
     let (user, enrollment) = create_user(server, admin, name).await;
-    let password = fresh_password("first");
+    let password = fresh_password();
     let pair = enroll_user_password(server, &enrollment, &password).await;
     let passkey = enroll_user_passkey(server, user).await;
     clock.advance(step());
@@ -562,7 +562,7 @@ async fn a_stale_pair_id_after_replacement_is_missing_and_removes_nothing(backen
     let origin = origin_of(&server);
     let stale = shown_id(&account.browser, &server).await;
 
-    let replacement = fresh_password("second");
+    let replacement = fresh_password();
     clock.advance(step());
     let new_pair = replace_pair_from_account(&server, &account.browser, &replacement).await;
     let current = shown_id(&account.browser, &server).await;
