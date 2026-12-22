@@ -340,6 +340,29 @@ version has migrated. A failed upgrade is rolled back this way instead:
 Never point an old binary at an upgraded database, and never restore a database without the master
 key it was sealed with.
 
+### Upgrading from schema 0012 to 0017
+
+This upgrade applies migrations `0013` to `0017` at one start. It needs downtime for the whole deployment.
+
+- **Replicas.** Stop every replica of the 0012 version, and confirm with `ps -a` or your orchestrator that none runs. Then start replicas of the new image only. A replica that still runs 0012 keeps the key set and rules it loaded, and it does not know the new tables and columns.
+- **Start order.** The start runs these steps in this order.
+  1. It uses `HATID_MASTER_KEY` if it is set. Otherwise it reads `master.key` in the data directory, and it creates a new random key when that file is missing. A new key cannot open data sealed by the old one.
+  2. On an existing database, it refuses a stored issuer that differs from `HATID_ISSUER`, before any migration.
+  3. It applies pending migrations. SQLite applies all of them in one transaction, so an interruption leaves schema 0012, and the next start retries. PostgreSQL commits each migration on its own, so an interruption can leave some of `0013` to `0017` applied. The next start with the same image applies the rest.
+  4. It opens the stored signing keys with the master key. If they do not open, it stops before it writes a key, a sealed copy, a tenant or a token. The migrations from step 3 stay committed.
+- **Before the first start.** Put the `master.key` file from the same backup in the data volume. A wrong key stops the start after step 3, with the schema already at `0017`, so the way back is a restore, not a downgrade.
+- **Migrations.**
+  - `0013` adds the device grant table. It adds the device grant to the built-in `hatid-cli` client only when that client still has its old default grants. Other clients keep their grants.
+  - `0014` adds service clients for machine access, a target column on clients and a table of revoked machine tokens. Revoked token IDs are stored as hashes.
+  - `0015` adds the key windows, a sealed public copy for each key, and an ID token algorithm for each application, which starts as `ES256`. For each algorithm of a tenant with more than one open key, it keeps the newest key open and ends each older one at its successor's creation time. It reseals no private key. After the key check, the start creates the RS256 key for the default tenant when it is missing.
+  - `0016` adds the table of password and authenticator pairs and a view of factors. It adds no rows, so passkeys are unchanged.
+  - `0017` adds `issuer_epoch` to tenants and `passkeys_retired_at` to users. Both start NULL. Tokens from before the upgrade carry no epoch header, so they still verify until they expire.
+- **What survives.** The migrations delete no row. Users, subjects, user IDs, passkeys, groups, application secrets, sessions, refresh tokens, authorization codes and audit events stay as they were. Existing signing keys keep their bytes. Apart from new columns, the migrations change two kinds of existing value. They change the grants of `hatid-cli` (`0013`), and they set an end time on older duplicate keys (`0015`).
+- **What changes for relying parties.** Each application signs its ID tokens with `ES256` unless you select `RS256`. Access tokens stay `ES256`. A relying party that needs `preferred_username` must request `profile` and sign in again, as [claims](../../docs/claims.md#upgrade-and-relying-parties) describes. Device sign-in is never a default grant, and a machine application exists only after you register one.
+- **Grants and revocation.** The migrations do not change how sessions, refresh tokens, authorization codes or access tokens end. The revocation and introspection rules of the new release apply from its first start, as the [revocation section](../../README.md#revoking-a-token-revoke) of the README describes.
+- **Checks before traffic.** Sign in for real through the public URL with each method in use. Check that `/jwks` lists the RS256 key next to the ES256 key, and that no setup link was printed.
+- **Rollback.** There is no downgrade. To return to 0012, stop the new stack, and restore the backup from step 4 into a new project, as [Restore](#restore) describes, with its matching `master.key` and the recorded 0012 image digest. The copy reflects the backup time only. Pairs and machine token revocations made after the backup are absent. A revocation, disable, reset or application change made after the backup is undone in the copy, so the copy can accept a token that was ended after the backup. Apply [Users to reset](#users-to-reset) and [Checks before traffic](#checks-before-traffic) before you restore traffic. The 0012 image also refuses an upgraded database, because sqlx rejects applied migrations that it does not know. Do not rely on that refusal.
+
 ### Upgrading to the signing key lifecycle
 
 This version adds migration `0015`, an RS256 key for each deployment, and key rotation. Read these points before you start it.
@@ -962,6 +985,8 @@ token. The one exception is two first starts racing on an empty database, which 
 before one of them is refused. Before the refusal, a start can still create the data directory, the
 master key file if it is missing, and the SQLite lease file. Then set `HATID_ISSUER` back to the stored value and start the same project. A move to another
 address is a separate step, described in [Moving to a new address](#moving-to-a-new-address).
+
+The master key and the stored signing keys are checked after migrations. So a right issuer with a missing or wrong master key commits any pending migrations, then stops before it writes a key. A start that creates `master.key` on a volume that already holds data leaves a new key that cannot open that data. Put back the `master.key` file from the same backup, over the file that was created, and do not delete the data to get past the refusal.
 
 ### Keys in a restored backup
 
