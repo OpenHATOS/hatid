@@ -557,7 +557,7 @@ async fn manual_and_scheduled_rotation_race_once(backend: Backend) {
 async fn assert_rotation_counts(a: &TestServer, after: &[SigningKeyRow]) {
     // Counts per algorithm. A scheduled ES256 rotation is stored at most once, and it is closed by the manual one
     // when it ran first. Every stored rotation is audited once.
-    let rotations = events(&a, "key.rotate").await;
+    let rotations = events(a, "key.rotate").await;
     let scheduled_es = rotations
         .iter()
         .filter(|event| event.detail["alg"] == ES256 && event.detail["trigger"] == "scheduled")
