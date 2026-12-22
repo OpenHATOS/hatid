@@ -48,18 +48,18 @@ pub enum Backend {
     Postgres,
 }
 
-/// A running server on `127.0.0.1`, with its issuer set to `http://localhost:{port}`.
+/// A running server whose listener binds `127.0.0.1`, with its issuer set to `http://localhost:{port}`.
 ///
-/// The network address and the issuer are separate. [`TestServer::base`] is the address this
-/// server's listener answers on, where requests go. [`TestServer::issuer`] is the issuer the server
-/// was configured with, which tokens, discovery, the passkey origin and the browser `Origin` check
-/// all use. For a server from [`TestServer::try_start`] the two are equal; a replica from
-/// [`TestServer::replica`] listens on its own loopback port and keeps the original issuer.
+/// The listener and the issuer are separate. [`TestServer::base`] is the URL this server's listener
+/// answers on, where requests go. [`TestServer::issuer`] is the issuer the server was configured
+/// with, which tokens, discovery, the passkey origin and the browser `Origin` check all use. For a
+/// server from [`TestServer::try_start`] the two are equal; a replica from [`TestServer::replica`]
+/// answers on its own `localhost` port and keeps the original issuer.
 pub struct TestServer {
     /// The URL this server's listener answers on, with a trailing `/`. Requests are sent here.
     pub base: Url,
     /// The issuer URL the server was configured with, with a trailing `/`. Browser-facing checks
-    /// compare against this, not against [`TestServer::base`].
+    /// and the WebAuthn origin use this, not [`TestServer::base`]. Pass it to passkey helpers.
     pub issuer: Url,
     /// The state the server runs with, for reading the store directly.
     pub app_state: AppState,
@@ -194,10 +194,14 @@ impl TestServer {
         })
     }
 
-    /// Starts a replica over this server's database, data directory, master key and issuer, on its
-    /// own loopback port. It bootstraps against the shared database, as a second process would, and
-    /// loads its keys from there. Its configuration and rate-limit clock are this server's, so the
-    /// [`TestOptions`] given to [`TestServer::try_start_with`] carry over.
+    /// Starts a replica over this server's database, data directory, master key and issuer. It
+    /// listens on its own loopback port, and answers on `http://localhost:{port}/`: the same host
+    /// as the issuer, so a browser cookie set through one listener is sent to the other. Ports do
+    /// not separate cookies. Requests go to the replica's own listener, while the WebAuthn origin
+    /// and the browser `Origin` check still use the issuer. The replica bootstraps against the
+    /// shared database, as a second process would, and loads its keys from there. Its
+    /// configuration and rate-limit clock are this server's, so the [`TestOptions`] given to
+    /// [`TestServer::try_start_with`] carry over.
     ///
     /// The original keeps the schema and the data directory. The replica holds the directory only
     /// so the path stays valid, and it never drops the schema. Dropping the replica therefore leaves
@@ -215,7 +219,7 @@ impl TestServer {
                 .await
                 .expect("bootstrap the replica");
         TestServer {
-            base: Url::parse(&format!("http://127.0.0.1:{port}/")).expect("replica URL"),
+            base: Url::parse(&format!("http://localhost:{port}/")).expect("replica URL"),
             issuer: self.issuer.clone(),
             app_state,
             setup_link,
@@ -1034,15 +1038,17 @@ impl TestPasskey {
     }
 
     /// Answers a registration challenge. `options` is the server's creation options, with its
-    /// `publicKey` member. Returns the credential the browser would post.
-    pub fn register(&mut self, base: &Url, options: &Value) -> Value {
+    /// `publicKey` member. `issuer` is the server's issuer, whose origin the browser reports: the
+    /// relying party checks the issuer's origin, not the address a listener answers on. Returns the
+    /// credential the browser would post.
+    pub fn register(&mut self, issuer: &Url, options: &Value) -> Value {
         let key = &options["publicKey"];
         self.user_handle = decode(key["user"]["id"].as_str().expect("user handle"));
         let rp_id = key["rp"]["id"].as_str().expect("relying party ID");
         let client_data = json!({
             "type": "webauthn.create",
             "challenge": key["challenge"],
-            "origin": origin(base),
+            "origin": origin(issuer),
             "crossOrigin": false,
         })
         .to_string();
@@ -1078,7 +1084,8 @@ impl TestPasskey {
 
     /// Answers a sign-in challenge. `options` is the server's request options, with its `publicKey`
     /// member. With an empty allow-list, the authenticator signs with its resident credential.
-    pub fn sign_in(&self, base: &Url, options: &Value, handle: UserHandle) -> Value {
+    /// `issuer` is the server's issuer, as in [`TestPasskey::register`].
+    pub fn sign_in(&self, issuer: &Url, options: &Value, handle: UserHandle) -> Value {
         let key = &options["publicKey"];
         let listed = key["allowCredentials"]
             .as_array()
@@ -1096,7 +1103,7 @@ impl TestPasskey {
         let client_data = json!({
             "type": "webauthn.get",
             "challenge": key["challenge"],
-            "origin": origin(base),
+            "origin": origin(issuer),
             "crossOrigin": false,
         })
         .to_string();
@@ -1147,10 +1154,10 @@ pub async fn register_admin_with_passkey(
         json!({"token": token, "username": username, "display_name": username}),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "setup start: {started}");
+    assert_eq!(status, StatusCode::OK, "setup start answers 200");
 
     let mut passkey = TestPasskey::resident();
-    let credential = passkey.register(&server.base, &started["options"]);
+    let credential = passkey.register(&server.issuer, &started["options"]);
     let (status, finished) = post_json(
         &client,
         server,
@@ -1162,7 +1169,7 @@ pub async fn register_admin_with_passkey(
         }),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "setup finish: {finished}");
+    assert_eq!(status, StatusCode::OK, "setup finish answers 200");
     assert_eq!(finished["redirect"], "/");
     (client, passkey)
 }
@@ -1178,7 +1185,7 @@ pub async fn enroll_user_passkey(server: &TestServer, user: UserId) -> TestPassk
     web::require_resident_key(&mut options);
     let options = serde_json::to_value(&options).expect("creation options as JSON");
     let mut passkey = TestPasskey::resident();
-    let credential = passkey.register(&server.base, &options);
+    let credential = passkey.register(&server.issuer, &options);
     let credential: RegisterPublicKeyCredential =
         serde_json::from_value(credential).expect("the credential parses");
     let stored = webauthn
@@ -1216,7 +1223,7 @@ pub async fn signin_with_return_to(
 ) -> (reqwest::Client, String) {
     let (client, status, finished) =
         signin_attempt(server, passkey, return_to, UserHandle::Owner).await;
-    assert_eq!(status, StatusCode::OK, "sign-in finish: {finished}");
+    assert_eq!(status, StatusCode::OK, "sign-in finish answers 200");
     let redirect = finished["redirect"]
         .as_str()
         .expect("the finish response names a redirect")
@@ -1240,7 +1247,7 @@ pub async fn signin_attempt(
         json!({"return_to": return_to}),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "sign-in start: {started}");
+    assert_eq!(status, StatusCode::OK, "sign-in start answers 200");
 
     // A discoverable sign-in sends no allow-list, so the authenticator picks its resident credential.
     let allow_list = &started["options"]["publicKey"]["allowCredentials"];
@@ -1249,7 +1256,7 @@ pub async fn signin_attempt(
         "the discoverable sign-in sends no allow-list: {allow_list}"
     );
 
-    let credential = passkey.sign_in(&server.base, &started["options"], handle);
+    let credential = passkey.sign_in(&server.issuer, &started["options"], handle);
     let (status, finished) = post_json(
         &client,
         server,
@@ -1375,7 +1382,7 @@ impl TestServer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::SigningKeyRow;
+    use crate::store::{NewUser, SigningKeyRow};
     use axum::http::header::ORIGIN;
     use axum::http::{HeaderMap, HeaderValue};
     use hatid::TenantId;
@@ -1485,8 +1492,13 @@ mod tests {
             "the replica listens on its own address"
         );
         assert!(
-            replica.base.host_str() == Some("127.0.0.1"),
-            "the replica listens on loopback"
+            replica.base.host_str() == original.base.host_str()
+                && replica.base.host_str() == Some("localhost"),
+            "the replica answers on the issuer's localhost host"
+        );
+        assert!(
+            replica.base.port() != original.base.port(),
+            "the replica answers on its own port"
         );
         assert!(
             original.issuer == replica.issuer,
@@ -1656,6 +1668,99 @@ mod tests {
             .await
             .expect("the original still reads the database");
         assert!(!keys.is_empty(), "the original still reads its keys");
+    }
+
+    /// Whether `client` is signed in as `name` when it asks `base` for the home page. The page
+    /// body is never printed: it names the user.
+    async fn signed_in_as(client: &reqwest::Client, base: &Url, name: &str) -> bool {
+        let response = client
+            .get(base.join("/").expect("home path"))
+            .send()
+            .await
+            .expect("request the home page");
+        let body = response.text().await.expect("read the home page");
+        body.contains(&format!("Signed in as {name}"))
+    }
+
+    /// Setup, then sign-in, both run through a replica's listener. The session each one creates
+    /// must be honoured by the original listener, which shares the database and the issuer.
+    async fn setup_and_signin_on_a_replica(backend: Backend) {
+        let Some((original, replica)) = pair(backend).await else {
+            return;
+        };
+        let (setup_client, mut passkey) = register_admin_with_passkey(&replica, "alice").await;
+        assert!(
+            signed_in_as(&setup_client, &replica.base, "alice").await,
+            "setup through the replica signs the administrator in on the replica"
+        );
+        assert!(
+            signed_in_as(&setup_client, &original.base, "alice").await,
+            "the session from setup on the replica is honoured by the original"
+        );
+
+        let client = signin(&replica, &mut passkey).await;
+        assert!(
+            signed_in_as(&client, &original.base, "alice").await,
+            "the session from sign-in on the replica is honoured by the original"
+        );
+        drop(replica);
+    }
+
+    /// A user enrolled through a replica's listener signs in there, and that session is honoured by
+    /// the original listener.
+    async fn enrollment_and_signin_on_a_replica(backend: Backend) {
+        let Some((original, replica)) = pair(backend).await else {
+            return;
+        };
+        let (_admin_client, _admin_passkey) = register_admin_with_passkey(&original, "alice").await;
+        let tenant = original.app_state.tenant.id.clone();
+        let bob = original
+            .app_state
+            .store
+            .create_user(
+                &tenant,
+                NewUser {
+                    username: "bob".to_owned(),
+                    email: None,
+                    email_verified: false,
+                    display_name: Some("bob".to_owned()),
+                },
+            )
+            .await
+            .expect("create bob")
+            .id;
+
+        let mut passkey = enroll_user_passkey(&replica, bob).await;
+        let client = signin(&replica, &mut passkey).await;
+        assert!(
+            signed_in_as(&client, &replica.base, "bob").await,
+            "the enrolled user signs in through the replica"
+        );
+        assert!(
+            signed_in_as(&client, &original.base, "bob").await,
+            "the replica's session for the enrolled user is honoured by the original"
+        );
+        drop(replica);
+    }
+
+    #[tokio::test]
+    async fn setup_and_signin_on_a_replica_sqlite() {
+        setup_and_signin_on_a_replica(Backend::Sqlite).await;
+    }
+
+    #[tokio::test]
+    async fn setup_and_signin_on_a_replica_postgres() {
+        setup_and_signin_on_a_replica(Backend::Postgres).await;
+    }
+
+    #[tokio::test]
+    async fn enrollment_and_signin_on_a_replica_sqlite() {
+        enrollment_and_signin_on_a_replica(Backend::Sqlite).await;
+    }
+
+    #[tokio::test]
+    async fn enrollment_and_signin_on_a_replica_postgres() {
+        enrollment_and_signin_on_a_replica(Backend::Postgres).await;
     }
 
     #[tokio::test]
