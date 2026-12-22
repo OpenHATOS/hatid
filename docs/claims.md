@@ -27,8 +27,8 @@ New ID tokens carry `preferred_username` only with `profile`. Relying parties th
 
 The CLI requests `profile` and treats claims as opaque. The checked-in [Grafana example](../deploy/compose/rp/README.md) requests `profile` for `preferred_username`.
 
-## Future introspection
+## Introspection
 
-Introspection is future work in [#24](https://github.com/OpenHATOS/hatid/issues/24), governed by the [V1 audience decision](api-audiences.md#v1-introspection-and-lifecycle) and informed by [RFC 7662](https://www.rfc-editor.org/rfc/rfc7662.html#section-2.2). The target exposes active human token metadata only, with no additional user attributes. ID tokens are not accepted. Inactive responses contain only `active: false`. #24 will define the wire details.
+`POST /introspect` follows [RFC 7662](https://www.rfc-editor.org/rfc/rfc7662.html#section-2.2) and is governed by the [V1 audience decision](api-audiences.md#v1-introspection-and-lifecycle). An active answer carries token metadata only and adds no user attribute. It omits `jti`, `username`, `sid`, `grant`, `access_generation`, and all profile, email and group data. An active access token carries `active`, the issuer, `sub`, `aud`, `client_id`, `scope`, `token_type`, `iat` and `exp`. An active refresh token carries `active`, the issuer, `sub`, `client_id`, `scope` and `exp` only, with no `aud`, `token_type` or `iat`. ID tokens are never active. Every other token that is not active gets HTTP 200 with exactly `{"active":false}`. HTTP errors, including 401, 429 and 500, mean the token was not verified and are never active. The exact fields are listed in the [introspection response](api-audiences.md#introspection-response).
 
 Keep diagnostics free of credentials, token values and user claims.

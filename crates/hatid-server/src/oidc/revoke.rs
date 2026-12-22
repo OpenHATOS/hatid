@@ -44,10 +44,10 @@ const PURGE_BATCH: u32 = 100;
 /// The fields the endpoint reads from its form. Unknown fields and the hint are ignored. The struct has no
 /// `Debug`, so a token or secret cannot reach a log through it.
 #[derive(Default)]
-struct RevokeForm {
-    token: Option<String>,
-    client_id: Option<String>,
-    client_secret: Option<String>,
+pub(super) struct RevokeForm {
+    pub(super) token: Option<String>,
+    pub(super) client_id: Option<String>,
+    pub(super) client_secret: Option<String>,
 }
 
 /// Handles `POST /revoke`.
@@ -158,7 +158,7 @@ fn access_token_of(
 
 /// Reads the form. The content type and the size are checked before the body is parsed, and a repeated
 /// parameter is refused. Nothing from the body is echoed in an error.
-async fn read_form(headers: &HeaderMap, body: Body) -> Result<RevokeForm, Failure> {
+pub(super) async fn read_form(headers: &HeaderMap, body: Body) -> Result<RevokeForm, Failure> {
     let declared = headers
         .get(header::CONTENT_LENGTH)
         .and_then(|value| value.to_str().ok())

@@ -183,7 +183,7 @@ The last usable administrator cannot be disabled, and the server refuses with 40
 
 Two different checks apply, and the difference matters for relying parties:
 
-- **Immediately, at the server's own endpoints.** A disabled user cannot start or complete a browser sign-in, get or use an enrollment or reset link, change the account, create or redeem an authorization code, or refresh. The server's admin API and its user info endpoint check the user's current state on every call, so an access token the user already holds is refused there at once.
+- **Immediately, at the server's own endpoints.** A disabled user cannot start or complete a browser sign-in, get or use an enrollment or reset link, change the account, create or redeem an authorization code, or refresh. The server's admin API, its user info endpoint and its introspection endpoint check the user's current state on every call, so an access token the user already holds is refused there at once.
 - **Offline, at a relying party that verifies the token itself.** An access token and an ID token are signed JWTs that last 10 minutes. A relying party that checks only the signature and the expiry keeps accepting them until they expire, and that check does not consult the database. The disable therefore cannot revoke them early. The generation rule above applies only to the server's own endpoints, which is why the server refuses at once while an offline check does not.
 
 A deletion follows the same split. The server's own endpoints refuse a deleted user's access token at once, because the user no longer exists, while an offline check accepts an access or ID token until it expires.
@@ -329,7 +329,7 @@ Change consent back with `hatid app update <client ID> --skip-consent`. Given al
 
 `hatid app update` changes only the fields that its flags name. Every other field is kept, so an update that renames an application keeps its redirects, grants, scopes and consent setting.
 
-`hatid app delete` removes the application with its authorization codes and refresh tokens. From that moment, a new sign-in, a code exchange, or a refresh with that application is refused. The deletion does not revoke the access and ID tokens it already issued. The server's endpoints do not check the application, so an access token stays valid there until it expires, and an ID token is checked only offline until it expires. Both last at most 10 minutes.
+`hatid app delete` removes the application with its authorization codes and refresh tokens. From that moment, a new sign-in, a code exchange, or a refresh with that application is refused. The deletion does not revoke the access and ID tokens it already issued. The user info and admin endpoints do not check the application, so an access token stays valid there until it expires. Deleted client credentials yield 401 at `/introspect`, and no other caller may inspect its human tokens. For machine access, the surviving issuer or exact target can still ask after the other is deleted, and it receives HTTP 200 with `active` set to false. An ID token is checked only offline until it expires, and `/introspect` never reports one as active. Access and ID tokens last at most 10 minutes.
 
 The built-in `hatid-cli` application, which the command-line client uses to sign in, is shown by `hatid app show hatid-cli` and listed by `hatid app list`. It cannot be updated, rotated or deleted, and each of those commands is refused with 409.
 
@@ -341,11 +341,11 @@ A client secret appears in exactly two places: the output of `hatid app add` for
 
 An authorization code lasts 60 seconds and works once. An access token and an ID token last 10 minutes. A refresh token lasts 30 days, and each refresh issues a new one.
 
-Authorization codes and refresh tokens are opaque, and the server checks them against the database. A change made in the admin takes effect at the next use. A deleted application ends its codes and refresh tokens. A grant type removed from an application is refused at the next code exchange or refresh, and a scope removed from it is refused at the next refresh. A disabled or deleted user's codes and refresh tokens end at once. A rotated secret does not end a refresh token that was issued before the rotation, as the application section explains.
+Authorization codes and refresh tokens are opaque, and the server checks them against the database. A change made in the admin takes effect at the next use. A deleted application ends its codes and refresh tokens. A grant type removed from an application is refused at the next code exchange or refresh, and a scope removed from it is refused at the next refresh. At `/introspect`, such a refresh token is inactive, and it becomes active again when the grant or scope is restored. A disabled or deleted user's codes and refresh tokens end at once. A rotated secret does not end a refresh token that was issued before the rotation, as the application section explains.
 
-Access tokens are signed JWTs. The server's own admin API and user info endpoint check an access token against the database on each call. The subject must exist and be enabled, and the token's access generation must equal the user's current one. The admin API also requires the `hatid:admin` scope and current `hatid-admins` membership. So a deleted or disabled user's access token is refused there at once, and so is an administrator's token after the administrator leaves `hatid-admins`. Changing or deleting an application does not revoke its access tokens at these endpoints, and neither does rotating its secret. The admin API and the user info response follow current group membership, not the membership at the time of issue.
+Access tokens are signed JWTs. The server's own admin API, user info endpoint and `/introspect` check a human access token against the database on each call. The subject must exist and be enabled, and the token's access generation must equal the user's current one. The admin API also requires the `hatid:admin` scope and current `hatid-admins` membership. So a deleted or disabled user's access token is refused there at once. At the admin API, an administrator's token is also refused after the administrator leaves `hatid-admins`, but `/introspect` does not check membership. Changing or deleting an application does not revoke its access tokens at the admin API or the user info endpoint, and neither does rotating its secret. `/introspect` answers 401 to a deleted application's credentials, as described under [updating, deleting and the built-in client](#updating-deleting-and-the-built-in-client). The admin API and the user info response follow current group membership, not the membership at the time of issue.
 
-An ID token is checked only offline, by signature and expiry, and keeps its claims until it expires. A relying party that verifies an access or ID token itself keeps accepting it until its 10-minute expiry. hatid does not revoke such tokens before they expire.
+`/introspect` never reports an ID token as active. Offline, a relying party checks its signature and expiry, and the token keeps its claims until it expires. Logout reads an ID token as `id_token_hint`, which is a separate use, described under [ending the browser session](#ending-the-browser-session-end_session). A relying party that verifies an access or ID token itself keeps accepting it until its 10-minute expiry. hatid does not revoke such tokens before they expire.
 
 ## Ending browser sessions
 
@@ -365,8 +365,8 @@ hatid session revoke-all <username or user ID>
 
 Token policy, by command:
 
-- `revoke` of one session: access tokens minted in that session are refused by the admin API and by the user info endpoint, at once. Access tokens of the user's other sessions, and access tokens with no session link, keep working there until they expire. Refresh tokens that are linked to that session end; refresh tokens with no session link are not affected.
-- `revoke-all`: every access token of the user is refused by the admin API and by the user info endpoint, at once, because the generation advances. This includes the stored sign-in of an administrator who revokes their own sessions, whose next command exits 1 with the 401 refusal. Sign in again to continue.
+- `revoke` of one session: access tokens minted in that session are refused by the admin API, the user info endpoint and `/introspect`, at once. Access tokens of the user's other sessions, and access tokens with no session link, keep working there until they expire. Refresh tokens that are linked to that session end; refresh tokens with no session link are not affected.
+- `revoke-all`: every access token of the user is refused by the admin API, the user info endpoint and `/introspect`, at once, because the generation advances. This includes the stored sign-in of an administrator who revokes their own sessions, whose next command exits 1 with the 401 refusal. Sign in again to continue.
 - Under both commands, an access token or ID token that a relying party verifies offline by signature and expiry stays valid until it expires.
 - A fresh sign-in works after a revoke, so the user can sign in again at once.
 - A token from a [device sign-in](#signing-in-without-a-browser) is linked to the browser session that approved it. `revoke` of that session, or `revoke-all`, ends that token under the rules above.
@@ -375,7 +375,7 @@ Every session command accepts `--json` before `session`. The JSON for `list` is 
 
 ## Revoking tokens and ending a relying party's logout
 
-The discovery document at `/.well-known/openid-configuration` advertises two endpoints for applications.
+The discovery document at `/.well-known/openid-configuration` advertises three endpoints for applications: `/revoke`, `/end_session` and `/introspect`.
 
 ### Revoking a token (`/revoke`)
 
@@ -385,6 +385,43 @@ The discovery document at `/.well-known/openid-configuration` advertises two end
 - Any other token is treated as a refresh token. Its whole family ends: the current token, the tokens it was rotated to, and every access token the family issued.
 
 A well-formed, authenticated token request gets `200` with an empty body, whatever became of the token: unknown, expired, already ended, an ID token, or another client's. That answer reveals nothing about the token. Other answers: `400` for a malformed request, `413` for an oversized body, `405` for a method other than `POST`, `401` for failed client authentication, and `500` for a storage failure. The `token_type_hint` parameter is ignored. Responses are `no-store`.
+
+### Inspecting a token (`/introspect`)
+
+`POST /introspect` follows RFC 7662. An application calls it to learn whether a token is usable now. The caller authenticates as it does at `/token`, with HTTP Basic or the form fields. A public client, including the built-in `hatid-cli`, cannot use it. The request is form-encoded, like `/revoke`, and is limited to 8 KiB. `token` is required. A repeated `token`, `client_id` or `client_secret` is refused. Unknown fields and `token_type_hint` are ignored.
+
+The caller and the token are judged separately. The address gate and form parsing run first, so a throttled or malformed request gets 429 or 400 whatever its token. Then the caller authenticates: an unknown, public or otherwise unauthenticated caller gets 401 before any token is examined. Only then is the token checked, in one snapshot that also rechecks the caller. The full decision table and the rules behind it are in [V1 introspection and lifecycle](docs/api-audiences.md#v1-introspection-and-lifecycle). In brief:
+
+- A refresh token is active only if `/token` would accept it now. Restoring a removed grant or scope makes it active again.
+- A human access token stays active while its user, generation and session are valid. It stays active even after its application loses a scope or grant, or its user leaves `hatid-admins`, because `active` reports token state and not authority. The admin API still checks membership.
+- A machine access token needs its issuing client's current machine shape and an eligible target, and the issuer's secret rotation does not affect it.
+
+| Condition | Answer |
+| --- | --- |
+| Not `POST` | 405 `invalid_request`, with `Allow: POST` |
+| Wrong content type, a repeated `token`, `client_id` or `client_secret`, or a Basic secret and a form secret together | 400 `invalid_request` |
+| Body over 8 KiB | 413 `invalid_request` |
+| Unknown, deleted, wrong-secret, rotated-secret, missing-credential or public caller | 401 `invalid_client`. `WWW-Authenticate: Basic` is sent only when Basic was attempted, as RFC 6749 §5.2 describes. |
+| Authenticated confidential caller, with `token` missing or empty | 400 `invalid_request` |
+| Rate limited | 429 `temporarily_unavailable`, with `Retry-After` (see [Rate limits](#rate-limits)) |
+| Store failure at any step | 500 `server_error`. The answer is never `active: false`. |
+| Any other token, for this caller | 200 with exactly `{"active":false}` |
+| Active for this caller | 200 with the fields below |
+
+A 401 says nothing about the token, because no token is examined before the caller authenticates. Every answer carries `Cache-Control: no-store`. The active fields are:
+
+- **Human or machine access token:** `active`, `iss`, `sub`, `aud`, `client_id`, `scope`, `token_type` (always `Bearer`), `iat` and `exp`.
+- **Refresh token:** `active`, `iss`, `sub`, `client_id`, `scope` and `exp`. A refresh answer has no `aud` or `token_type`.
+
+The answer omits `jti`, `username`, `sid`, `grant`, `access_generation` and all profile, email and group data. An ID token, a forged, malformed, expired, unknown or rotated token, and a token of another client all get the same `{"active":false}` body. A machine token is active for its owner and for its exact audience, B, and for no other client. Inspecting a rotated refresh token is not a replay: its successor stays active, and the family is not ended. Introspection writes no audit event and changes no state, apart from the rate-limit charges.
+
+**Consumer rules.** Treat any HTTP error, including 401, 429 and 500, as "not verified", never as inactive. Accept a token only when `active` is `true`, `token_type` is `Bearer`, `aud` is the API's own identifier and `scope` covers what the call needs. A refresh answer fails the `token_type` and `aud` checks, so a refresh token is never accepted as an API bearer token, whatever `token_type_hint` was sent. Caching an active answer delays revocation for as long as the cache keeps it, so keep the cache short and never beyond the token's `exp`.
+
+`/introspect` shares the token-address bucket and the caller's client bucket with `/token`, `/revoke` and `/device_authorization`. With the defaults, that is 120 requests per client and 300 per client address in each 15-minute window. A busy API that introspects through one client can use up its 120, and then that client's requests to `/token`, `/revoke`, `/device_authorization` and `/introspect` are refused until the window ends.
+
+The discovery document advertises `introspection_endpoint` as `{issuer}/introspect`. Its `introspection_endpoint_auth_methods_supported` are `client_secret_basic` and `client_secret_post`. It does not advertise `none`, so a public client cannot introspect.
+
+**Upgrade.** Advertise and use `/introspect` only once every replica serves it. A reverse proxy in front of hatid must forward `/introspect` as it forwards `/token`. Rust code that builds the `Discovery` type of the `hatid` crate with a struct literal, behind its `client` feature, must supply the two new fields. A client that reads discovery must treat a document without `introspection_endpoint` as having no introspection endpoint.
 
 ### Ending the browser session (`/end_session`)
 
@@ -632,7 +669,7 @@ Exit codes: 0 when the page is read; 1 for an API refusal, such as a bad cursor 
 
 ## Service-to-service access
 
-Confidential machine-only callers have one immutable API target and explicit allowed scopes. Human sign-in defaults are unchanged. See [V1 API audiences](docs/api-audiences.md) for registration, validation, revocation and upgrades. Live introspection and external SDK checks remain under [#24](https://github.com/OpenHATOS/hatid/issues/24) and [#31](https://github.com/OpenHATOS/hatid/issues/31).
+Confidential machine-only callers have one immutable API target and explicit allowed scopes. Human sign-in defaults are unchanged. See [V1 API audiences](docs/api-audiences.md) for registration, validation, revocation, introspection and upgrades. A resource server inspects a token at [`/introspect`](#inspecting-a-token-introspect). External SDK checks remain under [#31](https://github.com/OpenHATOS/hatid/issues/31).
 
 ## Rate limits
 
@@ -646,8 +683,8 @@ Set the limits in the optional TOML file, passed as `hatid-server --config <path
 | --- | --- | --- | --- |
 | `rate_limit_ip` | `HATID_RATE_LIMIT_IP` | 100 | Each browser passkey POST, and each `POST /device` and `POST /device/decision`, per client address |
 | `rate_limit_account` | `HATID_RATE_LIMIT_ACCOUNT` | 20 | Each browser passkey POST that names an account, and each `POST /device` and `POST /device/decision` from a signed-in session, per account |
-| `rate_limit_token_ip` | `HATID_RATE_LIMIT_TOKEN_IP` | 300 | Each `POST /token`, `POST /revoke` and `POST /device_authorization`, per client address |
-| `rate_limit_client` | `HATID_RATE_LIMIT_CLIENT` | 120 | Each `POST /token`, `POST /revoke` and `POST /device_authorization`, per OAuth client ID |
+| `rate_limit_token_ip` | `HATID_RATE_LIMIT_TOKEN_IP` | 300 | Each `POST /token`, `POST /revoke`, `POST /device_authorization` and `POST /introspect`, per client address |
+| `rate_limit_client` | `HATID_RATE_LIMIT_CLIENT` | 120 | Each `POST /token`, `POST /revoke`, `POST /device_authorization` and `POST /introspect`, per OAuth client ID |
 
 The TOML file can also set `trusted_proxies`, a list of IP addresses or CIDR ranges. The environment variable `HATID_TRUSTED_PROXIES` takes the same entries as a comma-separated list. Whitespace around an entry is ignored. A blank value trusts nothing and replaces the file list. An empty entry, or an entry that is not an address or range, stops the server at start with a fixed message that does not repeat the entry. The default is no trusted proxy.
 
@@ -662,7 +699,7 @@ trusted_proxies = ["10.0.0.1"]
 ### How windows count
 
 - Each limit uses a fixed window of 15 minutes. The first charge in a window starts it, and the window ends 15 minutes later. A charge at or after the window end starts a new window, and its count begins again at 1.
-- The client address is charged for each browser passkey ceremony POST, each device page POST and each OAuth token, revocation or device authorization POST, including malformed and refused ones. The account and client charges apply only after the presented identity is parsed: the account once the credential, link or session user is known, the OAuth client once its ID is read. A request that fails before that point counts only against the address limit. If a device authorization form cannot be parsed, only the client address is charged, even when HTTP Basic credentials are present. A success does not reset a count.
+- The client address is charged for each browser passkey ceremony POST, each device page POST and each OAuth token, revocation, device authorization or introspection POST, including malformed and refused ones. The account and client charges apply only after the presented identity is parsed: the account once the credential, link or session user is known, the OAuth client once its ID is read. A request that fails before that point counts only against the address limit. If a device authorization form cannot be parsed, only the client address is charged, even when HTTP Basic credentials are present. A success does not reset a count.
 - With matching limits, each count stops at one more than its limit, so a refused attempt does not raise it further. Replicas with different configurations, for example during a staggered configuration change, can charge a bucket under different caps. A live count is never lowered by a charge: a charge under a lower cap keeps a count that is already above it, and only raises a count that is below its cap. Counts therefore only rise within a window.
 - Requests that run at the same moment are counted one at a time, so exactly the limit's worth is admitted in a window.
 - Replicas that share a database need synchronized clocks, because the window end is set from each replica's clock.
@@ -673,14 +710,14 @@ trusted_proxies = ["10.0.0.1"]
 
 - **Browser passkey routes.** The ceremony `start` and `finish` POST requests for sign-in, setup, enrollment, reset and passkey registration from the account page are charged to the client address before their bodies are read, so a malformed request counts too. Setup is charged to the address only, because no account exists yet.
 - **Account charge.** Sign-in finish is charged to the account that owns the presented credential, not to the user handle the client claims. Enrollment and reset, start and finish, are charged to the owner of the presented link. Account passkey registration, start and finish, is charged to the signed-in account. An unknown credential or link is charged to one of 256 shards, `unknown.000` to `unknown.255`, under the same threshold as a known account. A shard is chosen from the first two bytes of a SHA-256 over a fixed domain label, the flow name, a zero byte and the presented value, taken modulo 256. One value always lands in the same shard. Different values can share a shard, and each shard has its own count.
-- **Token endpoints.** `POST /token`, `POST /revoke` and `POST /device_authorization` are charged to the client address first, on every request, successful or not. The OAuth client is charged next, after its ID is read from the request and before its secret is compared or any grant, refresh token, family or device code is changed. A missing or unregistered client is charged to one of the same 256 shards. A registered and an unregistered client therefore face the same threshold. Each poll of a device sign-in is a `POST /token`, so it is charged too.
+- **Token endpoints.** `POST /token`, `POST /revoke`, `POST /device_authorization` and `POST /introspect` are charged to the client address first, on every request, successful or not. The OAuth client is charged next, after its ID is read from the request and before its secret is compared or any grant, refresh token, family or device code is changed. A missing or unregistered client is charged to one of the same 256 shards. A registered and an unregistered client therefore face the same threshold. Each poll of a device sign-in is a `POST /token`, so it is charged too. A public caller of `/introspect` is charged to its client bucket before it is refused with 401.
 - **Browser device pages.** `POST /device` and `POST /device/decision` are charged to the client address before their bodies are read, on every request, successful or not. A request that fails the same-origin check, or comes from a browser with no live session, is charged to the client address only, and never reaches the code lookup or the confirmation. A signed-in request is then charged to its account after the same-origin check and before its form is read, so before any code is looked up or any confirmation is consumed. `GET /device` is not charged.
 - **Not charged.** Page renders, including GET reads and setup, enrollment and reset form-fallback requests. Passkey removal, the admin API, health checks, discovery, sign-out and session revocation are also uncharged.
 - **`/authorize` and consent are not charged.** The built-in limiter does not count `/authorize` requests, the consent page, or its decision POST. Each valid interactive authorization that requires consent and has a live session stores one pending consent request. Requests without a live session, and requests with `prompt=none`, store no pending consent. A pending request stops being usable after five minutes. Expired rows remain until a later successful bounded cleanup, which imposes no hard cap on the number of rows. This release adds no admission limit for these routes. A deployment that needs one should apply it at the reverse proxy or edge.
 
 ### What a refusal does
 
-A refused request gets status 429, a `Retry-After` header with the seconds to the window end, rounded up to a whole second and never below 1, and `Cache-Control: no-store`. The browser routes return `{"error":"Too many attempts. Wait before trying again."}`, including the client-address check on `POST /device` and `POST /device/decision`. After a person has signed in, a refusal of the account charge on those two device routes returns a fixed HTML page with the same status, the same `Retry-After` header and `Cache-Control: no-store`. The page names no code, account or limit. The token endpoints return `{"error":"temporarily_unavailable","error_description":"Too many attempts. Wait before trying again."}`. The body never names the account, the client, the limit or the scope. A refusal sets no cookie.
+A refused request gets status 429, a `Retry-After` header with the seconds to the window end, rounded up to a whole second and never below 1, and `Cache-Control: no-store`. The browser routes return `{"error":"Too many attempts. Wait before trying again."}`, including the client-address check on `POST /device` and `POST /device/decision`. After a person has signed in, a refusal of the account charge on those two device routes returns a fixed HTML page with the same status, the same `Retry-After` header and `Cache-Control: no-store`. The page names no code, account or limit. The token endpoints, including `/introspect`, return `{"error":"temporarily_unavailable","error_description":"Too many attempts. Wait before trying again."}`. The body never names the account, the client, the limit or the scope. A refusal sets no cookie.
 
 A refusal spends nothing. A sign-in ceremony, enrollment or reset link, setup token, authorization code or refresh token is left unspent. If it is still valid when the window ends, it works then. If it has expired in the meantime, request a new one. A refusal does not extend or renew any of them. A refused device request spends no device code or confirmation, and does not renew the expiry of the device grant. A valid session cookie is not changed. A refused revoke leaves the token family usable on the server. `hatid logout` still removes the local sign-in when the server refuses or cannot be reached, so the remote token stays valid until it expires. If remote confirmation is needed, an administrator revokes the session.
 

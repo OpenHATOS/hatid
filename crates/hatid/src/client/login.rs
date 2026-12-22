@@ -638,6 +638,8 @@ mod tests {
             revocation_endpoint_auth_methods_supported: Vec::new(),
             end_session_endpoint: None,
             device_authorization_endpoint: None,
+            introspection_endpoint: None,
+            introspection_endpoint_auth_methods_supported: Vec::new(),
         }
     }
 

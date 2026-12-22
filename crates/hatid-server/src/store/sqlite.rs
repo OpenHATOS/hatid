@@ -25,6 +25,10 @@ use time::macros::format_description;
 use time::{Duration, OffsetDateTime, UtcOffset};
 use uuid::Uuid;
 
+use super::introspection::{
+    Judged, caller_admitted, human_user_current, refresh_client_allows, service_entitled,
+    service_token_holds, settle, unexpired,
+};
 use super::service::{
     service_audit_detail, service_create_caller_guard, service_issue_caller_guard,
     service_issue_scope_valid, service_revoke_guard, service_target_eligible, service_update_guard,
@@ -35,10 +39,11 @@ use super::sqlite_file;
 use super::{
     AuditEvent, AuditPage, AuditQuery, AuditRow, AuthCodeRow, BootstrapCompletion,
     CREDENTIAL_REGISTERED, CeremonyRow, ClientCheck, ClientCredentialCheck, ClientPatch, ClientRow,
-    CodeBinding, GroupRow, NewUser, PasskeyRow, RateBucket, RateCharge, RateClock, RefreshTokenRow,
-    Revocation, SecretHash, ServiceIssuance, SessionRow, SigningKeyRow, Store, StoreError,
-    TenantRow, USERNAME_TAKEN, UserRow, VerifiedPasskey, continues, continues_code,
-    device_judgment_at, issued_audit_event, new_user_row, now, unique_violation,
+    CodeBinding, GroupRow, InspectedToken, Introspection, NewUser, PasskeyRow, RateBucket,
+    RateCharge, RateClock, RefreshFacts, RefreshTokenRow, Revocation, SecretHash, ServiceIssuance,
+    SessionRow, SigningKeyRow, Store, StoreError, TenantRow, USERNAME_TAKEN, UserRow,
+    VerifiedPasskey, continues, continues_code, device_judgment_at, issued_audit_event,
+    new_user_row, now, unique_violation,
 };
 use super::{
     CLIENT_CHANGED, CLIENT_TAKEN, CONSENT_CHANGED, CONSENT_KIND, CONSENT_REAP_BATCH,
@@ -2111,6 +2116,196 @@ where
     .fetch_one(exec)
     .await?;
     Ok(revoked)
+}
+
+/// Whether the session with `public_id` belongs to `user` and has not been explicitly revoked. Expiry is
+/// never read. Generic over the executor, so a plain read uses the pool and a snapshot uses its connection.
+async fn session_not_revoked_on<'e, E>(
+    exec: E,
+    tenant: &str,
+    user: &str,
+    public_id: Uuid,
+) -> Result<bool, StoreError>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
+    let not_revoked: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM sessions WHERE tenant_id = ?1 AND user_id = ?2 \
+         AND public_id = ?3 AND revoked_at IS NULL)",
+    )
+    .bind(tenant)
+    .bind(user)
+    .bind(public_id.to_string())
+    .fetch_one(exec)
+    .await?;
+    Ok(not_revoked)
+}
+
+/// Whether an unexpired service-token tombstone for `(tenant, client_id, jti)` exists at `at`. Reads only
+/// live rows, so an expired tombstone is not a revocation. Generic over the executor, as above.
+async fn service_token_revoked_on<'e, E>(
+    exec: E,
+    tenant: &str,
+    client_id: &str,
+    jti: &str,
+    at: &str,
+) -> Result<bool, StoreError>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
+    let revoked: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM service_token_revocations WHERE tenant_id = ?1 \
+         AND client_id = ?2 AND jti_hash = ?3 \
+         AND expires_at > ?4)",
+    )
+    .bind(tenant)
+    .bind(client_id)
+    .bind(jti_hash(jti))
+    .bind(at)
+    .fetch_one(exec)
+    .await?;
+    Ok(revoked)
+}
+
+/// The refresh token with `token_hash` if it is current at `at`: unrevoked, unexpired, of an enabled user,
+/// and, when `client_id` is given, issued to that client. Changes nothing. Generic over the executor.
+async fn current_refresh_on<'e, E>(
+    exec: E,
+    tenant: &str,
+    token_hash: &str,
+    client_id: Option<&str>,
+    at: &str,
+) -> Result<Option<RefreshTokenRow>, StoreError>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
+    let row = sqlx::query(
+        "SELECT token_hash, tenant_id, client_id, user_id, family_id, scope, auth_time, \
+         expires_at, \
+         revoked_at, session_public_id FROM refresh_tokens \
+         WHERE tenant_id = ?1 AND token_hash = ?2 AND revoked_at IS NULL AND expires_at > ?3 \
+         AND user_id IN (SELECT id FROM users WHERE tenant_id = ?1 AND enabled = 1) \
+         AND (?4 IS NULL OR client_id = ?4)",
+    )
+    .bind(tenant)
+    .bind(token_hash)
+    .bind(at)
+    .bind(client_id)
+    .fetch_optional(exec)
+    .await?;
+    Ok(row.as_ref().map(refresh_token_from_row).transpose()?)
+}
+
+/// Judges one introspection inside the snapshot transaction, in the contract's order: the caller first,
+/// then its entitlement to the token, then the token's own state. Every read uses `conn`, the connection
+/// that holds the snapshot. Nothing is written.
+async fn judge_introspection_tx(
+    conn: &mut SqliteConnection,
+    tenant: &str,
+    caller: ClientCredentialCheck<'_>,
+    token: InspectedToken<'_>,
+    at: OffsetDateTime,
+) -> Result<Judged, StoreError> {
+    let at_text = encode_ts(at);
+    let Some(caller_row) = client_in_tx(conn, tenant, caller.client_id).await? else {
+        return Ok(Judged::ClientRefused);
+    };
+    if !caller_admitted(&caller_row, caller) {
+        return Ok(Judged::ClientRefused);
+    }
+    match token {
+        InspectedToken::Human {
+            user,
+            access,
+            access_generation,
+            session,
+        } => {
+            // Only the token's own audience may learn anything about it.
+            if access.client_id != caller_row.id || !unexpired(access.expires_at, at) {
+                return Ok(Judged::Inactive);
+            }
+            let user_text = user.0.to_string();
+            let user_row = user_row_tx(conn, tenant, &user_text).await?;
+            if !human_user_current(user_row.as_ref(), access_generation) {
+                return Ok(Judged::Inactive);
+            }
+            let revoked = access_revoked_on(
+                &mut *conn,
+                tenant,
+                &user_text,
+                &access.client_id,
+                &jti_hash(&access.jti),
+                access.grant_ref.as_deref(),
+                &at_text,
+            )
+            .await?;
+            if revoked {
+                return Ok(Judged::Inactive);
+            }
+            let live = match session {
+                Some(public_id) => {
+                    session_not_revoked_on(&mut *conn, tenant, &user_text, public_id).await?
+                }
+                None => true,
+            };
+            if !live {
+                return Ok(Judged::Inactive);
+            }
+            Ok(Judged::Active {
+                expires_at: access.expires_at,
+            })
+        }
+        InspectedToken::Service {
+            client_id,
+            target_client_id,
+            jti,
+            scope,
+            expires_at,
+        } => {
+            if !service_entitled(&caller_row.id, client_id, target_client_id)
+                || !unexpired(expires_at, at)
+            {
+                return Ok(Judged::Inactive);
+            }
+            let issuer = client_in_tx(conn, tenant, client_id).await?;
+            let target = client_in_tx(conn, tenant, target_client_id).await?;
+            if !service_token_holds(
+                issuer.as_ref(),
+                target.as_ref(),
+                client_id,
+                target_client_id,
+                scope,
+            ) {
+                return Ok(Judged::Inactive);
+            }
+            if service_token_revoked_on(&mut *conn, tenant, client_id, jti, &at_text).await? {
+                return Ok(Judged::Inactive);
+            }
+            Ok(Judged::Active { expires_at })
+        }
+        InspectedToken::Refresh { token_hash } => {
+            // The lookup is scoped to the caller, so another client's token is simply absent.
+            let Some(row) = current_refresh_on(
+                &mut *conn,
+                tenant,
+                token_hash.as_str(),
+                Some(caller_row.id.as_str()),
+                &at_text,
+            )
+            .await?
+            else {
+                return Ok(Judged::Inactive);
+            };
+            if !refresh_client_allows(&caller_row, &row.scope) {
+                return Ok(Judged::Inactive);
+            }
+            Ok(Judged::Refresh(RefreshFacts {
+                user_id: row.user_id,
+                scope: row.scope,
+                expires_at: row.expires_at,
+            }))
+        }
+    }
 }
 
 /// Writes one JTI tombstone inside the caller's transaction. `true` only when a new row was recorded.
@@ -4371,16 +4566,13 @@ impl Store for SqliteStore {
         public_id: Uuid,
     ) -> Result<bool, StoreError> {
         // Only `revoked_at` is read: expiry never makes a session revoked here, and a missing row is `false`.
-        let not_revoked: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM sessions WHERE tenant_id = ?1 AND user_id = ?2 \
-             AND public_id = ?3 AND revoked_at IS NULL)",
+        session_not_revoked_on(
+            &self.pool,
+            &tenant.0.to_string(),
+            &user.0.to_string(),
+            public_id,
         )
-        .bind(tenant.0.to_string())
-        .bind(user.0.to_string())
-        .bind(public_id.to_string())
-        .fetch_one(&self.pool)
-        .await?;
-        Ok(not_revoked)
+        .await
     }
 
     async fn revoke_session_audited(
@@ -4657,19 +4849,14 @@ impl Store for SqliteStore {
         tenant: &TenantId,
         token_hash: &SecretHash,
     ) -> Result<Option<RefreshTokenRow>, StoreError> {
-        let row = sqlx::query(
-            "SELECT token_hash, tenant_id, client_id, user_id, family_id, scope, auth_time, \
-             expires_at, \
-             revoked_at, session_public_id FROM refresh_tokens \
-             WHERE tenant_id = ?1 AND token_hash = ?2 AND revoked_at IS NULL AND expires_at > ?3 \
-             AND user_id IN (SELECT id FROM users WHERE tenant_id = ?1 AND enabled = 1)",
+        current_refresh_on(
+            &self.pool,
+            &tenant.0.to_string(),
+            token_hash.as_str(),
+            None,
+            &encode_ts(now()),
         )
-        .bind(tenant.0.to_string())
-        .bind(token_hash.as_str())
-        .bind(encode_ts(now()))
-        .fetch_optional(&self.pool)
-        .await?;
-        Ok(row.as_ref().map(refresh_token_from_row).transpose()?)
+        .await
     }
 
     async fn rotate_refresh_token(
@@ -5234,18 +5421,31 @@ impl Store for SqliteStore {
     ) -> Result<bool, StoreError> {
         // A plain read of live rows: no lock and no transaction, so it is safe on the pool. An expired
         // tombstone is not a revocation, so expiry is compared here.
-        let revoked: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM service_token_revocations WHERE tenant_id = ?1 \
-             AND client_id = ?2 AND jti_hash = ?3 \
-             AND expires_at > ?4)",
+        service_token_revoked_on(
+            &self.pool,
+            &tenant.0.to_string(),
+            client_id,
+            jti,
+            &encode_ts(at),
         )
-        .bind(tenant.0.to_string())
-        .bind(client_id)
-        .bind(jti_hash(jti))
-        .bind(encode_ts(at))
-        .fetch_one(&self.pool)
-        .await?;
-        Ok(revoked)
+        .await
+    }
+
+    async fn introspect_token(
+        &self,
+        tenant: &TenantId,
+        caller: ClientCredentialCheck<'_>,
+        token: InspectedToken<'_>,
+    ) -> Result<Introspection, StoreError> {
+        // A deferred transaction takes no write lock. Every read below uses this one connection, so the
+        // judgment sees one committed state and never waits on a writer. No read uses the pool, which would
+        // wait for the connection this transaction holds.
+        let mut tx = self.pool.begin().await?;
+        let judged =
+            judge_introspection_tx(&mut tx, &tenant.0.to_string(), caller, token, now()).await?;
+        tx.rollback().await?;
+        // The expiry is settled only after the snapshot has ended, against a clock read afterwards.
+        Ok(settle(judged, now()))
     }
 
     async fn purge_revocation_tombstones(

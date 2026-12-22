@@ -12,14 +12,48 @@ use crate::{
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct MachineClaims {
-    iss: String,
-    sub: String,
-    aud: String,
-    exp: i64,
-    iat: i64,
-    scope: String,
-    client_id: String,
-    jti: String,
+    pub(super) iss: String,
+    pub(super) sub: String,
+    pub(super) aud: String,
+    pub(super) exp: i64,
+    pub(super) iat: i64,
+    pub(super) scope: String,
+    pub(super) client_id: String,
+    pub(super) jti: String,
+}
+
+/// The claims of a signed machine token from this issuer, whoever its audience is. Used by introspection, which
+/// has no expected audience: the token's target is judged by the store. The subject must be the issuing client,
+/// the audience another client, and the JTI and scope nonempty. The times must be valid Unix timestamps in order.
+/// `None` for anything else, so the token is judged as a refresh token and is not active.
+pub(super) fn verified_claims(state: &AppState, token: &str) -> Option<MachineClaims> {
+    let claims: MachineClaims = state
+        .keyring
+        .verify(token, state.config.issuer_str(), None)
+        .ok()?;
+    if claims.sub != format!("client:{}", claims.client_id)
+        || blank(&claims.client_id)
+        || blank(&claims.aud)
+        || claims.aud == claims.client_id
+        || blank(&claims.jti)
+        || blank(&claims.scope)
+        || !valid_bounds(claims.iat, claims.exp)
+    {
+        return None;
+    }
+    Some(claims)
+}
+
+/// Whether `value` is empty or only whitespace. An identifier, JTI or scope like that is not a real one.
+pub(super) fn blank(value: &str) -> bool {
+    value.trim().is_empty()
+}
+
+/// Whether `iat` and `exp` are both valid Unix timestamps and `iat` is strictly before `exp`.
+pub(super) fn valid_bounds(iat: i64, exp: i64) -> bool {
+    iat < exp
+        && time::OffsetDateTime::from_unix_timestamp(iat).is_ok()
+        && time::OffsetDateTime::from_unix_timestamp(exp).is_ok()
 }
 
 pub(super) async fn issue(
