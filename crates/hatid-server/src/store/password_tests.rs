@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 
-use hatid::{TenantId, UserId};
+use hatid::{ADMINS_GROUP, TenantId, UserId};
 use serde_json::json;
 use sqlx::Connection;
 use sqlx::postgres::PgConnection;
@@ -15,14 +15,15 @@ use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use super::contract_tests::{
-    future, new_tenant, new_user_in, pg_lock_fixture_with, postgres_store, sqlite_store,
-    wait_for_lock_waiters,
+    future, make_enrolled_admin, new_tenant, new_user_in, pg_lock_fixture_with, postgres_store,
+    sqlite_store, wait_for_lock_waiters,
 };
 use super::{
-    AccountChange, AuditEvent, AuditRow, CeremonyRow, DynStore, EnrollmentCompletion,
-    EnrollmentIssue, FactorRemoval, NewCredential, NewEnrollment, NewPasswordTotp, PasskeyRow,
-    PasswordSession, RateBucket, RateClock, RecentSession, ResetCompletion, ResetIssue, SecretHash,
-    SessionRow, VerifiedPassword, now,
+    AccountChange, AdminAuthority, AuditEvent, AuditRow, CeremonyRow, DynStore,
+    EnrollmentCompletion, EnrollmentIssue, FactorRemoval, Membership, NewCredential, NewEnrollment,
+    NewPasswordTotp, PasskeyRow, PasswordSession, RateBucket, RateClock, RecentSession,
+    ResetCompletion, ResetIssue, SecretHash, SessionRow, UserDelete, UserState, VerifiedPassword,
+    now,
 };
 
 const ENROLL_KIND: &str = "enroll-password";
@@ -102,7 +103,7 @@ fn signin_audit(user: &UserId) -> AuditEvent {
 fn enroll_complete_audit(user: &UserId) -> AuditEvent {
     AuditEvent {
         actor: Some(user.clone()),
-        action: "user.enroll.complete".to_owned(),
+        action: "user.enrollment.complete".to_owned(),
         detail: json!({ "user_id": user.0.to_string(), "method": "password_totp" }),
     }
 }
@@ -110,7 +111,7 @@ fn enroll_complete_audit(user: &UserId) -> AuditEvent {
 fn enroll_issue_audit(actor: &UserId, user: &UserId) -> AuditEvent {
     AuditEvent {
         actor: Some(actor.clone()),
-        action: "user.enroll.issue".to_owned(),
+        action: "user.enrollment.reissue".to_owned(),
         detail: json!({ "user_id": user.0.to_string() }),
     }
 }
@@ -121,6 +122,71 @@ fn reset_complete_audit(user: &UserId, method: &str) -> AuditEvent {
         action: "user.reset.complete".to_owned(),
         detail: json!({ "user_id": user.0.to_string(), "method": method }),
     }
+}
+
+fn reset_issue_audit(actor: &UserId, user: &UserId) -> AuditEvent {
+    AuditEvent {
+        actor: Some(actor.clone()),
+        action: "user.reset.issue".to_owned(),
+        detail: json!({ "user_id": user.0.to_string() }),
+    }
+}
+
+fn disable_audit(admin: &UserId, user: &UserId) -> AuditEvent {
+    AuditEvent {
+        actor: Some(admin.clone()),
+        action: "user.disable".to_owned(),
+        detail: json!({ "user_id": user.0.to_string() }),
+    }
+}
+
+fn delete_audit(admin: &UserId, user: &UserId) -> AuditEvent {
+    AuditEvent {
+        actor: Some(admin.clone()),
+        action: "user.delete".to_owned(),
+        detail: json!({ "user_id": user.0.to_string() }),
+    }
+}
+
+fn membership_remove_audit(admin: &UserId, user: &UserId) -> AuditEvent {
+    AuditEvent {
+        actor: Some(admin.clone()),
+        action: "group.member.remove".to_owned(),
+        detail: json!({ "user_id": user.0.to_string() }),
+    }
+}
+
+/// The administrator authority for `user`, at the generation the store currently holds.
+async fn admin_of(store: &DynStore, tenant: &TenantId, user: &UserId) -> AdminAuthority {
+    let row = store
+        .get_user(tenant, user)
+        .await
+        .expect("read administrator")
+        .expect("the administrator exists");
+    AdminAuthority {
+        admin: user.clone(),
+        access_generation: row.access_generation,
+        session: None,
+        access: None,
+    }
+}
+
+/// Root is a passkey administrator. Carol is an administrator whose only factor is a password pair.
+async fn pair_admin_tenant(store: &DynStore) -> (TenantId, UserId, UserId) {
+    let tenant = new_tenant(store, &format!("t-{}", Uuid::new_v4().simple())).await;
+    let root = new_user_in(store, &tenant.id, "root").await;
+    make_enrolled_admin(store, &tenant.id, &root.id, "cred-root").await;
+    let carol = new_user_in(store, &tenant.id, "carol").await;
+    enroll_pair(store, &tenant.id, &carol.id, EARLIER_STEP).await;
+    let admins = store
+        .ensure_group(&tenant.id, ADMINS_GROUP)
+        .await
+        .expect("ensure admins");
+    store
+        .add_member(&admins, &carol.id)
+        .await
+        .expect("add pair administrator");
+    (tenant.id, root.id, carol.id)
 }
 
 fn account_password_audit(user: &UserId) -> AuditEvent {
@@ -319,7 +385,7 @@ async fn a_pair_counts_as_a_factor_everywhere(store: DynStore) {
                 token_hash: SecretHash::of(&new_id()),
                 expires_at: future(),
             },
-            enroll_issue_audit(&alice.id, &alice.id),
+            reset_issue_audit(&alice.id, &alice.id),
         )
         .await
         .expect("issue reset");
@@ -390,7 +456,7 @@ async fn enrollment_with_a_pair_spends_link_and_ceremony_once(store: DynStore) {
     }
     assert_eq!(stored, 1, "exactly one racer stores the pair");
     assert_eq!(
-        count_events(&store, &tenant.id, "user.enroll.complete").await,
+        count_events(&store, &tenant.id, "user.enrollment.complete").await,
         1,
         "exactly one enrollment event"
     );
@@ -418,7 +484,7 @@ async fn reset_replaces_all_factors_with_either_kind(store: DynStore) {
                     token_hash: link.clone(),
                     expires_at: future(),
                 },
-                enroll_issue_audit(&alice.id, &alice.id),
+                reset_issue_audit(&alice.id, &alice.id),
             )
             .await
             .expect("issue reset");
@@ -476,6 +542,22 @@ async fn an_unfinished_reset_changes_nothing(store: DynStore) {
     let tenant = new_tenant(&store, "default").await;
     let alice = new_user_in(&store, &tenant.id, "alice").await;
     let ceremony = enroll_pair(&store, &tenant.id, &alice.id, EARLIER_STEP).await;
+    let session_raw = new_id();
+    store
+        .create_session(session_row(
+            &tenant.id,
+            &alice.id,
+            &session_raw,
+            Duration::hours(1),
+        ))
+        .await
+        .expect("store session");
+    let sessions = store
+        .list_sessions(&tenant.id, &alice.id, None)
+        .await
+        .expect("list sessions");
+    assert_eq!(sessions.len(), 1, "the user has one session");
+    let public_id = sessions[0].public_id;
 
     let raw = new_id();
     let link = SecretHash::of(&raw);
@@ -487,7 +569,7 @@ async fn an_unfinished_reset_changes_nothing(store: DynStore) {
                 token_hash: link.clone(),
                 expires_at: future(),
             },
-            enroll_issue_audit(&alice.id, &alice.id),
+            reset_issue_audit(&alice.id, &alice.id),
         )
         .await
         .expect("issue reset");
@@ -519,6 +601,12 @@ async fn an_unfinished_reset_changes_nothing(store: DynStore) {
         .await
         .expect("peek expired ceremony");
     assert!(gone.is_none(), "an expired ceremony is not readable");
+
+    let live = store
+        .session_not_revoked(&tenant.id, &alice.id, public_id)
+        .await
+        .expect("read session");
+    assert!(live, "the session still works after an unfinished reset");
 }
 
 /// A setup begun before a reset cannot finish after it.
@@ -538,7 +626,7 @@ async fn reset_deletes_the_users_ceremonies(store: DynStore) {
                 token_hash: link.clone(),
                 expires_at: future(),
             },
-            enroll_issue_audit(&alice.id, &alice.id),
+            reset_issue_audit(&alice.id, &alice.id),
         )
         .await
         .expect("issue reset");
@@ -976,6 +1064,267 @@ async fn a_refund_lowers_only_a_live_count(store: DynStore) {
     );
 }
 
+/// Carol, whose only factor is a pair, counts as a usable administrator. So root can be disabled,
+/// and carol, the last one, cannot.
+async fn a_pair_admin_counts_as_usable_for_disable(store: DynStore) {
+    let (tenant, root, carol) = pair_admin_tenant(&store).await;
+    let carols = admin_of(&store, &tenant, &carol).await;
+    let state = store
+        .set_user_enabled_audited(&tenant, &root, false, &carols, disable_audit(&carol, &root))
+        .await
+        .expect("disable root");
+    assert!(
+        matches!(state, UserState::Changed(_)),
+        "a pair administrator keeps the tenant administered"
+    );
+
+    let carols_now = admin_of(&store, &tenant, &carol).await;
+    let last = store
+        .set_user_enabled_audited(
+            &tenant,
+            &carol,
+            false,
+            &carols_now,
+            disable_audit(&carol, &carol),
+        )
+        .await
+        .expect("disable last administrator");
+    assert!(
+        matches!(last, UserState::LastAdministrator),
+        "the only usable administrator cannot be disabled"
+    );
+    let carol_row = store
+        .get_user(&tenant, &carol)
+        .await
+        .expect("read carol")
+        .expect("carol exists");
+    assert!(carol_row.enabled, "the refused disable wrote nothing");
+    assert_eq!(
+        count_events(&store, &tenant, "user.disable").await,
+        1,
+        "only the accepted disable is audited"
+    );
+}
+
+/// The same rule for deletion: the other administrator can be deleted, the last usable one cannot,
+/// and its pair survives the refusal.
+async fn a_pair_admin_counts_as_usable_for_delete(store: DynStore) {
+    let (tenant, root, carol) = pair_admin_tenant(&store).await;
+    let carols = admin_of(&store, &tenant, &carol).await;
+    let deleted = store
+        .delete_user_audited(&tenant, &root, &carols, delete_audit(&carol, &root))
+        .await
+        .expect("delete root");
+    assert!(
+        matches!(deleted, UserDelete::Deleted),
+        "a pair administrator keeps the tenant administered"
+    );
+
+    let last = store
+        .delete_user_audited(&tenant, &carol, &carols, delete_audit(&carol, &carol))
+        .await
+        .expect("delete last administrator");
+    assert!(
+        matches!(last, UserDelete::LastAdministrator),
+        "the only usable administrator cannot be deleted"
+    );
+    assert!(
+        store
+            .password_credential(&tenant, &carol)
+            .await
+            .expect("read pair")
+            .is_some(),
+        "the refused delete keeps the pair"
+    );
+}
+
+/// Removing an administrator from the group follows the same rule, and the refusal writes nothing.
+async fn a_pair_admin_counts_as_usable_for_membership_removal(store: DynStore) {
+    let (tenant, root, carol) = pair_admin_tenant(&store).await;
+    let admins = store
+        .ensure_group(&tenant, ADMINS_GROUP)
+        .await
+        .expect("ensure admins");
+    let carols = admin_of(&store, &tenant, &carol).await;
+    let removed = store
+        .set_membership_audited(
+            &tenant,
+            &admins,
+            &root,
+            false,
+            &carols,
+            membership_remove_audit(&carol, &root),
+        )
+        .await
+        .expect("remove root from the group");
+    assert!(
+        matches!(removed, Membership::Changed),
+        "a pair administrator keeps the group administered"
+    );
+
+    let last = store
+        .set_membership_audited(
+            &tenant,
+            &admins,
+            &carol,
+            false,
+            &carols,
+            membership_remove_audit(&carol, &carol),
+        )
+        .await
+        .expect("remove the last administrator");
+    assert!(
+        matches!(last, Membership::LastAdministrator),
+        "the only usable administrator cannot leave the group"
+    );
+    assert!(
+        store
+            .is_member(&tenant, ADMINS_GROUP, &carol)
+            .await
+            .expect("read membership"),
+        "the refused removal keeps the membership"
+    );
+    assert_eq!(
+        count_events(&store, &tenant, "group.member.remove").await,
+        1,
+        "only the accepted removal is audited"
+    );
+}
+
+/// Disable keeps the pair and ends the user's account ceremonies. Delete removes both.
+async fn disable_and_delete_handle_the_pair(store: DynStore) {
+    let (tenant, root, _carol) = pair_admin_tenant(&store).await;
+    let rooted = admin_of(&store, &tenant, &root).await;
+
+    let alice = new_user_in(&store, &tenant, "alice").await.id;
+    enroll_pair(&store, &tenant, &alice, EARLIER_STEP).await;
+    let alice_ceremony = put_ceremony(&store, &tenant, ACCOUNT_KIND, Some(&alice), future()).await;
+    let state = store
+        .set_user_enabled_audited(
+            &tenant,
+            &alice,
+            false,
+            &rooted,
+            disable_audit(&root, &alice),
+        )
+        .await
+        .expect("disable alice");
+    assert!(matches!(state, UserState::Changed(_)), "alice is disabled");
+    assert!(
+        store
+            .password_credential(&tenant, &alice)
+            .await
+            .expect("read pair")
+            .is_some(),
+        "disable keeps the pair"
+    );
+    assert!(
+        store
+            .peek_ceremony(&tenant, alice_ceremony, ACCOUNT_KIND)
+            .await
+            .expect("peek ceremony")
+            .is_none(),
+        "disable ends the account ceremony"
+    );
+
+    let bob = new_user_in(&store, &tenant, "bob").await.id;
+    enroll_pair(&store, &tenant, &bob, EARLIER_STEP).await;
+    let bob_ceremony = put_ceremony(&store, &tenant, ACCOUNT_KIND, Some(&bob), future()).await;
+    let deleted = store
+        .delete_user_audited(&tenant, &bob, &rooted, delete_audit(&root, &bob))
+        .await
+        .expect("delete bob");
+    assert!(matches!(deleted, UserDelete::Deleted), "bob is deleted");
+    assert!(
+        store
+            .password_credential(&tenant, &bob)
+            .await
+            .expect("read pair")
+            .is_none(),
+        "delete removes the pair"
+    );
+    assert!(
+        store
+            .peek_ceremony(&tenant, bob_ceremony, ACCOUNT_KIND)
+            .await
+            .expect("peek ceremony")
+            .is_none(),
+        "delete removes the ceremony"
+    );
+}
+
+/// A user with a passkey and a pair, made by adding the passkey through the store, is reset. One
+/// reset supersedes both kinds, whichever kind it installs.
+async fn a_mixed_factor_set_is_replaced_by_one_reset(store: DynStore) {
+    for new_is_passkey in [true, false] {
+        let tenant = new_tenant(&store, &format!("t-{}", Uuid::new_v4().simple())).await;
+        let alice = new_user_in(&store, &tenant.id, "alice").await;
+        enroll_pair(&store, &tenant.id, &alice.id, EARLIER_STEP).await;
+        store
+            .add_passkey(&tenant.id, passkey(&alice.id))
+            .await
+            .expect("add passkey to a pair user");
+
+        let link = SecretHash::of(&new_id());
+        store
+            .issue_reset(
+                &tenant.id,
+                &alice.id,
+                NewEnrollment {
+                    token_hash: link.clone(),
+                    expires_at: future(),
+                },
+                reset_issue_audit(&alice.id, &alice.id),
+            )
+            .await
+            .expect("issue reset");
+        let credential = if new_is_passkey {
+            NewCredential::Passkey(passkey(&alice.id))
+        } else {
+            let ceremony =
+                put_ceremony(&store, &tenant.id, RESET_KIND, Some(&alice.id), future()).await;
+            NewCredential::Password(pair(ceremony, &alice.id, RESET_KIND, STEP))
+        };
+        let outcome = store
+            .complete_reset(
+                &tenant.id,
+                &link,
+                ResetCompletion {
+                    credential,
+                    audit: reset_complete_audit(&alice.id, "reset"),
+                },
+            )
+            .await
+            .expect("complete reset")
+            .expect("a live reset link completes");
+        assert_eq!(
+            outcome.superseded_passkeys, 1,
+            "the old passkey is superseded"
+        );
+        assert!(outcome.superseded_password, "the old pair is superseded");
+
+        let passkeys = store
+            .passkeys_for_user(&tenant.id, &alice.id)
+            .await
+            .expect("list passkeys")
+            .len();
+        let pair_now = store
+            .password_credential(&tenant.id, &alice.id)
+            .await
+            .expect("read pair")
+            .is_some();
+        assert_eq!(
+            passkeys + usize::from(pair_now),
+            1,
+            "exactly one factor remains after a mixed reset"
+        );
+        assert_eq!(
+            pair_now, !new_is_passkey,
+            "the remaining factor is the new one"
+        );
+    }
+}
+
 macro_rules! password_cases {
     ($fresh:ident) => {
         password_cases!(@each $fresh;
@@ -990,6 +1339,11 @@ macro_rules! password_cases {
             set_password_needs_a_recent_session_and_its_ceremony,
             tenants_do_not_share_pairs,
             a_refund_lowers_only_a_live_count,
+            a_pair_admin_counts_as_usable_for_disable,
+            a_pair_admin_counts_as_usable_for_delete,
+            a_pair_admin_counts_as_usable_for_membership_removal,
+            disable_and_delete_handle_the_pair,
+            a_mixed_factor_set_is_replaced_by_one_reset,
         );
     };
     (@each $fresh:ident; $($case:ident),+ $(,)?) => {
@@ -1076,7 +1430,7 @@ mod postgres {
         let mut conn = PgConnection::connect_with(&options)
             .await
             .expect("connection for audit failure");
-        install_pg_audit_failure(&mut conn, "user.enroll.complete").await;
+        install_pg_audit_failure(&mut conn, "user.enrollment.complete").await;
 
         let (tenant, user, link, ceremony) = enrollment_fault_attempt(&store).await;
         drop_pg_audit_failure(&mut conn).await;
