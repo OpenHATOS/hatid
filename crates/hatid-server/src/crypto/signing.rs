@@ -27,6 +27,7 @@ use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 use time::{Duration, OffsetDateTime};
+use uuid::Uuid;
 
 use crate::crypto::key_material::{self, PrivateMaterial, PublicMaterial, SigningAlg, StoredKey};
 use crate::crypto::master_key::{MasterKey, MasterKeyError};
@@ -45,6 +46,8 @@ pub const KEY_PREPUBLISH: Duration = Duration::hours(24);
 pub const KEY_PUBLISH_AFTER: Duration = Duration::minutes(15);
 /// How long a retired key verifies logout hints: the session life plus [`KEY_SKEW`].
 pub const KEY_HINT_AFTER: Duration = Duration::minutes(14 * 24 * 60 + 5);
+/// The noncritical private header that carries the issuer epoch of a migrated issuer. It is never a claim.
+const EPOCH_HEADER: &str = "hatid_issuer_epoch";
 
 /// Where a key stands at one instant. Every end is exclusive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -166,6 +169,8 @@ const fn slot(alg: SigningAlg) -> usize {
 pub struct Keyring {
     /// The instant the key windows were judged at. `None` for the legacy loader, which has no windows.
     at: Option<OffsetDateTime>,
+    /// The issuer epoch this snapshot signs with and accepts. `None` for an issuer that has never changed.
+    issuer_epoch: Option<Uuid>,
     keys: Vec<Held>,
     signers: [Option<usize>; 2],
 }
@@ -201,6 +206,8 @@ pub struct KeyService {
     store: DynStore,
     master: Arc<MasterKey>,
     tenant: TenantId,
+    /// The issuer epoch given to every keyring this service builds. `None` until [`KeyService::with_issuer_epoch`].
+    issuer_epoch: Option<Uuid>,
     cache: Mutex<HashMap<String, OpenedKey>>,
 }
 
@@ -281,6 +288,7 @@ impl Keyring {
             .collect();
         Ok(Self {
             at: None,
+            issuer_epoch: None,
             keys,
             signers: [last, None],
         })
@@ -339,6 +347,9 @@ impl Keyring {
         let private = held.private.as_ref().ok_or(SigningError::CorruptKey)?;
         let mut header = Header::new(alg.jws());
         header.kid = Some(held.public.kid().to_owned());
+        if let Some(epoch) = self.issuer_epoch {
+            header.extras.insert(EPOCH_HEADER, epoch.to_string());
+        }
         Ok(jsonwebtoken::encode(&header, claims, private.encoding())?)
     }
 
@@ -429,11 +440,11 @@ impl Keyring {
     /// audience are left to the caller.
     fn decode_signed(&self, token: &str, purpose: Purpose) -> Result<Value, SigningError> {
         let header = jsonwebtoken::decode_header(token)?;
-        let kid = header.kid.ok_or(SigningError::UnknownKey)?;
+        let kid = header.kid.as_deref().ok_or(SigningError::UnknownKey)?;
         let held = self
             .keys
             .iter()
-            .find(|held| held.public.kid() == kid.as_str() && purpose.admits(held))
+            .find(|held| held.public.kid() == kid && purpose.admits(held))
             .ok_or(SigningError::UnknownKey)?;
 
         // The stored key fixes the algorithm, so a header naming another one fails the library's check.
@@ -443,7 +454,31 @@ impl Keyring {
         validation.validate_exp = false;
         validation.set_required_spec_claims(&["exp"]);
         validation.validate_aud = false;
-        Ok(jsonwebtoken::decode::<Value>(token, held.public.decoding(), &validation)?.claims)
+        let claims =
+            jsonwebtoken::decode::<Value>(token, held.public.decoding(), &validation)?.claims;
+        // The signature covers the header bytes that `decode_header` read, so the epoch is checked only now.
+        self.check_epoch(&header)?;
+        Ok(claims)
+    }
+
+    /// Checks the issuer epoch of a header whose signature has verified. Without an epoch, the header must have no
+    /// `hatid_issuer_epoch` member at all. With one, the member must be a JSON string equal to the canonical text of
+    /// that epoch. A missing, null, non-string or differently spelled member is refused, and nothing from the
+    /// header is echoed.
+    fn check_epoch(&self, header: &Header) -> Result<(), SigningError> {
+        let found = header.extras.inner().get(EPOCH_HEADER);
+        let accepted = match (self.issuer_epoch, found) {
+            (None, None) => true,
+            (Some(epoch), Some(Value::String(text))) => text.as_str() == epoch.to_string(),
+            _ => false,
+        };
+        if accepted {
+            Ok(())
+        } else {
+            Err(SigningError::InvalidClaims(
+                "token was issued for another issuer epoch",
+            ))
+        }
     }
 
     /// The published keys as a JSON Web Key Set, `{"keys": [...]}`. Private members are never included.
@@ -459,7 +494,12 @@ impl Keyring {
     }
 
     /// Builds a snapshot from rows read at `at` and the material opened from them, in the same order.
-    fn from_opened(at: OffsetDateTime, rows: &[SigningKeyRow], opened: Vec<OpenedKey>) -> Self {
+    fn from_opened(
+        at: OffsetDateTime,
+        issuer_epoch: Option<Uuid>,
+        rows: &[SigningKeyRow],
+        opened: Vec<OpenedKey>,
+    ) -> Self {
         let keys: Vec<Held> = rows
             .iter()
             .zip(opened)
@@ -480,6 +520,7 @@ impl Keyring {
         }
         Self {
             at: Some(at),
+            issuer_epoch,
             keys,
             signers,
         }
@@ -494,8 +535,18 @@ impl KeyService {
             store,
             master,
             tenant,
+            issuer_epoch: None,
             cache: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// The same service with `epoch` given to every keyring it builds. A keyring with an epoch writes it into each
+    /// token header and accepts only tokens carrying that exact header. `None`, the default, writes and accepts no
+    /// header, as before any issuer change.
+    #[must_use]
+    pub fn with_issuer_epoch(mut self, epoch: Option<Uuid>) -> Self {
+        self.issuer_epoch = epoch;
+        self
     }
 
     /// The tenant's keys as they are now. The store is read on every call, so a key added or rotated on another
@@ -596,7 +647,7 @@ impl KeyService {
                     .iter()
                     .map(|entry| (entry.row.kid.clone(), entry.clone()))
                     .collect();
-                Ok(Keyring::from_opened(at, rows, opened))
+                Ok(Keyring::from_opened(at, self.issuer_epoch, rows, opened))
             }
             Err(err) => {
                 self.cache_guard().clear();
@@ -1172,6 +1223,9 @@ mod tests {
         assert!(matches!(err, SigningError::NoActiveKey), "{err:?}");
     }
 }
+
+#[cfg(test)]
+mod epoch_tests;
 
 /// Snapshots, key windows and statuses. Every instant is fixed by [`at`], so no test reads the clock, except
 /// the one that checks [`KeyService::current`] reads the wall clock.
