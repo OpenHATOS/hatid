@@ -316,14 +316,17 @@ pub fn generate_es256(master: &MasterKey, tenant: TenantId) -> SigningKeyRow {
         .to_pkcs8_der()
         .expect("a P-256 key always encodes as PKCS#8");
 
+    let created_at = crate::store::now();
     SigningKeyRow {
         kid: identity.kid.clone(),
         tenant_id: tenant,
         alg: ALG.to_owned(),
         sealed_private_key: master.seal(der.as_bytes()),
         public_jwk_json: identity.public_jwk().to_string(),
-        created_at: crate::store::now(),
+        created_at,
+        activate_at: created_at,
         retired_at: None,
+        sealed_public_jwk: None,
     }
 }
 

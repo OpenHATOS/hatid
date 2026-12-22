@@ -72,6 +72,7 @@ pub(crate) async fn create(
         scopes: request.scopes.as_deref(),
         skip_consent: request.skip_consent,
         post_logout_redirect_uris: request.post_logout_redirect_uris.as_deref(),
+        id_token_signed_response_alg: request.id_token_signed_response_alg.as_deref(),
     };
     let resource = request.target_client_id.is_none()
         && request.redirect_uris.is_empty()
@@ -93,6 +94,7 @@ pub(crate) async fn create(
         (None, None)
     };
     let row = ClientRow {
+        id_token_signed_response_alg: valid.id_token_signed_response_alg,
         target_client_id: request.target_client_id,
         id: id.clone(),
         name: valid.name,
@@ -173,6 +175,7 @@ pub(crate) async fn update(
         scopes: request.scopes.as_deref(),
         skip_consent: request.skip_consent,
         post_logout_redirect_uris: request.post_logout_redirect_uris.as_deref(),
+        id_token_signed_response_alg: request.id_token_signed_response_alg.as_deref(),
     };
     let valid_patch = if current.target_client_id.is_some() || current.is_resource_only() {
         client_validation::validate_service_update(&current, &update)
@@ -308,6 +311,10 @@ fn changed_fields(request: &UpdateClientRequest) -> Vec<&'static str> {
             "post_logout_redirect_uris",
             request.post_logout_redirect_uris.is_some(),
         ),
+        (
+            "id_token_signed_response_alg",
+            request.id_token_signed_response_alg.is_some(),
+        ),
     ]
     .into_iter()
     .filter_map(|(field, present)| present.then_some(field))
@@ -326,6 +333,7 @@ fn client_view(row: &ClientRow) -> Result<Client, Failure> {
         scopes: json_list(&row.scopes_json)?,
         skip_consent: row.skip_consent,
         post_logout_redirect_uris: json_list(&row.post_logout_redirect_uris_json)?,
+        id_token_signed_response_alg: row.id_token_signed_response_alg.clone(),
     })
 }
 

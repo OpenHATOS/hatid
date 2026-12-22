@@ -88,6 +88,8 @@ pub struct NewClient<'a> {
     pub skip_consent: bool,
     /// The post-logout redirect URIs, or `None` for none. An empty list is allowed.
     pub post_logout_redirect_uris: Option<&'a [String]>,
+    /// The ID token algorithm, or `None` for the default, `ES256`.
+    pub id_token_signed_response_alg: Option<&'a str>,
 }
 
 /// A registration that passed every check, with the lists as the JSON the store keeps.
@@ -107,6 +109,8 @@ pub struct ValidClient {
     pub skip_consent: bool,
     /// The post-logout redirect URIs as a JSON array. `[]` when none are registered.
     pub post_logout_redirect_uris_json: String,
+    /// The ID token algorithm, `ES256` or `RS256`.
+    pub id_token_signed_response_alg: String,
 }
 
 /// An update. A `None` field is left as it is. Naming the client's current type is allowed; naming another
@@ -127,6 +131,8 @@ pub struct ClientUpdate<'a> {
     pub skip_consent: Option<bool>,
     /// A new list of post-logout redirect URIs. An explicit empty list clears it.
     pub post_logout_redirect_uris: Option<&'a [String]>,
+    /// A new ID token algorithm, `ES256` or `RS256`. Machine and resource clients refuse any value.
+    pub id_token_signed_response_alg: Option<&'a str>,
 }
 
 /// Checks a new registration. Every failing field is returned.
@@ -151,6 +157,8 @@ pub fn validate_new(input: &NewClient<'_>) -> Result<ValidClient, Vec<FieldError
         Some(uris) => check_post_logout(uris, &mut errors),
         None => Some("[]".to_owned()),
     };
+    let id_token_signed_response_alg =
+        check_id_token_alg(input.id_token_signed_response_alg, &mut errors);
     match (
         name,
         client_type,
@@ -158,6 +166,7 @@ pub fn validate_new(input: &NewClient<'_>) -> Result<ValidClient, Vec<FieldError
         grant_types_json,
         scopes_json,
         post_logout_redirect_uris_json,
+        id_token_signed_response_alg,
     ) {
         (
             Some(name),
@@ -166,6 +175,7 @@ pub fn validate_new(input: &NewClient<'_>) -> Result<ValidClient, Vec<FieldError
             Some(grant_types_json),
             Some(scopes_json),
             Some(post_logout_redirect_uris_json),
+            Some(id_token_signed_response_alg),
         ) if errors.is_empty() => Ok(ValidClient {
             name,
             client_type,
@@ -174,6 +184,7 @@ pub fn validate_new(input: &NewClient<'_>) -> Result<ValidClient, Vec<FieldError
             scopes_json,
             skip_consent: input.skip_consent,
             post_logout_redirect_uris_json,
+            id_token_signed_response_alg,
         }),
         _ => Err(errors),
     }
@@ -190,6 +201,14 @@ pub fn validate_service_new(
 ) -> Result<ValidClient, Vec<FieldError>> {
     let mut errors = Vec::new();
     let name = check_name(input.name, &mut errors);
+    // A machine caller or resource never signs an ID token, so it refuses any algorithm named on create,
+    // ES256 included. A missing value stores the ES256 default.
+    if input.id_token_signed_response_alg.is_some() {
+        errors.push(FieldError::new(
+            "id_token_signed_response_alg",
+            "machine and resource clients do not name an ID token algorithm",
+        ));
+    }
     if input.client_type != "confidential" {
         errors.push(FieldError::new("client_type", "must be confidential"));
     }
@@ -248,6 +267,7 @@ pub fn validate_service_new(
         scopes_json: json!(scopes).to_string(),
         skip_consent: false,
         post_logout_redirect_uris_json: "[]".into(),
+        id_token_signed_response_alg: "ES256".into(),
     })
 }
 
@@ -279,6 +299,12 @@ pub fn validate_service_update(
             "cannot change",
         ));
     }
+    if update.id_token_signed_response_alg.is_some() {
+        errors.push(FieldError::new(
+            "id_token_signed_response_alg",
+            "machine and resource clients keep ES256",
+        ));
+    }
     if update.name.is_none() && update.scopes.is_none() {
         errors.push(FieldError::new("update", "no allowed field to change"));
     }
@@ -298,6 +324,7 @@ pub fn validate_service_update(
         return Err(errors);
     }
     Ok(ClientPatch {
+        id_token_signed_response_alg: None,
         name,
         scopes_json,
         redirect_uris_json: None,
@@ -305,6 +332,21 @@ pub fn validate_service_update(
         skip_consent: None,
         post_logout_redirect_uris_json: None,
     })
+}
+
+/// Checks a requested ID token algorithm. `None` is the default, ES256. Only ES256 and RS256 are accepted.
+fn check_id_token_alg(requested: Option<&str>, errors: &mut Vec<FieldError>) -> Option<String> {
+    match requested {
+        None => Some("ES256".to_owned()),
+        Some(alg) if alg == "ES256" || alg == "RS256" => Some(alg.to_owned()),
+        Some(_) => {
+            errors.push(FieldError::new(
+                "id_token_signed_response_alg",
+                "must be ES256 or RS256",
+            ));
+            None
+        }
+    }
 }
 
 /// Checks an update against the client's current type. The update must name at least one field, and a
@@ -323,7 +365,8 @@ pub fn validate_update(
         || update.grant_types.is_some()
         || update.scopes.is_some()
         || update.skip_consent.is_some()
-        || update.post_logout_redirect_uris.is_some();
+        || update.post_logout_redirect_uris.is_some()
+        || update.id_token_signed_response_alg.is_some();
     if !changes_something {
         errors.push(FieldError::new(
             "update",
@@ -352,10 +395,14 @@ pub fn validate_update(
     let post_logout_redirect_uris_json = update
         .post_logout_redirect_uris
         .and_then(|uris| check_post_logout(uris, &mut errors));
+    let id_token_signed_response_alg = update
+        .id_token_signed_response_alg
+        .and_then(|alg| check_id_token_alg(Some(alg), &mut errors));
     if !errors.is_empty() {
         return Err(errors);
     }
     Ok(ClientPatch {
+        id_token_signed_response_alg,
         name,
         redirect_uris_json,
         grant_types_json,
@@ -603,6 +650,7 @@ mod tests {
 
     fn new_app(redirects: &[String]) -> NewClient<'_> {
         NewClient {
+            id_token_signed_response_alg: None,
             name: "Grafana",
             client_type: "confidential",
             redirect_uris: redirects,
@@ -770,6 +818,7 @@ mod tests {
         let redirects = uris(&["https://app.example/cb"]);
         let scopes = strings(&["openid", "hatid:admin"]);
         let input = NewClient {
+            id_token_signed_response_alg: None,
             scopes: Some(&scopes),
             ..new_app(&redirects)
         };
@@ -789,6 +838,7 @@ mod tests {
             "urn:ietf:params:oauth:grant-type:device_code",
         ]);
         let input = NewClient {
+            id_token_signed_response_alg: None,
             grant_types: Some(&grants),
             ..new_app(&redirects)
         };
@@ -800,6 +850,7 @@ mod tests {
             "the named device grant is stored"
         );
         let defaults = validate_new(&NewClient {
+            id_token_signed_response_alg: None,
             grant_types: None,
             ..new_app(&redirects)
         })
@@ -825,6 +876,7 @@ mod tests {
         ] {
             let grants = bad.clone();
             let input = NewClient {
+                id_token_signed_response_alg: None,
                 grant_types: Some(&grants),
                 ..new_app(&redirects)
             };
@@ -845,6 +897,7 @@ mod tests {
         ] {
             let scopes = bad.clone();
             let input = NewClient {
+                id_token_signed_response_alg: None,
                 scopes: Some(&scopes),
                 ..new_app(&redirects)
             };
@@ -879,6 +932,7 @@ mod tests {
         let redirects = uris(&["https://app.example/cb"]);
         for bad in ["Public", "", "secret", "bearer"] {
             let input = NewClient {
+                id_token_signed_response_alg: None,
                 client_type: bad,
                 ..new_app(&redirects)
             };
@@ -894,6 +948,7 @@ mod tests {
     fn every_failing_field_is_reported_in_one_pass() {
         let empty: Vec<String> = Vec::new();
         let input = NewClient {
+            id_token_signed_response_alg: None,
             name: "",
             client_type: "weird",
             redirect_uris: &empty,
@@ -937,6 +992,7 @@ mod tests {
         let redirects = uris(&["https://app.example/cb"]);
         for skip in [true, false] {
             let input = NewClient {
+                id_token_signed_response_alg: None,
                 skip_consent: skip,
                 ..new_app(&redirects)
             };
@@ -949,6 +1005,7 @@ mod tests {
         let same = validate_update(
             "confidential",
             &ClientUpdate {
+                id_token_signed_response_alg: None,
                 client_type: Some("confidential"),
                 ..ClientUpdate::default()
             },
@@ -958,6 +1015,7 @@ mod tests {
         let changed = validate_update(
             "confidential",
             &ClientUpdate {
+                id_token_signed_response_alg: None,
                 client_type: Some("public"),
                 name: Some("Renamed"),
                 ..ClientUpdate::default()
@@ -971,6 +1029,7 @@ mod tests {
         let kept = validate_update(
             "public",
             &ClientUpdate {
+                id_token_signed_response_alg: None,
                 client_type: Some("public"),
                 name: Some("Renamed"),
                 ..ClientUpdate::default()
@@ -986,6 +1045,7 @@ mod tests {
         let patch = validate_update(
             "public",
             &ClientUpdate {
+                id_token_signed_response_alg: None,
                 scopes: Some(&scopes),
                 skip_consent: Some(false),
                 ..ClientUpdate::default()
@@ -1005,6 +1065,7 @@ mod tests {
         let errors = validate_update(
             "public",
             &ClientUpdate {
+                id_token_signed_response_alg: None,
                 redirect_uris: Some(&bad_redirects),
                 grant_types: Some(&[]),
                 ..ClientUpdate::default()
@@ -1023,6 +1084,7 @@ mod tests {
             "http://[::1]/bye",
         ]);
         let valid = validate_new(&NewClient {
+            id_token_signed_response_alg: None,
             post_logout_redirect_uris: Some(&post),
             ..new_app(&redirects)
         })
@@ -1052,6 +1114,7 @@ mod tests {
 
         let empty: Vec<String> = Vec::new();
         let explicit = validate_new(&NewClient {
+            id_token_signed_response_alg: None,
             post_logout_redirect_uris: Some(&empty),
             ..new_app(&redirects)
         })
@@ -1074,6 +1137,7 @@ mod tests {
         ] {
             let post = uris(&[bad]);
             let errors = validate_new(&NewClient {
+                id_token_signed_response_alg: None,
                 post_logout_redirect_uris: Some(&post),
                 ..new_app(&redirects)
             })
@@ -1091,6 +1155,7 @@ mod tests {
         let redirects = uris(&["https://app.example/cb"]);
         let duplicate = uris(&["https://app.example/bye", "https://app.example/bye"]);
         let errors = validate_new(&NewClient {
+            id_token_signed_response_alg: None,
             post_logout_redirect_uris: Some(&duplicate),
             ..new_app(&redirects)
         })
@@ -1106,6 +1171,7 @@ mod tests {
             .map(|index| format!("https://app.example/bye{index}"))
             .collect();
         let errors = validate_new(&NewClient {
+            id_token_signed_response_alg: None,
             post_logout_redirect_uris: Some(&too_many),
             ..new_app(&redirects)
         })
@@ -1118,6 +1184,7 @@ mod tests {
         let kept = validate_update(
             "public",
             &ClientUpdate {
+                id_token_signed_response_alg: None,
                 name: Some("Renamed"),
                 ..ClientUpdate::default()
             },
@@ -1132,6 +1199,7 @@ mod tests {
         let cleared = validate_update(
             "public",
             &ClientUpdate {
+                id_token_signed_response_alg: None,
                 post_logout_redirect_uris: Some(&empty),
                 ..ClientUpdate::default()
             },
@@ -1151,6 +1219,7 @@ mod tests {
         let errors = validate_update(
             "public",
             &ClientUpdate {
+                id_token_signed_response_alg: None,
                 post_logout_redirect_uris: Some(&bad),
                 ..ClientUpdate::default()
             },
@@ -1164,5 +1233,127 @@ mod tests {
         assert!(validate_rotation("confidential").is_ok());
         let error = validate_rotation("public").expect_err("a public client has no secret");
         assert_eq!(error.field, "client_secret");
+    }
+}
+
+#[cfg(test)]
+mod id_token_alg_tests {
+    use super::{NewClient, validate_new, validate_service_new};
+
+    const MACHINE_TARGET: &str = "8f3c2a1e-6b4d-4e2a-9c1f-0d5e7a9b2c3d";
+
+    /// A resource registration: confidential, with no redirects, grants or scopes.
+    fn resource(alg: Option<&str>) -> NewClient<'_> {
+        NewClient {
+            name: "Resource target",
+            client_type: "confidential",
+            redirect_uris: &[],
+            grant_types: Some(&[]),
+            scopes: Some(&[]),
+            skip_consent: false,
+            post_logout_redirect_uris: None,
+            id_token_signed_response_alg: alg,
+        }
+    }
+
+    /// A machine caller with the given grant and scope lists, which the caller owns.
+    fn machine<'a>(
+        alg: Option<&'a str>,
+        grants: &'a [String],
+        scopes: &'a [String],
+    ) -> NewClient<'a> {
+        NewClient {
+            name: "Service caller",
+            client_type: "confidential",
+            redirect_uris: &[],
+            grant_types: Some(grants),
+            scopes: Some(scopes),
+            skip_consent: false,
+            post_logout_redirect_uris: None,
+            id_token_signed_response_alg: alg,
+        }
+    }
+
+    /// A human relying party with the default grant and scope lists.
+    fn human<'a>(alg: Option<&'a str>, redirects: &'a [String]) -> NewClient<'a> {
+        NewClient {
+            name: "Human relying party",
+            client_type: "public",
+            redirect_uris: redirects,
+            grant_types: None,
+            scopes: None,
+            skip_consent: false,
+            post_logout_redirect_uris: None,
+            id_token_signed_response_alg: alg,
+        }
+    }
+
+    /// A machine caller or resource refuses any algorithm named on create, ES256 included.
+    #[test]
+    fn a_resource_refuses_any_named_algorithm_including_es256() {
+        for alg in ["ES256", "RS256"] {
+            let errors = validate_service_new(&resource(Some(alg)), None)
+                .err()
+                .unwrap_or_default();
+            assert!(
+                errors
+                    .iter()
+                    .any(|e| e.field == "id_token_signed_response_alg"),
+                "a resource refuses an explicit algorithm on create"
+            );
+        }
+    }
+
+    /// A machine caller refuses any algorithm named on create, ES256 included.
+    #[test]
+    fn a_machine_caller_refuses_any_named_algorithm_including_es256() {
+        let grants = vec!["client_credentials".to_owned()];
+        let scopes = vec!["api:read".to_owned()];
+        for alg in ["ES256", "RS256"] {
+            let errors =
+                validate_service_new(&machine(Some(alg), &grants, &scopes), Some(MACHINE_TARGET))
+                    .err()
+                    .unwrap_or_default();
+            assert!(
+                errors
+                    .iter()
+                    .any(|e| e.field == "id_token_signed_response_alg"),
+                "a machine caller refuses an explicit algorithm on create"
+            );
+        }
+    }
+
+    /// A missing value on a machine caller or resource stores the ES256 default.
+    #[test]
+    fn a_missing_value_on_a_machine_or_resource_stores_es256() {
+        let grants = vec!["client_credentials".to_owned()];
+        let scopes = vec!["api:read".to_owned()];
+        let resource = validate_service_new(&resource(None), None)
+            .expect("a resource without an algorithm is valid");
+        assert_eq!(resource.id_token_signed_response_alg, "ES256");
+        let caller = validate_service_new(&machine(None, &grants, &scopes), Some(MACHINE_TARGET))
+            .expect("a machine caller without an algorithm is valid");
+        assert_eq!(caller.id_token_signed_response_alg, "ES256");
+    }
+
+    /// A human relying party defaults to ES256, may name RS256, and may not name anything else.
+    #[test]
+    fn a_human_relying_party_defaults_to_es256_and_accepts_only_known_names() {
+        let redirects = vec!["https://app.example.test/cb".to_owned()];
+        let default = validate_new(&human(None, &redirects))
+            .expect("a human client without an algorithm is valid");
+        assert_eq!(default.id_token_signed_response_alg, "ES256");
+        let rs =
+            validate_new(&human(Some("RS256"), &redirects)).expect("a human client may name RS256");
+        assert_eq!(rs.id_token_signed_response_alg, "RS256");
+        let errors = validate_new(&human(Some("EdDSA"), &redirects))
+            .err()
+            .unwrap_or_default();
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.field == "id_token_signed_response_alg"),
+            "an unknown algorithm is refused"
+        );
     }
 }

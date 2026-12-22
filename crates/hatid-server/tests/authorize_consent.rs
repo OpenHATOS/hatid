@@ -61,6 +61,7 @@ macro_rules! on_both_backends {
 
 fn client_row(id: &str, name: &str, redirect: &str, skip_consent: bool) -> ClientRow {
     ClientRow {
+        id_token_signed_response_alg: "ES256".to_owned(),
         target_client_id: None,
         id: id.to_owned(),
         name: name.to_owned(),

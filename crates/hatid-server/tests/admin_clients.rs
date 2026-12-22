@@ -1269,6 +1269,7 @@ async fn rotation_refuses_a_malformed_stored_row_before_writing(backend: Backend
     let auth = bearer_for(&server, &admin, ADMIN_REQUEST).await;
     let tenant = server.app_state.tenant.id.clone();
     let before = hatid_server::store::ClientRow {
+        id_token_signed_response_alg: "ES256".to_owned(),
         target_client_id: None,
         id: "legacy-vault".to_owned(),
         name: "Legacy".to_owned(),

@@ -33,6 +33,7 @@ use super::contract_tests::{
     postgres_0010_population, postgres_table_snapshot, sqlite_0010_population,
     sqlite_table_snapshot,
 };
+use super::key_migration_tests::{assert_0015_defaults_postgres, assert_0015_defaults_sqlite};
 use super::postgres::PgStore;
 use super::sqlite::SqliteStore;
 
@@ -217,6 +218,7 @@ async fn sqlite_before_and_after() -> (Snapshot, Snapshot) {
         .await
         .expect("the store runs migration 0013");
     drop(store);
+    assert_0015_defaults_sqlite(&url).await;
     let after = sqlite_snapshot(&url).await;
     (before, after)
 }
@@ -334,6 +336,7 @@ async fn pg_before_and_after() -> Option<(Snapshot, Snapshot)> {
         .await
         .expect("the store runs migration 0013");
     drop(store);
+    assert_0015_defaults_postgres(&options).await;
     let after = pg_snapshot(&options).await;
     Some((before, after))
 }

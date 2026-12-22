@@ -375,6 +375,7 @@ async fn code_reuse_and_bad_verifier(backend: Backend) {
 /// test can store malformed JSON on purpose.
 fn public_client(id: &str, grants_json: &str, scopes_json: &str) -> ClientRow {
     ClientRow {
+        id_token_signed_response_alg: "ES256".to_owned(),
         target_client_id: None,
         id: id.to_owned(),
         name: id.to_owned(),
@@ -703,6 +704,7 @@ async fn register_grafana(server: &TestServer) {
         .upsert_client(
             &tenant,
             ClientRow {
+                id_token_signed_response_alg: "ES256".to_owned(),
                 target_client_id: None,
                 id: "grafana".to_owned(),
                 name: "Grafana".to_owned(),
@@ -1197,6 +1199,7 @@ async fn edit_client(server: &TestServer, client_id: &str, edit: impl FnOnce(&mu
 /// A public client registered at `redirect`, with the given grant and scope lists.
 fn public_app(id: &str, redirect: &str, grants_json: &str, scopes_json: &str) -> ClientRow {
     ClientRow {
+        id_token_signed_response_alg: "ES256".to_owned(),
         redirect_uris_json: json!([redirect]).to_string(),
         ..public_client(id, grants_json, scopes_json)
     }
@@ -1211,6 +1214,7 @@ fn confidential_app(
     scopes_json: &str,
 ) -> ClientRow {
     ClientRow {
+        id_token_signed_response_alg: "ES256".to_owned(),
         client_type: "confidential".to_owned(),
         secret_hash: Some(SecretHash::of(secret).as_str().to_owned()),
         redirect_uris_json: json!([redirect]).to_string(),
@@ -2361,6 +2365,7 @@ async fn signin_continuation_server_failure_is_a_500(backend: Backend) {
     register_client(
         &server,
         ClientRow {
+            id_token_signed_response_alg: "ES256".to_owned(),
             redirect_uris_json: "not json".to_owned(),
             ..public_client(
                 "broken-redirects",

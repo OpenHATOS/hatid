@@ -407,6 +407,9 @@ pub struct CreateClientRequest {
     /// sign-in redirects.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub post_logout_redirect_uris: Option<Vec<String>>,
+    /// The ID token algorithm, `ES256` or `RS256`. Omitted means `ES256`. Machine and resource clients accept only `ES256`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id_token_signed_response_alg: Option<String>,
 }
 
 /// The first-party default for `skip_consent` when a registration omits it.
@@ -435,6 +438,9 @@ pub struct UpdateClientRequest {
     /// A new list of post-logout redirect URIs. An omitted list is kept. An explicit empty list clears it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub post_logout_redirect_uris: Option<Vec<String>>,
+    /// The ID token algorithm, `ES256` or `RS256`. Omitted means `ES256`, so an update names nothing it does not change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id_token_signed_response_alg: Option<String>,
 }
 
 /// An OAuth client as the admin API reports it. It never carries a secret or a secret's hash.
@@ -455,6 +461,14 @@ pub struct Client {
     /// migration 0010 has no such field, so it reads as empty.
     #[serde(default)]
     pub post_logout_redirect_uris: Vec<String>,
+    /// The ID token algorithm. A response from a server before migration 0015 has no such field, so it reads as `ES256`.
+    #[serde(default = "es256")]
+    pub id_token_signed_response_alg: String,
+}
+
+/// The algorithm every client starts with, and the only one a machine or resource client may keep.
+fn es256() -> String {
+    "ES256".to_owned()
 }
 
 /// Response body after a client is created. `client_secret` is present only for a confidential client,
@@ -529,6 +543,42 @@ mod audit_debug_tests {
     }
 }
 
+/// A signing key as the admin API reports it. Times are RFC 3339. `status` is text, not an enum, so an older
+/// client prints a status a newer server adds: `pending`, `signing`, `published`, `logout_only` or `retired`.
+/// Key material never appears here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SigningKey {
+    pub kid: String,
+    pub alg: String,
+    pub status: String,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    /// When the key starts signing.
+    #[serde(with = "time::serde::rfc3339")]
+    pub activates_at: OffsetDateTime,
+    /// When the key stops signing. Absent while the key has no end.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "time::serde::rfc3339::option"
+    )]
+    pub signing_ends_at: Option<OffsetDateTime>,
+    /// When the key leaves the published key set. Absent while the key has no end.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "time::serde::rfc3339::option"
+    )]
+    pub published_until: Option<OffsetDateTime>,
+}
+
+/// Response body after a manual rotation: the key now signing, and the key it replaced.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RotateKeyResponse {
+    pub key: SigningKey,
+    pub replaced: SigningKey,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -559,6 +609,7 @@ mod tests {
     fn sample_client() -> Client {
         Client {
             target_client_id: None,
+            id_token_signed_response_alg: "ES256".to_owned(),
             id: ClientId("8f3c2a1e-6b4d-4e2a-9c1f-0d5e7a9b2c3d".to_owned()),
             name: "Vault".to_owned(),
             client_type: "confidential".to_owned(),
@@ -662,6 +713,7 @@ mod tests {
     #[test]
     fn update_request_omits_the_fields_it_does_not_name() {
         let request = UpdateClientRequest {
+            id_token_signed_response_alg: None,
             name: Some("Renamed".to_owned()),
             ..UpdateClientRequest::default()
         };
@@ -694,6 +746,7 @@ mod post_logout_redirect_tests {
     fn a_client_response_carries_its_post_logout_list() {
         let client = Client {
             target_client_id: None,
+            id_token_signed_response_alg: "ES256".to_owned(),
             id: ClientId("8f3c2a1e-6b4d-4e2a-9c1f-0d5e7a9b2c3d".to_owned()),
             name: "Vault".to_owned(),
             client_type: "public".to_owned(),
@@ -713,6 +766,7 @@ mod post_logout_redirect_tests {
     #[test]
     fn a_create_request_omits_the_field_unless_it_is_named() {
         let request = CreateClientRequest {
+            id_token_signed_response_alg: None,
             target_client_id: None,
             name: "Notes".to_owned(),
             client_type: "public".to_owned(),
@@ -729,6 +783,7 @@ mod post_logout_redirect_tests {
     #[test]
     fn an_update_sends_an_explicit_empty_list_so_the_server_clears_it() {
         let clear = UpdateClientRequest {
+            id_token_signed_response_alg: None,
             post_logout_redirect_uris: Some(Vec::new()),
             ..UpdateClientRequest::default()
         };
@@ -739,6 +794,7 @@ mod post_logout_redirect_tests {
         );
 
         let keep = UpdateClientRequest {
+            id_token_signed_response_alg: None,
             name: Some("Renamed".to_owned()),
             ..UpdateClientRequest::default()
         };
@@ -815,5 +871,135 @@ mod user_lifecycle_tests {
             "a null verification flag is refused, not read as omitted"
         );
         assert!(serde_json::from_value::<UpdateUserRequest>(json!({"role": "admin"})).is_err());
+    }
+}
+
+#[cfg(test)]
+mod signing_key_dto_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn at(text: &str) -> OffsetDateTime {
+        OffsetDateTime::parse(text, &time::format_description::well_known::Rfc3339)
+            .expect("fixed RFC 3339 fixture")
+    }
+
+    fn client_json(extra: &serde_json::Value) -> serde_json::Value {
+        let mut value = json!({
+            "id": "hatid-cli",
+            "name": "hatid CLI",
+            "client_type": "public",
+            "redirect_uris": ["http://127.0.0.1/callback"],
+            "grant_types": ["authorization_code"],
+            "scopes": ["openid"],
+            "skip_consent": true,
+        });
+        value
+            .as_object_mut()
+            .expect("object fixture")
+            .extend(extra.as_object().expect("object extra").clone());
+        value
+    }
+
+    /// A client from a server before migration 0015 has no algorithm field, so it reads as ES256.
+    #[test]
+    fn an_older_client_without_the_field_reads_es256() {
+        let client: Client =
+            serde_json::from_value(client_json(&json!({}))).expect("an older response parses");
+        assert_eq!(
+            client.id_token_signed_response_alg, "ES256",
+            "an omitted algorithm reads as ES256"
+        );
+    }
+
+    /// RS256 round-trips as written.
+    #[test]
+    fn an_rs256_client_round_trips() {
+        let client: Client = serde_json::from_value(client_json(
+            &json!({ "id_token_signed_response_alg": "RS256" }),
+        ))
+        .expect("an RS256 response parses");
+        assert_eq!(client.id_token_signed_response_alg, "RS256");
+        let back = serde_json::to_value(&client).expect("serialize the client");
+        assert_eq!(back["id_token_signed_response_alg"], "RS256");
+    }
+
+    /// An omitted request field is not sent, so an older server never sees a value it did not ask for.
+    #[test]
+    fn omitted_request_fields_are_not_sent() {
+        let create = CreateClientRequest {
+            target_client_id: None,
+            name: "app".to_owned(),
+            client_type: "public".to_owned(),
+            redirect_uris: vec!["https://app.example/cb".to_owned()],
+            grant_types: None,
+            scopes: None,
+            skip_consent: true,
+            post_logout_redirect_uris: None,
+            id_token_signed_response_alg: None,
+        };
+        let value = serde_json::to_value(&create).expect("serialize create");
+        assert!(
+            value.get("id_token_signed_response_alg").is_none(),
+            "an omitted algorithm is not sent on create"
+        );
+        let update = UpdateClientRequest::default();
+        let value = serde_json::to_value(&update).expect("serialize update");
+        assert!(
+            value.get("id_token_signed_response_alg").is_none(),
+            "an omitted algorithm is not sent on update"
+        );
+        let set: UpdateClientRequest =
+            serde_json::from_value(json!({ "id_token_signed_response_alg": "RS256" }))
+                .expect("an explicit algorithm parses");
+        assert_eq!(set.id_token_signed_response_alg.as_deref(), Some("RS256"));
+    }
+
+    /// A signing key reports RFC 3339 times, and its status is text, so a status added later still reads.
+    #[test]
+    fn a_signing_key_reads_rfc3339_and_an_unknown_status() {
+        let key: SigningKey = serde_json::from_value(json!({
+            "kid": "kid-one",
+            "alg": "ES256",
+            "status": "a-status-added-later",
+            "created_at": "2026-12-20T00:00:00Z",
+            "activates_at": "2026-12-20T00:00:00Z",
+        }))
+        .expect("a key with an unknown status parses");
+        assert_eq!(key.status, "a-status-added-later");
+        assert_eq!(key.created_at, at("2026-12-20T00:00:00Z"));
+        assert!(key.signing_ends_at.is_none() && key.published_until.is_none());
+        let value = serde_json::to_value(&key).expect("serialize the key");
+        assert!(
+            value.get("signing_ends_at").is_none(),
+            "an absent end is omitted"
+        );
+        assert_eq!(value["created_at"], "2026-12-20T00:00:00Z");
+    }
+
+    /// A rotation response carries the key now signing and the key it replaced, and round-trips.
+    #[test]
+    fn a_rotation_response_round_trips() {
+        let key = SigningKey {
+            kid: "kid-new".to_owned(),
+            alg: "ES256".to_owned(),
+            status: "signing".to_owned(),
+            created_at: at("2026-12-22T00:00:00Z"),
+            activates_at: at("2026-12-22T00:00:00Z"),
+            signing_ends_at: None,
+            published_until: None,
+        };
+        let replaced = SigningKey {
+            kid: "kid-old".to_owned(),
+            status: "published".to_owned(),
+            signing_ends_at: Some(at("2026-12-22T00:00:00Z")),
+            published_until: Some(at("2026-12-22T00:15:00Z")),
+            ..key.clone()
+        };
+        let response = RotateKeyResponse { key, replaced };
+        let value = serde_json::to_value(&response).expect("serialize the rotation");
+        let back: RotateKeyResponse =
+            serde_json::from_value(value).expect("the rotation parses back");
+        assert_eq!(back, response, "the rotation round-trips unchanged");
     }
 }

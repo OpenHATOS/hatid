@@ -81,6 +81,7 @@ fn audit(action: &str, client_id: &str) -> AuditEvent {
 /// A client patch that changes only the grant and scope lists it is given.
 fn patch(grants: Option<String>, scopes: Option<String>) -> ClientPatch {
     ClientPatch {
+        id_token_signed_response_alg: None,
         name: None,
         redirect_uris_json: None,
         grant_types_json: grants,
@@ -108,6 +109,7 @@ fn client_row(
     redirects: &[&str],
 ) -> ClientRow {
     ClientRow {
+        id_token_signed_response_alg: "ES256".to_owned(),
         target_client_id: target.map(str::to_owned),
         id: id.to_owned(),
         name: "Synthetic client".to_owned(),

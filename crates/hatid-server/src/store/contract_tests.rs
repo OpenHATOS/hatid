@@ -75,6 +75,7 @@ async fn new_app_client(store: &DynStore, tenant: &TenantId) {
         .upsert_client(
             tenant,
             ClientRow {
+                id_token_signed_response_alg: "ES256".to_owned(),
                 target_client_id: None,
                 id: "app".to_owned(),
                 name: "App".to_owned(),
@@ -96,6 +97,7 @@ async fn new_client(store: &DynStore, tenant: &TenantId, client_id: &str) {
         .upsert_client(
             tenant,
             ClientRow {
+                id_token_signed_response_alg: "ES256".to_owned(),
                 target_client_id: None,
                 id: client_id.to_owned(),
                 name: "hatid CLI".to_owned(),
@@ -969,24 +971,37 @@ async fn duplicate_tenant_slug_is_conflict(store: DynStore) {
 }
 
 fn signing_key(tenant: &TenantId, kid: &str) -> SigningKeyRow {
+    signing_key_with_alg(tenant, kid, "ES256")
+}
+
+/// A signing key of `alg` for `tenant`. Its JWK names only its own `kid`; its private bytes are inert fixture bytes.
+fn signing_key_with_alg(tenant: &TenantId, kid: &str, alg: &str) -> SigningKeyRow {
+    let created_at = now();
     SigningKeyRow {
         kid: kid.to_owned(),
         tenant_id: tenant.clone(),
-        alg: "ES256".to_owned(),
+        alg: alg.to_owned(),
         sealed_private_key: vec![1, 2, 3],
-        public_jwk_json: "{}".to_owned(),
-        created_at: now(),
+        public_jwk_json: format!(r#"{{"kid":"{kid}"}}"#),
+        created_at,
+        activate_at: created_at,
         retired_at: None,
+        sealed_public_jwk: None,
     }
 }
 
 /// The `key.create` event a bootstrap writes for a key it stored. Its detail is the public `kid` and
 /// `alg`, never key material.
 fn key_create_audit(kid: &str) -> AuditEvent {
+    key_create_audit_for(kid, "ES256")
+}
+
+/// The `key.create` event for a stored key of `alg`.
+fn key_create_audit_for(kid: &str, alg: &str) -> AuditEvent {
     AuditEvent {
         actor: None,
         action: "key.create".to_owned(),
-        detail: json!({ "kid": kid, "alg": "ES256" }),
+        detail: json!({ "kid": kid, "alg": alg }),
     }
 }
 
@@ -1015,24 +1030,39 @@ async fn add_signing_key_if_none_inserts_once(store: DynStore) {
             .await
             .expect("second insert")
     );
+    // A key of another algorithm is stored next to the ES256 key: "none" means no open key of that algorithm.
+    assert!(
+        store
+            .add_signing_key_if_none(
+                signing_key_with_alg(&tenant.id, "kid-rs", "RS256"),
+                key_create_audit_for("kid-rs", "RS256"),
+            )
+            .await
+            .expect("RS256 insert")
+    );
     let keys = store
         .active_signing_keys(&tenant.id)
         .await
         .expect("list keys");
-    assert_eq!(keys.len(), 1);
+    assert_eq!(keys.len(), 2);
     assert_eq!(keys[0].kid, "kid-a");
+    assert_eq!(keys[1].kid, "kid-rs");
 
-    // Only the stored key is audited: the refused second insert writes no event.
+    // Only the stored keys are audited: the refused second ES256 insert writes no event.
     let events = key_create_events(&store, &tenant.id).await;
-    assert_eq!(events.len(), 1, "one event for the one stored key");
+    assert_eq!(events.len(), 2, "one event for each stored key");
     assert_eq!(events[0].actor, None, "the bootstrap has no actor");
     assert_eq!(events[0].detail, json!({ "kid": "kid-a", "alg": "ES256" }));
+    assert_eq!(events[1].detail, json!({ "kid": "kid-rs", "alg": "RS256" }));
 
-    // Rotation still adds a key next to the active one.
-    store
-        .add_signing_key(signing_key(&tenant.id, "kid-c"))
-        .await
-        .expect("rotation insert");
+    // A second open key of one algorithm is refused by the database as well, so rotation must end the old key first.
+    assert!(
+        store
+            .add_signing_key(signing_key(&tenant.id, "kid-c"))
+            .await
+            .is_err(),
+        "a second open ES256 key is refused"
+    );
     assert_eq!(
         store
             .active_signing_keys(&tenant.id)
@@ -2329,6 +2359,7 @@ async fn replay_with_a_lost_grant_or_unknown_client_revokes_nothing(store: DynSt
             &tenant,
             "app-r",
             ClientPatch {
+                id_token_signed_response_alg: None,
                 grant_types_json: Some(json!(["authorization_code"]).to_string()),
                 ..ClientPatch::default()
             },
@@ -2378,6 +2409,7 @@ async fn replay_with_a_lost_grant_or_unknown_client_revokes_nothing(store: DynSt
             &tenant,
             "app-r",
             ClientPatch {
+                id_token_signed_response_alg: None,
                 grant_types_json: Some(original),
                 ..ClientPatch::default()
             },
@@ -5460,6 +5492,7 @@ const APP_REDIRECT: &str = "https://app.example/callback";
 /// An admin-registered public client that allows the authorization code and refresh grants.
 fn public_client(id: &str, name: &str) -> ClientRow {
     ClientRow {
+        id_token_signed_response_alg: "ES256".to_owned(),
         target_client_id: None,
         id: id.to_owned(),
         name: name.to_owned(),
@@ -5476,6 +5509,7 @@ fn public_client(id: &str, name: &str) -> ClientRow {
 /// A confidential client with the same grants and scopes, whose secret is `secret`.
 fn confidential_client(id: &str, secret: &str) -> ClientRow {
     ClientRow {
+        id_token_signed_response_alg: "ES256".to_owned(),
         client_type: "confidential".to_owned(),
         secret_hash: Some(hash_secret(secret).as_str().to_owned()),
         ..public_client(id, "Confidential")
@@ -5595,6 +5629,7 @@ async fn update_changes_only_the_patched_fields(store: DynStore) {
     let before = client_of(&store, &tenant.id, "app-2").await;
 
     let patch = ClientPatch {
+        id_token_signed_response_alg: None,
         name: Some("Renamed".to_owned()),
         ..ClientPatch::default()
     };
@@ -5611,6 +5646,7 @@ async fn update_changes_only_the_patched_fields(store: DynStore) {
     assert_eq!(
         client_of(&store, &tenant.id, "app-2").await,
         ClientRow {
+            id_token_signed_response_alg: "ES256".to_owned(),
             name: "Renamed".to_owned(),
             ..before
         },
@@ -5649,10 +5685,12 @@ async fn concurrent_updates_and_rotation_keep_each_others_fields(store: DynStore
     let fresh = hash_secret("secret-3-new");
 
     let narrow = ClientPatch {
+        id_token_signed_response_alg: None,
         scopes_json: Some(json!(["openid"]).to_string()),
         ..ClientPatch::default()
     };
     let consent = ClientPatch {
+        id_token_signed_response_alg: None,
         skip_consent: Some(false),
         ..ClientPatch::default()
     };
@@ -5888,6 +5926,7 @@ async fn redeem_refuses_a_client_that_lost_its_grant(store: DynStore) {
         .expect("code");
 
     let without_code_grant = ClientPatch {
+        id_token_signed_response_alg: None,
         grant_types_json: Some(json!(["refresh_token"]).to_string()),
         ..ClientPatch::default()
     };
@@ -6067,6 +6106,7 @@ async fn rotation_refuses_a_rotated_secret_or_a_lost_refresh_grant(store: DynSto
             &tenant.id,
             "app-t",
             ClientPatch {
+                id_token_signed_response_alg: None,
                 grant_types_json: Some(json!(["authorization_code"]).to_string()),
                 ..ClientPatch::default()
             },
@@ -6126,6 +6166,7 @@ async fn rotation_refuses_a_scope_the_client_no_longer_allows(store: DynStore) {
         .expect("refresh token");
     let origin = stored_refresh(&store, &tenant.id, "refresh-n").await;
     let policy = |scopes: &[&str]| ClientPatch {
+        id_token_signed_response_alg: None,
         scopes_json: Some(json!(scopes).to_string()),
         ..ClientPatch::default()
     };
@@ -6356,6 +6397,7 @@ async fn code_issue_checks_the_registration_before_reporting_a_lost_session(stor
             &tenant.id,
             "app-s",
             ClientPatch {
+                id_token_signed_response_alg: None,
                 redirect_uris_json: Some(json!([]).to_string()),
                 ..ClientPatch::default()
             },
@@ -6543,6 +6585,7 @@ async fn built_in_client_is_immutable_through_the_lifecycle(store: DynStore) {
         .expect("bootstrap writes the built-in client");
     let before = client_of(&store, &tenant.id, hatid::CLI_CLIENT_ID).await;
     let renamed = ClientPatch {
+        id_token_signed_response_alg: None,
         name: Some("Renamed".to_owned()),
         ..ClientPatch::default()
     };
@@ -6608,6 +6651,7 @@ async fn client_lifecycle_is_tenant_scoped(store: DynStore) {
             &two.id,
             "app-z",
             ClientPatch {
+                id_token_signed_response_alg: None,
                 name: Some("Theirs".to_owned()),
                 ..ClientPatch::default()
             },
@@ -6667,6 +6711,7 @@ async fn refuse_each_mutation(
             tenant,
             "app-r",
             ClientPatch {
+                id_token_signed_response_alg: None,
                 name: Some("Renamed".to_owned()),
                 ..ClientPatch::default()
             },
@@ -6840,6 +6885,7 @@ async fn client_list_is_ordered_and_tenant_scoped(store: DynStore) {
             .expect("register in the first tenant");
     }
     let quiet = ClientRow {
+        id_token_signed_response_alg: "ES256".to_owned(),
         skip_consent: false,
         ..public_client("d-app", "Quiet")
     };
@@ -6910,6 +6956,7 @@ async fn client_target_roundtrip_keeps_binding(store: DynStore) {
         .upsert_client(
             &tenant.id,
             ClientRow {
+                id_token_signed_response_alg: "ES256".to_owned(),
                 target_client_id: None,
                 id: target.to_owned(),
                 name: "Target resource".to_owned(),
@@ -6925,6 +6972,7 @@ async fn client_target_roundtrip_keeps_binding(store: DynStore) {
         .await
         .expect("insert target fixture");
     let row = ClientRow {
+        id_token_signed_response_alg: "ES256".to_owned(),
         target_client_id: Some(target.to_owned()),
         id: caller.to_owned(),
         name: "Target fixture".to_owned(),
@@ -6954,6 +7002,7 @@ async fn client_target_roundtrip_keeps_binding(store: DynStore) {
             &tenant.id,
             caller,
             ClientPatch {
+                id_token_signed_response_alg: None,
                 name: Some("Renamed".into()),
                 ..ClientPatch::default()
             },
@@ -6992,6 +7041,7 @@ async fn client_post_logout_redirects_are_stored_and_patched_independently(store
         .create_client_audited(
             &tenant.id,
             ClientRow {
+                id_token_signed_response_alg: "ES256".to_owned(),
                 post_logout_redirect_uris_json: registered.clone(),
                 ..public_client("pl-app", "Grafana")
             },
@@ -7023,6 +7073,7 @@ async fn client_post_logout_redirects_are_stored_and_patched_independently(store
             &tenant.id,
             "pl-app",
             ClientPatch {
+                id_token_signed_response_alg: None,
                 name: Some("Renamed".to_owned()),
                 ..ClientPatch::default()
             },
@@ -7042,6 +7093,7 @@ async fn client_post_logout_redirects_are_stored_and_patched_independently(store
         &admin.id,
         "pl-app",
         ClientPatch {
+            id_token_signed_response_alg: None,
             post_logout_redirect_uris_json: Some(replaced.clone()),
             ..ClientPatch::default()
         },
@@ -7060,6 +7112,7 @@ async fn client_post_logout_redirects_are_stored_and_patched_independently(store
         &admin.id,
         "pl-app",
         ClientPatch {
+            id_token_signed_response_alg: None,
             post_logout_redirect_uris_json: Some("[]".to_owned()),
             ..ClientPatch::default()
         },
@@ -7081,6 +7134,7 @@ async fn client_post_logout_redirects_are_stored_and_patched_independently(store
         .upsert_client(
             &tenant.id,
             ClientRow {
+                id_token_signed_response_alg: "ES256".to_owned(),
                 post_logout_redirect_uris_json: replaced.clone(),
                 ..public_client("pl-app", "Renamed")
             },
@@ -7266,6 +7320,7 @@ async fn code_issue_refuses_a_client_changed_since_the_request(store: DynStore) 
     let (carol, admin) = reset_fixture(&store, &tenant.id).await;
     let live = hash_secret("session-carol");
     let original = ClientPatch {
+        id_token_signed_response_alg: None,
         post_logout_redirect_uris_json: None,
         grant_types_json: Some(json!(["authorization_code", "refresh_token"]).to_string()),
         redirect_uris_json: Some(json!(["https://app.example/cb"]).to_string()),
@@ -7277,6 +7332,7 @@ async fn code_issue_refuses_a_client_changed_since_the_request(store: DynStore) 
         (
             "code-grant",
             ClientPatch {
+                id_token_signed_response_alg: None,
                 grant_types_json: Some(json!(["refresh_token"]).to_string()),
                 ..ClientPatch::default()
             },
@@ -7284,6 +7340,7 @@ async fn code_issue_refuses_a_client_changed_since_the_request(store: DynStore) 
         (
             "code-consent",
             ClientPatch {
+                id_token_signed_response_alg: None,
                 skip_consent: Some(false),
                 ..ClientPatch::default()
             },
@@ -7291,6 +7348,7 @@ async fn code_issue_refuses_a_client_changed_since_the_request(store: DynStore) 
         (
             "code-redirect",
             ClientPatch {
+                id_token_signed_response_alg: None,
                 redirect_uris_json: Some(json!(["https://app.example/other"]).to_string()),
                 ..ClientPatch::default()
             },
@@ -7298,6 +7356,7 @@ async fn code_issue_refuses_a_client_changed_since_the_request(store: DynStore) 
         (
             "code-scope",
             ClientPatch {
+                id_token_signed_response_alg: None,
                 scopes_json: Some(json!(["offline_access"]).to_string()),
                 ..ClientPatch::default()
             },
@@ -7397,6 +7456,7 @@ async fn redeem_refuses_a_removed_redirect_or_scope_and_keeps_the_code(store: Dy
         .await
         .expect("code");
     let other = ClientPatch {
+        id_token_signed_response_alg: None,
         redirect_uris_json: Some(json!(["https://app.example/other"]).to_string()),
         ..ClientPatch::default()
     };
@@ -7408,6 +7468,7 @@ async fn redeem_refuses_a_removed_redirect_or_scope_and_keeps_the_code(store: Dy
     assert!(code_is_unspent(&store, &tenant.id, "code-d").await);
 
     let redirect_back = ClientPatch {
+        id_token_signed_response_alg: None,
         redirect_uris_json: Some(json!([APP_REDIRECT]).to_string()),
         scopes_json: Some(json!(["profile", "offline_access"]).to_string()),
         ..ClientPatch::default()
@@ -7420,6 +7481,7 @@ async fn redeem_refuses_a_removed_redirect_or_scope_and_keeps_the_code(store: Dy
     assert!(code_is_unspent(&store, &tenant.id, "code-d").await);
 
     let scope_back = ClientPatch {
+        id_token_signed_response_alg: None,
         scopes_json: Some(json!(["openid", "profile", "offline_access"]).to_string()),
         ..ClientPatch::default()
     };
@@ -9627,6 +9689,7 @@ async fn access_revocation_needs_the_current_credential_but_not_the_grant(store:
         .upsert_client(
             &tenant.id,
             ClientRow {
+                id_token_signed_response_alg: "ES256".to_owned(),
                 grant_types_json: "[\"authorization_code\"]".to_owned(),
                 secret_hash: Some(new.as_str().to_owned()),
                 ..confidential_client("app-s", "new-s")
@@ -10649,6 +10712,7 @@ async fn grant_removed_client_still_revokes_and_a_deleted_client_has_no_family(s
             &tenant.id,
             "second-cli",
             ClientPatch {
+                id_token_signed_response_alg: None,
                 post_logout_redirect_uris_json: None,
                 name: None,
                 redirect_uris_json: None,
@@ -11744,6 +11808,9 @@ macro_rules! contract_cases {
             refresh_token_rotates,
             duplicate_tenant_slug_is_conflict,
             add_signing_key_if_none_inserts_once,
+            signing_keys_filters_by_end,
+            machine_and_resource_clients_keep_the_default_id_token_algorithm,
+            human_relying_party_may_change_its_id_token_algorithm,
             complete_bootstrap_commits_every_write,
             complete_bootstrap_rolls_back_on_duplicate_credential,
             complete_bootstrap_rolls_back_on_taken_username,
@@ -12256,7 +12323,7 @@ pub(super) async fn sqlite_table_snapshot(
     .expect("list tables");
     let mut snapshot = std::collections::BTreeMap::new();
     for name in names {
-        let columns: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT name FROM pragma_table_info('{name}') WHERE name <> 'target_client_id' ORDER BY cid")))
+        let columns: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT name FROM pragma_table_info('{name}') WHERE name NOT IN ('target_client_id', 'activate_at', 'sealed_public_jwk', 'id_token_signed_response_alg') ORDER BY cid")))
             .fetch_all(&mut *conn).await.expect("list columns");
         if name == "clients" {
             let has_target: i64 = sqlx::query_scalar(
@@ -12323,7 +12390,7 @@ pub(super) async fn postgres_table_snapshot(
     .expect("list tables");
     let mut snapshot = std::collections::BTreeMap::new();
     for name in names {
-        let columns: Vec<String> = sqlx::query_scalar("SELECT column_name::text FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1 AND column_name <> 'target_client_id' ORDER BY ordinal_position")
+        let columns: Vec<String> = sqlx::query_scalar("SELECT column_name::text FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1 AND column_name NOT IN ('target_client_id', 'activate_at', 'sealed_public_jwk', 'id_token_signed_response_alg') ORDER BY ordinal_position")
             .bind(&name).fetch_all(&mut *conn).await.expect("list columns");
         if name == "clients" {
             let has_target: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'clients' AND column_name = 'target_client_id'").fetch_one(&mut *conn).await.expect("inspect clients");
@@ -17392,6 +17459,7 @@ async fn postgres_client_writes_merge_when_the_session_defaults_to_repeatable_re
                     &tenant_id,
                     "app-v",
                     ClientPatch {
+                        id_token_signed_response_alg: None,
                         name: Some("Merged".to_owned()),
                         ..ClientPatch::default()
                     },
@@ -21277,6 +21345,7 @@ async fn guarded_client_writes_refuse_every_stale_actor(store: DynStore) {
         .expect("seed the client");
     let before_client = client_of(&store, &fx.tenant, "app").await;
     let patch = ClientPatch {
+        id_token_signed_response_alg: None,
         name: Some("renamed".to_owned()),
         ..ClientPatch::default()
     };
@@ -21483,6 +21552,7 @@ async fn postgres_disable_queued_behind_the_lock_leaves_the_client_unchanged() {
                     &tenant_id,
                     "app",
                     ClientPatch {
+                        id_token_signed_response_alg: None,
                         name: Some("queued".to_owned()),
                         ..ClientPatch::default()
                     },
@@ -21915,5 +21985,271 @@ async fn sqlite_admin_mutation_pinned_behind_the_write_lock_refuses_a_revoked_se
     assert!(
         user_is_enabled(&store, &tenant, &dave).await,
         "dave stays enabled"
+    );
+}
+
+/// A signing key with fixed times and fixture bytes, for the end-time filter.
+fn dated_key(
+    tenant: &TenantId,
+    kid: &str,
+    alg: &str,
+    created: OffsetDateTime,
+    retired: Option<OffsetDateTime>,
+) -> SigningKeyRow {
+    SigningKeyRow {
+        kid: kid.to_owned(),
+        tenant_id: tenant.clone(),
+        alg: alg.to_owned(),
+        sealed_private_key: vec![1, 2, 3],
+        public_jwk_json: format!(r#"{{"kid":"{kid}"}}"#),
+        created_at: created,
+        activate_at: created,
+        retired_at: retired,
+        sealed_public_jwk: Some(vec![4, 5, 6]),
+    }
+}
+
+/// `signing_keys` by end time: `None` lists every row, and `Some(t)` keeps rows whose end is absent or after `t`.
+/// A row that ended exactly at `t` is gone. An erased row that ended later is kept, with its sealed public copy.
+async fn signing_keys_filters_by_end(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let base = OffsetDateTime::UNIX_EPOCH + Duration::days(20_000);
+    let at = |seconds: i64| base + Duration::seconds(seconds);
+    store
+        .add_signing_key(dated_key(
+            &tenant.id,
+            "kid-early",
+            "RS256",
+            at(0),
+            Some(at(100)),
+        ))
+        .await
+        .expect("insert the early key");
+    store
+        .add_signing_key(dated_key(
+            &tenant.id,
+            "kid-at",
+            "ES256",
+            at(1),
+            Some(at(200)),
+        ))
+        .await
+        .expect("insert the key that ends at the boundary");
+    let mut erased = dated_key(&tenant.id, "kid-erased", "ES256", at(2), Some(at(300)));
+    erased.sealed_private_key = Vec::new();
+    store
+        .add_signing_key(erased)
+        .await
+        .expect("insert the erased key");
+    store
+        .add_signing_key(dated_key(&tenant.id, "kid-open", "ES256", at(3), None))
+        .await
+        .expect("insert the open key");
+
+    let kids =
+        |rows: &[SigningKeyRow]| -> Vec<String> { rows.iter().map(|r| r.kid.clone()).collect() };
+    let every = store
+        .signing_keys(&tenant.id, None)
+        .await
+        .expect("list every key");
+    assert_eq!(
+        kids(&every),
+        ["kid-early", "kid-at", "kid-erased", "kid-open"],
+        "None lists every row in creation order"
+    );
+    let usable = store
+        .signing_keys(&tenant.id, Some(at(200)))
+        .await
+        .expect("list keys usable after the boundary");
+    assert_eq!(
+        kids(&usable),
+        ["kid-erased", "kid-open"],
+        "a row that ended at or before the boundary is excluded"
+    );
+    assert!(
+        usable[0].sealed_private_key.is_empty() && usable[0].sealed_public_jwk.is_some(),
+        "an erased row that ended later keeps its sealed public copy"
+    );
+    assert!(
+        usable[1].activate_at == usable[1].created_at,
+        "a key activates at its creation unless the migration set another time"
+    );
+}
+
+fn alg_patch(alg: Option<&str>) -> ClientPatch {
+    ClientPatch {
+        name: None,
+        redirect_uris_json: None,
+        grant_types_json: None,
+        scopes_json: None,
+        skip_consent: None,
+        post_logout_redirect_uris_json: None,
+        id_token_signed_response_alg: alg.map(str::to_owned),
+    }
+}
+
+fn service_audit(action: &str, client_id: &str) -> AuditEvent {
+    AuditEvent {
+        actor: None,
+        action: action.to_owned(),
+        detail: json!({ "client_id": client_id }),
+    }
+}
+
+/// Whether a create was refused with a conflict. Nothing is stored in that case.
+async fn create_is_refused(store: &DynStore, tenant: &TenantId, row: ClientRow) -> bool {
+    let id = row.id.clone();
+    matches!(
+        store
+            .create_client_audited(tenant, row, service_audit("client.create", &id))
+            .await,
+        Err(StoreError::Conflict(_))
+    )
+}
+
+/// Whether a patch was refused with a conflict. The stored row is left as it was.
+async fn update_is_refused(
+    store: &DynStore,
+    tenant: &TenantId,
+    client_id: &str,
+    alg: Option<&str>,
+) -> bool {
+    matches!(
+        store
+            .update_client_audited(
+                tenant,
+                client_id,
+                alg_patch(alg),
+                service_audit("client.update", client_id),
+            )
+            .await,
+        Err(StoreError::Conflict(_))
+    )
+}
+
+/// Machine callers and resources keep the default ID token algorithm, at create and at update, identical values
+/// included. A human relying party may set RS256 and change it back.
+async fn machine_and_resource_clients_keep_the_default_id_token_algorithm(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let secret = SecretHash::of("synthetic-resource-secret")
+        .as_str()
+        .to_owned();
+    let target = "8f3c2a1e-6b4d-4e2a-9c1f-0d5e7a9b2c3d";
+    let caller = "1c9d8e7f-6a5b-4c3d-8e2f-1a0b9c8d7e6f";
+    let resource_row = |alg: &str| ClientRow {
+        id_token_signed_response_alg: alg.to_owned(),
+        target_client_id: None,
+        id: target.to_owned(),
+        name: "Resource target".to_owned(),
+        client_type: "confidential".to_owned(),
+        secret_hash: Some(secret.clone()),
+        redirect_uris_json: "[]".to_owned(),
+        grant_types_json: "[]".to_owned(),
+        scopes_json: "[]".to_owned(),
+        skip_consent: false,
+        post_logout_redirect_uris_json: "[]".to_owned(),
+    };
+    assert!(
+        create_is_refused(&store, &tenant.id, resource_row("RS256")).await,
+        "a resource cannot be created with RS256"
+    );
+    store
+        .create_client_audited(
+            &tenant.id,
+            resource_row("ES256"),
+            service_audit("client.create", target),
+        )
+        .await
+        .expect("a resource is created with the default");
+    let caller_row = |alg: &str| ClientRow {
+        id_token_signed_response_alg: alg.to_owned(),
+        target_client_id: Some(target.to_owned()),
+        id: caller.to_owned(),
+        name: "Service caller".to_owned(),
+        client_type: "confidential".to_owned(),
+        secret_hash: Some(secret.clone()),
+        redirect_uris_json: "[]".to_owned(),
+        grant_types_json: json!(["client_credentials"]).to_string(),
+        scopes_json: json!(["api:read", "api:write"]).to_string(),
+        skip_consent: false,
+        post_logout_redirect_uris_json: "[]".to_owned(),
+    };
+    assert!(
+        create_is_refused(&store, &tenant.id, caller_row("RS256")).await,
+        "a machine caller cannot be created with RS256"
+    );
+    store
+        .create_client_audited(
+            &tenant.id,
+            caller_row("ES256"),
+            service_audit("client.create", caller),
+        )
+        .await
+        .expect("a machine caller is created with the default");
+
+    assert!(
+        update_is_refused(&store, &tenant.id, caller, Some("ES256")).await,
+        "an identical algorithm on a machine caller is still refused"
+    );
+    assert!(
+        update_is_refused(&store, &tenant.id, target, Some("RS256")).await,
+        "RS256 on a resource is refused"
+    );
+    assert!(
+        update_is_refused(&store, &tenant.id, target, Some("ES256")).await,
+        "an identical algorithm on a resource is still refused"
+    );
+    let stored = store
+        .get_client(&tenant.id, target)
+        .await
+        .expect("read the resource")
+        .expect("the resource exists");
+    assert_eq!(
+        stored.id_token_signed_response_alg, "ES256",
+        "the resource keeps ES256"
+    );
+}
+
+/// A human relying party may set RS256 and change it back. Machine callers and resources are covered above.
+async fn human_relying_party_may_change_its_id_token_algorithm(store: DynStore) {
+    let tenant = new_tenant(&store, "default").await;
+    let human = ClientRow {
+        id_token_signed_response_alg: "RS256".to_owned(),
+        target_client_id: None,
+        id: "human-rp".to_owned(),
+        name: "Human relying party".to_owned(),
+        client_type: "public".to_owned(),
+        secret_hash: None,
+        redirect_uris_json: json!(["https://app.example.test/cb"]).to_string(),
+        grant_types_json: json!(["authorization_code"]).to_string(),
+        scopes_json: json!(["openid"]).to_string(),
+        skip_consent: false,
+        post_logout_redirect_uris_json: "[]".to_owned(),
+    };
+    store
+        .create_client_audited(
+            &tenant.id,
+            human,
+            service_audit("client.create", "human-rp"),
+        )
+        .await
+        .expect("a human relying party may name RS256");
+    store
+        .update_client_audited(
+            &tenant.id,
+            "human-rp",
+            alg_patch(Some("ES256")),
+            service_audit("client.update", "human-rp"),
+        )
+        .await
+        .expect("a human relying party may change back to ES256");
+    let back = store
+        .get_client(&tenant.id, "human-rp")
+        .await
+        .expect("read the human relying party")
+        .expect("the relying party exists");
+    assert_eq!(
+        back.id_token_signed_response_alg, "ES256",
+        "the change is stored"
     );
 }
